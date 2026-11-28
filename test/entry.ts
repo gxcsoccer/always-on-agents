@@ -40,8 +40,19 @@ export class FakeTask extends DurableObject {
     const first = ((this.ctx.storage.kv.get("calls") as { method: string; args: any }[] | undefined) ?? []).find((each) => each.method === "start")?.args;
     if (!first) return null;
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
-    if (first.lend !== undefined) return "lent";
+    // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
+    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return "lent";
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000 };
+  }
+  /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
+  async cameUnder(): Promise<{ repo: string; under: string } | undefined> {
+    return (this.#policy() as { cameUnder?: { repo: string; under: string } }).cameUnder;
+  }
+  /** As the real task: whether what it was allowed under still stands. A test can say that it does not, or that it cannot be asked. */
+  async standsUnder(): Promise<"holds" | "gone"> {
+    const stands = (this.#policy() as { stands?: "gone" | "unknown" }).stands;
+    if (stands === "unknown") throw new Error("it could not be found out just now");
+    return stands ?? "holds";
   }
   /** As the real task: whether it was ever started here. (The real one also closes an id it never took; nothing here starts one afterwards.) */
   async claimed() {

@@ -6,7 +6,7 @@ import type { Standing } from "../src/connectors";
 import type { Principal } from "../src/events";
 import { Revisions } from "../src/brain/revisions";
 import { BrainStore, type RunRow } from "../src/brain/store";
-import { Tasks, type TasksHost } from "../src/brain/tasks";
+import { Tasks, type TasksHost, NotKnownYet } from "../src/brain/tasks";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import type { Worker } from "../src/workers/types";
 
@@ -89,6 +89,8 @@ function bench(state: DurableObjectState) {
         return (worker.cancelled.push(taskId), { ok: true });
       },
       snapshot: async () => worker.left[taskId] ?? null,
+      standsUnder: async () => "holds" as const,
+      cameUnder: async () => undefined,
       tell: async (note: { id: string; text: string }) => (worker.told.push([taskId, note]), worker.tell(taskId, note)),
       told: async (noteId: string) => (worker.fates.push(noteId), worker.fateOf(noteId)),
       status: async () => worker.took[taskId] ?? { error: "no such task" },
@@ -105,7 +107,8 @@ function bench(state: DurableObjectState) {
       },
     }) as never;
   const host: TasksHost & { amend: TasksHost["amend"] } = {
-    env: { TASKS: { getByName: sandboxOf } } as never,
+    // (No chat here is set up for any repository.)
+    env: { TASKS: { getByName: sandboxOf }, REGISTRY: { getByName: () => ({ chatRepos: async () => [] }) } } as never,
     // The deployment's workers, by name: the real sandbox worker, unless a test takes it out.
     workerNamed: (name) => settings.others.find((each) => each.name === name) ?? (settings.workers.includes(name) && name === sandboxWorker.name ? sandboxWorker : undefined),
     workers: () => [...(settings.workers.includes(sandboxWorker.name) ? [sandboxWorker] : []), ...settings.others],
@@ -707,6 +710,8 @@ describe("tasks, by themselves", () => {
         const checked: unknown[] = [];
         let stands: "holds" | "gone" | Error = new Error("cannot be asked just now");
         careful.holds = async (_env, record) => {
+          // (Work bound to nothing is asked about too; this worker keeps nothing of such work, and it stands.)
+          if (record === undefined) return "holds";
           checked.push(record);
           if (stands instanceof Error) throw stands;
           return stands;
@@ -777,9 +782,11 @@ describe("tasks, by themselves", () => {
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // Still being carried on, but what it waited for no longer holds as it was waited for (asked once the worker has looked), or that cannot be asked: nothing.
         kept(store, "r-gone", "resuming", RUN.id);
-        for (const still of [async () => false, async () => Promise.reject(new Error("down"))]) {
-          await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", still)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
-        }
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
+        // (That it cannot be asked just now is said as that, not as its no longer holding: nothing is started either way.)
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).rejects.toThrow(/could not be found out just now; nothing was started/);
+        // (Said as its own kind of refusal, so that whoever keeps the hand-over as a request keeps it waiting.)
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).rejects.toBeInstanceOf(NotKnownYet);
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // The same where the worker says to wait again: a request waits again only for something that follows what it waited for.
         const again: Worker = { name: "later", description: "", acts_as: "agent", prepareStart: async () => ({ kind: "waiting", waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } }), start: async () => ({ state: "started" }) };
@@ -787,6 +794,8 @@ describe("tasks, by themselves", () => {
         kept(store, "r-again", "resuming", RUN.id);
         await expect(tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for/);
         expect(await tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => true)).toEqual({ waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } });
+        // (And where it cannot be asked just now while the worker says to wait: it waits again, and is looked at later.)
+        expect(await tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).toMatchObject({ waiting: { condition: "c2" } });
         settings.others = [];
         // Still being carried on by this run, for her: started, as hers, under the request's own id; made again, the same one.
         kept(store, "r-on", "resuming", RUN.id);
@@ -1354,6 +1363,17 @@ describe("tasks, by themselves", () => {
           expect(JSON.parse(kept(b.task_id).result).error).toContain("no longer kept");
           expect(slots.released).toContain(b.task_id);
           expect(events().at(-1)).toMatchObject({ kind: "worker.failed" });
+          // The same of a piece that was bound to something: why is kept with the work, for whoever may read how it
+          // stands; in the conversation it is said only that it did not start.
+          const e = (await tasks.dispatch(RUN, SESSION_KEY, "call_e", "sandbox", "E", "e", REPO)) as { task_id: string };
+          const f = (await tasks.dispatch(RUN, SESSION_KEY, "call_f", "sandbox", "F", "f", { repository: null }, e.task_id)) as { task_id: string };
+          store.sql.exec("INSERT INTO task_lends (task_id, record, options) VALUES (?, '{}', '{}')", f.task_id);
+          await tasks.event(e.task_id, 1, "result", { text: "ok" });
+          await tasks.settle();
+          expect(kept(f.task_id).status).toBe("failed");
+          expect(JSON.parse(kept(f.task_id).result).error).toContain("no longer kept");
+          expect(JSON.stringify(events().at(-1))).not.toContain("no longer kept");
+          expect(JSON.stringify(events().at(-1))).toContain("it could not be started");
 
           const c = (await tasks.dispatch(RUN, SESSION_KEY, "call_c", "sandbox", "C", "c", REPO)) as { task_id: string };
           const d = (await tasks.dispatch(RUN, SESSION_KEY, "call_d", "sandbox", "D", "d", { repository: null }, c.task_id)) as { task_id: string };

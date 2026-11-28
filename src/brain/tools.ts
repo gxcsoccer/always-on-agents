@@ -27,11 +27,11 @@ export interface ToolHost {
   cancelTimer(id: string): unknown;
   /** Hands a piece of work to one of the workers this run has. */
   handOver(callId: string, worker: string, title: string, brief: string, options: Record<string, unknown>, continueFrom: string | null, replaces: string | null, then?: string[]): Promise<unknown>;
-  workStatus(workId: string): Promise<unknown>;
+  workStatus(callId: string, workId: string): Promise<unknown>;
   cancelWork(callId: string, workId: string, onlyWhatFollows?: boolean): Promise<unknown>;
   tellWork(callId: string, workId: string, message: string): Promise<unknown>;
   dispatchTask(callId: string, title: string, brief: string, repository: string | null): Promise<unknown>;
-  taskStatus(taskId: string): Promise<unknown>;
+  taskStatus(callId: string, taskId: string): Promise<unknown>;
   answerTask(callId: string, taskId: string, decision: "allow" | "deny", reason: string): Promise<unknown>;
   cancelTask(taskId: string): Promise<unknown>;
   cancelRequest(callId: string, requestId: string, ask: string): unknown;
@@ -256,7 +256,7 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.handOver(call.call_id, text(worker, "worker", 60), text(title, "title", 120), text(brief, "brief", 20_000), options, continue_from == null ? null : text(continue_from, "continue_from", 200), replaces == null ? null : text(replaces, "replaces", 200), then == null ? [] : [...new Set(then as string[])]);
     }
     case "work_status":
-      return host.workStatus(text(a.work_id, "work_id", 200));
+      return host.workStatus(call.call_id, text(a.work_id, "work_id", 200));
     case "cancel_work":
       return host.cancelWork(call.call_id, text(a.work_id, "work_id", 200), a.only_what_follows === true);
     case "tell_work":
@@ -266,7 +266,7 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
     case "dispatch_task":
       return host.dispatchTask(call.call_id, text(a.title, "title", 120), text(a.brief, "brief", 20_000), a.repository == null ? null : text(a.repository, "repository", 300));
     case "task_status":
-      return host.taskStatus(text(a.task_id, "task_id", 64));
+      return host.taskStatus(call.call_id, text(a.task_id, "task_id", 64));
     case "answer_task":
       if (a.decision !== "allow" && a.decision !== "deny") throw new Error("decision must be allow or deny");
       return host.answerTask(call.call_id, text(a.task_id, "task_id", 64), a.decision, text(a.reason, "reason", 1_000, true));

@@ -41,7 +41,13 @@ export interface Actor {
 export type Prepared =
   | { kind: "ordinary" }
   | { kind: "refused"; reason: string }
-  | { kind: "bound"; record: Record<string, unknown> }
+  /**
+   * `shared`: what the work is bound to is the conversation's, not something lent to the one who
+   * asked. Such work need not have one person who asked for it (a timer's run may hand it over).
+   * Left out, it is bound for the one person who asked. Either way nothing may be named to follow
+   * bound work (see `then`): what it is bound to may be gone by the time anything would follow.
+   */
+  | { kind: "bound"; record: Record<string, unknown>; shared?: true }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.
@@ -49,7 +55,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request"> };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
@@ -123,12 +129,22 @@ export interface Worker {
    */
   prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call: string }): Promise<Prepared>;
   /**
-   * For a worker that binds work (see `prepareStart`): whether what a piece of work was bound to
-   * still stands, by the record kept with it. Asked before the good end of such work is taken in:
+   * Whether what a piece of work was allowed under still stands: by the record kept with it where
+   * the worker bound it (see `prepareStart`), and otherwise by whatever the worker itself keeps of
+   * the work (`record` is then undefined, and `work` says which it is). Asked before the good end of such work is taken in:
    * where it is "gone", the work is taken as failed, and nothing that was to follow it is done.
    * Throwing means it could not be asked: the report is not taken yet, and comes again.
    */
-  holds?(env: Env, record: unknown): Promise<"holds" | "gone">;
+  holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
+  /**
+   * Under what, as a condition one of the connectors answers for, what a piece of work says may be
+   * read and said: by the record kept with it, or, where it was bound to nothing, by whatever the
+   * worker itself keeps of the work. What such work says is then not told to a run as it comes
+   * in: it is read, by a run that asks how the work stands, as text from outside read under that
+   * condition is (asked about again before each thing the model is given and each message that
+   * goes out, and not kept when the run is over). Nothing for work that needs no such thing.
+   */
+  guard?(env: Env, record: unknown, work: { id: string }): Promise<{ connector: string; condition: string } | undefined>;
   /**
    * For a worker the Brain starts: it can go on from an earlier piece of its own work that ended
    * well (see `Work.continue_from`), for as long as it keeps what that left. Said to the model

@@ -116,6 +116,7 @@ export class BrainAgent extends DurableObject<Env> {
       standingOf: (source, subject) => standingOf(this.env, source, this.#store.scope(), subject),
       enqueue: (...args) => this.#outbox.enqueue(...args),
       amend: (target, receipt, ask, outcome) => amend(this.env, target, receipt, ask, outcome),
+      over: (guards) => this.#requests.over(guards),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       wakeBy: (at) => this.#wakeBy(at),
       // The same count the run loop adds its own calls to, written at once.
@@ -440,6 +441,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_on WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_lends_shared WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM outbox_reminds WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM outbox_names WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM reminded WHERE at < ?", old);
@@ -494,6 +496,22 @@ export class BrainAgent extends DurableObject<Env> {
     // (No waiting between the looking and this: one step.)
     this.#store.sql.exec("UPDATE request_acts SET sending = 1 WHERE request = ?", request);
     return "go";
+  }
+
+  /**
+   * Called by a connector that has something to say in one of this scope's conversations that is
+   * its own to say and nobody's answer: what became of something set up outside the conversation
+   * (a chat linked to a repository, say). Said once for a name, however often it is called with
+   * it, in the connector's own fixed words, where that conversation is answered. Whether it is
+   * (now, or by an earlier calling) on its way: not where the conversation is not one of this
+   * scope's, or there is nowhere of its own to answer it.
+   */
+  async announce(sessionKey: string, name: string, text: string): Promise<{ ok: boolean }> {
+    const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
+    if (!session || !this.#outbox.whereTo(session.id).own) return { ok: false };
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
+    await this.#wakeBy(Date.now());
+    return { ok: true };
   }
 
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {

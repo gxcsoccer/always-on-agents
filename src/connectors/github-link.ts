@@ -51,6 +51,16 @@ export function linkAddress(env: Env, id: string): string | undefined {
   return setUp(env) && origin ? `${origin}/v1/github/link/${id}` : undefined;
 }
 
+/** What is put before a chat for an invitation that is open: where to go, and for whom it is. Nothing once it is not. */
+export async function linkCard(env: Env, id: string): Promise<{ title: string; text: string; action: { label: string; url: string }; note?: string } | null> {
+  const invitation = NAME.test(id) ? await registry(env).chatLinkInvitation(id) : null;
+  const url = linkAddress(env, id);
+  if (!invitation || !url) return null;
+  return invitation.kind === "link"
+    ? { title: "需要仓库管理员确认", text: `要让这个群使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认；管理员不在群里的话，可以把链接转给他。确认后我会接着处理刚才的请求。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。" }
+    : { title: "解除绑定需要仓库管理员确认", text: `要解除这个群与 GitHub 仓库 ${invitation.repo} 的绑定，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。" };
+}
+
 /** A new name for an invitation. */
 export const linkName = () => random(32);
 

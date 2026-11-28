@@ -21,8 +21,8 @@ import {
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
-import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed } from "../../connectors/github-app";
-import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
+import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
+import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
 import { standingEligible, BRAIN_HOST, type Outbound, type RefUpdate, describePush } from "./outbound";
@@ -330,6 +330,8 @@ function cameUnder(state: TaskState): string | undefined {
   return before && (state.github_token !== undefined || state.github_read_token !== undefined || (state.follows !== undefined && state.repository !== undefined)) ? "unknown" : undefined;
 }
 
+const RIGHT_GONE = "what this work was allowed under no longer stands, so it was not carried on after its container was lost";
+
 export class TaskSandbox extends DurableObject<Env> {
   readonly #container: Container;
   readonly #files: Files;
@@ -412,7 +414,15 @@ export class TaskSandbox extends DurableObject<Env> {
       }
       // Bound to something that cannot be read here: not started as if it were bound to nothing.
       // (Nor lent anything while it goes on from other work: the two never go together.)
-      if (input.lend !== undefined && (input.seed !== undefined || !readLend(input.lend))) {
+      // (Bound to a chat's link: that is the right its files come to be under, from the first, and nothing of a person's.)
+      const chat = readChatLend(input.lend);
+      // (Nor together with going on from other work, which names no repository of its own: that brings the right its
+      // files came under with it, and the two are not mixed.)
+      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase())) {
+        this.ctx.storage.kv.put("closed", true);
+        return { phase: "failed", error: "what this work was allowed under is not for this conversation and repository" };
+      }
+      if (input.lend !== undefined && !chat && (input.seed !== undefined || !readLend(input.lend))) {
         this.ctx.storage.kv.put("closed", true);
         return { phase: "failed", error: "what this work was to be lent could not be read" };
       }
@@ -464,7 +474,8 @@ export class TaskSandbox extends DurableObject<Env> {
       asks: 0,
       brain: input.brain,
       ...(input.requested_by ? { requested_by: input.requested_by } : {}),
-      ...(input.lend !== undefined ? { lend: readLend(input.lend) } : {}),
+      ...(input.lend !== undefined && !readChatLend(input.lend) ? { lend: readLend(input.lend) } : {}),
+      ...(readChatLend(input.lend) ? { credential_under: readChatLend(input.lend)!.under } : {}),
       model_calls: 0,
       starting_since: t0,
       out: [],
@@ -528,6 +539,13 @@ export class TaskSandbox extends DurableObject<Env> {
       }
       // (Getting ready took time, most of all bringing an earlier task's workspace in: a task whose
       // life ran out meanwhile is not started. See #launch; ended below, as any start that fails.)
+      // What an earlier task left was brought in under a right, asked as it was about to be: that took a while, and
+      // nothing is run on it unless the right stands still. (A start is asked for once: where it cannot be found out
+      // just now it fails, saying so, and can be handed over again.)
+      if (input.seed?.under !== undefined) {
+        const still = await this.standsUnder().catch(() => "unknown" as const);
+        if (still !== "holds") throw new Error(still === "gone" ? "this conversation is no longer let work on the repository the earlier piece of work was on, so nothing was run on what it left: hand this over as something new" : "it could not be found out just now whether this conversation may still work on that repository, so nothing was run: hand this over again in a little while");
+      }
       await this.#launch(state, input.seed ? "follow_up" : "first");
       // Re-read: the agent is running now and may already have reported.
       const fresh = this.#state() ?? state;
@@ -571,6 +589,36 @@ export class TaskSandbox extends DurableObject<Env> {
     // or went on from other work (which may have): "unknown", which is not taken for nothing of the kind.)
     const under = cameUnder(state);
     return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(under ? { under } : {}) };
+  }
+
+  /**
+   * Under what this task's files came to hold something not everyone may read, with the repository:
+   * for whoever decides whether what it says may be read. Nothing where it holds nothing of the
+   * kind, or worked in the repository's own conversation (whose right is the conversation itself).
+   * "unknown" for a task from before that was written down: read nowhere but there.
+   */
+  async cameUnder(): Promise<{ repo: string; under: string } | undefined> {
+    const state = this.#state();
+    const under = state ? cameUnder(state) : undefined;
+    const repo = await this.repository();
+    if (!state || under === undefined || under === "repo" || !repo) return undefined;
+    if (under === "unknown" && state.brain?.split(":")[1] === "repo") return undefined;
+    return { repo, under };
+  }
+
+  /**
+   * Whether the right this task's files came to hold what they hold under stands now: asked by its
+   * Brain before what it came to is taken in. A task that worked with no credential of the
+   * tenant's holds nothing of the kind. One from before that was written down, of which it cannot
+   * be told, stands only in the repository's own conversation. Throws where it cannot be found out.
+   */
+  async standsUnder(): Promise<"holds" | "gone"> {
+    const state = this.#state();
+    const under = state ? cameUnder(state) : undefined;
+    if (!state || under === undefined) return "holds";
+    const repo = await this.repository();
+    if (!state.brain || !repo) return "gone";
+    return standsUnder(this.env, state.brain, repo, under === "unknown" ? "repo" : under);
   }
 
   async status(): Promise<TaskState | { error: string }> {
@@ -1321,8 +1369,25 @@ export class TaskSandbox extends DurableObject<Env> {
 
   /** The container is gone. Puts the last checkpoint into a new one and continues the same session. */
   async #recover(): Promise<void> {
+    const first = this.#state();
+    if (!first?.checkpoint || first.lend) return;
+    // What it kept is of something not everyone may read, where it worked under a right: brought
+    // back only while that right stands. Gone, the task ends here, and nothing is brought back.
+    // Not known just now: not brought back yet, and looked at again the next time round.
+    // (Asking takes time: the task is read again after it, and may have been stopped meanwhile.)
+    const stands = cameUnder(first) === undefined ? "holds" : await this.standsUnder().catch(() => "unknown" as const);
     const before = this.#state();
-    if (!before?.checkpoint || before.lend) return;
+    if (!before?.checkpoint || before.lend || !ACTIVE.has(before.phase) || before.run !== first.run || before.checkpoint.record.id !== first.checkpoint.record.id) return;
+    if (stands === "unknown") return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
+    const phase = before.phase;
+    if (stands === "gone") {
+      before.phase = "failed";
+      before.error = RIGHT_GONE;
+      this.#emit(before, "failed", { error: before.error });
+      this.#save(before);
+      this.ctx.waitUntil(this.#flush());
+      return;
+    }
     const started = Date.now();
     before.recoveries += 1;
     // Whatever was being held died with the container; its question no longer stands.
@@ -1353,6 +1418,30 @@ export class TaskSandbox extends DurableObject<Env> {
           this.ctx.waitUntil(this.#flush());
         }
         if (this.#container.running) await this.#container.destroy();
+        return;
+      }
+      // And bringing it back took time: what it holds is of that right still, asked once more before anything is run
+      // on it. Anything but a yes, and it ends here with nothing run.
+      // Gone: it ends here. Not known just now: nothing is run either, the container made for it is not kept, and it
+      // is as it was before (its container lost), to be looked at again the next time round.
+      const again = cameUnder(state) === undefined ? "holds" : await this.standsUnder().catch(() => "unknown" as const);
+      if (again !== "holds") {
+        const now = this.#state();
+        if (now && now.phase === "starting" && now.run === state.run) {
+          if (again === "gone") {
+            now.phase = "failed";
+            now.error = RIGHT_GONE;
+            this.#emit(now, "failed", { error: now.error });
+          } else {
+            // (Not a bringing back that failed: it does not count against how often it may be brought back.)
+            now.recoveries = Math.max(0, now.recoveries - 1);
+            now.phase = phase;
+          }
+          this.#save(now);
+          this.ctx.waitUntil(this.#flush());
+        }
+        if (this.#container.running) await this.#container.destroy();
+        if (again === "unknown") await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS);
         return;
       }
       state.timings[`recovery_${state.recoveries}_ms`] = Date.now() - started;

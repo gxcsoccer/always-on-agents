@@ -6,6 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "./env";
+import { linkNotice } from "./connectors/link-notice";
 import { giveBack, openForVisit } from "./connectors/link-token";
 import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits";
 
@@ -159,6 +160,11 @@ export class Registry extends DurableObject<Env> {
         visit TEXT PRIMARY KEY, token TEXT NOT NULL, give_back_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Where in the chat an invitation was asked for (so that what came of it can be said there), and
+    // when what came of it is next to be told to the chat's Brain (nothing once it has been).
+    this.#addColumn("chat_link_invitations", "session_key TEXT");
+    this.#addColumn("chat_link_invitations", "tell_at INTEGER");
+    this.#addColumn("chat_link_invitations", "tell_tries INTEGER NOT NULL DEFAULT 0");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -415,7 +421,8 @@ export class Registry extends DurableObject<Env> {
    */
   async lendingHolds(tenant: string, link: { chat: string; repo: string; version: string } | null, installation: string | null): Promise<boolean> {
     const sql = this.ctx.storage.sql;
-    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ?", tenant, link.chat, link.repo.toLowerCase(), link.version).toArray().length === 0) return false;
+    // (Where the link was made for a repository under one installation, the credential is from that very one.)
+    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? AND (installation IS NULL OR installation = ?)", tenant, link.chat, link.repo.toLowerCase(), link.version, installation).toArray().length === 0) return false;
     if (installation !== null && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", installation).toArray()[0]?.tenant !== tenant) return false;
     return true;
   }
@@ -450,7 +457,7 @@ export class Registry extends DurableObject<Env> {
    * has only so many open at a time. One to take a link away is for that very link: where the link
    * has since been taken away and made anew, it is over, and another is made for the one there is.
    */
-  async inviteChatLink(id: string, kind: "link" | "unlink", tenant: string, chat: string, repo: string, origin: { app_id: string; tenant_key: string; chat_name: string }, now = Date.now()): Promise<{ id: string; until: number; made: boolean } | "linked" | "not_linked" | "full" | "busy"> {
+  async inviteChatLink(id: string, kind: "link" | "unlink", tenant: string, chat: string, repo: string, origin: { app_id: string; tenant_key: string; chat_name: string; session_key?: string }, now = Date.now()): Promise<{ id: string; until: number; made: boolean } | "linked" | "not_linked" | "full" | "busy"> {
     this.#requireTenant(tenant);
     if (!/^[A-Za-z0-9_-]{40,50}$/.test(id)) throw new Error("an invitation is named by a long random word");
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
@@ -477,13 +484,18 @@ export class Registry extends DurableObject<Env> {
     if (there) return { id: there.id, until: there.until, made: false };
     if (open.length >= MAX_OPEN_CHAT_LINK_INVITATIONS) return "busy";
     const until = now + CHAT_LINK_INVITATION_MS;
-    sql.exec("INSERT INTO chat_link_invitations (id, kind, tenant, chat, repo, app_id, tenant_key, created_at, until, chat_name, link_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, kind, tenant, chat, name, origin.app_id, origin.tenant_key, now, until, origin.chat_name.trim().slice(0, 100), of);
+    sql.exec("INSERT INTO chat_link_invitations (id, kind, tenant, chat, repo, app_id, tenant_key, created_at, until, chat_name, link_version, session_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, kind, tenant, chat, name, origin.app_id, origin.tenant_key, now, until, origin.chat_name.trim().slice(0, 100), of, origin.session_key ?? null);
     return { id, until, made: true };
   }
 
   #invitation(id: string, now: number): ChatLinkInvitation | null {
     const row = this.ctx.storage.sql.exec<ChatLinkInvitation>("SELECT id, kind, tenant, chat, repo, app_id, tenant_key, until, chat_name, link_version FROM chat_link_invitations WHERE id = ? AND settled_at IS NULL AND until > ?", id, now).toArray()[0];
     return row ? { ...row } : null;
+  }
+
+  /** Whether a chat has an invitation open for a repository and a purpose: for whatever waits on it. */
+  async chatLinkInvited(tenant: string, chat: string, repo: string, kind: "link" | "unlink", now = Date.now()): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM chat_link_invitations WHERE tenant = ? AND chat = ? AND repo = ? AND kind = ? AND settled_at IS NULL AND until > ?", tenant, chat, repo.toLowerCase(), kind, now).toArray().length > 0;
   }
 
   /** An invitation, while it is open: not settled, and not past its time. */
@@ -609,7 +621,10 @@ export class Registry extends DurableObject<Env> {
       // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
       if (outcome === "full") this.#over("visit = ?", visit, now);
       else {
-        sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ? WHERE id = ?", now, seen.login, outcome, version ?? null, invitation.id);
+        // (Settled, and in the same step due to be told to the chat, however it was settled: what waits there has its
+        // condition asked again, and, where something was done, the chat is told what and on whose word. Kept here
+        // until it has been, so that it is told however this request ends.)
+        sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ?, tell_at = ? WHERE id = ?", now, seen.login, outcome, version ?? null, now, invitation.id);
         this.#over("invitation = ?", invitation.id, now);
       }
       return { outcome, invitation, ...(version ? { version } : {}) };
@@ -644,7 +659,26 @@ export class Registry extends DurableObject<Env> {
         sql.exec("DELETE FROM chat_link_tokens WHERE visit = ?", due.visit);
       } else sql.exec("UPDATE chat_link_tokens SET tries = tries + 1, give_back_at = ? WHERE visit = ?", Date.now() + CHAT_LINK_TOKEN_RETRY_MS, due.visit);
     }
-    const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits)", CHAT_LINK_VISIT_MS).one().at;
+    // What came of an invitation is told to the chat's Brain: whatever waits there on that link has its condition asked
+    // again, and the chat is told, in fixed words, under a name that is the invitation's (told twice, it is said once).
+    // Tried again a little later where the Brain could not be told, a number of times.
+    for (const due of sql.exec<{ id: string; tenant: string; chat: string; repo: string; outcome: string; settled_by: string; session_key: string | null; tell_tries: number }>("SELECT id, tenant, chat, repo, outcome, settled_by, session_key, tell_tries FROM chat_link_invitations WHERE tell_at <= ?", now).toArray()) {
+      const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
+      const text = linkNotice(due.outcome, due.repo, due.settled_by);
+      const told = await (async () => {
+        await brain.conditionReported("feishu", linkSubject(due.repo), `${due.outcome}:${due.id}`);
+        // (Said where it was asked for; where that is not known, or is no more, it is not said anywhere else.)
+        // (An invitation from before it was kept where it was asked for: noted, and not tried again for that.)
+        if (text !== undefined && !due.session_key) console.log(JSON.stringify({ chat_link: "not_announced", why: "no_conversation_kept" }));
+        return text === undefined || !due.session_key || (await brain.announce(due.session_key, `chat-link:${due.id}`, text)).ok;
+      })().catch(() => false);
+      if (told) sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);
+      else if (due.tell_tries + 1 >= CHAT_LINK_TELL_TRIES) {
+        console.log(JSON.stringify({ chat_link: "not_told" }));
+        sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);
+      } else sql.exec("UPDATE chat_link_invitations SET tell_tries = tell_tries + 1, tell_at = ? WHERE id = ?", Date.now() + CHAT_LINK_TOKEN_RETRY_MS, due.id);
+    }
+    const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations)", CHAT_LINK_VISIT_MS).one().at;
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
@@ -874,6 +908,10 @@ export const CHAT_LINK_VISIT_MS = 10 * 60_000;
 export const MAX_OPEN_CHAT_LINK_INVITATIONS = 5;
 /** How often GitHub is asked to take a visit's token back before what is kept of it is removed all the same. */
 export const CHAT_LINK_TOKEN_TRIES = 5;
+/** How often a chat's Brain is tried to be told what came of an invitation. */
+export const CHAT_LINK_TELL_TRIES = 10;
+/** What a request in a chat waits on that waits for the chat to be linked to a repository: the same for every such request, so that one report wakes them all. */
+export const linkSubject = (repo: string) => `github-link:${repo.toLowerCase()}`;
 /** How long after GitHub did not say a token is no good it is asked again, for that token. */
 export const CHAT_LINK_TOKEN_RETRY_MS = 60_000;
 /** How many openings of one invitation are under way at a time. */

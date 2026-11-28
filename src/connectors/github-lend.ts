@@ -15,8 +15,13 @@
 import type { Env } from "../env";
 import { privateSessionKey, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
-import { covers } from "./github-app";
+import { chatFactsFor } from "./feishu-api";
+import { chatIs } from "./feishu-docs";
+import { covers, linkedNow, standsUnder } from "./github-app";
+import { linkName } from "./github-link";
+import { linkSubject } from "../registry";
 import type { Actor, Prepared } from "../workers/types";
+import type { ConnectorTool } from "./types";
 import { grantName, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 
 /** What a piece of work was lent, and on the strength of what: kept with the work, read again by this connector alone. */
@@ -81,6 +86,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   const repo = nameOf(about.options.repository);
   // Work that goes on from earlier work is on what that left, and is lent nothing new.
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || about.continueFrom !== null) return ORDINARY;
+  if (scope.kind === "chat") return linkForStart(env, { ...about, repo });
   // Their own conversation, and they the one who asked: by what the host established, not by where it looks to be.
   if (scope.kind !== "user" || !actor || actor.shared) return ORDINARY;
   if (about.by === null || about.by !== actor.person || scope.id !== actor.person) return ORDINARY;
@@ -148,6 +154,155 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   // Not shown to be theirs to read. Where even a stranger's look could not be made, that is all that is said.
   return refused(open === "unknown" ? LATER : UNREADABLE);
 }
+
+const NOT_HERE =
+  "that repository cannot be read from here, and this chat cannot be set up for it by asking here; nothing was started. It is not one anyone may read. Setting a chat up for a repository is for a group chat of the organisation's own, with nobody from outside in it: this is not known to be one just now (if it is, asking again in a little while may do)";
+const FULL = "this chat is already set up for as many repositories as a chat can be; nothing was started. One of them has to be taken away first (the person can ask for that here)";
+const BUSY = "this chat has as many requests to be set up for a repository waiting to be confirmed as it can have at a time; nothing was started. One of those has to be confirmed, or run out (each is good for a day), before another is asked for";
+const NO_LONGER =
+  "this chat was set up for that repository, and what that was set up on no longer stands (someone from outside the organisation is in the chat now, or the name has come to mean another repository, or the repository is no longer one this organisation has connected); nothing was started. If it should be set up again, the person can ask here for it to be taken away and then ask for the work again; where taking it away cannot be done here, it is the operator's to do";
+
+/** What a piece of work in a chat was allowed under: which link of the chat's, to which repository, as it was when the work was handed over. Kept with the work. */
+export interface ChatLend {
+  v: 1;
+  kind: "github-chat";
+  /** The chat's scope, by name. */
+  scope: string;
+  repo: string;
+  /** The right, as lentUnder says it: "link:" and the link's own name. */
+  under: string;
+}
+
+export function readChatLend(value: unknown): ChatLend | undefined {
+  const lend = value as Partial<ChatLend> | null;
+  if (typeof lend !== "object" || lend === null || lend.v !== 1 || lend.kind !== "github-chat") return undefined;
+  return [lend.scope, lend.repo, lend.under].every((each) => typeof each === "string" && each !== "") && lend.under!.startsWith("link:") ? (lend as ChatLend) : undefined;
+}
+
+/** Whether what such a record was kept under stands now. Throws where that cannot be found out. */
+export function chatLendHolds(env: Env, lend: ChatLend): Promise<"holds" | "gone"> {
+  return standsUnder(env, lend.scope, lend.repo, lend.under);
+}
+
+/** The condition what such work came to may be said under, as this connector answers for it. */
+export const chatLendCondition = (lend: ChatLend) => `github|under|${lend.repo}|${lend.under}`;
+
+/**
+ * The same look, in a chat several people share. Someone there named a repository. Where the chat
+ * is set up for it, the work is bound to that very link, from this moment: lent under it and no
+ * other, and what it comes to is said only while it stands. Where the chat is not, and not anyone
+ * may read the repository, the chat is given an address at which whoever administers it can
+ * confirm that the chat may work on it (see github-link.ts), and the work waits for that. Said the
+ * same of every such name, whether or not there is a repository of it, or it is the tenant's: the
+ * address tells nobody anything until GitHub has said they administer it. Only in a chat that is
+ * the organisation's own right now; anywhere else nothing is offered.
+ */
+async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string; repo: string; actor?: Actor; call?: string }): Promise<Prepared> {
+  const { scope, actor, repo } = about;
+  const name = scopeName(scope);
+  const bound = (under: string): Prepared => ({ kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo, under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true });
+  // (Nothing may be named to follow such work: what it says is read only under the link, by a run that may then do nothing
+  // on the strength of it. Said before anyone is asked to confirm anything.)
+  // How the chat stands to it now, asked afresh. Set up for it: bound to that. Set up for it on
+  // something that no longer stands: said, with what can be done. Not known just now: later.
+  const stands = await linkedNow(env, name, repo);
+  if (typeof stands === "object") return bound(stands.under);
+  if (stands === "no") return refused(NO_LONGER);
+  // Not known just now (the chat service, or GitHub, gave no answer): it waits, with nothing for anyone to do, and is
+  // looked at again by itself. Not turned away: someone who asked, or who just confirmed, need not ask again.
+  const later = (): Prepared => ({ kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: Date.now() + 60 * 60_000 } });
+  if (stands === "unknown") return later();
+  if (!actor || actor.connector !== "feishu" || !setUp(env) || !actor.origin.app_id || !actor.origin.tenant_key || !about.call) return ORDINARY;
+  const app = await registry(env).feishuApp(actor.origin.app_id);
+  if (!app || app.tenant !== scope.tenant) return ORDINARY;
+  // Which repository is for someone there to say: named whole in their own words.
+  if (![...actor.said, ...actor.recent].some((each) => reposIn(each.text).includes(repo))) return ORDINARY;
+  // One anyone may read needs no setting up.
+  const open = await anyoneReads(repo);
+  if (open === true) return ORDINARY;
+  if (open === "unknown") return refused(LATER);
+  // The chat, as the chat service has it now: the organisation's own, and by what name.
+  const named: { name?: string } = {};
+  let internal = false;
+  try {
+    internal = chatIs(await chatFactsFor(env, app.app_id, scope.id, named), actor.origin.tenant_key) === "internal";
+  } catch {
+    internal = false;
+  }
+  if (!internal || !named.name?.trim()) return refused(NOT_HERE);
+  const invited = await registry(env)
+    .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, { app_id: app.app_id, tenant_key: actor.origin.tenant_key, chat_name: named.name, session_key: about.sessionKey })
+    .catch(() => undefined);
+  if (invited === undefined || invited === "not_linked") return refused(LATER);
+  if (invited === "busy") return refused(BUSY);
+  if (invited === "full") return refused(FULL);
+  // Set up for it in this very moment, by someone else's asking: looked at again, as above.
+  if (invited === "linked") {
+    const now = await linkedNow(env, name, repo);
+    return typeof now === "object" ? bound(now.under) : now === "no" ? refused(NO_LONGER) : later();
+  }
+  return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: invited.until, interaction: `github.link.${invited.id}` } };
+}
+
+/**
+ * Whether what a request waits on holds, that waits for its chat to be linked to a repository (the
+ * chat is, and what the link was made on stands) or for that link to be taken away (there is
+ * none): not yet while an invitation for it is open; never once there is none, or once the chat is
+ * linked on something that stands no longer. Throws where it cannot be found out just now, which
+ * is to be asked again and is not a no.
+ */
+export async function linkHolds(env: Env, scope: Scope, kind: "link" | "unlink", repo: string): Promise<{ state: "holds"; since: number } | { state: "not_yet" } | { state: "gone" }> {
+  if (scope.kind !== "chat" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return { state: "gone" };
+  if (kind === "unlink") {
+    if (!(await registry(env).chatRepos(scope.tenant, scope.id)).some((each) => each.repo === repo)) return { state: "holds", since: 0 };
+  } else {
+    const stands = await linkedNow(env, scopeName(scope), repo);
+    if (typeof stands === "object") return { state: "holds", since: stands.since };
+    if (stands === "unknown") throw new Error("whether this chat may work on that repository could not be found out just now");
+    if (stands === "no") return { state: "gone" };
+  }
+  return (await registry(env).chatLinkInvited(scope.tenant, scope.id, repo, kind)) ? { state: "not_yet" } : { state: "gone" };
+}
+
+/** Whether what was said under a link may still be said: the condition a message is tied to that was written from such work's end. Throws where that cannot be found out. */
+export async function underHolds(env: Env, scope: Scope, repo: string, under: string): Promise<{ state: "holds"; since: number } | { state: "gone" }> {
+  return (await standsUnder(env, scopeName(scope), repo, under)) === "holds" ? { state: "holds", since: 0 } : { state: "gone" };
+}
+
+/**
+ * Asked for in a chat, outright, by someone there: that the chat be no longer set up for a
+ * repository. As setting it up, that is for whoever administers the repository to confirm: the
+ * chat is given the address. Once it is done the chat is told by whoever keeps the links.
+ */
+export const githubUnlinkChat: ConnectorTool = {
+  name: "github_unlink_chat",
+  description:
+    "For a group chat that is set up for a GitHub repository (so that work started here can read it): starts taking that away, when someone here asks for exactly that, naming the repository. The chat is shown a link at which whoever administers the repository confirms; nothing is taken away before they have.",
+  effect: "act",
+  optional: true,
+  shared: true,
+  parameters: { repository: { type: "string", description: "owner/name, as the person wrote it" } },
+  run: async (context, args) => {
+    const { env, scope, origin } = context;
+    const repo = String(args.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+    const app = await registry(env).feishuApp(origin.app_id ?? "");
+    if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.tenant_key || !setUp(env)) return { error: "this is for a group chat that is set up for a repository; nothing was done" };
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !context.said.some((each) => reposIn(each.text).includes(repo))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was done" };
+    const link = (await registry(env).chatRepos(scope.tenant, scope.id)).find((each) => each.repo === repo);
+    // Done (this very call made again once it was confirmed, or it never was set up): said, and nothing more.
+    if (!link) return { ok: true, note: `This chat is not set up for ${repo} (any more). If it was just taken away, the chat has been told so already: say nothing more about it.` };
+    if (link.repo_id === null) return { error: `this chat was set up for ${repo} by the operator of this deployment, and it is the operator's to take away: it cannot be done by asking here. Nothing was done` };
+    const named: { name?: string } = {};
+    const internal = await chatFactsFor(env, app.app_id, scope.id, named).then((facts) => chatIs(facts, origin.tenant_key) === "internal", () => false);
+    if (!internal || !named.name?.trim()) return { error: "this can only be asked for in a group chat of the organisation's own, and that could not be shown just now; nothing was done. Asking again in a little while may do" };
+    const invited = await registry(env)
+      .inviteChatLink(linkName(), "unlink", scope.tenant, scope.id, repo, { app_id: app.app_id, tenant_key: origin.tenant_key, chat_name: named.name, ...(context.sessionKey ? { session_key: context.sessionKey } : {}) })
+      .catch(() => undefined);
+    if (invited === "busy") return { error: BUSY.replace("nothing was started", "nothing was done") };
+    if (invited === undefined || typeof invited === "string") return { error: "that could not be started just now; nothing was done. Asking again in a little while may do" };
+    return { waiting: { on: "unlink", subject: linkSubject(repo), condition: `github|unlink|${repo}`, generation: 0, until: invited.until, interaction: `github.link.${invited.id}`, request: { repository: repo } } };
+  },
+};
 
 /** A record of this kind, as it was kept; nothing for anything else. */
 export function readLend(value: unknown): PersonLend | undefined {

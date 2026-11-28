@@ -245,7 +245,8 @@ export class Outbox implements Wakes {
     } finally {
       // However a message ended (sent, void, given up, unverified), what tied it to something
       // read is of no further use and does not stay on its row.
-      this.#s.sql.exec("UPDATE outbox SET source = NULL, guard = NULL, reads = NULL WHERE status NOT IN ('pending', 'draft') AND (source IS NOT NULL OR guard IS NOT NULL OR reads IS NOT NULL)");
+      // (But for a question's: that is asked about once more should the question be sent again to find where it is, or shown as closed.)
+      this.#s.sql.exec("UPDATE outbox SET source = NULL, guard = CASE WHEN ask IS NOT NULL THEN guard ELSE NULL END, reads = NULL WHERE status NOT IN ('pending', 'draft') AND (source IS NOT NULL OR (guard IS NOT NULL AND ask IS NULL) OR reads IS NOT NULL)");
       await this.#reconcileClosed();
     }
   }
@@ -256,7 +257,16 @@ export class Outbox implements Wakes {
    * Outside the ordered queue: these hold nothing up, and one failing does not stop the others.
    */
   async #reconcileClosed(): Promise<void> {
-    for (const row of this.#s.rows<Row>("SELECT * FROM outbox WHERE status = 'reconciling' AND next_at <= ? ORDER BY id LIMIT 20", Date.now())) await this.#attempt(row, "reconciling");
+    for (const row of this.#s.rows<Row>("SELECT * FROM outbox WHERE status = 'reconciling' AND next_at <= ? ORDER BY id LIMIT 20", Date.now())) {
+      // One that says something of work whose words are said only under a condition is sent again (whole, as it was
+      // written) only while that holds: over, it is left where it is, wherever that is; not known, another time.
+      const gate = row.guard ? await this.#b.requests.gate({ ...row, continuation: null, interaction: null } as Row) : "send";
+      if (gate === "void") this.#s.sql.exec("UPDATE outbox SET status = 'unverified', text = '', ask = NULL, error = NULL WHERE id = ? AND status = 'reconciling'", row.id);
+      // (Where it could not be asked just now: asked again a minute on, not at once, and not ahead of the others.)
+      if (gate !== "send" && gate !== "void") this.#s.sql.exec("UPDATE outbox SET next_at = ? WHERE id = ? AND status = 'reconciling'", Date.now() + 60_000, row.id);
+      if (gate !== "send") continue;
+      await this.#attempt(row, "reconciling");
+    }
   }
 
   /** One attempt to deliver a row. Returns whether it was delivered. */

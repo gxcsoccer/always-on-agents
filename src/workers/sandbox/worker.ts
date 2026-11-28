@@ -1,6 +1,6 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { lentUnder, repositoryNamed } from "../../connectors/github-app";
-import { lendForStart, lendHolds } from "../../connectors/github-lend";
+import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, readChatLend } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
 export const sandboxWorker: Worker = {
@@ -20,7 +20,21 @@ export const sandboxWorker: Worker = {
   goes_on: true,
   // Whether it is lent anything for the repository is the GitHub connector's to say.
   prepareStart: (env, about) => lendForStart(env, about),
-  holds: (env, record) => lendHolds(env, record),
+  // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
+  // files came to be under, which the task itself keeps.)
+  holds: (env, record, work) => {
+    const chat = readChatLend(record);
+    if (chat) return chatLendHolds(env, chat);
+    return record !== undefined ? lendHolds(env, record) : work ? env.TASKS.getByName(work.id).standsUnder() : Promise.resolve("holds" as const);
+  },
+  // (By the chat's link it was bound to; or, bound to nothing, by the right the task itself says its files came under:
+  // one handed over before such things were kept with the work, or one that goes on from such work.)
+  guard: async (env, record, work) => {
+    const chat = readChatLend(record);
+    if (chat) return { connector: "github", condition: chatLendCondition(chat) };
+    const came = record === undefined ? await env.TASKS.getByName(work.id).cameUnder() : undefined;
+    return came ? { connector: "github", condition: `github|under|${came.repo}|${came.under}` } : undefined;
+  },
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
