@@ -1433,6 +1433,8 @@ export class TaskSandbox extends DurableObject<Env> {
             now.error = RIGHT_GONE;
             this.#emit(now, "failed", { error: now.error });
           } else {
+            // (Not a bringing back that failed: it does not count against how often it may be brought back.)
+            now.recoveries = Math.max(0, now.recoveries - 1);
             now.phase = phase;
           }
           this.#save(now);

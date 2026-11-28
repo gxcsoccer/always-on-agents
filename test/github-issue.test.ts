@@ -1534,6 +1534,10 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await hers.says("刚才的测试看得怎么样");
     expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("测试没问题");
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("测试没问题");
+    // (With something named to follow it: turned down, as for any bound work, though it is bound only by what it goes on from.)
+    model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: ["github_comment"] })], [say("")]);
+    await hers.says("接着刚才的再看一下，有问题就评论");
+    expect(toolOutputs()[0].error).toContain("goes on from work that was bound");
     model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: null })], [say("")]);
     await hers.says("接着刚才的再看一下");
     const child = toolOutputs()[0].work_id as string;

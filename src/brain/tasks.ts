@@ -228,6 +228,16 @@ export class Tasks implements Wakes {
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
 
+  /**
+   * Why a worker did not start a piece of work, as it is said in the conversation: the worker's own
+   * words, but for work that was bound to something, whose worker may say in them something of
+   * what the work is on (what came back from where it reads, say). Of such work only that it did
+   * not start is said; the worker's words stay with the work.
+   */
+  #whyNot(taskId: string, error: unknown): string {
+    return this.#lendOf(taskId).lend === undefined ? String(error) : "it could not be started (how it stands, and why, is read with work_status)";
+  }
+
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
   #lendOf(taskId: string): { lend?: unknown } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
@@ -348,6 +358,8 @@ export class Tasks implements Wakes {
       // that work: lent under it and no other, and what it says is said only while it stands.
       if (prepared.kind === "ordinary" && from !== null) {
         const earlier = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ? AND task_id IN (SELECT task_id FROM task_lends_shared)", from)[0];
+        // (And nothing is named to follow it, as nothing is named to follow any bound work.)
+        if (earlier && then && then.tools.length > 0) throw new Error("this goes on from work that was bound to something of this conversation's, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null)");
         if (earlier) bound = { record: earlier.record, by, shared: true, options: mine };
       }
     }
@@ -541,7 +553,7 @@ export class Tasks implements Wakes {
     if (started?.state === "refused") {
       this.#set(task.id, "failed", { result: JSON.stringify({ error: started.error }) });
       await this.#b.registry().releaseTaskSlot(task.id);
-      throw new Error(`the worker did not start: ${started.error}`);
+      throw new Error(`the worker did not start: ${this.#whyNot(task.id, started.error)}`);
     }
     // Answered, or heard from in the meantime: it began.
     if (started || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
@@ -794,7 +806,7 @@ export class Tasks implements Wakes {
       if (answer?.state === "refused") {
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", `the worker did not start: ${answer.error}`, false);
+        await this.#ended(task, "failed", `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false);
         await giveBack(row.task_id);
       } else if (answer || heard()) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);

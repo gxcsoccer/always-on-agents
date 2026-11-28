@@ -262,6 +262,8 @@ export class Outbox implements Wakes {
       // written) only while that holds: over, it is left where it is, wherever that is; not known, another time.
       const gate = row.guard ? await this.#b.requests.gate({ ...row, continuation: null, interaction: null } as Row) : "send";
       if (gate === "void") this.#s.sql.exec("UPDATE outbox SET status = 'unverified', text = '', ask = NULL, error = NULL WHERE id = ? AND status = 'reconciling'", row.id);
+      // (Where it could not be asked just now: asked again a minute on, not at once, and not ahead of the others.)
+      if (gate !== "send" && gate !== "void") this.#s.sql.exec("UPDATE outbox SET next_at = ? WHERE id = ? AND status = 'reconciling'", Date.now() + 60_000, row.id);
       if (gate !== "send") continue;
       await this.#attempt(row, "reconciling");
     }

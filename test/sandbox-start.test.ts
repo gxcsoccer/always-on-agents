@@ -912,6 +912,8 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     await Promise.all(unsure.background);
     expect(ran).toEqual([]);
     expect(await unsure.task.status()).toMatchObject({ phase: "running" });
+    // (Nor does that count against how often it may be brought back: it was not a bringing back that failed.)
+    expect(unsure.records.get("state").recoveries).toBe(0);
     // What says under what its files came, for whoever decides whether what it says may be read: the link, with the
     // repository; nothing for one that holds nothing of the kind.
     expect(await made.task.cameUnder()).toEqual({ repo: "acme/core", under: "link:v1" });
