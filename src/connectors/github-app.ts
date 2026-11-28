@@ -168,6 +168,18 @@ export const INTERNAL_FOR_MS = 30_000;
  * that was verified. Nothing here reads them yet: they are for holding a self-made link to the very
  * repository it was made for, when such links can be made, and are to be checked here then.)
  */
+/**
+ * Whether a right found a moment ago is still good to hand a credential over under, said at once
+ * with nothing waited for: a chat's link, only while what was found out of the chat is still taken
+ * for now, counted from when it was found out (being asked again does not make it newer).
+ */
+export function knownStill(scope: string, under: string): boolean {
+  if (!under.startsWith("link:")) return true;
+  const [tenant, , ...rest] = scope.split(":");
+  const known = INTERNAL.get(`${tenant}:${rest.join(":")}:${under.slice(5)}`);
+  return known !== undefined && Date.now() - known < INTERNAL_FOR_MS;
+}
+
 async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<false | "known" | "asked"> {
   const key = `${tenant}:${chat}:${link.version}`;
   const known = INTERNAL.get(key);

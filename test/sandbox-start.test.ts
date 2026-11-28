@@ -786,6 +786,20 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     meanwhile = () => (linked = []);
     expect(await made.task.githubFetchToken()).toBeUndefined();
     expect(linked).toEqual([]);
+    // What was found out of the chat is good for half a minute from when it was found out. A lending that runs past
+    // that, though it began within it: not handed over. The next one finds out anew.
+    linked = [link("v1")];
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
+    const real = Date.now();
+    vi.useFakeTimers({ now: real + 20_000, toFake: ["Date"] });
+    try {
+      expect(await made.task.githubFetchToken()).toBe("dev-token");
+      meanwhile = () => vi.setSystemTime(real + 45_000);
+      expect(await made.task.githubFetchToken()).toBeUndefined();
+      expect(await made.task.githubFetchToken()).toBe("dev-token");
+    } finally {
+      vi.useRealTimers();
+    }
     // (And within one asking: a link taken away while the chat was being asked about is not answered with.)
     linked = [link("v1")];
     gone = 1;

@@ -21,7 +21,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
-import { fromTheirs, githubTokenFor, lendsTo, lentUnder, repositoryNamed } from "../../connectors/github-app";
+import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -967,9 +967,10 @@ export class TaskSandbox extends DurableObject<Env> {
     const theirs = async (installation?: string) => fromTheirs(source, installation, tenant, (id) => registry(this.env).tenantForGithubInstallation(id));
     // Handed over only under the right as it is at that moment (asked last, with nothing awaited after), and that
     // right written down the first time: what the task's files come to hold is of it from then on.
-    // (Under the right found as it was asked for. Whether that still holds, whatever time has gone by since, is what is asked last.)
+    // (Asked again under what right, whatever time has gone by since it was first: what was found out of a chat is
+    // good for a while only, and found out anew once that is over.)
     const hand = async (token: string, installation: string | undefined, keep?: NonNullable<TaskState["github_token"]>): Promise<string | undefined> => {
-      const under = to === "public" ? undefined : found;
+      const under = to === "public" ? undefined : await right();
       if (to !== "public" && under === undefined) return undefined;
       // Last of all, and in one asking: that the link is still that link (finding that out took a
       // while: the chat was asked about), and that the installation the credential came from is
@@ -977,6 +978,8 @@ export class TaskSandbox extends DurableObject<Env> {
       if (installation === undefined && source !== "token") return undefined;
       const link = under?.startsWith("link:") ? { chat: state.brain!.split(":").slice(2).join(":"), repo, version: under.slice(5) } : null;
       if ((link !== null || installation !== undefined) && !(await registry(this.env).lendingHolds(tenant, link, installation ?? null))) return undefined;
+      // (And that asking took a moment too: what was found out of the chat has to be good still, as it is handed over.)
+      if (under !== undefined && !knownStill(state.brain!, under)) return undefined;
       const now = this.#state();
       if (!now || (!ACTIVE.has(now.phase) && now.phase !== "starting")) return undefined;
       if (keep) now[kept] = keep;
