@@ -20,7 +20,7 @@ import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
 import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
 import { buildInstructions } from "./prompt";
-import { HANDLING_LIMIT_MS, type Requests } from "./requests";
+import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
@@ -1421,7 +1421,7 @@ export class Runner {
     const asker = this.actingFor(runId)?.person;
     const session = this.#s.rows<{ id: string; session_key: string }>("SELECT s.id, s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0];
     // A request kept for a tool that hands work to a worker is a piece of work, listed as that and nowhere else.
-    const handsTo = (each: { connector: string; tool: string }) => this.#b.toolsOf(each.connector).find((tool) => tool.name === each.tool)?.hands_to;
+    const handsTo = (each: { connector: string; tool: string; args: string }) => this.#b.toolsOf(each.connector).find((tool) => tool.name === each.tool)?.hands_to ?? handedOverTo(each);
     const requests = asker && session ? this.#b.requests.cancellable(session.id, asker) : [];
     // Work done in the person's name: theirs alone, in this conversation; what is under way, and what ended in the last day (it can be gone on with).
     // (A request kept before there was an index is given its row first. What is under way comes before what has ended.)

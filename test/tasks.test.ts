@@ -751,6 +751,36 @@ describe("tasks, by themselves", () => {
       });
     });
 
+    it("starts a kept hand-over that is made again only while its request is still being carried on, by that run, for that person", async () => {
+      const kept = (store: { sql: { exec: (query: string, ...args: unknown[]) => unknown } }, id: string, status: string, run: string | null, person = "alice") =>
+        store.sql.exec(
+          "INSERT INTO continuations (direct, person, id, session_id, events, connector, tool, args, target, subject, condition, generation, interaction, until, status, created_at, run_id) VALUES (0, ?, ?, 's1', '{}', 'feishu', 'hand_over', '{}', ?, 'sub', 'cond', 1, '', 9e15, ?, 1, ?)",
+          person,
+          id,
+          TARGET,
+          status,
+          run,
+        );
+      await within(async ({ tasks, store }) => {
+        // Called off, out of time, waiting again, taken up by another run, or kept for someone else: nothing is written or started.
+        kept(store, "r-off", "cancelled", RUN.id);
+        kept(store, "r-late", "expired", RUN.id);
+        kept(store, "r-waits", "waiting", null);
+        kept(store, "r-other-run", "resuming", "another-run");
+        kept(store, "r-other", "resuming", RUN.id, "bob");
+        for (const id of ["r-off", "r-late", "r-waits", "r-other-run", "r-other", "r-none"]) {
+          await expect(tasks.dispatch(RUN, SESSION_KEY, id, "sandbox", "t", "b", {}, null, undefined, undefined, "alice"), id).rejects.toThrow(/has ended, or is no longer this run's to carry on; nothing was started/);
+        }
+        expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
+        // Still being carried on by this run, for her: started, as hers, under the request's own id; made again, the same one.
+        kept(store, "r-on", "resuming", RUN.id);
+        const first = (await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice")) as { task_id: string; status: string };
+        expect(first.status).toBe("running");
+        expect(store.rows("SELECT op_id, requested_by FROM tasks")).toEqual([{ op_id: "r-on", requested_by: "alice" }]);
+        expect(((await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice")) as { task_id: string }).task_id).toBe(first.task_id);
+      });
+    });
+
     it("starts work that was bound as the work it was when it was bound, for the one who asked then, and binds nothing it cannot keep or whose asker has changed", async () => {
       await within(async ({ tasks, store, settings, slots }) => {
         const started: any[] = [];

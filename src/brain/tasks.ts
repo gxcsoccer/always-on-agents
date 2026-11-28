@@ -269,7 +269,7 @@ export class Tasks implements Wakes {
       }
       // The same call may have been written meanwhile, by another making of it: then it is that
       // task, with what was kept for it, whatever this look came to, also where it failed.
-      if (this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then);
+      if (this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker);
       if (prepared instanceof Error) throw prepared;
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
@@ -345,6 +345,14 @@ export class Tasks implements Wakes {
       // batch there is no telling whose request it was, so nobody is credited (and nobody can approve).
       const askers = asked();
       const requestedBy = askers.length === 1 ? askers[0] : null;
+      // Made again for a kept hand-over that waited: only while that request is still being carried
+      // on, by this very run. One called off, out of time, or taken up by another run meanwhile is
+      // not started: looked at here, in the step that writes the task, so that calling it off and
+      // starting it cannot both happen.
+      if (asker !== undefined) {
+        const kept = this.#s.rows<{ status: string; run_id: string | null; person: string | null }>("SELECT status, run_id, person FROM continuations WHERE id = ?", callId)[0];
+        if (!kept || kept.status !== "resuming" || kept.run_id !== run.id || kept.person !== asker) throw new Error("what this was waiting as has ended, or is no longer this run's to carry on; nothing was started");
+      }
       const id = crypto.randomUUID();
       // The task and its row in the index of work exist together or not at all.
       this.#s.transaction(() => {

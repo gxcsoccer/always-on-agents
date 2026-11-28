@@ -2351,7 +2351,46 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await rest(open.stub);
     });
 
-    it("starts nothing where the wait is called off, or runs out, or something is named to follow the work", async () => {
+    it("can be asked about and called off while it waits, and then starts nothing; of two that wait, each is its own", async () => {
+      const fay = someone();
+      const hers = fay.at();
+      const asks = async (title: string) => {
+        model.replies([call("hand_over", { worker: "sandbox", title, brief: `${title}。`, continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+        await hers.says(`看下 ${PRIVATE}：${title}`);
+        const waited = toolOutputs()[0];
+        expect(waited).toMatchObject({ waiting: true, request: expect.any(String) });
+        return waited.request as string;
+      };
+      const one = await asks("看测试");
+      // Asked about: it waits for her. Called off as a piece of work, by the id she was told.
+      model.replies([call("work_status", { work_id: one })], [say("")]);
+      await hers.says("刚才那个怎么样了");
+      expect(toolOutputs()[0]).toMatchObject({ work_id: one, worker: "sandbox" });
+      model.replies([call("cancel_work", { work_id: one, only_what_follows: false })], [say("")]);
+      await hers.says("刚才那个不用了");
+      expect(toolOutputs()[0]).toMatchObject({ cancelled: one, how: "stopped" });
+      expect((await rowsOf(hers.stub, "SELECT status FROM continuations WHERE id = ?", one))[0].status).toBe("cancelled");
+      // Another thing she asks for waits as its own.
+      const two = await asks("看构建");
+      expect(two).not.toBe(one);
+      // She authorises: the one called off starts nothing; the other is started, once.
+      model.replies(...done("开始看构建了"));
+      expect((await consent(linkOn(hers.cards().at(-1)), fay.account)).status).toBe(200);
+      await hers.settle();
+      await hers.later();
+      const tasks = await rowsOf(hers.stub, "SELECT id, op_id, title FROM tasks");
+      expect(tasks).toEqual([{ id: expect.any(String), op_id: two, title: "看构建" }]);
+      expect(await startsOf(tasks[0].id)).toHaveLength(1);
+      // Asked about under the id she was told while it waited: it is the work that was started.
+      model.replies([call("work_status", { work_id: two })], [say("")]);
+      await hers.says("第二个怎么样了");
+      expect(JSON.stringify(toolOutputs()[0])).toContain(tasks[0].id);
+      model.replies([say("")], [say("")]);
+      await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
+      await rest(hers.stub);
+    });
+
+    it("starts nothing where the wait is runs out, or something is named to follow the work", async () => {
       const eve = someone();
       const hers = eve.at();
       // Something named to follow: said before she is asked for anything.
