@@ -118,6 +118,8 @@ function tokensOf(issued: Issued, now: number) {
 export class GithubGrant extends DurableObject<Env> {
   /** Renewals and sends under way in this instance: a second asker waits for the first, and nothing is done twice. */
   #renewing?: Promise<Acting | "later" | undefined>;
+  /** Confirmations of an account under way in this instance: each waits for the one before it. */
+  #installing: Promise<unknown> = Promise.resolve();
   #posting = new Map<string, Promise<Op | "unauthorised" | "later" | "held" | undefined>>();
 
   /** Makes an invitation for this person to authorise, for one request. */
@@ -189,7 +191,19 @@ export class GithubGrant extends DurableObject<Env> {
    * else's there and they have no other, and what was held becomes their grant. "another": it is
    * not theirs to have. Nothing where there is nothing held under that word (any more).
    */
-  async install(nonce: string, confirm: string): Promise<"done" | "another" | undefined> {
+  install(nonce: string, confirm: string): Promise<"done" | "another" | undefined> {
+    // One at a time, from asking the registry for the note to writing here or taking the note
+    // back: two confirmations of the same giving-up count are given the same binding, and one
+    // that fails must not take back a note the other is about to hold.
+    const next = this.#installing.then(
+      () => this.#install(nonce, confirm),
+      () => this.#install(nonce, confirm),
+    );
+    this.#installing = next.catch(() => undefined);
+    return next;
+  }
+
+  async #install(nonce: string, confirm: string): Promise<"done" | "another" | undefined> {
     const held = (stored: Stored | undefined) => {
       const through = stored?.pending.find((each) => each.nonce === nonce);
       return stored && through?.state === "taken" && through.held && through.held.confirm === confirm && through.held.until > Date.now() ? through : undefined;

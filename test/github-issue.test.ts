@@ -850,6 +850,24 @@ describe("who a GitHub account is, in a repository's own conversation", () => {
     await rowsOf(registry(), "INSERT INTO github_people (tenant, account, grant_name) VALUES (?, '555003', 'grant-older')", TENANT);
     await registry().releaseGithubPerson("grant-older", "555003", undefined, 1);
     expect(await registry().githubPersonGrant(TENANT, "555003")).toBeNull();
+    // Two confirmations of the same account at once, one of which comes to nothing: whichever goes through, the grant
+    // and the registry say the same binding afterwards, and she is known by it.
+    const gil = someone();
+    await authorised(gil);
+    await (await gil.grant()).drop();
+    await runInDurableObject(await gil.grant(), async (_i: unknown, state: DurableObjectState) => {
+      const stored = (await state.storage.get<any>("grant"))!;
+      const held = { access: "x", version: "v", expires_at: Date.now() + 3_600_000, account: gil.account, login: loginOf(gil.account) };
+      const pending = (nonce: string, until: number) => ({ nonce, verifier: "v", redirect: "https://agent.test/v1/github/oauth/callback", expires_at: Date.now() + 600_000, state: "taken", held: { ...held, confirm: "word", until } });
+      // One whose time to confirm is already up when it comes to write, and one in time.
+      await state.storage.put("grant", { ...stored, pending: [pending("n-late", Date.now() + 1), pending("n-good", Date.now() + 60_000)] });
+    });
+    const both = await Promise.all([(await gil.grant()).install("n-late", "word"), (await gil.grant()).install("n-good", "word")]);
+    expect(both).toContain("done");
+    const held = (await gil.stored()).binding;
+    expect(held).toEqual(expect.any(String));
+    expect(await registry().githubPersonGrant(TENANT, String(gil.account))).toEqual({ grant: await grantName(gil.who), binding: held });
+    expect(await (await gil.grant()).personOf(gil.account)).toEqual({ person: gil.openId, binding: held });
     // And where the note that an account is someone's outlives its being theirs (left behind half-way), the grant itself says it is not.
     const cal = someone();
     await authorised(cal);
