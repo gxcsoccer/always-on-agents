@@ -177,13 +177,10 @@ async function stillInternal(env: Env, tenant: string, chat: string, link: ChatR
       // says outright that outsiders are in it, nothing is lent for now: asked again the next time.
       const apps = await registry(env).feishuAppsOf(tenant);
       if (apps.length === 0) is = true;
-      for (const app of apps) {
-        if (is) break;
-        const facts = await chatFactsFor(env, app, chat).catch(() => undefined);
-        if (facts === undefined || facts.info.status !== 200 || facts.info.code !== 0) continue;
-        if (facts.info.external === true) break;
-        is = facts.info.external === false && facts.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === true;
-      }
+      // (Every one is asked, in whatever order: one that says outsiders are in it settles it, whatever another said.)
+      const said = await Promise.all(apps.map((app) => chatFactsFor(env, app, chat).catch(() => undefined)));
+      const answered = said.filter((facts) => facts !== undefined && facts.info.status === 200 && facts.info.code === 0);
+      if (apps.length > 0) is = !answered.some((facts) => facts!.info.external === true) && answered.some((facts) => facts!.info.external === false && facts!.member.status === 200 && facts!.member.code === 0 && facts!.member.is_in_chat === true);
     }
   } catch {
     is = false;

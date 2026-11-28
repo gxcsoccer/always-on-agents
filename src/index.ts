@@ -80,7 +80,9 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       const unlinked = await registry(env).unlinkChatRepo(path[1], String(chat ?? ""), repo);
       return json({ ok: true, unlinked, repos: (await registry(env).chatRepos(path[1], String(chat ?? ""))).map((each) => each.repo) });
     }
-    await registry(env).linkChatRepo(path[1], String(chat ?? ""), repo === null || repo === undefined ? null : String(repo), { by: "(operator)" });
+    // (None at all is asked for outright, with repo given as null: one left out is a mistake, and takes nothing away.)
+    if (repo !== null && typeof repo !== "string") return json({ error: "repo is owner/name, or null to take every one away" }, 400);
+    await registry(env).linkChatRepo(path[1], String(chat ?? ""), repo, { by: "(operator)" });
     return json({ ok: true, repos: (await registry(env).chatRepos(path[1], String(chat ?? ""))).map((each) => each.repo) });
   }
   if (path[0] === "tenants" && path[2] === "identities" && method === "POST") {
