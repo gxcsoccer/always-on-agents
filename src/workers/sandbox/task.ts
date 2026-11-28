@@ -318,6 +318,18 @@ const MAX_NOTE_LENGTH = 4_000;
 const FOLLOW_UP_PROMPT = `You are going on from a task that finished earlier, in a fresh sandbox. Its files and your record of what you did there are already here, as they were when it ended; look at the current state of the directory if you need to. Nothing that was approved then is approved now. What is asked of you now:`;
 const RESUME_PROMPT = `The sandbox you were working in was replaced. Your files and this conversation were restored from a checkpoint, so the last few things you did before the interruption may be missing. Look at the current state of the directory, work out which steps are actually done, and continue the original task from there. Do not redo steps that are already done.`;
 
+/**
+ * Under what a task's files came to hold something not everyone may read, as far as it can be told:
+ * the right written down; "unknown" for a task from before that was written down which held such a
+ * credential or went on from other work (which may have); nothing where it is known to hold nothing
+ * of the kind. One answer, for lending to it and for what is said of what it left.
+ */
+function cameUnder(state: TaskState): string | undefined {
+  if (state.credential_under !== undefined) return state.credential_under;
+  const before = !state.credential_tracked;
+  return before && (state.github_token !== undefined || state.github_read_token !== undefined || (state.follows !== undefined && state.repository !== undefined)) ? "unknown" : undefined;
+}
+
 export class TaskSandbox extends DurableObject<Env> {
   readonly #container: Container;
   readonly #files: Files;
@@ -552,7 +564,7 @@ export class TaskSandbox extends DurableObject<Env> {
     // from did: then what it left is of something not everyone may read, and it is gone on from only under that
     // same right. Of one started before that was written down it cannot be told, where it held such a credential
     // or went on from other work (which may have): "unknown", which is not taken for nothing of the kind.)
-    const under = state.credential_under ?? (state.github_token !== undefined || state.github_read_token !== undefined || (!state.credential_tracked && state.follows !== undefined && state.repository !== undefined) ? ("unknown" as const) : undefined);
+    const under = cameUnder(state);
     return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(under ? { under } : {}) };
   }
 
@@ -925,10 +937,18 @@ export class TaskSandbox extends DurableObject<Env> {
     // first came to be under, its own or that of the work it goes on from. Where that right is gone, or
     // another has taken its place (a link taken away and made anew), nothing more is lent to it. Asked
     // each time, the same for what is held and for what is newly issued.
+    // (A task from before that was written down, whose files may hold what was read under a right
+    // that cannot be told now: lent to only in the repository's own conversation, as it is gone on
+    // from only there. And within one lending the right is the one found first: another found by
+    // the time it is handed over is not that one.)
+    let found: string | undefined;
     const right = async (): Promise<string | undefined> => {
       const under = await lentUnder(this.env, task, repo);
-      const first = this.#state()?.credential_under;
-      return under !== undefined && (first === undefined || first === under) ? under : undefined;
+      const now = this.#state();
+      const first = now ? cameUnder(now) : undefined;
+      if (under === undefined || (first === "unknown" ? under !== "repo" : first !== undefined && first !== under)) return undefined;
+      if (found !== undefined && found !== under) return undefined;
+      return (found = under);
     };
     const entitled = async () => (to === "public" ? lendsTo(this.env, task, repo, to) : (await right()) !== undefined);
     if (!(await entitled())) return undefined;

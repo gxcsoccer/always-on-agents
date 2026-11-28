@@ -1071,7 +1071,6 @@ describe("the repositories a group chat may work on", () => {
     const stub = (env as any).REGISTRY.getByName("kept-links");
     await runInDurableObject(stub, async (instance: any, state: DurableObjectState) => {
       state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_old', 'acme/kept')");
-      state.storage.sql.exec("DELETE FROM done_once");
       // As it is when the object is next brought up.
       new instance.constructor(state, env);
       const links = () => state.storage.sql.exec("SELECT tenant, chat, repo, linked_at, linked_by, app_id FROM chat_repo_links").toArray();
@@ -1088,6 +1087,16 @@ describe("the repositories a group chat may work on", () => {
       expect(state.storage.sql.exec("SELECT repo FROM chat_repos").toArray()).toEqual([]);
       new instance.constructor(state, env);
       expect(links()).toEqual([]);
+      // What an earlier version did while it was brought back is taken up: a link it made is one here; one it took away,
+      // or put another in place of, is gone here. Links made here since are not touched.
+      await instance.linkChatRepo("old", "oc_new", "acme/made-here");
+      state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_a', 'acme/a'), ('old', 'oc_b', 'acme/b')");
+      new instance.constructor(state, env);
+      state.storage.sql.exec("DELETE FROM chat_repos WHERE chat = 'oc_a'");
+      state.storage.sql.exec("UPDATE chat_repos SET repo = 'acme/b2' WHERE chat = 'oc_b'");
+      state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_c', 'acme/c')");
+      new instance.constructor(state, env);
+      expect(links().map((each: any) => `${each.chat} ${each.repo}`).sort()).toEqual(["oc_b acme/b2", "oc_c acme/c", "oc_new acme/made-here"]);
     });
   });
 });

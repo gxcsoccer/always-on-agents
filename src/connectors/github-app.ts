@@ -130,10 +130,14 @@ export async function lentUnder(env: Env, task: { scope: string; by?: string }, 
   const id = rest.join(":");
   if (kind === "repo") return id.toLowerCase() === wanted ? "repo" : undefined;
   if (kind !== "chat") return undefined;
-  const link = (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === wanted);
+  const linked = async () => (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === wanted);
+  const link = await linked();
   // And the chat has to be one of the organisation's own still: a link is for the people who
   // were in it, and a chat that takes in outsiders afterwards is no longer what was linked.
-  return link !== undefined && (await stillInternal(env, tenant, id, link)) ? `link:${link.version}` : undefined;
+  if (link === undefined || !(await stillInternal(env, tenant, id, link))) return undefined;
+  // Asking about the chat took a moment (or was not asked, being known from a moment ago): the link
+  // is the one there is now, read last. One taken away meanwhile is not answered with.
+  return (await linked())?.version === link.version ? `link:${link.version}` : undefined;
 }
 
 /**
