@@ -638,7 +638,8 @@ export class Registry extends DurableObject<Env> {
     for (const due of sql.exec<{ visit: string; token: string; tries: number }>("SELECT visit, token, tries FROM chat_link_tokens WHERE give_back_at <= ?", now).toArray()) {
       const how = await openForVisit(this.env, due.visit, due.token).then((token) => giveBack(this.env, token), () => "unsealed");
       if (how === "done") sql.exec("DELETE FROM chat_link_tokens WHERE visit = ?", due.visit);
-      else if (due.tries + 1 >= CHAT_LINK_TOKEN_TRIES) {
+      // (What cannot be unsealed now cannot be later: given up on at once, and noted.)
+      else if (how === "unsealed" || due.tries + 1 >= CHAT_LINK_TOKEN_TRIES) {
         console.log(JSON.stringify({ chat_link_token: "not_given_back", why: how }));
         sql.exec("DELETE FROM chat_link_tokens WHERE visit = ?", due.visit);
       } else sql.exec("UPDATE chat_link_tokens SET tries = tries + 1, give_back_at = ? WHERE visit = ?", Date.now() + CHAT_LINK_TOKEN_RETRY_MS, due.visit);

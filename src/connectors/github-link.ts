@@ -56,6 +56,12 @@ export const linkName = () => random(32);
 
 /** The cookie one visit's browser carries: named for the visit, so that several can be under way in one browser. */
 const cookieOf = (visit: string) => `__Host-lv-${visit.slice(0, 16)}`;
+/**
+ * The visit is over, said to whoever keeps it. Where that cannot be said just now, the page is shown all the same:
+ * the visit runs out by itself in a few minutes, and its token (in keeping, or given back already) with it.
+ */
+const ended = (env: Env, visit: string) => registry(env).endChatLinkVisit(visit).catch(() => undefined);
+
 /** A last page of a visit: the browser is told to forget the visit's cookie with it. */
 function forgetting(shown: Response, visit: string): Response {
   shown.headers.append("set-cookie", `${cookieOf(visit)}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`);
@@ -135,7 +141,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
   if (!came) return gone();
   // (However it ends short of being held, the visit is over. A token that was issued is in keeping by then, and goes back with it.)
   const over = async (shown: Response) => {
-    await registry(env).endChatLinkVisit(visit);
+    await ended(env, visit);
     return forgetting(shown, visit);
   };
   let token: string | undefined;
@@ -198,18 +204,18 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
     const seen = await judged(env, held.invitation, await openForVisit(env, visit, held.token));
     // (And the repository is the one they were shown: a name can come to mean another.)
     if (!seen || seen.repo_id !== held.repo_id) {
-      await registry(env).endChatLinkVisit(visit);
+      await ended(env, visit);
       return forgetting(notYours(), visit);
     }
     const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
-    if (!settled) return (await registry(env).endChatLinkVisit(visit), forgetting(gone(), visit));
+    if (!settled) return (await ended(env, visit), forgetting(gone(), visit));
     console.log(JSON.stringify({ chat_link: settled.outcome, kind: held.invitation.kind }));
     if (settled.outcome === "changed") return forgetting(page("这项绑定已经变了", "这个群与这个仓库的绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请回到群里重新发起。", 409), visit);
     if (settled.outcome === "full") return forgetting(page("这个群的绑定已满", "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个。", 409), visit);
     if (settled.outcome === "unlinked") return forgetting(page("已解除", "这个群不再能使用这个仓库。可以关闭这个页面。"), visit);
     return forgetting(page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面。"), visit);
   } catch {
-    await registry(env).endChatLinkVisit(visit);
+    await ended(env, visit);
     return forgetting(notYours(), visit);
   }
 }

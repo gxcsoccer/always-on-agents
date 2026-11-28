@@ -1342,6 +1342,19 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       await seenTo();
       expect(await kept(), lost).toEqual([]);
     }
+    // Whoever keeps the visits cannot be told that one is over: the page is shown all the same, not an error.
+    {
+      const begun = await post(`link/${(await invite(fresh())).id}/login`);
+      const state = new URL(begun.headers.get("location")!).searchParams.get("state")!;
+      const real = registry();
+      const deaf = new Proxy(real, { get: (target, name) => (name === "endChatLinkVisit" ? async () => { throw new Error("the registry gave no answer"); } : (target as any)[name]) });
+      const shown = await linkCallback(new Request(`https://agent.test/v1/github/oauth/callback?state=${state}&error=access_denied`, { headers: { cookie: begun.headers.get("set-cookie")!.split(";")[0] } }), { ...(env as any), REGISTRY: { getByName: () => deaf } });
+      expect(shown.status).toBe(200);
+    }
+    // What is in keeping but cannot be unsealed is given up on at once (trying again would change nothing), and nothing kept.
+    await registry().keepChatLinkToken("u".repeat(43), "not-a-sealed-token");
+    await seenTo();
+    expect(await kept()).toEqual([]);
     // (And one handed into keeping for a visit there is nothing of any more is due at once.)
     world.tokens.set("ghu_stray", { account: 15, good: true });
     await registry().keepChatLinkToken("s".repeat(43), await sealForVisit(env as any, "s".repeat(43), "ghu_stray"));

@@ -38,6 +38,7 @@ export async function giveBack(env: Env, token: string): Promise<"done" | string
   try {
     const answered = await fetch(`https://api.github.com/applications/${env.GITHUB_CLIENT_ID}/token`, {
       method: "DELETE",
+      redirect: "manual",
       headers: { ...common, authorization: `Basic ${btoa(`${env.GITHUB_CLIENT_ID}:${env.GITHUB_CLIENT_SECRET}`)}`, "content-type": "application/json" },
       body: JSON.stringify({ access_token: token }),
       signal: AbortSignal.timeout(10_000),
