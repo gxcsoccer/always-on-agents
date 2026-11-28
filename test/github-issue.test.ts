@@ -2385,6 +2385,10 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       model.replies([call("work_status", { work_id: two })], [say("")]);
       await hers.says("第二个怎么样了");
       expect(JSON.stringify(toolOutputs()[0])).toContain(tasks[0].id);
+      // And it is listed for the model once, as the work that runs: not a second time under the id it waited as.
+      const listed = String(modelCalls.at(-1)!.instructions);
+      expect(listed).toContain(tasks[0].id);
+      expect(listed).not.toContain(two);
       model.replies([say("")], [say("")]);
       await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
       await rest(hers.stub);

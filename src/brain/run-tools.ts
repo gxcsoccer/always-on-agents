@@ -49,7 +49,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice">;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
@@ -560,7 +560,12 @@ export class RunTools {
               recent: acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])),
             }
           : undefined;
-        const started = (await this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, ...(carried && acting ? [acting.person] : []))) as { task_id: string; status: string; note?: string } | { waiting: Omit<Waiting["waiting"], "request"> };
+        // Made again for a request that waited: for the person it was kept for, and only while what
+        // it waited for still holds as it was waited for, asked again once the worker has looked.
+        const stillWaited = carried ? () => this.#b.requests.mayNotDisclose(carried).then((why) => why === undefined && this.#b.requests.continuationOf(run.id)?.status === "resuming") : undefined;
+        const started = (await (carried && acting && stillWaited
+          ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, acting.person, stillWaited)
+          : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as { task_id: string; status: string; note?: string } | { waiting: Omit<Waiting["waiting"], "request"> };
         // Not yet: something has to happen first. Kept as a request that waits, with the hand-over
         // as it was made (never what a later call says), and the way in put before the person; made
         // again, by itself, once what it waits for holds.

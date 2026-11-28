@@ -79,6 +79,7 @@ function bench(state: DurableObjectState) {
     toolsOf: (connector) => (connector === "feishu" ? [read] : []),
     requests: {
       continuationOf: () => settings.carried as Continuation | undefined,
+      mayNotDisclose: async () => undefined,
       mayCancel: (_run, requestId, by, ask) => (calls.push(["mayCancel", requestId, by, ask]), { record: { id: requestId } as Continuation, choosing: 3 }),
       cancel: note("cancel"),
       basis: () => (settings.event ? [settings.event] : settings.basis.map((id) => ({ id }))) as never,

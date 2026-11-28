@@ -772,9 +772,15 @@ describe("tasks, by themselves", () => {
           await expect(tasks.dispatch(RUN, SESSION_KEY, id, "sandbox", "t", "b", {}, null, undefined, undefined, "alice"), id).rejects.toThrow(/has ended, or is no longer this run's to carry on; nothing was started/);
         }
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
+        // Still being carried on, but what it waited for no longer holds as it was waited for (asked once the worker has looked), or that cannot be asked: nothing.
+        kept(store, "r-gone", "resuming", RUN.id);
+        for (const still of [async () => false, async () => Promise.reject(new Error("down"))]) {
+          await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", still)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
+        }
+        expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // Still being carried on by this run, for her: started, as hers, under the request's own id; made again, the same one.
         kept(store, "r-on", "resuming", RUN.id);
-        const first = (await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice")) as { task_id: string; status: string };
+        const first = (await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => true)) as { task_id: string; status: string };
         expect(first.status).toBe("running");
         expect(store.rows("SELECT op_id, requested_by FROM tasks")).toEqual([{ op_id: "r-on", requested_by: "alice" }]);
         expect(((await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice")) as { task_id: string }).task_id).toBe(first.task_id);

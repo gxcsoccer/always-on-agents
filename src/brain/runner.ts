@@ -1438,6 +1438,8 @@ export class Runner {
     const theirs: typeof candidates = [];
     for (const each of candidates) {
       if (theirs.length >= 8) break;
+      // (A hand-over that waited and has been started is the task it became, listed with the tasks: not a second time under the id it waited as.)
+      if (session && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ? AND session_key = ?", each.id, session.session_key).length > 0) continue;
       if ((!chat || this.#b.requests.told(each.id)) && (await this.#b.workStands(each))) theirs.push(each);
     }
     // Where several people talk, a run that was given any of this is cleared when it ends as one that did something in the person's name is: kept to be found then.
