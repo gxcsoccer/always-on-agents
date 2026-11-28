@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { normalize } from "../src/connectors/feishu";
 import { lendsTo } from "../src/connectors/github-app";
+import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { grantName, grantStillIs, grantWrites, hex } from "../src/connectors/github-grant";
 import { lendForStart, lentToken, type PersonLend } from "../src/connectors/github-lend";
@@ -1254,13 +1255,15 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await seenTo();
     expect(backOf()).toEqual([]);
     expect(await kept()).toEqual([{ tries: 0 }]);
-    const t0 = Date.now();
-    vi.useFakeTimers({ now: t0 + 11 * 60_000, toFake: ["Date"] });
+    const began = await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec<{ created_at: number }>("SELECT created_at FROM chat_link_visits").one().created_at);
+    // (At the very moment its time is over, not a moment after.)
+    vi.useFakeTimers({ now: began + 10 * 60_000, toFake: ["Date"] });
     try {
-      // GitHub does not take it back just now: kept, to be tried again a minute on.
+      // GitHub does not take it back just now: kept, to be tried again a minute on, and not before.
       world.backDown = true;
       await seenTo();
       expect(await kept()).toEqual([{ tries: 1 }]);
+      expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.getAlarm())).toBe(began + 11 * 60_000);
       // (Of the visit itself nothing is kept once its time is over.)
       expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT 1 FROM chat_link_visits").toArray())).toEqual([]);
       // Something else ending meanwhile wakes the alarm: this one is not tried before its time, nor counted.
@@ -1312,6 +1315,23 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await seenTo();
     expect(backOf()).toEqual([15]);
     expect(await kept()).toEqual([]);
+    // Handing a token into keeping fails, before it was taken in or after (the answer lost): either way they are shown
+    // nothing to confirm, and the token is given back from where it still is in hand; one that was taken in after all
+    // is found no good when its time comes, and nothing is kept.
+    for (const lost of ["before", "after"] as const) {
+      world.givenBack = [];
+      const begun = await post(`link/${(await invite(fresh())).id}/login`);
+      const to = new URL(begun.headers.get("location")!);
+      const state = to.searchParams.get("state")!;
+      world.codes.set(`code-${lost}`, { account: 15, challenge: to.searchParams.get("code_challenge")!, redirect: to.searchParams.get("redirect_uri")! });
+      const real = registry();
+      const failing = new Proxy(real, { get: (target, name) => (name === "keepChatLinkToken" ? async (...args: unknown[]) => { if (lost === "after") await target.keepChatLinkToken(...(args as [string, string])); throw new Error("the registry gave no answer"); } : (target as any)[name]) });
+      const shown = await linkCallback(new Request(`https://agent.test/v1/github/oauth/callback?state=${state}&code=code-${lost}`, { headers: { cookie: begun.headers.get("set-cookie")!.split(";")[0] } }), { ...(env as any), REGISTRY: { getByName: () => failing } });
+      expect(shown.status, lost).toBe(403);
+      expect(backOf(), lost).toEqual([15]);
+      await seenTo();
+      expect(await kept(), lost).toEqual([]);
+    }
     // (And one handed into keeping for a visit there is nothing of any more is due at once.)
     world.tokens.set("ghu_stray", { account: 15, good: true });
     await registry().keepChatLinkToken("s".repeat(43), await sealForVisit(env as any, "s".repeat(43), "ghu_stray"));

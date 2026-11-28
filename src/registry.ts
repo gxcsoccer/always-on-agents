@@ -496,7 +496,7 @@ export class Registry extends DurableObject<Env> {
   async openChatLinkVisit(id: string, visit: string, verifier: string, browser: string, now = Date.now()): Promise<boolean> {
     const sql = this.ctx.storage.sql;
     if (!/^[A-Za-z0-9_-]{40,50}$/.test(visit) || !/^[0-9a-f]{64}$/.test(browser) || !this.#invitation(id, now)) return false;
-    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND created_at >= ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) return false;
+    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND created_at > ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) return false;
     sql.exec("INSERT INTO chat_link_visits (visit, invitation, verifier, created_at, stage, browser) VALUES (?, ?, ?, ?, 'opened', ?)", visit, id, verifier, now, browser);
     await this.#seeTo(now + CHAT_LINK_VISIT_MS);
     return true;
@@ -506,7 +506,7 @@ export class Registry extends DurableObject<Env> {
   async returnChatLinkVisit(visit: string, browser: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; verifier: string } | null> {
     const sql = this.ctx.storage.sql;
     // (One that has come back already is left as it is: the page shown then may be loaded again, and what it holds is still to be confirmed.)
-    const row = sql.exec<{ invitation: string; verifier: string }>("UPDATE chat_link_visits SET stage = 'returned' WHERE visit = ? AND browser = ? AND stage = 'opened' AND created_at >= ? RETURNING invitation, verifier", visit, browser, now - CHAT_LINK_VISIT_MS).toArray()[0];
+    const row = sql.exec<{ invitation: string; verifier: string }>("UPDATE chat_link_visits SET stage = 'returned' WHERE visit = ? AND browser = ? AND stage = 'opened' AND created_at > ? RETURNING invitation, verifier", visit, browser, now - CHAT_LINK_VISIT_MS).toArray()[0];
     if (!row) return null;
     const invitation = this.#invitation(row.invitation, now);
     if (!invitation) return void (await this.endChatLinkVisit(visit)), null;
@@ -522,7 +522,7 @@ export class Registry extends DurableObject<Env> {
    */
   async keepChatLinkToken(visit: string, token: string, now = Date.now()): Promise<void> {
     const sql = this.ctx.storage.sql;
-    const of = sql.exec<{ created_at: number }>("SELECT created_at FROM chat_link_visits WHERE visit = ? AND stage = 'returned' AND created_at >= ?", visit, now - CHAT_LINK_VISIT_MS).toArray()[0];
+    const of = sql.exec<{ created_at: number }>("SELECT created_at FROM chat_link_visits WHERE visit = ? AND stage = 'returned' AND created_at > ?", visit, now - CHAT_LINK_VISIT_MS).toArray()[0];
     const at = of ? of.created_at + CHAT_LINK_VISIT_MS : now;
     sql.exec("INSERT INTO chat_link_tokens (visit, token, give_back_at) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET give_back_at = MIN(give_back_at, excluded.give_back_at)", visit, token, at);
     await this.#seeTo(at);
@@ -530,12 +530,12 @@ export class Registry extends DurableObject<Env> {
 
   /** What is kept of a visit between the person being shown what they would confirm and their confirming: the word their page was given (by its digest), and which repository, by GitHub's number, they were shown. (It is good to confirm with only while its token is in keeping: see #held.) */
   async holdChatLinkVisit(visit: string, confirm: string, account: string, repoId: number, now = Date.now()): Promise<boolean> {
-    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', confirm = ?, account = ?, repo_id = ? WHERE visit = ? AND stage = 'returned' AND created_at >= ? RETURNING visit", confirm, account, repoId, visit, now - CHAT_LINK_VISIT_MS).toArray().length > 0;
+    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', confirm = ?, account = ?, repo_id = ? WHERE visit = ? AND stage = 'returned' AND created_at > ? RETURNING visit", confirm, account, repoId, visit, now - CHAT_LINK_VISIT_MS).toArray().length > 0;
   }
 
   #held(visit: string, confirm: string, browser: string, now: number): { invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null {
     const row = this.ctx.storage.sql
-      .exec<{ invitation: string; token: string; account: string; repo_id: number }>("SELECT v.invitation, kept.token, v.account, v.repo_id FROM chat_link_visits v JOIN chat_link_tokens kept ON kept.visit = v.visit WHERE v.visit = ? AND v.stage = 'held' AND v.confirm = ? AND v.browser = ? AND v.created_at >= ? AND kept.give_back_at > ?", visit, confirm, browser, now - CHAT_LINK_VISIT_MS, now)
+      .exec<{ invitation: string; token: string; account: string; repo_id: number }>("SELECT v.invitation, kept.token, v.account, v.repo_id FROM chat_link_visits v JOIN chat_link_tokens kept ON kept.visit = v.visit WHERE v.visit = ? AND v.stage = 'held' AND v.confirm = ? AND v.browser = ? AND v.created_at > ? AND kept.give_back_at > ?", visit, confirm, browser, now - CHAT_LINK_VISIT_MS, now)
       .toArray()[0];
     const invitation = row ? this.#invitation(row.invitation, now) : null;
     return row && invitation ? { invitation, token: row.token, account: row.account, repo_id: row.repo_id } : null;
@@ -623,7 +623,7 @@ export class Registry extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
-    for (const past of sql.exec<{ visit: string }>("SELECT visit FROM chat_link_visits WHERE created_at < ?", now - CHAT_LINK_VISIT_MS).toArray()) this.#over("visit = ?", past.visit, now);
+    for (const past of sql.exec<{ visit: string }>("SELECT visit FROM chat_link_visits WHERE created_at <= ?", now - CHAT_LINK_VISIT_MS).toArray()) this.#over("visit = ?", past.visit, now);
     for (const due of sql.exec<{ visit: string; token: string; tries: number }>("SELECT visit, token, tries FROM chat_link_tokens WHERE give_back_at <= ?", now).toArray()) {
       const how = await openForVisit(this.env, due.visit, due.token).then((token) => giveBack(this.env, token), () => "unsealed");
       if (how === "done") sql.exec("DELETE FROM chat_link_tokens WHERE visit = ?", due.visit);

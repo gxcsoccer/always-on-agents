@@ -137,7 +137,12 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
       console.log(JSON.stringify({ chat_link_token: "not_kept", given_back: await giveBack(env, token) }));
       return await over(notYours());
     }
-    await registry(env).keepChatLinkToken(visit, sealed);
+    // (And where handing it into keeping is not known to have worked, the same: given back from here, with the token
+    // still in hand. If it was taken in after all, whoever keeps it finds it no good when its time comes, and is done.)
+    if (!(await registry(env).keepChatLinkToken(visit, sealed).then(() => true, () => false))) {
+      console.log(JSON.stringify({ chat_link_token: "not_handed_over", given_back: await giveBack(env, token) }));
+      return await over(notYours());
+    }
     const asked = await github(token, "/user");
     const account = (asked.ok ? await asked.json().catch(() => null) : null) as { login?: unknown } | null;
     if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(notYours());
