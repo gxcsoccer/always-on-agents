@@ -21,7 +21,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
-import { fromTheirs, githubTokenFor, lendsTo, lentUnder } from "../../connectors/github-app";
+import { fromTheirs, githubTokenFor, lendsTo, lentUnder, repositoryNamed } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -791,8 +791,7 @@ export class TaskSandbox extends DurableObject<Env> {
 
   /** The repository this task was started on, as lowercase owner/name, or "" if none. */
   async repository(): Promise<string> {
-    const match = this.#state()?.repository?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?$/);
-    return match ? match[1].toLowerCase() : "";
+    return repositoryNamed(this.#state()?.repository);
   }
 
   /**
@@ -968,15 +967,16 @@ export class TaskSandbox extends DurableObject<Env> {
     const theirs = async (installation?: string) => fromTheirs(source, installation, tenant, (id) => registry(this.env).tenantForGithubInstallation(id));
     // Handed over only under the right as it is at that moment (asked last, with nothing awaited after), and that
     // right written down the first time: what the task's files come to hold is of it from then on.
+    // (Under the right found as it was asked for. Whether that still holds, whatever time has gone by since, is what is asked last.)
     const hand = async (token: string, installation: string | undefined, keep?: NonNullable<TaskState["github_token"]>): Promise<string | undefined> => {
-      const under = to === "public" ? undefined : await right();
+      const under = to === "public" ? undefined : found;
       if (to !== "public" && under === undefined) return undefined;
       // Last of all, and in one asking: that the link is still that link (finding that out took a
       // while: the chat was asked about), and that the installation the credential came from is
       // still this tenant's.
       if (installation === undefined && source !== "token") return undefined;
       const link = under?.startsWith("link:") ? { chat: state.brain!.split(":").slice(2).join(":"), repo, version: under.slice(5) } : null;
-      if (!(await registry(this.env).lendingHolds(tenant, link, installation ?? null))) return undefined;
+      if ((link !== null || installation !== undefined) && !(await registry(this.env).lendingHolds(tenant, link, installation ?? null))) return undefined;
       const now = this.#state();
       if (!now || (!ACTIVE.has(now.phase) && now.phase !== "starting")) return undefined;
       if (keep) now[kept] = keep;

@@ -1,5 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
-import { lentUnder } from "../../connectors/github-app";
+import { lentUnder, repositoryNamed } from "../../connectors/github-app";
 import { lendForStart, lendHolds } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
@@ -58,7 +58,7 @@ export const sandboxWorker: Worker = {
       // written down under which right (work from before it was), it is gone on from only in the
       // repository's own conversation, whose right is the same whenever: a chat's link now cannot be
       // shown to be the one there was then, and the work is to be handed over anew.)
-      const on = (left.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "");
+      const on = repositoryNamed(left.repository);
       const now = left.under !== undefined && on ? await lentUnder(env, { scope: work.brain }, on) : undefined;
       if (left.under !== undefined && (now === undefined || (left.under === "unknown" ? now !== "repo" : left.under !== now))) {
         if ((await child.claimed()) === "there") {

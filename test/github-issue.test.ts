@@ -1147,26 +1147,20 @@ describe("the repositories a group chat may work on", () => {
       // Whatever it made again is another link (nothing done under the one there was is gone on from); what it left alone is the link it was.
       for (const chat of ["oc_same", "oc_back", "oc_d"]) expect(version(chat), chat).not.toBe(was[chat]);
       for (const chat of ["oc_still", "oc_new"]) expect(version(chat), chat).toBe(was[chat]);
-      // No more to a chat than there may be: one too many it made waits for room.
+      // No more to a chat than there may be: one too many it made is not taken up, now or when there is room later.
       for (let i = 0; i < 10; i++) await instance.linkChatRepo("old", "oc_full", `acme/r${i}`);
       earlier("oc_full", "acme/eleventh");
       new instance.constructor(state, env);
       expect(state.storage.sql.exec("SELECT 1 FROM chat_repo_links WHERE chat = 'oc_full'").toArray()).toHaveLength(10);
-      // (While it waits it can be taken away, by its name; not as a link of some name, which it is not yet.)
-      expect(await instance.unlinkChatRepo("old", "oc_full", "acme/eleventh", "some-link")).toBe(false);
-      earlier("oc_wait", "acme/w");
-      for (let i = 0; i < 10; i++) await instance.linkChatRepo("old", "oc_wait", `acme/r${i}`);
-      expect(await instance.unlinkChatRepo("old", "oc_wait", "acme/w")).toBe(true);
-      await instance.unlinkChatRepo("old", "oc_wait", "acme/r0");
-      // (And what this version takes away itself is not taken, the next time it comes up, for something an earlier one did: made again here since, it stays.)
-      await instance.linkChatRepo("old", "oc_wait", "acme/r0");
       await instance.unlinkChatRepo("old", "oc_full", "acme/r0");
+      new instance.constructor(state, env);
+      expect(state.storage.sql.exec("SELECT 1 FROM chat_repo_links WHERE chat = 'oc_full'").toArray()).toHaveLength(9);
+      expect(state.storage.sql.exec("SELECT 1 FROM chat_repos WHERE chat = 'oc_full'").toArray()).toEqual([]);
+      // (And what this version takes away itself is not taken, the next time it comes up, for something an earlier one did: made again here since, it stays.)
       expect(await instance.unlinkChatRepo("old", "oc_still", "acme/still")).toBe(true);
       const again = await instance.linkChatRepo("old", "oc_still", "acme/still");
       new instance.constructor(state, env);
       expect(version("oc_still")).toBe(again.version);
-      expect(state.storage.sql.exec("SELECT repo FROM chat_repo_links WHERE chat = 'oc_wait' AND repo IN ('acme/w', 'acme/r0')").toArray()).toEqual([{ repo: "acme/r0" }]);
-      expect(state.storage.sql.exec("SELECT repo FROM chat_repo_links WHERE chat = 'oc_full' AND repo = 'acme/eleventh'").toArray()).toHaveLength(1);
     });
   });
 });

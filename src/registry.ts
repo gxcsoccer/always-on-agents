@@ -129,13 +129,18 @@ export class Registry extends DurableObject<Env> {
       if (old.link !== null && there?.version === old.link) continue;
       // Made there, or made again there: a link of its own here, never the one there was, so that
       // nothing done under that one is gone on from. (No more to a chat than there may be: one too
-      // many waits, unmarked, for room, and can be taken away while it waits.)
+      // many is not taken up, now or later. Its row goes, so that it is not a link some day when
+      // there is room, which nobody would have asked for then; it is to be made again here.)
       if (there) sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", old.tenant, old.chat, old.repo);
-      else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", old.tenant, old.chat).toArray().length >= MAX_CHAT_REPOS) continue;
+      else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", old.tenant, old.chat).toArray().length >= MAX_CHAT_REPOS) {
+        sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", old.tenant, old.chat);
+        continue;
+      }
       const version = crypto.randomUUID();
       sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, version);
       sql.exec("UPDATE chat_repos SET link = ? WHERE tenant = ? AND chat = ?", version, old.tenant, old.chat);
     }
+    sql.exec("DELETE FROM chat_repos_gone");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -384,7 +389,6 @@ export class Registry extends DurableObject<Env> {
     return { version, made: true };
   }
 
-  /** Takes one of a chat's links away: that repository's, and (where it is said which) only that very link. Says whether one was there. */
   /**
    * Whether a lending still holds, asked as the credential is about to be handed over: the link it
    * is lent under is still that link (none for a repository's own conversation), and the
@@ -398,6 +402,7 @@ export class Registry extends DurableObject<Env> {
     return true;
   }
 
+  /** Takes one of a chat's links away: that repository's, and (where it is said which) only that very link. Says whether one was there. */
   async unlinkChatRepo(tenant: string, chat: string, repo: string, version?: string): Promise<boolean> {
     this.#requireTenant(tenant);
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
@@ -405,12 +410,11 @@ export class Registry extends DurableObject<Env> {
     const gone = version === undefined
       ? sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray()
       : sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? RETURNING repo", tenant, chat, repo.toLowerCase(), version).toArray();
-    // (Also where it was kept before, as when all are taken away. One named with no link of its
-    // own asked for is taken from there though it is no link here yet: one that waits for room.
-    // What is noted of rows going is of what an earlier version does, not of this.)
-    const waited = gone.length > 0 || version === undefined ? sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray() : [];
+    // (Also where it was kept before, as when all are taken away. What is noted of rows going is
+    // of what an earlier version does, not of this.)
+    if (gone.length > 0) sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, repo.toLowerCase());
     sql.exec("DELETE FROM chat_repos_gone");
-    return gone.length > 0 || waited.length > 0;
+    return gone.length > 0;
   }
 
   /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */

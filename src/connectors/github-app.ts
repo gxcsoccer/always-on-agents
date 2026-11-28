@@ -97,6 +97,12 @@ export async function fromTheirs(source: string, installation: string | undefine
   return (await tenantOf(installation)) === tenant;
 }
 
+/** The repository an address is of (lowercase owner/name), or none: read one way wherever it is read. */
+export function repositoryNamed(url: string | undefined): string {
+  const match = url?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?$/);
+  return match ? match[1].toLowerCase() : "";
+}
+
 /**
  * Whether a task is lent a credential of the tenant's for a repository: decided here, by the
  * connector that issues it, from where the task was started (the scope name of its Brain) and,
@@ -134,10 +140,11 @@ export async function lentUnder(env: Env, task: { scope: string; by?: string }, 
   const link = await linked();
   // And the chat has to be one of the organisation's own still: a link is for the people who
   // were in it, and a chat that takes in outsiders afterwards is no longer what was linked.
-  if (link === undefined || !(await stillInternal(env, tenant, id, link))) return undefined;
-  // Asking about the chat took a moment (or was not asked, being known from a moment ago): the link
-  // is the one there is now, read last. One taken away meanwhile is not answered with.
-  return (await linked())?.version === link.version ? `link:${link.version}` : undefined;
+  const still = link === undefined ? false : await stillInternal(env, tenant, id, link);
+  if (link === undefined || still === false) return undefined;
+  // Asking about the chat took a moment: the link is the one there is now, read last, and one taken
+  // away meanwhile is not answered with. (Known from a moment ago, nothing was waited for.)
+  return still === "known" || (await linked())?.version === link.version ? `link:${link.version}` : undefined;
 }
 
 /**
@@ -161,10 +168,10 @@ export const INTERNAL_FOR_MS = 30_000;
  * that was verified. Nothing here reads them yet: they are for holding a self-made link to the very
  * repository it was made for, when such links can be made, and are to be checked here then.)
  */
-async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<boolean> {
+async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<false | "known" | "asked"> {
   const key = `${tenant}:${chat}:${link.version}`;
   const known = INTERNAL.get(key);
-  if (known !== undefined && Date.now() - known < INTERNAL_FOR_MS) return true;
+  if (known !== undefined && Date.now() - known < INTERNAL_FOR_MS) return "known";
   let is = false;
   try {
     // (Through the app it was verified through, for as long as that app is this tenant's.)
@@ -188,7 +195,7 @@ async function stillInternal(env: Env, tenant: string, chat: string, link: ChatR
   if (!is) return void INTERNAL.delete(key), false;
   if (INTERNAL.size > 500) INTERNAL.clear();
   INTERNAL.set(key, Date.now());
-  return true;
+  return "asked";
 }
 
 /** The App's own identity: a JWT signed with its private key, valid for a few minutes. */
