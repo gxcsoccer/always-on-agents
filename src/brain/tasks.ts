@@ -806,7 +806,7 @@ export class Tasks implements Wakes {
       if (answer?.state === "refused") {
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false);
+        await this.#ended(task, "failed", `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false, `the worker did not start: ${answer.error}`);
         await giveBack(row.task_id);
       } else if (answer || heard()) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);
@@ -1655,9 +1655,10 @@ export class Tasks implements Wakes {
   }
 
   /** Ends a task by the Brain's own finding, as a report from its worker would: recorded, said in its conversation, its place given back. */
-  async #ended(task: Row, kind: "failed" | "lost", error: string, release: boolean): Promise<void> {
+  /** `kept`: what is kept with the work of why, where that is more than is said of it in the conversation (see #whyNot). */
+  async #ended(task: Row, kind: "failed" | "lost", error: string, release: boolean, kept = error): Promise<void> {
     const applied = this.#s.transaction(() => {
-      if (!this.#set(String(task.id), kind, { result: JSON.stringify({ error }) })) return false;
+      if (!this.#set(String(task.id), kind, { result: JSON.stringify({ error: kept }) })) return false;
       this.#setAside(task);
       this.#s.log(`task_${kind}`, { task: task.id, error });
       this.#s.insertEvent({

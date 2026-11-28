@@ -1363,6 +1363,17 @@ describe("tasks, by themselves", () => {
           expect(JSON.parse(kept(b.task_id).result).error).toContain("no longer kept");
           expect(slots.released).toContain(b.task_id);
           expect(events().at(-1)).toMatchObject({ kind: "worker.failed" });
+          // The same of a piece that was bound to something: why is kept with the work, for whoever may read how it
+          // stands; in the conversation it is said only that it did not start.
+          const e = (await tasks.dispatch(RUN, SESSION_KEY, "call_e", "sandbox", "E", "e", REPO)) as { task_id: string };
+          const f = (await tasks.dispatch(RUN, SESSION_KEY, "call_f", "sandbox", "F", "f", { repository: null }, e.task_id)) as { task_id: string };
+          store.sql.exec("INSERT INTO task_lends (task_id, record, options) VALUES (?, '{}', '{}')", f.task_id);
+          await tasks.event(e.task_id, 1, "result", { text: "ok" });
+          await tasks.settle();
+          expect(kept(f.task_id).status).toBe("failed");
+          expect(JSON.parse(kept(f.task_id).result).error).toContain("no longer kept");
+          expect(JSON.stringify(events().at(-1))).not.toContain("no longer kept");
+          expect(JSON.stringify(events().at(-1))).toContain("it could not be started");
 
           const c = (await tasks.dispatch(RUN, SESSION_KEY, "call_c", "sandbox", "C", "c", REPO)) as { task_id: string };
           const d = (await tasks.dispatch(RUN, SESSION_KEY, "call_d", "sandbox", "D", "d", { repository: null }, c.task_id)) as { task_id: string };
