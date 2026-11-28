@@ -93,6 +93,8 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("github_repos", "secret TEXT");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
+    // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
+    this.#addColumn("github_people", "generation INTEGER");
     this.#addColumn("task_slots", "until INTEGER");
     this.#addColumn("task_slots", "lease TEXT");
     // Takings that were given back, by their lease: so that an asking for one of them that arrives late takes nothing.
@@ -337,27 +339,43 @@ export class Registry extends DurableObject<Env> {
    * being theirs). Whatever is done later on the strength of a binding names it, so that a note
    * made anew of the same account and person is not taken for the earlier one.
    */
-  async claimGithubPerson(tenant: string, account: string, grant: string, binding = ""): Promise<{ how: "new" | "same"; binding: string } | false> {
+  /**
+   * `generation`: the grant's own count of how often the person has given their authorisation
+   * up. A note found there from the same count is this same binding (asked for again, or the
+   * account was never given up). One from an earlier count is of a binding that has been given
+   * up and whose clearing away has not arrived yet: it becomes the note of this new one, under the
+   * new name, so that the clearing away, when it comes, finds nothing of its own to take.
+   */
+  async claimGithubPerson(tenant: string, account: string, grant: string, binding = "", generation = 0): Promise<{ how: "new" | "same"; binding: string } | false> {
     const sql = this.ctx.storage.sql;
-    const held = sql.exec<{ grant_name: string; binding: string | null }>("SELECT grant_name, binding FROM github_people WHERE tenant = ? AND account = ?", tenant, account).toArray()[0];
+    const held = sql.exec<{ grant_name: string; binding: string | null; generation: number | null }>("SELECT grant_name, binding, generation FROM github_people WHERE tenant = ? AND account = ?", tenant, account).toArray()[0];
     if (held) {
       if (held.grant_name !== grant) return false;
-      // (One noted before bindings had names gets this one's.)
-      if (held.binding === null) sql.exec("UPDATE github_people SET binding = ? WHERE tenant = ? AND account = ?", binding, tenant, account);
-      return { how: "same", binding: held.binding ?? binding };
+      // (One noted before bindings had names, or under an earlier count, gets this one's.)
+      if (held.binding === null || (held.generation ?? 0) < generation) {
+        sql.exec("UPDATE github_people SET binding = ?, generation = ? WHERE tenant = ? AND account = ?", binding, generation, tenant, account);
+        return { how: held.binding === null ? "same" : "new", binding };
+      }
+      return { how: "same", binding: held.binding };
     }
     if (sql.exec("SELECT 1 FROM github_people WHERE grant_name = ?", grant).toArray().length > 0) return false;
-    sql.exec("INSERT INTO github_people (tenant, account, grant_name, binding) VALUES (?, ?, ?, ?)", tenant, account, grant, binding);
+    sql.exec("INSERT INTO github_people (tenant, account, grant_name, binding, generation) VALUES (?, ?, ?, ?, ?)", tenant, account, grant, binding, generation);
     return { how: "new", binding };
   }
 
   /** That account is no longer the person's whose grant this is: that one, and no other they hold since. With no account named: whatever is noted as theirs. */
-  /** `binding`: only the note of that binding. One made since, of the same account and person, is another and stays. */
-  async releaseGithubPerson(grant: string, account?: string, binding?: string): Promise<void> {
+  /**
+   * `binding`: only the note of that binding. `upTo`: only notes made under that count of the
+   * grant's, or an earlier one (or before there was a count). One made since, of the same account
+   * and person, is another and stays: whoever clears away takes what was theirs to take.
+   */
+  async releaseGithubPerson(grant: string, account?: string, binding?: string, upTo?: number): Promise<void> {
     const sql = this.ctx.storage.sql;
-    if (account === undefined) sql.exec("DELETE FROM github_people WHERE grant_name = ?", grant);
-    else if (binding === undefined) sql.exec("DELETE FROM github_people WHERE grant_name = ? AND account = ?", grant, account);
-    else sql.exec("DELETE FROM github_people WHERE grant_name = ? AND account = ? AND COALESCE(binding, '') = ?", grant, account, binding);
+    const old = upTo === undefined ? "" : " AND COALESCE(generation, 0) <= ?";
+    const count = upTo === undefined ? [] : [upTo];
+    if (account === undefined) sql.exec(`DELETE FROM github_people WHERE grant_name = ?${old}`, grant, ...count);
+    else if (binding === undefined) sql.exec(`DELETE FROM github_people WHERE grant_name = ? AND account = ?${old}`, grant, account, ...count);
+    else sql.exec(`DELETE FROM github_people WHERE grant_name = ? AND account = ? AND COALESCE(binding, '') = ?${old}`, grant, account, binding, ...count);
   }
 
   /** The grant under which a GitHub account is some person's in one tenant, by name; none where it is nobody's there. */

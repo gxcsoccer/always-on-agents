@@ -2794,6 +2794,58 @@ describe("tasks, by themselves", () => {
         approves(bench, open.code);
         expect(await bench.answer("t1", "allow", "call_4")).toMatchObject({ decision: "allow" });
       });
+      // An approval of theirs on record whose answer never came back: sent again only where the work has not had it and they are that person still.
+      const unheard = async (bench: Awaited<Parameters<Parameters<typeof within>[0]>[0]>) => {
+        bench.task("t1", { requested_by: "connected:ou_a" });
+        bench.settings.stillIs = () => true;
+        const sent = bench.worker.answer;
+        bench.worker.answer = async () => {
+          throw new Error("connection lost");
+        };
+        const open = await bench.asks("t1", 1);
+        approves(bench, open.code);
+        await expect(bench.answer("t1", "allow")).rejects.toThrow(/connection lost/);
+        bench.worker.answer = sent;
+        return open;
+      };
+      await within(async (bench) => {
+        const open = await unheard(bench);
+        // Whether the work has it cannot be found out: nothing more is sent.
+        await expect(bench.answer("t1", "allow", "call_2")).rejects.toThrow(/whether the approval given earlier reached the work/);
+        // Not had, and no longer that person: void, on record no more, and not sent again, also once they are again.
+        bench.worker.fate.q1 = { state: "pending" };
+        bench.settings.stillIs = () => false;
+        await expect(bench.answer("t1", "allow", "call_3")).rejects.toThrow(/was not taken/);
+        expect(bench.worker.answered).toHaveLength(1);
+        expect(bench.kept("t1").answering).toBeNull();
+        bench.settings.stillIs = () => true;
+        await expect(bench.answer("t1", "allow", "call_4")).rejects.toThrow(/was not taken/);
+        approves(bench, open.code);
+        expect(await bench.answer("t1", "allow", "call_5")).toMatchObject({ decision: "allow" });
+      });
+      // Had by the work: it stands as it was given, whatever they are now.
+      await within(async (bench) => {
+        await unheard(bench);
+        bench.worker.fate.q1 = { state: "decided", decision: "allow" };
+        bench.settings.stillIs = () => false;
+        expect(await bench.answer("t1", "allow", "call_2")).toMatchObject({ decision: "allow", decided_by: "connected:ou_a" });
+      });
+      // Not had, and still them: sent again.
+      await within(async (bench) => {
+        await unheard(bench);
+        bench.worker.fate.q1 = { state: "pending" };
+        expect(await bench.answer("t1", "allow", "call_2")).toMatchObject({ decision: "allow", decided_by: "connected:ou_a" });
+        expect(bench.worker.answered).toHaveLength(2);
+      });
+      // Nobody is told a name the system made for someone: they are called as people there know them.
+      await within(async (bench) => {
+        bench.task("t1", { requested_by: "connected:ou_a" });
+        const open = await bench.asks("t1", 1);
+        bench.reply(`approve ${open.code}`, { person: "bob" });
+        const said = await bench.answer("t1", "allow").then(() => "", (err) => String(err));
+        expect(said).toContain("only the person who asked for this task can approve it");
+        expect(said).not.toContain("connected:");
+      });
       // Someone an operator named is not asked about.
       await within(async (bench) => {
         bench.task("t1");

@@ -199,7 +199,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (!before || !first?.held) return undefined;
     const name = await grantName(before.who);
     const account = String(first.held.account);
-    const claimed = await registry(this.env).claimGithubPerson(before.who.tenant, account, name, random(16));
+    const claimed = await registry(this.env).claimGithubPerson(before.who.tenant, account, name, random(16), before.generation);
     if (!claimed) return "another";
     const now = Date.now();
     // As things are now: the grant may have been taken away while that was asked.
@@ -220,7 +220,7 @@ export class GithubGrant extends DurableObject<Env> {
       return true;
     });
     if (!written) {
-      if (claimed.how === "new") await registry(this.env).releaseGithubPerson(name, account, claimed.binding);
+      if (claimed.how === "new") await registry(this.env).releaseGithubPerson(name, account, claimed.binding, before.generation);
       return undefined;
     }
     void this.ctx.storage.setAlarm(now);
@@ -262,10 +262,10 @@ export class GithubGrant extends DurableObject<Env> {
   /** Forgets the tokens and closes every open invitation, and the account is no longer this person's here. Only here: GitHub's own record of the authorisation is the person's to remove. */
   /** `only`: where the reason is about one GitHub account (it was revoked there), and the person may hold another by now. */
   async drop(only?: number): Promise<void> {
-    let was: { who: Who; bound?: number; binding?: string } | undefined;
+    let was: { who: Who; bound?: number; binding?: string; generation: number } | undefined;
     await this.#withdraw((stored) => {
       if (!stored || (only !== undefined && stored.bound !== only)) return false;
-      was = { who: stored.who, bound: stored.bound, binding: stored.binding };
+      was = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
       const owed = this.#owed(stored, `dropped:${stored.generation + 1}`);
       void this.ctx.storage.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, owed });
       return true;
@@ -277,7 +277,7 @@ export class GithubGrant extends DurableObject<Env> {
     // (By that account where there was one, so that a note made anew meanwhile, of their authorising again, is not taken away with the old one.
     // Where none was bound, whatever is noted as theirs goes: what a binding interrupted half-way left behind.)
     // And by which binding it was: a note of the same account made since, of their binding it again, is another, and stays.
-    if (only === undefined || was.bound !== undefined) await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound), was.bound === undefined ? undefined : was.binding);
+    if (only === undefined || was.bound !== undefined) await registry(this.env).releaseGithubPerson(await grantName(was.who), was.bound === undefined ? undefined : String(was.bound), was.bound === undefined ? undefined : was.binding, was.generation);
   }
 
   /**

@@ -830,6 +830,26 @@ describe("who a GitHub account is, in a repository's own conversation", () => {
     await (await eve.grant()).drop();
     expect(await registry().githubPersonGrant(TENANT, String(eve.account))).toBeNull();
     expect(await registry().githubPersonGrant(TENANT, "424242")).toMatchObject({ grant: await grantName(eve.who) });
+    // Given up and connected again while the clearing away of the earlier binding is still on its way: the note becomes
+    // the new binding's, under a new name, and the clearing away, when it comes, takes nothing.
+    const name = "grant-of-fay";
+    expect(await registry().claimGithubPerson(TENANT, "555001", name, "b1", 1)).toEqual({ how: "new", binding: "b1" });
+    // (Asked for again under the same count: the same binding.)
+    expect(await registry().claimGithubPerson(TENANT, "555001", name, "b1-again", 1)).toEqual({ how: "same", binding: "b1" });
+    expect(await registry().claimGithubPerson(TENANT, "555001", name, "b2", 2)).toEqual({ how: "new", binding: "b2" });
+    await registry().releaseGithubPerson(name, "555001", "b1", 1);
+    await registry().releaseGithubPerson(name, "555001", undefined, 1);
+    await registry().releaseGithubPerson(name, undefined, undefined, 1);
+    expect(await registry().githubPersonGrant(TENANT, "555001")).toEqual({ grant: name, binding: "b2" });
+    // Its own clearing away takes it.
+    await registry().releaseGithubPerson(name, "555001", "b2", 2);
+    expect(await registry().githubPersonGrant(TENANT, "555001")).toBeNull();
+    // One noted before there were counts or names is taken by a clearing away of that time, and gets a name when it is asked for again.
+    await rowsOf(registry(), "INSERT INTO github_people (tenant, account, grant_name) VALUES (?, '555002', 'grant-old')", TENANT);
+    expect(await registry().claimGithubPerson(TENANT, "555002", "grant-old", "b9", 1)).toEqual({ how: "same", binding: "b9" });
+    await rowsOf(registry(), "INSERT INTO github_people (tenant, account, grant_name) VALUES (?, '555003', 'grant-older')", TENANT);
+    await registry().releaseGithubPerson("grant-older", "555003", undefined, 1);
+    expect(await registry().githubPersonGrant(TENANT, "555003")).toBeNull();
     // And where the note that an account is someone's outlives its being theirs (left behind half-way), the grant itself says it is not.
     const cal = someone();
     await authorised(cal);
