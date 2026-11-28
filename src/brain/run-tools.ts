@@ -33,6 +33,8 @@ export interface RunToolsHost {
   readonly env: Env;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
+  /** This run takes in something work said that may be said only under a condition: see Runner.guarded. */
+  guarded(runId: string, guard: { connector: string; condition: string }): void;
   /** The one person this run acts for, decided from what is stored. */
   actingFor(runId: string): Acting | undefined;
   /** Whether this run may still use a tool, given what it has read. */
@@ -54,7 +56,7 @@ export interface RunToolsHost {
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed" | "asked">;
-  readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen">;
+  readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen" | "guardOf" | "stands">;
 }
 
 export class RunTools {
@@ -584,7 +586,15 @@ export class RunTools {
         const workId = started(asked);
         const work = await this.#work(run, session.session_key, workId);
         // Work done in a person's name: how it stands, and nothing of what it brought back.
-        return work.task ? this.#b.tasks.status(workId, session.session_key) : { work_id: workId, worker: work.worker, state: work.standing };
+        if (!work.task) return { work_id: workId, worker: work.worker, state: work.standing };
+        // Work whose end may be said only under a condition: what it brought back is read only while that holds, asked
+        // now; and this run is from here on one that took it in (what it writes is tied to it, and nothing of it is kept).
+        const guard = this.#b.tasks.guardOf(workId);
+        if (guard) {
+          if ((await this.#b.tasks.stands(workId)) !== "holds") return { work_id: workId, note: "what this work was allowed under no longer stands: nothing of what it found or asked can be read or said here any more" };
+          this.#b.guarded(run.id, guard);
+        }
+        return this.#b.tasks.status(workId, session.session_key);
       },
       cancelWork: async (callId, asked, onlyWhatFollows = false) => {
         const workId = started(asked);

@@ -206,7 +206,10 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   const stands = await linkedNow(env, name, repo);
   if (typeof stands === "object") return bound(stands.under);
   if (stands === "no") return refused(NO_LONGER);
-  if (stands === "unknown") return refused(LATER);
+  // Not known just now (the chat service, or GitHub, gave no answer): it waits, with nothing for anyone to do, and is
+  // looked at again by itself. Not turned away: someone who asked, or who just confirmed, need not ask again.
+  const later = (): Prepared => ({ kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: Date.now() + 60 * 60_000 } });
+  if (stands === "unknown") return later();
   if (!actor || actor.connector !== "feishu" || !setUp(env) || !actor.origin.app_id || !actor.origin.tenant_key || !about.call) return ORDINARY;
   const app = await registry(env).feishuApp(actor.origin.app_id);
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
@@ -234,7 +237,7 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   // Set up for it in this very moment, by someone else's asking: looked at again, as above.
   if (invited === "linked") {
     const now = await linkedNow(env, name, repo);
-    return typeof now === "object" ? bound(now.under) : refused(now === "no" ? NO_LONGER : LATER);
+    return typeof now === "object" ? bound(now.under) : now === "no" ? refused(NO_LONGER) : later();
   }
   return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: invited.until, interaction: `github.link.${invited.id}` } };
 }

@@ -217,6 +217,12 @@ export class Tasks implements Wakes {
     }
   }
 
+  /** Whether what a piece of work was allowed under stands now, as its worker says. Throws where that cannot be found out, or the worker is not known. */
+  async stands(taskId: string): Promise<"holds" | "gone"> {
+    const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
+    return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
+  }
+
   #lendOf(taskId: string): { lend?: unknown } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     return kept === undefined ? {} : { lend: JSON.parse(kept) as unknown };
@@ -291,9 +297,11 @@ export class Tasks implements Wakes {
       // request does only for something that follows what it waited for, not in place of it.
       // Asking takes time: whether this very call has been written meanwhile is looked at first,
       // and only where it has not is it said that nothing was started.
-      const waitedFor = stillWaited ? await stillWaited().catch(() => false) : true;
+      // (Where that cannot be found out just now, and the worker for its part says to wait: it waits again, as it was.)
+      const waitedFor = stillWaited ? await stillWaited().catch(() => "unknown" as const) : true;
       if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
-      if (!waitedFor) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
+      if (waitedFor === "unknown" && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new Error("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
+      if (waitedFor === false) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
       if (prepared instanceof Error) throw prepared;
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
@@ -331,6 +339,12 @@ export class Tasks implements Wakes {
         const shared = prepared.shared === true;
         if (!shared && (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by))) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
         bound = { record: kept, by, shared, options: mine };
+      }
+      // Work that goes on from work bound to something of the conversation's is bound to the same, as it was kept with
+      // that work: lent under it and no other, and what it says is said only while it stands.
+      if (prepared.kind === "ordinary" && from !== null) {
+        const earlier = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ? AND task_id IN (SELECT task_id FROM task_lends_shared)", from)[0];
+        if (earlier) bound = { record: earlier.record, by, shared: true, options: mine };
       }
     }
     /** Whether this is put after a piece of work that has not ended, to wait for it. */
@@ -1451,6 +1465,10 @@ export class Tasks implements Wakes {
               : {}),
           };
           this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question);
+          // (What the work asks says something of what it is at: where its end may be said only under a condition, so
+          // may its question, asked about again as it goes out, the first time and each time after.)
+          const guard = this.guardOf(taskId);
+          if (guard) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
           ask = undefined;

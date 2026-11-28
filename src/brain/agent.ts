@@ -160,6 +160,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       outside: this.#outside,
+      guarded: (runId, guard) => this.#runner.guarded(runId, guard),
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
       following: (runId) => this.#runner.following(runId),

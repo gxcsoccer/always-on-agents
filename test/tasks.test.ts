@@ -781,9 +781,9 @@ describe("tasks, by themselves", () => {
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // Still being carried on, but what it waited for no longer holds as it was waited for (asked once the worker has looked), or that cannot be asked: nothing.
         kept(store, "r-gone", "resuming", RUN.id);
-        for (const still of [async () => false, async () => Promise.reject(new Error("down"))]) {
-          await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", still)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
-        }
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
+        // (That it cannot be asked just now is said as that, not as its no longer holding: nothing is started either way.)
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).rejects.toThrow(/could not be found out just now; nothing was started/);
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // The same where the worker says to wait again: a request waits again only for something that follows what it waited for.
         const again: Worker = { name: "later", description: "", acts_as: "agent", prepareStart: async () => ({ kind: "waiting", waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } }), start: async () => ({ state: "started" }) };
@@ -791,6 +791,8 @@ describe("tasks, by themselves", () => {
         kept(store, "r-again", "resuming", RUN.id);
         await expect(tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for/);
         expect(await tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => true)).toEqual({ waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } });
+        // (And where it cannot be asked just now while the worker says to wait: it waits again, and is looked at later.)
+        expect(await tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).toMatchObject({ waiting: { condition: "c2" } });
         settings.others = [];
         // Still being carried on by this run, for her: started, as hers, under the request's own id; made again, the same one.
         kept(store, "r-on", "resuming", RUN.id);

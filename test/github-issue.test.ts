@@ -1469,21 +1469,58 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     await rest(hers.stub);
     expect(hers.heard().join("\n")).not.toContain("看完了");
+    // Nor is what the work said kept in the conversation's record for a later turn to say: neither as that run was told
+    // it, nor in what the run made of it. Asked how the work stands, once the link is gone: nothing of what it found.
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("构建没问题");
+    model.replies([call("work_status", { work_id: second })], ...done("查不到了"));
+    await hers.says("刚才那个构建看得怎么样了");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).not.toContain("构建没问题");
+    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("构建没问题");
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
     // A question it asks, once the link is gone, is put to nobody: the work is taken as failed, and stopped.
     model.replies([handed()], [say("")]);
     await hers.says(`再看一次 ${PRIVATE} 的构建`);
     const third = toolOutputs()[0].work_id as string;
+    // (Asked while the link stands: the card is tied to the link, to be asked about again each time it goes out.)
+    const tied = JSON.stringify([{ connector: "github", condition: `github|under|${PRIVATE}|link:${(await registry().chatRepos(TENANT, room))[0].version}`, generation: 0 }]);
+    model.replies([say("")]);
+    await hers.stub.taskEvent(third, 1, "needs_input", { source: "gate", id: "q-0", command: "ls" });
+    expect(await rowsOf(hers.stub, "SELECT guard FROM outbox WHERE ask IS NOT NULL ORDER BY id DESC LIMIT 1")).toEqual([{ guard: tied }]);
+    await rest(hers.stub);
+
     await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     const cardsBefore = hers.cards().length;
     model.replies(...done("没能继续"));
-    await hers.stub.taskEvent(third, 1, "needs_input", { source: "gate", id: "q-1", command: "cat secrets.env" });
+    await hers.stub.taskEvent(third, 2, "needs_input", { source: "gate", id: "q-1", command: "cat secrets.env" });
     await rest(hers.stub);
     expect((await rowsOf(hers.stub, "SELECT status FROM tasks WHERE id = ?", third))[0]).toEqual({ status: "failed" });
     expect(hers.cards()).toHaveLength(cardsBefore);
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", third))).not.toContain("secrets.env");
     await vi.waitFor(async () => expect(((await (env as any).TASKS.getByName(third).calls()) as { method: string }[]).some((each) => each.method === "cancel")).toBe(true), { interval: 5 });
     expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toEqual({ state: "gone" });
+    // Work that goes on from such work is bound to the same link, as it was kept with that work: though it is handed
+    // over with no repository named, and asks for no credential itself.
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    model.replies([handed(PRIVATE, null)], [say("")]);
+    await hers.says(`看一下 ${PRIVATE} 的测试`);
+    const parent = toolOutputs()[0].work_id as string;
+    model.replies(...done("看好了"));
+    await hers.stub.taskEvent(parent, 1, "result", { text: "测试没问题" });
+    await rest(hers.stub);
+    // (Asked how it stands while the link does: what it found is read, in that turn; and not kept in the record after it.)
+    model.replies([call("work_status", { work_id: parent })], ...done("测试是好的"));
+    await hers.says("刚才的测试看得怎么样");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("测试没问题");
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("测试没问题");
+    model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: null })], [say("")]);
+    await hers.says("接着刚才的再看一下");
+    const child = toolOutputs()[0].work_id as string;
+    expect(child).toEqual(expect.any(String));
+    started_.push({ stub: hers.stub, id: child });
+    const kept = (id: string) => rowsOf(hers.stub, "SELECT l.record, s.task_id IS NOT NULL AS shared FROM task_lends l LEFT JOIN task_lends_shared s ON s.task_id = l.task_id WHERE l.task_id = ?", id);
+    expect(await kept(child)).toEqual(await kept(parent));
+    expect(await kept(child)).toEqual([{ record: expect.stringContaining('"kind":"github-chat"'), shared: 1 }]);
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     // Handed over in a run nobody asked for in particular (a timer's, say), in a chat that is set up: bound to the chat's
     // link all the same, which is nobody's in particular.
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
@@ -1500,6 +1537,23 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await hers.says(`再看一次 ${PRIVATE} 的构建`);
     expect(toolOutputs()[0].error).toContain("no longer stands");
     world.external.delete(room);
+    // It cannot be found out just now (the chat service gives no answer): not turned away. It waits, with nothing put
+    // before anyone, and starts by itself once it can be found out.
+    world.chatsDown = true;
+    const cardsThen = hers.cards().length;
+    model.replies([handed()], [say("")]);
+    await hers.says(`再看一次 ${PRIVATE} 的构建`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    expect(hers.cards()).toHaveLength(cardsThen);
+    const count = async () => (await rowsOf(hers.stub, "SELECT id FROM tasks")).length;
+    const before2 = await count();
+    world.chatsDown = false;
+    model.replies(...done("开始看了"));
+    await hers.later();
+    await hers.stub.conditionReported("feishu", `github-link:${PRIVATE}`, "back");
+    await rest(hers.stub);
+    expect(await count()).toBe(before2 + 1);
+    started_.push({ stub: hers.stub, id: (await rowsOf(hers.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id });
     // Which repository is for someone there to say: one only the model names is no reason to put an address before the chat.
     const unnamed = ann.at(fresh());
     model.replies([handed()], [say("")]);

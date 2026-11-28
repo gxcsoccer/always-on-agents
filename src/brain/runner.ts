@@ -208,11 +208,16 @@ export class Runner {
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, session.id, now);
       // What a piece of work came to, taken up by this run: where its worker says under what that may be said, what
       // the run goes on to write is tied to it, and asked about again as each message goes out.
+      // And nothing of what such work said is kept in the conversation's record once the run is over: neither as it was
+      // told to this run, nor in what the run made of it. A later turn has what was said to the people here, and can
+      // ask how the work stands, which is looked at again then (see guarded and #finish).
+      const kept = new Set<number>();
       for (const event of events) {
         const work = event.source === "worker" ? String((JSON.parse(event.data ?? "{}") as { task_id?: unknown }).task_id ?? "") : "";
         const guard = work ? this.#b.guardOfWork(work) : undefined;
-        // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
-        if (guard) this.#b.requests.noteSource(runId, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
+        if (!guard) continue;
+        this.guarded(runId, guard);
+        kept.add(event.id);
       }
       // A reply to one of the agent's own delivered messages points at those words (see #transcript); it does not hold them.
       // Likewise an earlier message of the person's own that one of these leads back to: named, not copied.
@@ -220,8 +225,10 @@ export class Runner {
       // And what stands further up the chain of replies: named, never copied, and shown from
       // where it is kept each time the transcript is put together (oldest first, each thing once).
       const chain: Link[] = [];
-      const content = events.map((each) => renderEvent(each) + this.#repliedTo(each, session.id, replied, chain)).join("\n");
-      this.append(session.id, runId, { role: "user", content, ...(replied.length > 0 ? { _replied: replied } : {}), ...(chain.length > 0 ? { _chain: chain } : {}) } as Item);
+      const told = events.map((each) => ({ id: each.id, text: renderEvent(each) + this.#repliedTo(each, session.id, replied, chain), work: String((JSON.parse(each.data ?? "{}") as { task_id?: unknown }).task_id ?? "") }));
+      const content = told.map((each) => each.text).join("\n");
+      const later = kept.size > 0 ? told.map((each) => (kept.has(each.id) ? `[A piece of work (${each.work}) reported here. What it said is not kept in this conversation's record: work_status says how it stands.]` : each.text)).join("\n") : undefined;
+      this.append(session.id, runId, { role: "user", content, ...(later !== undefined ? { _later: later } : {}), ...(replied.length > 0 ? { _replied: replied } : {}), ...(chain.length > 0 ? { _chain: chain } : {}) } as Item);
       this.#s.setMeta("active_run", runId);
       return runId;
     });
@@ -831,6 +838,18 @@ export class Runner {
       // What the run read, by the tool's own canonical call (never anything the model wrote, nor what came back): kept on the note below.
       const read = this.#b.requests.readsOf(runId);
       this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `sources:${runId}`);
+      // A run that took in what guarded work said (see guarded) is cleared as one that read outside text is: what it
+      // was told of that, and what it made of it, are not kept for later turns. What it said to people is.
+      if (this.#s.meta(`guarded:${runId}`) !== undefined) {
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `guarded:${runId}`);
+        this.#s.sql.exec("UPDATE items SET outside = 1 WHERE run_id = ? AND is_user = 0 AND outside = 0", runId);
+        for (const row of this.#s.rows<{ seq: number; item: string }>("SELECT seq, item FROM items WHERE run_id = ? AND is_user = 1", runId)) {
+          const item = JSON.parse(row.item) as { content?: unknown; _later?: unknown };
+          if (typeof item._later !== "string") continue;
+          const { _later, ...rest } = item;
+          this.#s.sql.exec("UPDATE items SET item = ? WHERE session_id = ? AND seq = ?", JSON.stringify({ ...rest, content: _later }), run.session_id, row.seq);
+        }
+      }
       // And its notes of calls answered with a request another call had made: no call of it is made again now.
       this.#s.sql.exec("DELETE FROM meta WHERE key LIKE 'waited:%' AND json_valid(value) AND json_extract(value, '$.run') = ?", runId);
       const carried = this.#b.requests.continuationOf(runId);
@@ -861,6 +880,17 @@ export class Runner {
       // The pictures it was shown are let go with it.
       if (this.#shown?.run === runId) this.#shown = undefined;
     });
+  }
+
+  /**
+   * This run takes in something a piece of work said that may be said only under a condition (see
+   * Worker.guard): every message the run writes from now on is tied to that condition, and when
+   * the run is over nothing of what it took in is kept (see #finish).
+   */
+  guarded(runId: string, guard: { connector: string; condition: string }): void {
+    // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
+    this.#b.requests.noteSource(runId, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
+    this.#s.setMeta(`guarded:${runId}`, "1");
   }
 
   append(sessionId: string, runId: string, item: Item, outside = false): void {
