@@ -112,23 +112,38 @@ export async function fromTheirs(source: string, installation: string | undefine
  * (Who asked changes nothing yet: it is what a person's own authorisation will be lent by.)
  */
 export async function lendsTo(env: Env, task: { scope: string; by?: string }, repo: string, to: "write" | "read" | "public"): Promise<boolean> {
+  if (repo === "") return false;
+  return to === "public" || (await lentUnder(env, task, repo)) !== undefined;
+}
+
+/**
+ * Under what a task is lent the tenant's credential for a repository, where it is: "repo" in the
+ * repository's own conversation; in a group chat, the very link that lets that chat work on it,
+ * by its name (one taken away and made anew is another). Nothing where it is lent none. What a
+ * task did under one of these is gone on from only under that same one.
+ */
+export async function lentUnder(env: Env, task: { scope: string; by?: string }, repo: string): Promise<string | undefined> {
   // (However its name is written: a caller need not have made it lower case. None for no name.)
   const wanted = repo.toLowerCase();
-  if (wanted === "") return false;
-  if (to === "public") return true;
+  if (wanted === "") return undefined;
   const [tenant, kind, ...rest] = task.scope.split(":");
   const id = rest.join(":");
-  if (kind === "repo") return id.toLowerCase() === wanted;
-  if (kind !== "chat") return false;
+  if (kind === "repo") return id.toLowerCase() === wanted ? "repo" : undefined;
+  if (kind !== "chat") return undefined;
   const link = (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === wanted);
   // And the chat has to be one of the organisation's own still: a link is for the people who
   // were in it, and a chat that takes in outsiders afterwards is no longer what was linked.
-  return link !== undefined && (await stillInternal(env, tenant, id, link));
+  return link !== undefined && (await stillInternal(env, tenant, id, link)) ? `link:${link.version}` : undefined;
 }
 
-/** What was found out a moment ago of whether a chat is still the organisation's own: asked of the chat service once for many lendings close together. */
-const INTERNAL = new Map<string, { at: number; is: boolean }>();
-const INTERNAL_FOR_MS = 30_000;
+/**
+ * What was found out a moment ago of whether a chat is still the organisation's own: asked of the
+ * chat service once for many lendings close together. Only that it is: that it is not, or could
+ * not be found out, is asked again each time. So a chat that takes in an outsider stops being lent
+ * to within this long at the latest.
+ */
+const INTERNAL = new Map<string, number>();
+export const INTERNAL_FOR_MS = 30_000;
 
 /**
  * Whether a linked chat is still one of the organisation's own, as the chat service says now.
@@ -140,25 +155,31 @@ const INTERNAL_FOR_MS = 30_000;
 async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<boolean> {
   const key = `${tenant}:${chat}:${link.version}`;
   const known = INTERNAL.get(key);
-  if (known && Date.now() - known.at < INTERNAL_FOR_MS) return known.is;
-  let is: boolean;
-  if (link.app_id && link.tenant_key) {
-    try {
-      is = chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
-    } catch {
-      is = false;
+  if (known !== undefined && Date.now() - known < INTERNAL_FOR_MS) return true;
+  let is = false;
+  try {
+    if (link.app_id && link.tenant_key) is = chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
+    else {
+      // Made by hand, with nothing verified of the chat. A tenant that is reached through no chat
+      // app has no chat service to ask, and its chats are as its operator set them up. Reached
+      // through one or more: one of them has to say, of this chat, that nobody from outside is in
+      // it. Where none says so (not its chat, no answer, or it cannot be asked), nothing is lent
+      // for now: asked again the next time.
+      const apps = await registry(env).feishuAppsOf(tenant);
+      if (apps.length === 0) is = true;
+      for (const app of apps) {
+        if (is) break;
+        const facts = await chatFactsFor(env, app, chat).catch(() => undefined);
+        is = facts !== undefined && facts.info.status === 200 && facts.info.code === 0 && facts.info.external === false;
+      }
     }
-  } else {
-    const apps = await registry(env).feishuAppsOf(tenant);
-    try {
-      is = apps.length !== 1 || (await chatFactsFor(env, apps[0], chat)).info.external !== true;
-    } catch {
-      is = true;
-    }
+  } catch {
+    is = false;
   }
+  if (!is) return void INTERNAL.delete(key), false;
   if (INTERNAL.size > 500) INTERNAL.clear();
-  INTERNAL.set(key, { at: Date.now(), is });
-  return is;
+  INTERNAL.set(key, Date.now());
+  return true;
 }
 
 /** The App's own identity: a JWT signed with its private key, valid for a few minutes. */

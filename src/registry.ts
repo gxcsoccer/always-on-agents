@@ -99,11 +99,16 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
     this.#addColumn("github_repos", "secret TEXT");
-    // Links kept from when a chat had one repository are links like any other from now on.
-    for (const old of ctx.storage.sql.exec<{ tenant: string; chat: string; repo: string }>("SELECT tenant, chat, repo FROM chat_repos").toArray()) {
-      ctx.storage.sql.exec("INSERT OR IGNORE INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, crypto.randomUUID());
+    // Links kept from when a chat had one repository are links like any other from now on: taken
+    // over once. The rows they were kept in are left as they were (nothing reads them here any
+    // more), so that an earlier version of this code, brought back, still finds them.
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS done_once (what TEXT PRIMARY KEY)");
+    if (ctx.storage.sql.exec("SELECT 1 FROM done_once WHERE what = 'chat_repo_links'").toArray().length === 0) {
+      for (const old of ctx.storage.sql.exec<{ tenant: string; chat: string; repo: string }>("SELECT tenant, chat, repo FROM chat_repos").toArray()) {
+        ctx.storage.sql.exec("INSERT OR IGNORE INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, crypto.randomUUID());
+      }
+      ctx.storage.sql.exec("INSERT INTO done_once (what) VALUES ('chat_repo_links')");
     }
-    ctx.storage.sql.exec("DELETE FROM chat_repos");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.

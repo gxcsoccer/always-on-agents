@@ -1019,20 +1019,39 @@ describe("the repositories a group chat may work on", () => {
     const post = async (body: unknown) => (await admin("POST", `tenants/${TENANT}/chat-repos`, body)).json();
     expect(await post({ chat, repo: PRIVATE })).toEqual({ ok: true, repos: [PRIVATE] });
     expect((await post({ chat, repo: PUBLIC })).repos.sort()).toEqual([PRIVATE, PUBLIC].sort());
-    expect(await post({ chat, repo: PRIVATE, unlink: true })).toEqual({ ok: true, unlinked: true });
+    expect(await post({ chat, repo: PRIVATE, unlink: true })).toEqual({ ok: true, unlinked: true, repos: [PUBLIC] });
+    // Taking one away without naming it takes nothing away, least of all every one.
+    for (const body of [{ chat, unlink: true }, { chat, repo: null, unlink: true }, { chat, repo: PUBLIC, unlink: "yes" }, { chat, repo: "not a repository", unlink: true }]) {
+      expect((await admin("POST", `tenants/${TENANT}/chat-repos`, body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo)).toEqual([PUBLIC]);
     expect(await post({ chat, repo: null })).toEqual({ ok: true, repos: [] });
   });
 
   it("are lent for only while the chat is still the organisation's own", async () => {
-    // Made by an operator by hand, with nothing verified of the chat: refused only where the chat service says it takes in outsiders.
+    // Made by an operator by hand, with nothing verified of the chat: the chat service the tenant is reached through
+    // has to say that nobody from outside is in it. Where it does not say, nothing is lent for now, and it is asked again.
     const [inside, outside, unasked] = [fresh(), fresh(), fresh()];
     for (const chat of [inside, outside, unasked]) await registry().linkChatRepo(TENANT, chat, PRIVATE);
     world.external.add(outside);
     expect(await lendsTo(env as any, from(inside), PRIVATE, "write")).toBe(true);
     expect(await lendsTo(env as any, from(outside), PRIVATE, "write")).toBe(false);
     world.chatsDown = true;
-    expect(await lendsTo(env as any, from(unasked), PRIVATE, "write")).toBe(true);
+    expect(await lendsTo(env as any, from(unasked), PRIVATE, "write")).toBe(false);
     world.chatsDown = false;
+    expect(await lendsTo(env as any, from(unasked), PRIVATE, "write")).toBe(true);
+    // Outsiders come in afterwards: lent no more, at the latest once what was found out a moment ago is no longer taken for now.
+    world.external.add(inside);
+    vi.useFakeTimers({ now: Date.now() + 31_000, toFake: ["Date"] });
+    try {
+      expect(await lendsTo(env as any, from(inside), PRIVATE, "write")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+    // A tenant reached through no chat app has no chat service to ask: its chats are as its operator set them up.
+    await registry().createTenant("nochat", "nochat");
+    await registry().linkChatRepo("nochat", "ops", PRIVATE);
+    expect(await lendsTo(env as any, { scope: scopeName({ tenant: "nochat", kind: "chat", id: "ops" }) }, PRIVATE, "write")).toBe(true);
     // Made with what was verified of the chat: it has to be shown to be the organisation's own, each time.
     const verified = { app_id: CHAT_APP, tenant_key: ORG, by: "someone" };
     const [mine, theirs, elsewhere, dark] = [fresh(), fresh(), fresh(), fresh()];
@@ -1052,11 +1071,17 @@ describe("the repositories a group chat may work on", () => {
     const stub = (env as any).REGISTRY.getByName("kept-links");
     await runInDurableObject(stub, async (instance: any, state: DurableObjectState) => {
       state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_old', 'acme/kept')");
+      state.storage.sql.exec("DELETE FROM done_once");
       // As it is when the object is next brought up.
       new instance.constructor(state, env);
+      const links = () => state.storage.sql.exec("SELECT tenant, chat, repo, linked_at, linked_by, app_id FROM chat_repo_links").toArray();
+      expect(links()).toEqual([{ tenant: "old", chat: "oc_old", repo: "acme/kept", linked_at: 0, linked_by: null, app_id: null }]);
+      // Where they were kept is left as it was, for an earlier version of the code brought back.
+      expect(state.storage.sql.exec("SELECT repo FROM chat_repos").toArray()).toEqual([{ repo: "acme/kept" }]);
+      // Taken over once: one taken away since does not come back when the object is brought up again.
+      state.storage.sql.exec("DELETE FROM chat_repo_links");
       new instance.constructor(state, env);
-      expect(state.storage.sql.exec("SELECT tenant, chat, repo, linked_at, linked_by, app_id FROM chat_repo_links").toArray()).toEqual([{ tenant: "old", chat: "oc_old", repo: "acme/kept", linked_at: 0, linked_by: null, app_id: null }]);
-      expect(state.storage.sql.exec("SELECT 1 FROM chat_repos").toArray()).toEqual([]);
+      expect(links()).toEqual([]);
     });
   });
 });

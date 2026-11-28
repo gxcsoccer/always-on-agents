@@ -21,7 +21,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
-import { fromTheirs, githubTokenFor, lendsTo } from "../../connectors/github-app";
+import { fromTheirs, githubTokenFor, lendsTo, lentUnder } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -111,6 +111,13 @@ export interface TaskState {
   brain?: string;
   /** The one person established to have asked for this task, where there is one: what a connector decides lending by, and nothing else. */
   requested_by?: string;
+  /**
+   * Under what this task's files came to hold something not everyone may read: the right the
+   * tenant's credential for its repository was first lent to it under (see lentUnder), or the one
+   * the work it goes on from was done under. Kept with every workspace that comes of it, however
+   * often it is gone on from: what such a workspace holds is gone on from only under that right.
+   */
+  credential_under?: string;
   /**
    * What this task was lent of a person's own when it was handed over (see github-lend.ts): a
    * record of on what strength, never the credential. Such a task's files are of something only
@@ -212,7 +219,7 @@ export interface StartInput {
    * finished (its files, and the agent's own record of what it did), by where that is kept.
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; under?: string };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
 }
@@ -425,6 +432,7 @@ export class TaskSandbox extends DurableObject<Env> {
       repository: input.seed ? input.seed.repository : input.repository,
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
+      ...(input.seed?.under ? { credential_under: input.seed.under } : {}),
       created_at: t0,
       ...(bounds ? { bounds } : {}),
       timings: {},
@@ -525,7 +533,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; until: number; credentialed?: true } | "lent" | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; until: number; credentialed?: true; under?: string } | "lent" | null> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, and not that it is no longer kept.
     if (state?.lend) return "lent";
@@ -533,10 +541,11 @@ export class TaskSandbox extends DurableObject<Env> {
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
     if (Date.now() > until - 5 * 60_000) return null;
-    // (Whether it worked with a credential of the tenant's for its repository: then what it left is of something
-    // not everyone may read, and going on from it is for where that repository may still be worked on.)
-    const credentialed = state.github_token !== undefined || state.github_read_token !== undefined;
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(credentialed ? { credentialed: true as const } : {}) };
+    // (Under what it worked with a credential of the tenant's for its repository, if it did, or the work it goes on
+    // from did: then what it left is of something not everyone may read, and it is gone on from only under that
+    // same right. One from before that was kept says only that it held such a credential.)
+    const credentialed = state.credential_under !== undefined || state.github_token !== undefined || state.github_read_token !== undefined;
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(credentialed ? { credentialed: true as const } : {}), ...(state.credential_under ? { under: state.credential_under } : {}) };
   }
 
   async status(): Promise<TaskState | { error: string }> {
@@ -914,8 +923,17 @@ export class TaskSandbox extends DurableObject<Env> {
     // An installation can be given to another tenant. What was issued from it for this one is then
     // no longer this one's to use, however long it would still be good for: asked each time.
     const theirs = async (installation?: string) => fromTheirs(source, installation, tenant, (id) => registry(this.env).tenantForGithubInstallation(id));
+    // Under what it is lent (the repository's own conversation, or which link of a chat's): what its files come to hold is of that.
+    const under = to === "public" ? undefined : await lentUnder(this.env, task, repo);
     const held = still[kept];
-    if (held && held.source === source && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) return held.token;
+    if (held && held.source === source && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) {
+      const now = this.#state();
+      if (now && under !== undefined && now.credential_under === undefined) {
+        now.credential_under = under;
+        this.#save(now);
+      }
+      return held.token;
+    }
     const issued = await githubTokenFor(this.env, tenant, repo, to);
     if (!issued) return undefined;
     // Issuing took time. If the link was removed, the installation given away or the task ended meanwhile, the token is not handed over.
@@ -923,6 +941,8 @@ export class TaskSandbox extends DurableObject<Env> {
     const fresh = this.#state();
     if (!fresh || (!ACTIVE.has(fresh.phase) && fresh.phase !== "starting")) return undefined;
     fresh[kept] = { ...issued, source };
+    // (Under what it was lent, the first time something that can read the repository's code is: kept from then on.)
+    if (to !== "public" && fresh.credential_under === undefined && under !== undefined) fresh.credential_under = under;
     this.#save(fresh);
     return issued.token;
   }

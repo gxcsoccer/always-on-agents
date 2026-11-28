@@ -751,33 +751,63 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     expect(records.get("state").github_token).toMatchObject({ token: "dev-token" });
   });
 
-  it("says of what it left whether it worked with such a credential, and what was is gone on from only where the repository may still be worked on", async () => {
+  it("keeps, with what it left, under what it worked with such a credential; that is gone on from only under that same right, however often", async () => {
+    let linked: { repo: string; version: string; app_id: null; tenant_key: null }[] = [{ repo: "acme/core", version: "v1", app_id: null, tenant_key: null }];
+    const registryOf = { getByName: () => ({ chatRepos: async () => linked, feishuAppsOf: async () => [], tenantForGithubInstallation: async () => "t" }) };
+    // A task of a chat linked to its repository reads with the tenant's credential: under which link is kept from then on.
     const made = fixture();
+    Object.assign((made.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
     await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
     ended(made.container, { code: "0", events: DONE });
     await made.task.alarm();
-    expect(await made.task.snapshot()).not.toHaveProperty("credentialed");
-    const state = made.records.get("state");
-    made.records.set("state", { ...state, github_read_token: { token: "x", expires_at: 9e15, source: "app:1" } });
     const left = (await made.task.snapshot()) as any;
-    expect(left).toMatchObject({ credentialed: true, repository: "https://github.com/acme/core" });
+    expect(left).toMatchObject({ credentialed: true, under: "link:v1", repository: "https://github.com/acme/core" });
 
-    // Going on from it, from the chat it was done in: only while that chat is still linked to the repository.
-    const starts: unknown[] = [];
-    let linked: { repo: string; version: string; app_id: null; tenant_key: null }[] = [{ repo: "acme/core", version: "v1", app_id: null, tenant_key: null }];
-    const env = {
-      TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => left } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) },
-      REGISTRY: { getByName: () => ({ chatRepos: async () => linked, feishuAppsOf: async () => [] }) },
-    } as never;
+    // One that used no such credential says nothing of the kind.
+    const open = fixture();
+    await open.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    ended(open.container, { code: "0", events: DONE });
+    await open.task.alarm();
+    expect(await open.task.snapshot()).not.toHaveProperty("credentialed");
+
+    // Going on from it, from that chat.
+    const starts: any[] = [];
+    const env = (snapshot: unknown) =>
+      ({
+        TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) },
+        REGISTRY: registryOf,
+      }) as never;
     const work = { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" };
-    expect(await sandboxWorker.start!(env, work)).toEqual({ state: "started" });
-    expect(starts).toHaveLength(1);
+    expect(await sandboxWorker.start!(env(left), work)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "link:v1" });
+
+    // The next one does only local work, with no credential asked for: what it leaves still says under what its files came to be.
+    const next = fixture();
+    Object.assign((next.task as any).env, { REGISTRY: registryOf });
+    await next.task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", seed: { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", under: "link:v1" } });
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.alarm();
+    const second = (await next.task.snapshot()) as any;
+    expect(second).toMatchObject({ credentialed: true, under: "link:v1" });
+
+    // The link is taken away: neither the first nor the one after it is gone on from. Made anew, it is another link: still not.
+    for (const now of [[], [{ repo: "acme/core", version: "v2", app_id: null, tenant_key: null }]]) {
+      linked = now;
+      for (const kept of [left, second]) {
+        const before = starts.length;
+        expect(await sandboxWorker.start!(env(kept), { ...work, id: `after-${Math.random()}` })).toMatchObject({ state: "refused", error: expect.stringContaining("no longer let work on") });
+        expect(starts).toHaveLength(before);
+      }
+    }
+    // What was kept before it was written down under which right: gone on from where the repository may be worked on now.
+    const { under: _, ...old } = left;
+    expect(await sandboxWorker.start!(env(old), { ...work, id: "old" })).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "link:v2" });
+    // What was done without such a credential is gone on from as ever.
     linked = [];
-    expect(await sandboxWorker.start!(env, { ...work, id: "after" })).toMatchObject({ state: "refused", error: expect.stringContaining("no longer let work on") });
-    expect(starts).toHaveLength(1);
-    // What was done without such a credential (a repository anyone may read) is gone on from as ever.
-    const { credentialed: _, ...open } = left;
-    const plain = { ...env, TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => open } : (env as any).TASKS.getByName(id)) } } as never;
-    expect(await sandboxWorker.start!(plain, { ...work, id: "open" })).toEqual({ state: "started" });
+    const { credentialed: __, ...free } = old;
+    expect(await sandboxWorker.start!(env(free), { ...work, id: "free" })).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).not.toHaveProperty("under");
   });
 });
