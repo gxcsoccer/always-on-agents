@@ -27,20 +27,25 @@ export async function openForVisit(env: Env, visit: string, sealed: string): Pro
 }
 
 /**
- * Gives a token back to GitHub, which is asked to make it no good: it was for one look. Whether
- * GitHub said it is no good now (also where it says it knows no such token): a token does not
- * always run out by itself, so "not known" is to be tried again.
+ * Gives a token back to GitHub, which is asked to make it no good: it was for one look. "done"
+ * only where GitHub says so (its answer for done), or where the token is seen to be no good by
+ * being tried (GitHub says of it what it says of any token that is not one): a token does not
+ * always run out by itself, and any other answer leaves it not known. Otherwise a word for why,
+ * with nothing of the token in it.
  */
-export async function giveBack(env: Env, token: string): Promise<boolean> {
+export async function giveBack(env: Env, token: string): Promise<"done" | string> {
+  const common = { accept: "application/vnd.github+json", "user-agent": "always-on-agent" };
   try {
     const answered = await fetch(`https://api.github.com/applications/${env.GITHUB_CLIENT_ID}/token`, {
       method: "DELETE",
-      headers: { authorization: `Basic ${btoa(`${env.GITHUB_CLIENT_ID}:${env.GITHUB_CLIENT_SECRET}`)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "content-type": "application/json" },
+      headers: { ...common, authorization: `Basic ${btoa(`${env.GITHUB_CLIENT_ID}:${env.GITHUB_CLIENT_SECRET}`)}`, "content-type": "application/json" },
       body: JSON.stringify({ access_token: token }),
       signal: AbortSignal.timeout(10_000),
     });
-    return answered.status === 204 || answered.status === 404 || answered.status === 422;
+    if (answered.status === 204) return "done";
+    const tried = await fetch("https://api.github.com/user", { redirect: "manual", headers: { ...common, authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    return tried.status === 401 ? "done" : `status_${answered.status}`;
   } catch {
-    return false;
+    return "no_answer";
   }
 }

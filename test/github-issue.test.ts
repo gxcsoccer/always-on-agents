@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { normalize } from "../src/connectors/feishu";
 import { lendsTo } from "../src/connectors/github-app";
-import { grantName, grantStillIs, grantWrites } from "../src/connectors/github-grant";
+import { sealForVisit } from "../src/connectors/link-token";
+import { grantName, grantStillIs, grantWrites, hex } from "../src/connectors/github-grant";
 import { lendForStart, lentToken, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -1169,6 +1170,18 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(await links(chat)).toEqual([]);
     // (Their own word still does.)
     expect((await post("link/confirm", page)).status).toBe(200);
+    // And in the very step that links, of what is kept here: the installation the repository was seen under, and the app
+    // the chat was verified through, are the tenant's still. (Given away in the moment after GitHub and the chat were asked.)
+    const last = await invite(fresh());
+    const word = confirmOf(await (await signIn(last.id, 11)).text());
+    const settle = async (seen: Record<string, unknown>) => registry().settleChatLink(word.visit, await hex(word.confirm), await hex(cookies.get(word.visit)!.split("=")[1]), { repo_id: 102, login: "user11", ...seen });
+    expect(await settle({ installation: "not-this-tenants" })).toBeNull();
+    const move = (to: string) => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE feishu_apps SET tenant = ? WHERE app_id = ?", to, CHAT_APP));
+    await registry().createTenant("elsewhere-s", "elsewhere");
+    await move("elsewhere-s");
+    expect(await settle({})).toBeNull();
+    await move(TENANT);
+    expect(await settle({})).toMatchObject({ outcome: "linked" });
     // A visit is good for a few minutes from its beginning.
     const late = await invite(fresh());
     const held = confirmOf(await (await signIn(late.id, 11)).text());
@@ -1230,34 +1243,80 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect((await post(`link/${crowded.id}/login`)).status).toBe(400);
   });
 
-  it("gives every token back, also where the browser never returns, and tries again where GitHub does not say it is no good", async () => {
+  it("gives every token back, also where the browser never returns or the visit is over before the token comes, and tries each again by itself where GitHub does not say it is no good", async () => {
     admin(15);
+    const kept = () => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT tries FROM chat_link_tokens ORDER BY tries DESC").toArray());
+    // (Nothing of what earlier tests left under way.)
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => void state.storage.sql.exec("DELETE FROM chat_link_tokens; DELETE FROM chat_link_visits"));
     const { id } = await invite(fresh());
     await signIn(id, 15);
-    // They close the page. Nothing happens until the visit's time is over; then its token goes back and nothing is kept.
+    // They close the page. Nothing happens until the visit's time is over.
     await seenTo();
     expect(backOf()).toEqual([]);
-    const rows = () => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT tries FROM chat_link_visits WHERE invitation = ?", id).toArray());
-    vi.useFakeTimers({ now: Date.now() + 11 * 60_000, toFake: ["Date"] });
+    expect(await kept()).toEqual([{ tries: 0 }]);
+    const t0 = Date.now();
+    vi.useFakeTimers({ now: t0 + 11 * 60_000, toFake: ["Date"] });
     try {
-      // GitHub gives no answer: kept, to be tried again, and removed all the same after a few times.
+      // GitHub does not take it back just now: kept, to be tried again a minute on.
       world.backDown = true;
       await seenTo();
-      expect(await rows()).toEqual([{ tries: 1 }]);
+      expect(await kept()).toEqual([{ tries: 1 }]);
+      // (Of the visit itself nothing is kept once its time is over.)
+      expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT 1 FROM chat_link_visits").toArray())).toEqual([]);
+      // Something else ending meanwhile wakes the alarm: this one is not tried before its time, nor counted.
+      const other = await invite(fresh());
+      expect((await signIn(other.id, 99)).status).toBe(403);
+      await seenTo();
+      expect(await kept()).toEqual([{ tries: 1 }, { tries: 1 }]);
+      vi.setSystemTime(Date.now() + 61_000);
       world.backDown = false;
       await seenTo();
-      expect(backOf()).toEqual([15]);
-      expect(await rows()).toEqual([]);
+      expect(backOf().sort()).toEqual([15, 99]);
+      expect(await kept()).toEqual([]);
+      // GitHub says something other than "done" of a token that is in fact no good any more: seen by trying it, and nothing kept.
+      await signIn((await invite(fresh())).id, 15);
+      for (const [token, each] of world.tokens) if (each.account === 15) world.tokens.set(token, { ...each, good: false });
       world.backDown = true;
-      const again = await invite(fresh());
-      vi.setSystemTime(Date.now() + 60_000);
-      await signIn(again.id, 15);
       vi.setSystemTime(Date.now() + 11 * 60_000);
-      for (let i = 0; i < 5; i++) await seenTo();
-      expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT 1 FROM chat_link_visits").toArray())).toEqual([]);
+      await seenTo();
+      expect(await kept()).toEqual([]);
+      // Never taken back: removed all the same after a few tries, each a minute after the last.
+      world.backDown = true;
+      await signIn((await invite(fresh())).id, 15);
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      for (let i = 0; i < 4; i++) {
+        await seenTo();
+        expect(await kept()).toEqual([{ tries: i + 1 }]);
+        vi.setSystemTime(Date.now() + 61_000);
+      }
+      await seenTo();
+      expect(await kept()).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
+    // The visit is over (someone else confirmed, or its time ran out) while GitHub is still being asked about them: they
+    // are shown nothing to confirm, and their token, in keeping since it was issued, goes back.
+    world.backDown = false;
+    world.givenBack = [];
+    const late = await invite(fresh());
+    let visit = "";
+    world.duringRepo = async () => void (await registry().endChatLinkVisit(visit));
+    const begun = await post(`link/${late.id}/login`);
+    const state = new URL(begun.headers.get("location")!).searchParams.get("state")!;
+    visit = state.slice(2);
+    cookies.set(visit, begun.headers.get("set-cookie")!.split(";")[0]);
+    const code = "code-late";
+    world.codes.set(code, { account: 15, challenge: new URL(begun.headers.get("location")!).searchParams.get("code_challenge")!, redirect: new URL(begun.headers.get("location")!).searchParams.get("redirect_uri")! });
+    expect((await back(`state=${state}&code=${code}`)).status).toBe(400);
+    world.duringRepo = undefined;
+    await seenTo();
+    expect(backOf()).toEqual([15]);
+    expect(await kept()).toEqual([]);
+    // (And one handed into keeping for a visit there is nothing of any more is due at once.)
+    world.tokens.set("ghu_stray", { account: 15, good: true });
+    await registry().keepChatLinkToken("s".repeat(43), await sealForVisit(env as any, "s".repeat(43), "ghu_stray"));
+    await seenTo();
+    expect(world.givenBack).toContain("ghu_stray");
   });
 
   it("takes a link away the same way, and only the very link the invitation was made for", async () => {

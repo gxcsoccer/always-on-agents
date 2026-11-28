@@ -29,7 +29,7 @@ import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, random } from "./feishu-grant";
 import { github, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
-import { openForVisit, sealForVisit } from "./link-token";
+import { giveBack, openForVisit, sealForVisit } from "./link-token";
 import type { ChatLinkInvitation } from "../registry";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -117,9 +117,9 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
   if (!visit || !setUp(env) || !redirect) return gone();
   const came = await registry(env).returnChatLinkVisit(visit, await browserOf(request, visit));
   if (!came) return gone();
-  // (However it ends short of being held: the visit is over, and a token that was issued goes with it, sealed, to be given back.)
-  const over = async (shown: Response, token?: string) => {
-    await registry(env).endChatLinkVisit(visit, token ? await sealForVisit(env, visit, token).catch(() => undefined) : undefined);
+  // (However it ends short of being held, the visit is over. A token that was issued is in keeping by then, and goes back with it.)
+  const over = async (shown: Response) => {
+    await registry(env).endChatLinkVisit(visit);
     return shown;
   };
   let token: string | undefined;
@@ -130,13 +130,21 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
     const issued = ((await exchange.json().catch(() => null)) ?? {}) as { access_token?: unknown };
     if (!exchange.ok || typeof issued.access_token !== "string" || !issued.access_token) return await over(notYours());
     token = issued.access_token;
+    // Into keeping first, before anything else is waited for: from here it is given back whatever happens to this
+    // request or to the visit. (Where it cannot be sealed, it is given back here and now, and the visit is over.)
+    const sealed = await sealForVisit(env, visit, token).catch(() => undefined);
+    if (sealed === undefined) {
+      console.log(JSON.stringify({ chat_link_token: "not_kept", given_back: await giveBack(env, token) }));
+      return await over(notYours());
+    }
+    await registry(env).keepChatLinkToken(visit, sealed);
     const asked = await github(token, "/user");
     const account = (asked.ok ? await asked.json().catch(() => null) : null) as { login?: unknown } | null;
-    if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(notYours(), token);
+    if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(notYours());
     const seen = await judged(env, came.invitation, token);
-    if (!seen) return await over(notYours(), token);
+    if (!seen) return await over(notYours());
     const confirm = random(32);
-    if (!(await registry(env).holdChatLinkVisit(visit, await sealForVisit(env, visit, token), await hex(confirm), account.login, seen.repo_id))) return await over(gone(), token);
+    if (!(await registry(env).holdChatLinkVisit(visit, await hex(confirm), account.login, seen.repo_id))) return await over(gone());
     const tenant = text((await registry(env).tenantName(came.invitation.tenant)) ?? came.invitation.tenant);
     // (The tenant's and the chat's names are as kept here with the invitation, never from the address, and written as plain text.)
     const chat = `「${text(came.invitation.chat_name)}」`;
@@ -151,7 +159,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
         )
       : page("确认解除这个群与这个仓库的绑定", `你（@${account.login}）是 ${repo} 的管理员。确认后，${tenant} 的群${chat}不再能让 agent 使用 ${repo}，正在进行的工作也会停止取得它的凭据。这次登录只用来核对你是管理员，不保留你的授权。`, 200, form);
   } catch {
-    return await over(notYours(), token);
+    return await over(notYours());
   }
 }
 
