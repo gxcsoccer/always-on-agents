@@ -10,6 +10,13 @@ import type { Principal } from "../events";
 import { saidAt } from "./revisions";
 import type { InboxRow } from "./store";
 
+/**
+ * How someone is named in what is said of an approval: as people there know them, never by the
+ * name they are kept under where that is one the system made (those have a ":" in them).
+ */
+const called = (principal: Principal) => principal.display ?? (principal.id.includes(":") ? "that person" : principal.id);
+const asker = (id: string) => (id.includes(":") ? "the person who asked for this task" : `${id}, who requested this task,`);
+
 /** A member's message, with who wrote it. */
 export type Reply = { event: InboxRow; principal: Principal };
 
@@ -100,7 +107,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
       // The message is the one this question's own approval rested on, until it was set aside.
       const own = approvals.find(({ event }) => event.id === facts.setAside);
       if (own && voided.has(own.event.id)) throw new Error(notTaken);
-      if (own) throw new Error(`${own.principal.id}'s earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ${asked.code}" again`);
+      if (own) throw new Error(`${called(own.principal)}'s earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ${asked.code}" again`);
       throw new Error("that reply was already used to approve another question");
     }
     approvals = unused;
@@ -108,7 +115,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     approvals = approvals.filter(({ event }) => !voided.has(event.id));
     if (facts.shared) {
       approvals = approvals.filter((reply) => facts.writers?.(reply) === true || reply.principal.id === facts.requestedBy);
-      if (approvals.length === 0) throw new Error(facts.requestedBy ? `only ${facts.requestedBy}, who requested this task, can approve it` : "this task was not started by a person, so nobody can approve this; it can only be refused");
+      if (approvals.length === 0) throw new Error(facts.requestedBy ? `only ${asker(facts.requestedBy)} can approve it` : "this task was not started by a person, so nobody can approve this; it can only be refused");
     }
     // "Last" is by when a thing was said, where the source tells us: deliveries can arrive out
     // of order, and a "wait" sent after the approval may get here before it.
@@ -121,7 +128,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     // Said in the same instant as far as the source can tell: which came last is anyone's guess.
     // (Only where the time is the source's, which may be coarse. Arrival times order themselves.)
     if (theirs.some(({ event }) => event.id !== deciding.event.id && fromSource(event) && fromSource(deciding.event) && saidAt(event) === saidAt(deciding.event))) {
-      throw new Error(`${deciding.principal.id} said something else at the same moment as approving; ask them to confirm by sending just "approve ${asked.code}" again`);
+      throw new Error(`${called(deciding.principal)} said something else at the same moment as approving; ask them to confirm by sending just "approve ${asked.code}" again`);
     }
     // Including anything of theirs that arrived after this run started and is still in the inbox.
     // And, for an approval that was typed elsewhere in the chat and brought here, anything
@@ -129,7 +136,7 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     const saidMore = facts.saidMore(deciding);
     // And it has to be what they still say: not a comment since edited or deleted.
     if (!facts.stillStands(deciding.event)) throw new Error("that reply has since been edited or deleted; it no longer approves anything");
-    if (lastWord.event.id !== deciding.event.id || saidMore) throw new Error(`${deciding.principal.id} said something after approving; ask them to confirm by sending just "approve ${asked.code}" again`);
+    if (lastWord.event.id !== deciding.event.id || saidMore) throw new Error(`${called(deciding.principal)} said something after approving; ask them to confirm by sending just "approve ${asked.code}" again`);
   }
   return deciding;
 }

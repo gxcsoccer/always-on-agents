@@ -98,6 +98,8 @@ export interface TasksHost {
   writes(event: InboxRow, principal: Principal, repo: string): Promise<"yes" | "no" | "unconnected" | "unknown"> | undefined;
   /** Whether that can be asked at all of messages from a source. */
   saysWhoWrites(source: string): boolean;
+  /** Whether whoever wrote a message, known as a person only by something they connected themselves, is still that person in the same way (see Connector.stillIs). */
+  stillIs(event: InboxRow, principal: Principal): Promise<boolean | "unknown">;
   /** What a revisable message says at its source now. Throws if the source cannot be asked. */
   standingOf(source: string, subject: string): Promise<Standing | undefined>;
   /** Keeps a message to deliver: see Outbox.enqueue. */
@@ -901,10 +903,17 @@ export class Tasks implements Wakes {
     // open, with no answer on its record, has ended without one.
     let taken = false;
     let waiting = false;
+    // (So with an approval on record, of any question, given by someone known as a person only by
+    // an account they connected themselves: whether they are that person still is asked before it
+    // is sent again, and only where the work has not had it.)
+    let byConnected = false;
     {
       const openAt = task.status === "needs_input" && task.pending ? (JSON.parse(task.pending) as { id: string; source?: string; ask?: string }) : undefined;
+      const sharedPush = this.#s.scope().kind !== "user" && openAt?.source === "proxy";
+      const gave = intent?.decision === "allow" ? this.#s.rows<{ principal: string }>("SELECT principal FROM inbox WHERE id = ?", intent.deciding_event)[0] : undefined;
+      byConnected = gave !== undefined && (JSON.parse(gave.principal) as Principal).self_connected === true;
       // (Whatever is proposed now, an approval or a refusal: what became of the one on record is found out first.)
-      if (intent?.decision === "allow" && openAt && intent.pending_id === openAt.id && this.#s.scope().kind !== "user" && openAt.source === "proxy") {
+      if (intent?.decision === "allow" && openAt && intent.pending_id === openAt.id && (sharedPush || byConnected)) {
         // (A worker that keeps no record of its questions cannot say.)
         const fate: QuestionFate = asking.decisionOn ? await asking.decisionOn(this.#b.env, taskId, intent.pending_id).catch(() => ({ state: "unknown" as const })) : { state: "unknown" };
         if (fate.state === "unknown") throw new Error("it could not be found out just now whether the approval given earlier reached the work; nothing more was sent. Call this tool again in a little while");
@@ -1009,9 +1018,14 @@ export class Tasks implements Wakes {
       {
         const approver = this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE id = ?", held.deciding_event)[0];
         const on = this.#repositoryOf(taskId);
-        const resource = (JSON.parse(task.pending) as { resource?: unknown }).resource;
-        const told = typeof resource === "string" && resource.toLowerCase() === on;
-        const may = approver && on !== "" && told && this.#b.saysWhoWrites(approver.source) ? await (this.#b.writes(approver, JSON.parse(approver.principal) as Principal, on) ?? Promise.resolve("unknown" as const)).catch(() => "unknown" as const) : "no";
+        const asksAbout = JSON.parse(task.pending) as { resource?: unknown; source?: string };
+        const sharedPush = this.#s.scope().kind !== "user" && asksAbout.source === "proxy";
+        const told = typeof asksAbout.resource === "string" && asksAbout.resource.toLowerCase() === on;
+        // Still the person they were known as, where they were known only by their own connecting.
+        const still = !byConnected ? true : approver ? await this.#b.stillIs(approver, JSON.parse(approver.principal) as Principal).catch(() => "unknown" as const) : false;
+        if (still === "unknown") throw new Error("it could not be found out just now whether whoever approved is still connected here as they were; nothing more was sent. Call this tool again in a little while");
+        // And, for a push where several people talk, still allowed to write there.
+        const may = still !== true ? "no" : !sharedPush ? "yes" : approver && on !== "" && told && this.#b.saysWhoWrites(approver.source) ? await (this.#b.writes(approver, JSON.parse(approver.principal) as Principal, on) ?? Promise.resolve("unknown" as const)).catch(() => "unknown" as const) : "no";
         if (may === "unknown") throw new Error("GitHub could not be asked just now whether whoever approved this push may still write to that repository; nothing more was sent. Call this tool again in a little while");
         // Asking took time: looked at again as things are stored now.
         if (!unchanged()) throw new Error(CHANGED);
@@ -1087,6 +1101,20 @@ export class Tasks implements Wakes {
       // only for pushes that update branches, and only to one person alone: where several people
       // talk each push is asked about, and whoever approves it is asked about each time.
       const asksAbout = pending as { source?: string; refs?: RefUpdate[]; resource?: string };
+      // Whoever approved is known as a person only by an account they connected themselves: asked,
+      // before their word decides anything, whether they are that person still, by the same
+      // binding. One given up since, or bound anew, is not the one that was known then.
+      if (decision === "allow" && deciding.principal.self_connected === true) {
+        const still = await this.#b.stillIs(deciding.event, deciding.principal).catch(() => "unknown" as const);
+        if (still === "unknown") throw new Error("it could not be found out just now whether whoever approved is still connected here as they were; nothing was sent and the question is still open. Call this tool again in a little while");
+        if (still !== true) {
+          this.#s.sql.exec("INSERT OR IGNORE INTO approvals_void (event_id, task_id, at) VALUES (?, ?, ?)", deciding.event.id, taskId, Date.now());
+          throw new Error(`${deciding.principal.display ?? "whoever approved"} is no longer connected here as the account they approved as, so their approval does not count; nothing was sent and the question is still open. They can approve again once they have connected it again`);
+        }
+        if (!unchanged()) throw new Error(CHANGED);
+        if (questionTouched()) throw new Error(QUESTION_CHANGED);
+        if (judge().event.id !== deciding.event.id) throw new Error(CHANGED);
+      }
       if (checks) {
         const who = deciding.principal.display ?? deciding.principal.id;
         const STILL = "nothing was pushed and the question is still open";
