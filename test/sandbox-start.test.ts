@@ -830,6 +830,44 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     linked = [link("v2")];
     expect(await made.task.standsUnder()).toBe("gone");
     linked = [link("v1")];
+    // Handed over bound to a chat's link: that is the right its files come to be under from the first, before it has asked
+    // for anything; lent under that link and no other; and nothing of a person's. One bound for another conversation, or
+    // another repository, is not started.
+    const boundTo = (over: Record<string, unknown> = {}) => ({ v: 1, kind: "github-chat", scope: "t:chat:oc_1", repo: "acme/core", under: "link:v1", ...over });
+    const bound = fixture();
+    Object.assign((bound.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+    expect(await bound.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", lend: boundTo() })).toMatchObject({ phase: "running" });
+    expect(bound.records.get("state")).toMatchObject({ credential_under: "link:v1" });
+    expect(bound.records.get("state").lend).toBeUndefined();
+    linked = [link("v2")];
+    expect(await bound.task.githubFetchToken()).toBeUndefined();
+    linked = [link("v1")];
+    expect(await bound.task.githubFetchToken()).toBe("dev-token");
+    for (const other of [boundTo({ scope: "t:chat:oc_2" }), boundTo({ repo: "acme/other" })]) {
+      expect(await fixture().task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", lend: other })).toMatchObject({ phase: "failed" });
+    }
+    // Its container is lost. Brought back from what it kept only while that right stands: gone, it ends there, with
+    // nothing brought back; not known just now, it is neither brought back nor ended, and looked at again.
+    const lost = bound.records.get("state");
+    lost.checkpoint = { record: { id: "cp" }, at: Date.now() - 60_000, took_ms: 10 };
+    bound.records.set("state", lost);
+    bound.container.running = false;
+    const broughtBack = backups.restored.length;
+    const asking = registryOf.getByName();
+    const down = { getByName: () => ({ ...asking, chatRepos: async () => Promise.reject(new Error("no answer")) }) };
+    (bound.task as any).env.REGISTRY = down;
+    await bound.task.alarm();
+    await Promise.all(bound.background);
+    expect(await bound.task.status()).not.toMatchObject({ phase: "failed" });
+    expect(backups.restored).toHaveLength(broughtBack);
+    (bound.task as any).env.REGISTRY = registryOf;
+    linked = [];
+    await bound.task.alarm();
+    await Promise.all(bound.background);
+    expect(await bound.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands") });
+    expect(backups.restored).toHaveLength(broughtBack);
+    linked = [link("v1")];
+
     // One that used no such credential says nothing of the kind.
     const open = fixture();
     await open.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });

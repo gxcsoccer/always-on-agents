@@ -41,7 +41,12 @@ export interface Actor {
 export type Prepared =
   | { kind: "ordinary" }
   | { kind: "refused"; reason: string }
-  | { kind: "bound"; record: Record<string, unknown> }
+  /**
+   * `follows`: that something may be named to follow such work all the same (see `then`). Left
+   * out, nothing may: what the work is bound to is lent for it alone, and may be gone by the time
+   * anything would follow.
+   */
+  | { kind: "bound"; record: Record<string, unknown>; follows?: true }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.
@@ -49,7 +54,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request"> };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; follows?: true };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
@@ -130,6 +135,13 @@ export interface Worker {
    * Throwing means it could not be asked: the report is not taken yet, and comes again.
    */
   holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
+  /**
+   * Under what, as a condition one of the connectors answers for, what a piece of bound work came
+   * to may be said: by the record kept with it. What a run goes on to write once it has taken in
+   * such work's end is tied to that, and asked about again as each message goes out. Nothing for
+   * work that needs no such thing.
+   */
+  guard?(record: unknown): { connector: string; condition: string } | undefined;
   /**
    * For a worker the Brain starts: it can go on from an earlier piece of its own work that ended
    * well (see `Work.continue_from`), for as long as it keeps what that left. Said to the model

@@ -14,7 +14,7 @@ import type { Env } from "../env";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
-import { githubUnlinkChat, linkHolds } from "./github-lend";
+import { githubUnlinkChat, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkLogin, linkOpened } from "./github-link";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
@@ -31,6 +31,8 @@ export const githubConnector: Connector = {
   tools: [githubCreateIssue, githubComment, githubDisconnect, githubUnlinkChat],
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
+    const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+)$/.exec(condition);
+    if (under) return underHolds(env, scope, under[1], under[2]);
     const link = /^github\|(link|unlink)\|([\w.-]+\/[\w.-]+)$/.exec(condition);
     return link ? linkHolds(env, scope, link[1] as "link" | "unlink", link[2]) : grantHolds(env, scope, condition, generation);
   },

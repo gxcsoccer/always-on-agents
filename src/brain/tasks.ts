@@ -205,6 +205,18 @@ export class Tasks implements Wakes {
   }
 
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
+  /** Under what a piece of work's end may be said, as its worker says of what was kept with it (see Worker.guard). Nothing for work bound to nothing, or whose worker is not known or has no such word. */
+  guardOf(taskId: string): { connector: string; condition: string } | undefined {
+    const bound = this.#lendOf(taskId).lend;
+    const worker = bound === undefined ? undefined : this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker;
+    if (worker === undefined) return undefined;
+    try {
+      return this.#b.workerOf(worker).guard?.(bound);
+    } catch {
+      return undefined;
+    }
+  }
+
   #lendOf(taskId: string): { lend?: unknown } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     return kept === undefined ? {} : { lend: JSON.parse(kept) as unknown };
@@ -290,8 +302,9 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
-        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.
+        // Unless its worker says something may.)
+        if (then && then.tools.length > 0 && (prepared as { follows?: unknown }).follows !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
@@ -299,7 +312,8 @@ export class Tasks implements Wakes {
       if (prepared.kind === "bound") {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
         // strength of whatever stands then, and what this work was bound to may be gone by then.
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        // (Unless its worker says something may: what it is bound to is then not lent for it alone.)
+        if (then && then.tools.length > 0 && prepared.follows !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -1325,10 +1339,11 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     const bound = this.#lendOf(taskId).lend;
-    // The good end of work that was bound to something (see Worker.prepareStart) is taken in only
-    // while that still stands, as its worker says now: asked before anything is written, and only
-    // of a report not taken before. Gone, it is taken as failed, so that nothing follows it.
-    if (kind === "result") {
+    // What work says that goes on into the conversation (its end, good or bad, and a question it
+    // asks) is taken in only while what the work was allowed under still stands, as its worker says
+    // now: asked before anything is written, and only of a report not taken before. Gone, it is
+    // taken as failed, with nothing of what it said, so that nothing follows it.
+    if (kind === "result" || kind === "failed" || kind === "needs_input") {
       const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
       // (Of work that has ended here already nothing is taken in whatever is said: nobody is asked.)
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
@@ -1343,6 +1358,8 @@ export class Tasks implements Wakes {
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
         if ((bound !== undefined && !worker) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+          // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
+          if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
           report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
@@ -1360,10 +1377,10 @@ export class Tasks implements Wakes {
       // one ended here as lost, whose worker then repeats a mere progress report, has not been said to have ended.)
       const before = this.#s.rows<{ kind: string }>("SELECT kind FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq)[0];
       if (before) return { known: true, wake: true, terminal: TERMINAL_TASK.has(task.status) && ["result", "failed", "lost"].includes(before.kind) };
-      // What work that was bound came to, reported after the work has ended here: nobody was asked
-      // whether what it was bound to stands, and nothing of it is taken in. So nothing of what it
+      // What work came to, reported after the work has ended here: nobody was asked whether what
+      // it was allowed under stands, and nothing of it is taken in. So nothing of what it
       // says is kept either, only that it was reported and what was spent.
-      if (bound !== undefined && kind === "result" && TERMINAL_TASK.has(String(task.status))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
+      if (kind === "result" && TERMINAL_TASK.has(String(task.status))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
       this.#s.sql.exec("INSERT INTO task_events (task_id, seq, kind, body, at) VALUES (?, ?, ?, ?, ?)", taskId, seq, kind, JSON.stringify(body), Date.now());
 
       const text = typeof body.message === "string" ? body.message : typeof body.text === "string" ? body.text : "";

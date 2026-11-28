@@ -1,6 +1,6 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { lentUnder, repositoryNamed } from "../../connectors/github-app";
-import { lendForStart, lendHolds } from "../../connectors/github-lend";
+import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, readChatLend } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
 export const sandboxWorker: Worker = {
@@ -20,8 +20,17 @@ export const sandboxWorker: Worker = {
   goes_on: true,
   // Whether it is lent anything for the repository is the GitHub connector's to say.
   prepareStart: (env, about) => lendForStart(env, about),
-  // (Work bound to a person's authorisation: by that. Any other: by the right its files came to be under, which the task itself keeps.)
-  holds: (env, record, work) => (record !== undefined ? lendHolds(env, record) : work ? env.TASKS.getByName(work.id).standsUnder() : Promise.resolve("holds" as const)),
+  // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
+  // files came to be under, which the task itself keeps.)
+  holds: (env, record, work) => {
+    const chat = readChatLend(record);
+    if (chat) return chatLendHolds(env, chat);
+    return record !== undefined ? lendHolds(env, record) : work ? env.TASKS.getByName(work.id).standsUnder() : Promise.resolve("holds" as const);
+  },
+  guard: (record) => {
+    const chat = readChatLend(record);
+    return chat ? { connector: "github", condition: chatLendCondition(chat) } : undefined;
+  },
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.

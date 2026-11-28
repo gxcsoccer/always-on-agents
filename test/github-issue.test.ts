@@ -7,6 +7,7 @@ import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
+import { holds } from "../src/connectors";
 import { normalize } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
@@ -1385,7 +1386,8 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     // (Every piece of work started here is ended when the test is over: places for work are the tenant's, and few.)
     const started_: { stub: any; id: string }[] = [];
     const ending = (stub: any) => started_.push({ stub, id: toolOutputs()[0].work_id as string });
-    const handed = (repo = PRIVATE) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then: null });
+    // (Handed over with something named to follow it, as work in a chat may be: what it is allowed under is the chat's, not lent to it alone.)
+    const handed = (repo = PRIVATE, then: string[] | null = ["github_comment"]) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then });
     model.replies([handed()], [say("")]);
     await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
     // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
@@ -1411,7 +1413,9 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const started = await startsOf(tasks[0].id);
     expect(started).toHaveLength(1);
     expect(started[0].args).toMatchObject({ repository: `https://github.com/${PRIVATE}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: room }) });
-    expect(started[0].args.lend).toBeUndefined();
+    // Bound, from the hand-over on, to the very link that was just made: lent under it and no other.
+    const link = (await registry().chatRepos(TENANT, room))[0];
+    expect(started[0].args.lend).toEqual({ v: 1, kind: "github-chat", scope: scopeName({ tenant: TENANT, kind: "chat", id: room }), repo: PRIVATE, under: `link:${link.version}` });
     const said = hers.heard().join("\n");
     expect(said).toContain(`这个群已绑定 GitHub 仓库 ${PRIVATE}`);
     expect(said).toContain("@user31");
@@ -1425,14 +1429,23 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await rest(hers.stub);
     expect(hers.heard().filter((each) => each.includes("这个群已绑定"))).toHaveLength(1);
     expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toHaveLength(1);
-    // What the work comes to is taken in only while the chat may still work on the repository, as the task itself knows
-    // it: no longer, and it is taken as failed, with nothing of what it found said in the chat.
-    await (env as any).TASKS.getByName(tasks[0].id).configure({ stands: "gone" } as never);
+    // What the work says is taken in only while the link it was handed over under stands. It cannot be found out just
+    // now: not taken yet, and it comes again. The link is taken away (and made anew, which is another link): taken as
+    // failed, with nothing of what it found said in the chat.
+    world.chatsDown = true;
+    expect(await hers.stub.taskEvent(tasks[0].id, 1, "result", { text: "构建里有一个只有里面的人知道的密钥名" }).then(() => "taken", (err: unknown) => String(err))).toMatch(/could not be found out/);
+    world.chatsDown = false;
+    expect((await rowsOf(hers.stub, "SELECT status FROM tasks"))[0]).toMatchObject({ status: "running" });
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
     model.replies(...done("没能完成"));
     await hers.stub.taskEvent(tasks[0].id, 1, "result", { text: "构建里有一个只有里面的人知道的密钥名" });
     await rest(hers.stub);
     expect((await rowsOf(hers.stub, "SELECT status, result FROM tasks"))[0]).toMatchObject({ status: "failed" });
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT result FROM tasks"))).not.toContain("密钥名");
+    // (Nor is anything kept of what it reports once it has ended here.)
+    await hers.stub.taskEvent(tasks[0].id, 2, "result", { text: "又一个密钥名" });
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", tasks[0].id))).not.toContain("密钥名");
     expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("密钥名");
 
     // Asked for again in a chat set up for it: as ever, with nothing to confirm (and nothing asked of GitHub as a stranger would).
@@ -1444,6 +1457,40 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
     ending(hers.stub);
     expect(hers.cards()).toHaveLength(before);
+    // What such work comes to is taken up by a run whose messages are tied to that link: asked about again as each goes
+    // out, and no longer said once the link is gone.
+    const second = toolOutputs()[0].work_id as string;
+    model.replies(...done("看完了"));
+    await hers.stub.taskEvent(second, 1, "progress", { message: "还在看" });
+    const under = `github|under|${PRIVATE}|link:${(await registry().chatRepos(TENANT, room))[0].version}`;
+    expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toMatchObject({ state: "holds" });
+    // The link is taken away in the moment after the work's end was taken in, and before what the run writes of it goes out: it does not go out.
+    await hers.stub.taskEvent(second, 2, "result", { text: "构建没问题" });
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
+    await rest(hers.stub);
+    expect(hers.heard().join("\n")).not.toContain("看完了");
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    // A question it asks, once the link is gone, is put to nobody: the work is taken as failed, and stopped.
+    model.replies([handed()], [say("")]);
+    await hers.says(`再看一次 ${PRIVATE} 的构建`);
+    const third = toolOutputs()[0].work_id as string;
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
+    const cardsBefore = hers.cards().length;
+    model.replies(...done("没能继续"));
+    await hers.stub.taskEvent(third, 1, "needs_input", { source: "gate", id: "q-1", command: "cat secrets.env" });
+    await rest(hers.stub);
+    expect((await rowsOf(hers.stub, "SELECT status FROM tasks WHERE id = ?", third))[0]).toEqual({ status: "failed" });
+    expect(hers.cards()).toHaveLength(cardsBefore);
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", third))).not.toContain("secrets.env");
+    await vi.waitFor(async () => expect(((await (env as any).TASKS.getByName(third).calls()) as { method: string }[]).some((each) => each.method === "cancel")).toBe(true), { interval: 5 });
+    expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toEqual({ state: "gone" });
+    // The chat is set up for it on something that no longer stands (outsiders came in): said, with what can be done; nothing started.
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    world.external.add(room);
+    model.replies([handed()], [say("")]);
+    await hers.says(`再看一次 ${PRIVATE} 的构建`);
+    expect(toolOutputs()[0].error).toContain("no longer stands");
+    world.external.delete(room);
     // Which repository is for someone there to say: one only the model names is no reason to put an address before the chat.
     const unnamed = ann.at(fresh());
     model.replies([handed()], [say("")]);
@@ -1477,6 +1524,46 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     model.replies(...Array(started_.length * 2).fill([say("")]));
     for (const each of started_) await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
     for (const each of started_) await rest(each.stub);
+  });
+
+  it("takes up what waits in the chat however the invitation was settled, and says what was done where it was asked, or not at all", async () => {
+    const ann = someone();
+    const room = fresh();
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    await hers.says(`看下 ${PRIVATE}`);
+    const id = linkOn(hers.cards()[0]).pathname.split("/").pop()!;
+    // The chat is set up for it by other means while the page is open: found linked, nothing announced, and what waited goes on.
+    admin(33);
+    const page = confirmOf(await (await signIn(id, 33)).text());
+    await registry().linkChatRepo(TENANT, room, PRIVATE);
+    expect(await (await post("link/confirm", page)).text()).toContain("已经绑定过了");
+    model.replies(...done("开始看了"));
+    await seenTo();
+    await rest(hers.stub);
+    const tasks = await rowsOf(hers.stub, "SELECT id FROM tasks");
+    expect(tasks).toHaveLength(1);
+    expect(hers.heard().join("\n")).not.toContain("已绑定 GitHub 仓库");
+    model.replies([say("")], [say("")]);
+    await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
+    await rest(hers.stub);
+    // Where it was asked is no conversation there (any more): it is not said anywhere else, and is tried again.
+    const told = () => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT tell_tries, tell_at IS NULL AS told FROM chat_link_invitations WHERE id = ?", elsewhere.id).one());
+    const other = fresh();
+    const elsewhere = (await registry().inviteChatLink(name(), "link", TENANT, other, PRIVATE, { ...ORIGIN, session_key: "no-such-conversation" })) as { id: string };
+    expect((await post("link/confirm", confirmOf(await (await signIn(elsewhere.id, 33)).text()))).status).toBe(200);
+    await seenTo();
+    expect(await told()).toEqual({ tell_tries: 1, told: 0 });
+    expect(world.sent.filter((each) => JSON.stringify(each.content).includes("已绑定 GitHub 仓库") && each.to.includes(other))).toEqual([]);
+    // A credential from another installation than the one a link was made under is not handed over under it.
+    const numbered = fresh();
+    const made = await registry().linkChatRepo(TENANT, numbered, PRIVATE, { repo_id: 102, installation: "77" });
+    await registry().linkGithubInstallation("77", TENANT);
+    await registry().linkGithubInstallation("78", TENANT);
+    const link = { chat: numbered, repo: PRIVATE, version: made.version };
+    expect(await registry().lendingHolds(TENANT, link, "77")).toBe(true);
+    expect(await registry().lendingHolds(TENANT, link, "78")).toBe(false);
+    expect(await registry().lendingHolds(TENANT, link, null)).toBe(true);
   });
 
   it("is taken away again by asking in the chat, outright and by name: whoever administers the repository confirms, and the chat is told", async () => {
@@ -2312,19 +2399,21 @@ describe("doing for a person what they asked to have done once some work has bee
     const ann = someone();
     await authorised(ann, PRIVATE);
     const issue = reported(PRIVATE, 7, "只有里面的人知道的事");
-    await registry().linkChatRepo(TENANT, "oc_core_two", PRIVATE);
+    // (A repository anyone may read as the work is handed over, in a chat that is not set up for it: work in a chat that
+    // is set up for one is held to that, and what it comes to is not taken in once it no longer is.)
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: false });
     const here = ann.at("oc_core_two");
     const handed = () => call("hand_over", { worker: "sandbox", title: "查", brief: "找相关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: BOTH });
     model.replies([handed(), handed()], [say("")]);
     await here.says(`帮我看看 https://github.com/${PRIVATE} 有没有时区相关的 issue，如果没有就提一个，如果有可以追加你的评论`);
     const [first, second] = toolOutputs().map((each) => each.work_id as string);
     for (const id of [first, second]) left.push({ stub: here.stub, id });
-    // The chat is set up for the repository: the link is given there.
+    // Anyone may read the repository: the link is given there.
     model.replies([comments(PRIVATE, 7)], ...done("评论了"));
     await ends(here, first, FOUND);
     expect(JSON.stringify(toolOutputs())).toContain(`${issue.html_url}#issuecomment-`);
-    // It is no longer set up for it when the other piece of work ends and the same is asked again: not posted again, and the link is hers alone now.
-    await registry().linkChatRepo(TENANT, "oc_core_two", null);
+    // It is no longer one anyone may read when the other piece of work ends and the same is asked again: not posted again, and the link is hers alone now.
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: true });
     model.replies([comments(PRIVATE, 7)], ...done("已经评论过了，链接私下发你"));
     await ends(here, second, FOUND);
     expect(world.commentWrites).toHaveLength(1);
@@ -2529,9 +2618,9 @@ describe("doing for a person what they asked to have done once some work has bee
     await authorised(ann, PRIVATE);
     reported(PRIVATE, 7, "只有里面的人知道的事");
     const room = "oc_two";
-    // (A chat set up for that repository as the work is handed over: one that is not is first asked to be. It is no
-    // longer set up for it by the time the work ends, which is what this is about.)
-    await registry().linkChatRepo(TENANT, room, PRIVATE);
+    // (A repository anyone may read as the work is handed over, and no longer by the time the work ends, in a chat that
+    // is not set up for it: which is what this is about.)
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: false });
     const [hers, his] = [ann.at(room), bob.at(room)];
     const privately = () => call("hand_over", { worker: "sandbox", title: "查", brief: "找相关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: BOTH });
     const asking = `帮我看看 https://github.com/${PRIVATE} 有没有时区相关的 issue，如果没有就提一个，如果有可以追加你的评论`;
@@ -2543,7 +2632,7 @@ describe("doing for a person what they asked to have done once some work has bee
     await his.says(asking);
     const theirs = toolOutputs()[0].work_id as string;
     left.push({ stub: his.stub, id: theirs });
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: true });
     // His ends first. He has not authorised: the way to is sent to him alone, and nothing is posted.
     model.replies([comments(PRIVATE, 7, "我也遇到了。")], [say("")]);
     await his.stub.taskEvent(theirs, 1, "result", { text: FOUND });
@@ -2934,6 +3023,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     // GitHub gives no answer about the installation: not known, which is neither. Nothing is lent meanwhile.
     world.appDown = true;
     await expect(standsUnder(env as any, scope, PRIVATE, under)).rejects.toThrow(/could not be found out/);
+    // (What waits on the link is not told "never" for that, which would end it: it is asked again.)
+    await expect(linkHolds(env as any, { tenant: TENANT, kind: "chat", id: chat }, "link", PRIVATE)).rejects.toThrow(/could not be found out/);
     vi.useFakeTimers({ now: Date.now() + 31_000, toFake: ["Date"] });
     try {
       expect(await lendsTo(env as any, { scope }, PRIVATE, "read")).toBe(false);

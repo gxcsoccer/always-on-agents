@@ -316,6 +316,8 @@ export interface ToolContext {
   answering?: { source?: Record<string, unknown>; nothing?: true };
   /** Names this call; the same on a repeat, and the same when a request that waited is carried on. */
   callId: string;
+  /** The conversation the call is made in, by its key: for a tool that has something said there later, by whatever it sets going. */
+  sessionKey?: string;
   /**
    * Set when this call carries on a request that waited (see Waiting). The call is good only
    * for the generation the request waited on and only until `notAfter`: if the connector has

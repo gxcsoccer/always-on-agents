@@ -421,7 +421,8 @@ export class Registry extends DurableObject<Env> {
    */
   async lendingHolds(tenant: string, link: { chat: string; repo: string; version: string } | null, installation: string | null): Promise<boolean> {
     const sql = this.ctx.storage.sql;
-    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ?", tenant, link.chat, link.repo.toLowerCase(), link.version).toArray().length === 0) return false;
+    // (Where the link was made for a repository under one installation, the credential is from that very one.)
+    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? AND (installation IS NULL OR ? IS NULL OR installation = ?)", tenant, link.chat, link.repo.toLowerCase(), link.version, installation, installation).toArray().length === 0) return false;
     if (installation !== null && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", installation).toArray()[0]?.tenant !== tenant) return false;
     return true;
   }
@@ -620,9 +621,10 @@ export class Registry extends DurableObject<Env> {
       // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
       if (outcome === "full") this.#over("visit = ?", visit, now);
       else {
-        // (Settled, and in the same step due to be told to the chat: what waits there is taken up, and the chat is told
-        // what was done and on whose word. Kept here until it has been, so that it is told however this request ends.)
-        sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ?, tell_at = ? WHERE id = ?", now, seen.login, outcome, version ?? null, outcome === "linked" || outcome === "unlinked" ? now : null, invitation.id);
+        // (Settled, and in the same step due to be told to the chat, however it was settled: what waits there has its
+        // condition asked again, and, where something was done, the chat is told what and on whose word. Kept here
+        // until it has been, so that it is told however this request ends.)
+        sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ?, tell_at = ? WHERE id = ?", now, seen.login, outcome, version ?? null, now, invitation.id);
         this.#over("invitation = ?", invitation.id, now);
       }
       return { outcome, invitation, ...(version ? { version } : {}) };
@@ -665,8 +667,8 @@ export class Registry extends DurableObject<Env> {
       const text = linkNotice(due.outcome, due.repo, due.settled_by);
       const told = await (async () => {
         await brain.conditionReported("feishu", linkSubject(due.repo), `${due.outcome}:${due.id}`);
-        if (text !== undefined) await brain.announce(due.session_key, `chat-link:${due.id}`, text);
-        return true;
+        // (Said where it was asked for; where that is not known, or is no more, it is not said anywhere else.)
+        return text === undefined || !due.session_key || (await brain.announce(due.session_key, `chat-link:${due.id}`, text)).ok;
       })().catch(() => false);
       if (told) sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);
       else if (due.tell_tries + 1 >= CHAT_LINK_TELL_TRIES) {

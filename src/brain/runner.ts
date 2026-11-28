@@ -93,7 +93,9 @@ export interface RunnerHost {
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
   /** The message something sent to this address is written under, where the connector says. */
   under(target: Target): string | undefined;
-  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "record" | "indexed" | "promised" | "told">;
+  /** Under what a piece of work's end may be said, where its worker says there is such a thing (see Worker.guard). */
+  guardOfWork(taskId: string): { connector: string; condition: string } | undefined;
+  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "noteSource" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "record" | "indexed" | "promised" | "told">;
   readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
@@ -204,6 +206,14 @@ export class Runner {
       if (target) this.#s.sql.exec("UPDATE sessions SET target = ? WHERE id = ?", target, session.id);
 
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, session.id, now);
+      // What a piece of work came to, taken up by this run: where its worker says under what that may be said, what
+      // the run goes on to write is tied to it, and asked about again as each message goes out.
+      for (const event of events) {
+        const work = event.source === "worker" ? String((JSON.parse(event.data ?? "{}") as { task_id?: unknown }).task_id ?? "") : "";
+        const guard = work ? this.#b.guardOfWork(work) : undefined;
+        // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
+        if (guard) this.#b.requests.noteSource(runId, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
+      }
       // A reply to one of the agent's own delivered messages points at those words (see #transcript); it does not hold them.
       // Likewise an earlier message of the person's own that one of these leads back to: named, not copied.
       const replied: number[] = [];

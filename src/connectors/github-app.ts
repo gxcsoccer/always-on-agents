@@ -157,16 +157,6 @@ const INTERNAL = new Map<string, number>();
 export const INTERNAL_FOR_MS = 30_000;
 
 /**
- * Whether a linked chat is still one of the organisation's own, as the chat service says now.
- * A link made with what was verified of the chat (through which app, of which organisation) is
- * held to that: the chat has to be shown to be internal, and where that cannot be found out
- * nothing is lent. One an operator made by hand, of which nothing was verified, is held to what
- * can be asked: a chat app the tenant is reached through has to say that it is in the chat and
- * that nobody from outside is; where none does, nothing is lent for now.
- * And where the link was made for a repository known by GitHub's number, under an installation,
- * that the name still means that repository and the installation still covers it.
- */
-/**
  * Whether a right found a moment ago is still good to hand a credential over under, said at once
  * with nothing waited for: a chat's link, only while what was found out of the chat is still taken
  * for now, counted from when it was found out (being asked again does not make it newer).
@@ -178,6 +168,16 @@ export function knownStill(scope: string, under: string): boolean {
   return known !== undefined && Date.now() - known < INTERNAL_FOR_MS;
 }
 
+/**
+ * Whether a linked chat is still one of the organisation's own, as the chat service says now.
+ * A link made with what was verified of the chat (through which app, of which organisation) is
+ * held to that: the chat has to be shown to be internal, and where that cannot be found out
+ * nothing is lent. One an operator made by hand, of which nothing was verified, is held to what
+ * can be asked: a chat app the tenant is reached through has to say that it is in the chat and
+ * that nobody from outside is; where none does, nothing is lent for now.
+ * And where the link was made for a repository known by GitHub's number, under an installation,
+ * that the name still means that repository and the installation still covers it.
+ */
 async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<false | "known" | "asked"> {
   const key = `${tenant}:${chat}:${link.version}`;
   const known = INTERNAL.get(key);
@@ -226,6 +226,26 @@ async function standsNow(env: Env, tenant: string, chat: string, link: ChatRepoL
   } catch {
     return "unknown";
   }
+}
+
+/**
+ * How a chat stands to a repository right now, asked afresh with nothing remembered: the right it
+ * may be lent under (the link, by its name), where there is one and what it was made on stands;
+ * "none" where the chat has no link to it; "no" where it has one and what that was made on has
+ * been said outright to stand no longer (outsiders in the chat, the name meaning another
+ * repository, the installation gone); "unknown" where that could not be found out just now, which
+ * is neither.
+ */
+export async function linkedNow(env: Env, scope: string, repo: string): Promise<{ under: string; since: number } | "none" | "no" | "unknown"> {
+  const [tenant, kind, ...rest] = scope.split(":");
+  const id = rest.join(":");
+  if (kind !== "chat") return "none";
+  const linked = async () => (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === repo.toLowerCase());
+  const link = await linked();
+  if (!link) return "none";
+  const stands = await standsNow(env, tenant, id, link);
+  if (stands !== "yes") return stands;
+  return (await linked())?.version === link.version ? { under: `link:${link.version}`, since: link.linked_at } : "unknown";
 }
 
 /**

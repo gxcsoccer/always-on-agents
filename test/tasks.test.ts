@@ -106,7 +106,8 @@ function bench(state: DurableObjectState) {
       },
     }) as never;
   const host: TasksHost & { amend: TasksHost["amend"] } = {
-    env: { TASKS: { getByName: sandboxOf } } as never,
+    // (No chat here is set up for any repository.)
+    env: { TASKS: { getByName: sandboxOf }, REGISTRY: { getByName: () => ({ chatRepos: async () => [] }) } } as never,
     // The deployment's workers, by name: the real sandbox worker, unless a test takes it out.
     workerNamed: (name) => settings.others.find((each) => each.name === name) ?? (settings.workers.includes(name) && name === sandboxWorker.name ? sandboxWorker : undefined),
     workers: () => [...(settings.workers.includes(sandboxWorker.name) ? [sandboxWorker] : []), ...settings.others],

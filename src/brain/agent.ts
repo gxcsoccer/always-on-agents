@@ -127,6 +127,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       outside: this.#outside,
+      guardOfWork: (taskId) => this.#tasks.guardOf(taskId),
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
       reminders: this.#reminders,
@@ -500,18 +501,15 @@ export class BrainAgent extends DurableObject<Env> {
    * Called by a connector that has something to say in one of this scope's conversations that is
    * its own to say and nobody's answer: what became of something set up outside the conversation
    * (a chat linked to a repository, say). Said once for a name, however often it is called with
-   * it, in the connector's own fixed words, where that conversation is answered. Where it does not
-   * say which conversation (it was not told one), the one of this scope's last spoken in. Nothing
-   * where the conversation is not one of this scope's.
+   * it, in the connector's own fixed words, where that conversation is answered. Whether it is
+   * (now, or by an earlier calling) on its way: not where the conversation is not one of this
+   * scope's, or there is nowhere of its own to answer it.
    */
-  async announce(sessionKey: string | null, name: string, text: string): Promise<{ ok: true }> {
-    const session = sessionKey
-      ? this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]
-      : this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE target IS NOT NULL ORDER BY updated_at DESC LIMIT 1")[0];
-    if (session && this.#outbox.whereTo(session.id).own) {
-      this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
-      await this.#wakeBy(Date.now());
-    }
+  async announce(sessionKey: string, name: string, text: string): Promise<{ ok: boolean }> {
+    const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
+    if (!session || !this.#outbox.whereTo(session.id).own) return { ok: false };
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
+    await this.#wakeBy(Date.now());
     return { ok: true };
   }
 

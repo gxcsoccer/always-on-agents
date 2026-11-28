@@ -22,7 +22,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
+import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
 import { standingEligible, BRAIN_HOST, type Outbound, type RefUpdate, describePush } from "./outbound";
@@ -412,7 +412,13 @@ export class TaskSandbox extends DurableObject<Env> {
       }
       // Bound to something that cannot be read here: not started as if it were bound to nothing.
       // (Nor lent anything while it goes on from other work: the two never go together.)
-      if (input.lend !== undefined && (input.seed !== undefined || !readLend(input.lend))) {
+      // (Bound to a chat's link: that is the right its files come to be under, from the first, and nothing of a person's.)
+      const chat = readChatLend(input.lend);
+      if (chat && (chat.scope !== input.brain || `https://github.com/${chat.repo}` !== (input.repository ?? "").replace(/(\.git|\/)+$/i, "").toLowerCase())) {
+        this.ctx.storage.kv.put("closed", true);
+        return { phase: "failed", error: "what this work was allowed under is not for this conversation and repository" };
+      }
+      if (input.lend !== undefined && !chat && (input.seed !== undefined || !readLend(input.lend))) {
         this.ctx.storage.kv.put("closed", true);
         return { phase: "failed", error: "what this work was to be lent could not be read" };
       }
@@ -464,7 +470,8 @@ export class TaskSandbox extends DurableObject<Env> {
       asks: 0,
       brain: input.brain,
       ...(input.requested_by ? { requested_by: input.requested_by } : {}),
-      ...(input.lend !== undefined ? { lend: readLend(input.lend) } : {}),
+      ...(input.lend !== undefined && !readChatLend(input.lend) ? { lend: readLend(input.lend) } : {}),
+      ...(readChatLend(input.lend) ? { credential_under: readChatLend(input.lend)!.under } : {}),
       model_calls: 0,
       starting_since: t0,
       out: [],
@@ -1338,6 +1345,21 @@ export class TaskSandbox extends DurableObject<Env> {
   async #recover(): Promise<void> {
     const before = this.#state();
     if (!before?.checkpoint || before.lend) return;
+    // What it kept is of something not everyone may read, where it worked under a right: brought
+    // back only while that right stands. Gone, the task ends here, and nothing is brought back.
+    // Not known just now: not brought back yet, and looked at again the next time round.
+    if (cameUnder(before) !== undefined) {
+      const stands = await this.standsUnder().catch(() => "unknown" as const);
+      if (stands === "unknown") return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
+      if (stands === "gone") {
+        before.phase = "failed";
+        before.error = "what this work was allowed under no longer stands, so it was not carried on after its container was lost";
+        this.#emit(before, "failed", { error: before.error });
+        this.#save(before);
+        this.ctx.waitUntil(this.#flush());
+        return;
+      }
+    }
     const started = Date.now();
     before.recoveries += 1;
     // Whatever was being held died with the container; its question no longer stands.
