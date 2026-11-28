@@ -21,7 +21,7 @@ import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert } from "./github";
-import { githubTokenFor } from "./github-app";
+import { githubTokenFor, lentUnder } from "./github-app";
 import type { ConnectorTool, Holds, Invitation, ToolContext, Waiting } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -1153,7 +1153,8 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     // repository is set up for it by name, and a name can come to mean another one.
     const now = await repositoryOf(env, scope.tenant, repo);
     if (typeof now !== "object" || now.id !== op.repo_id) return true;
-    return now.private && (await registry(env).chatRepo(scope.tenant, scope.id)) !== repo;
+    // (Set up for it as a task's lending asks: linked to it, and still a chat of the organisation's own.)
+    return now.private && (await lentUnder(env, { scope: `${scope.tenant}:${scope.kind}:${scope.id}` }, repo)) === undefined;
   };
   const made = done.stage === "posted" ? receipt(done, repository.name) : undefined;
   if (!made) {

@@ -1,6 +1,8 @@
 import { expect, it, describe, vi } from "vitest";
 
 import { TaskSandbox } from "../src/workers/sandbox/task";
+import { sandboxWorker } from "../src/workers/sandbox/worker";
+import { lentUnder } from "../src/connectors/github-app";
 
 /**
  * The sandbox task's own part in starting and stopping, on the real class with stand-ins for
@@ -734,5 +736,182 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     await plain.task.revoked();
     expect(plain.container.running).toBe(true);
     expect(await plain.task.status()).toMatchObject({ phase: expect.not.stringMatching(/failed/) });
+  });
+});
+
+describe("a sandbox task and the tenant's credential for its repository", () => {
+  it("reads with one that can only read; where there is no such thing (no App), with the one there is", async () => {
+    const { task, records } = fixture();
+    await task.start({ id: "fixture", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    // Local development: one token for everything.
+    Object.assign((task as any).env, { GITHUB_TOKEN: "dev-token", REGISTRY: { getByName: () => ({ lendingHolds: async () => true }) } });
+    expect(await task.githubFetchToken()).toBe("dev-token");
+    // An App: what git reads with is asked for as one that only reads, and where none is to be had, none (never the one that writes).
+    Object.assign((task as any).env, { GITHUB_APP_ID: "1" });
+    expect(await task.githubFetchToken()).toBeUndefined();
+    expect(records.get("state").github_token).toMatchObject({ token: "dev-token" });
+  });
+
+  it("keeps, with what it left, under what it worked with such a credential; that is lent on and gone on from only under that same right, however often", async () => {
+    const link = (version: string) => ({ repo: "acme/core", version, app_id: null, tenant_key: null });
+    let linked = [link("v1")];
+    // (gone: after how many more askings the links are none, for a link taken away while a credential is being lent.)
+    let gone: number | undefined;
+    let instead: typeof linked = [];
+    const registryOf = { getByName: () => ({ chatRepos: async () => { const now = linked; if (gone !== undefined && --gone === 0) [linked, gone, instead] = [instead, undefined, []]; return now; }, feishuAppsOf: async () => [], tenantForGithubInstallation: async () => "t", lendingHolds: async (_: string, of: { version: string } | null) => (meanwhile?.(), (meanwhile = undefined), holds) && (!of || linked.some((each) => each.version === of.version)) }) };
+    // (holds: what is answered as a credential is about to be handed over, of the link and the installation together.)
+    let holds = true;
+    // (meanwhile: something that happens just before that is answered.)
+    let meanwhile: (() => void) | undefined;
+    // A task of a chat linked to its repository reads with the tenant's credential: under which link is kept from then on.
+    const made = fixture();
+    Object.assign((made.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+    await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
+    expect(made.records.get("state").credential_under).toBe("link:v1");
+    // The link taken away, or taken away and made anew, while it runs: nothing more is lent, neither what it holds nor anything new, to read or to write.
+    for (const now of [[], [link("v2")]]) {
+      linked = now;
+      expect(await made.task.githubFetchToken()).toBeUndefined();
+      expect(await made.task.githubToken()).toBeUndefined();
+    }
+    // What is asked last of all, of the link and of the installation the credential came from in one, says no: not handed over.
+    linked = [link("v1")];
+    holds = false;
+    expect(await made.task.githubFetchToken()).toBeUndefined();
+    holds = true;
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
+    // Taken away in the moment between its being asked for and its being handed over: not handed over.
+    linked = [link("v1")];
+    meanwhile = () => (linked = []);
+    expect(await made.task.githubFetchToken()).toBeUndefined();
+    expect(linked).toEqual([]);
+    // What was found out of the chat is good for half a minute from when it was found out. A lending that runs past
+    // that, though it began within it: not handed over. The next one finds out anew.
+    linked = [link("v1")];
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
+    const real = Date.now();
+    vi.useFakeTimers({ now: real + 20_000, toFake: ["Date"] });
+    try {
+      expect(await made.task.githubFetchToken()).toBe("dev-token");
+      meanwhile = () => vi.setSystemTime(real + 45_000);
+      expect(await made.task.githubFetchToken()).toBeUndefined();
+      expect(await made.task.githubFetchToken()).toBe("dev-token");
+    } finally {
+      vi.useRealTimers();
+    }
+    // (And within one asking: a link taken away while the chat was being asked about is not answered with.)
+    linked = [link("v1")];
+    gone = 1;
+    expect(await lentUnder({ REGISTRY: registryOf } as never, { scope: "t:chat:oc_asked_anew" }, "acme/core")).toBeUndefined();
+    linked = [link("v1")];
+    expect(await lentUnder({ REGISTRY: registryOf } as never, { scope: "t:chat:oc_1" }, "acme/core")).toBe("link:v1");
+    linked = [link("v1")];
+    expect(await made.task.githubFetchToken()).toBe("dev-token");
+    ended(made.container, { code: "0", events: DONE });
+    await made.task.alarm();
+    const left = (await made.task.snapshot()) as any;
+    expect(left).toMatchObject({ under: "link:v1", repository: "https://github.com/acme/core" });
+
+    // A first lending, with the link taken away and made anew between the asking and the handing over: it is not the
+    // link that was found first, and nothing is handed over or written down.
+    const racing = fixture();
+    Object.assign((racing.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+    await racing.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    // (The links are read once for one that reads, of which there is none here, and once for the one there is; then again as it is handed over.)
+    [gone, instead] = [2, [link("v2")]];
+    expect(await racing.task.githubFetchToken()).toBeUndefined();
+    expect(linked).toEqual([link("v2")]);
+    expect(racing.records.get("state").credential_under).toBeUndefined();
+    linked = [link("v1")];
+
+    // One that used no such credential says nothing of the kind.
+    const open = fixture();
+    await open.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    ended(open.container, { code: "0", events: DONE });
+    await open.task.alarm();
+    const free = (await open.task.snapshot()) as any;
+    expect(free).not.toHaveProperty("under");
+
+    // Going on from it, from that chat.
+    const starts: any[] = [];
+    const env = (snapshot: unknown) =>
+      ({
+        TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) },
+        REGISTRY: registryOf,
+      }) as never;
+    const work = { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" };
+    expect(await sandboxWorker.start!(env(left), work)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "link:v1" });
+
+    // The next one does only local work, with no credential asked for: what it leaves still says under what its files came to be.
+    const seed = { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core" };
+    const next = fixture();
+    Object.assign((next.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+    await next.task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", seed: { ...seed, under: "link:v1" } });
+    expect(backups.restored.at(-1)).toMatchObject({ id: "kept" });
+    // (Its files are brought to it only under that right, asked as they are about to be: the link gone by then, they are not.)
+    const late = fixture();
+    Object.assign((late.task as any).env, { REGISTRY: registryOf });
+    const brought = backups.restored.length;
+    linked = [link("v2")];
+    expect(await late.task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", seed: { ...seed, under: "link:v1" } })).toMatchObject({ phase: "failed", error: expect.stringContaining("hand this over as something new") });
+    expect(backups.restored).toHaveLength(brought);
+    linked = [link("v1")];
+    // (And is lent to under that right alone, from its first asking on.)
+    linked = [link("v2")];
+    expect(await next.task.githubFetchToken()).toBeUndefined();
+    linked = [link("v1")];
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.alarm();
+    const second = (await next.task.snapshot()) as any;
+    expect(second).toMatchObject({ under: "link:v1" });
+
+    // The link is taken away: neither the first nor the one after it is gone on from. Made anew, it is another link: still not.
+    const refusedFor = async (kept: unknown, brain = work.brain) => {
+      const before = starts.length;
+      expect(await sandboxWorker.start!(env(kept), { ...work, brain, id: `after-${Math.random()}` })).toMatchObject({ state: "refused", error: expect.stringContaining("hand this over as something new") });
+      expect(starts).toHaveLength(before);
+    };
+    for (const now of [[], [link("v2")]]) {
+      linked = now;
+      for (const kept of [left, second]) await refusedFor(kept);
+    }
+
+    // Work from before it was written down under which right. One that held such a credential, and one that went on
+    // from other work and asked for none itself (which may hold what that one read): it cannot be told, and that is said.
+    const { credential_tracked: _, credential_under: __, ...before } = made.records.get("state");
+    made.records.set("state", before);
+    expect(await made.task.snapshot()).toMatchObject({ under: "unknown" });
+    const older = fixture();
+    await older.task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", seed });
+    ended(older.container, { code: "0", events: DONE });
+    await older.task.alarm();
+    expect(await older.task.snapshot()).not.toHaveProperty("under");
+    const { credential_tracked: ___, ...untracked } = older.records.get("state");
+    older.records.set("state", untracked);
+    const unknown = (await older.task.snapshot()) as any;
+    expect(unknown).toMatchObject({ under: "unknown" });
+    // While such a task still runs it is the same: lent nothing more in a chat, whatever link the chat has now (and so
+    // never written down as under that link); in the repository's own conversation, lent as ever.
+    linked = [link("v2")];
+    for (const [brain, lent] of [["t:chat:oc_1", undefined], ["t:repo:acme/core", "dev-token"]] as const) {
+      const running = fixture();
+      Object.assign((running.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+      await running.task.start({ id: "fixture", prompt: "look", brain, repository: "https://github.com/acme/core" });
+      const { credential_tracked: _____, ...old } = running.records.get("state");
+      running.records.set("state", { ...old, github_token: { token: "dev-token", expires_at: 9e15, source: "token" } });
+      expect(await running.task.githubToken(), brain).toBe(lent);
+      expect(running.records.get("state").credential_under, brain).toBe(lent && "repo");
+    }
+    // Such work is not gone on from in a chat, whatever link the chat has now; in the repository's own conversation it is.
+    await refusedFor(unknown);
+    expect(await sandboxWorker.start!(env(unknown), { ...work, brain: "t:repo:acme/core", id: "own" })).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "repo" });
+    await refusedFor(unknown, "t:repo:acme/other");
+    // What was done without such a credential is gone on from as ever.
+    linked = [];
+    expect(await sandboxWorker.start!(env(free), { ...work, id: "free" })).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).not.toHaveProperty("under");
   });
 });

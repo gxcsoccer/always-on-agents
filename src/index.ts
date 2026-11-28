@@ -72,9 +72,18 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
     }
   }
   if (path[0] === "tenants" && path[2] === "chat-repos" && method === "POST") {
-    const { chat, repo } = await body();
-    await registry(env).linkChatRepo(path[1], String(chat ?? ""), repo === null || repo === undefined ? null : String(repo));
-    return json({ ok: true });
+    const { chat, repo, unlink } = await body();
+    // A repository: one more the chat may work on (or, with `unlink`, one fewer). None: none at all any more.
+    // (Taking one away names it: with none named, nothing is taken away, least of all every one.)
+    if (unlink !== undefined && unlink !== false) {
+      if (unlink !== true || typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return json({ error: "to take one away, name it: unlink is true and repo is owner/name" }, 400);
+      const unlinked = await registry(env).unlinkChatRepo(path[1], String(chat ?? ""), repo);
+      return json({ ok: true, unlinked, repos: (await registry(env).chatRepos(path[1], String(chat ?? ""))).map((each) => each.repo) });
+    }
+    // (None at all is asked for outright, with repo given as null: one left out is a mistake, and takes nothing away.)
+    if (repo !== null && typeof repo !== "string") return json({ error: "repo is owner/name, or null to take every one away" }, 400);
+    await registry(env).linkChatRepo(path[1], String(chat ?? ""), repo, { by: "(operator)" });
+    return json({ ok: true, repos: (await registry(env).chatRepos(path[1], String(chat ?? ""))).map((each) => each.repo) });
   }
   if (path[0] === "tenants" && path[2] === "identities" && method === "POST") {
     const { provider, external_id, user_id } = await body();

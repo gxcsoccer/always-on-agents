@@ -9,7 +9,9 @@
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
 import type { Env } from "../env";
-import { registry } from "../registry";
+import { type ChatRepoLink, registry } from "../registry";
+import { chatFactsFor } from "./feishu-api";
+import { chatIs } from "./feishu-docs";
 
 const API = "https://api.github.com";
 
@@ -95,6 +97,12 @@ export async function fromTheirs(source: string, installation: string | undefine
   return (await tenantOf(installation)) === tenant;
 }
 
+/** The repository an address is of (lowercase owner/name), or none: read one way wherever it is read. */
+export function repositoryNamed(url: string | undefined): string {
+  const match = url?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?$/);
+  return match ? match[1].toLowerCase() : "";
+}
+
 /**
  * Whether a task is lent a credential of the tenant's for a repository: decided here, by the
  * connector that issues it, from where the task was started (the scope name of its Brain) and,
@@ -110,14 +118,96 @@ export async function fromTheirs(source: string, installation: string | undefine
  * (Who asked changes nothing yet: it is what a person's own authorisation will be lent by.)
  */
 export async function lendsTo(env: Env, task: { scope: string; by?: string }, repo: string, to: "write" | "read" | "public"): Promise<boolean> {
+  if (repo === "") return false;
+  return to === "public" || (await lentUnder(env, task, repo)) !== undefined;
+}
+
+/**
+ * Under what a task is lent the tenant's credential for a repository, where it is: "repo" in the
+ * repository's own conversation; in a group chat, the very link that lets that chat work on it,
+ * by its name (one taken away and made anew is another). Nothing where it is lent none. What a
+ * task did under one of these is gone on from only under that same one.
+ */
+export async function lentUnder(env: Env, task: { scope: string; by?: string }, repo: string): Promise<string | undefined> {
   // (However its name is written: a caller need not have made it lower case. None for no name.)
   const wanted = repo.toLowerCase();
-  if (wanted === "") return false;
-  if (to === "public") return true;
+  if (wanted === "") return undefined;
   const [tenant, kind, ...rest] = task.scope.split(":");
   const id = rest.join(":");
-  if (kind === "repo") return id.toLowerCase() === wanted;
-  return kind === "chat" && (await registry(env).chatRepo(tenant, id)) === wanted;
+  if (kind === "repo") return id.toLowerCase() === wanted ? "repo" : undefined;
+  if (kind !== "chat") return undefined;
+  const linked = async () => (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === wanted);
+  const link = await linked();
+  // And the chat has to be one of the organisation's own still: a link is for the people who
+  // were in it, and a chat that takes in outsiders afterwards is no longer what was linked.
+  const still = link === undefined ? false : await stillInternal(env, tenant, id, link);
+  if (link === undefined || still === false) return undefined;
+  // Asking about the chat took a moment: the link is the one there is now, read last, and one taken
+  // away meanwhile is not answered with. (Known from a moment ago, nothing was waited for.)
+  return still === "known" || (await linked())?.version === link.version ? `link:${link.version}` : undefined;
+}
+
+/**
+ * What was found out a moment ago of whether a chat is still the organisation's own: asked of the
+ * chat service once for many lendings close together. Only that it is: that it is not, or could
+ * not be found out, is asked again each time. So a chat that takes in an outsider stops being lent
+ * to within this long at the latest.
+ */
+const INTERNAL = new Map<string, number>();
+export const INTERNAL_FOR_MS = 30_000;
+
+/**
+ * Whether a linked chat is still one of the organisation's own, as the chat service says now.
+ * A link made with what was verified of the chat (through which app, of which organisation) is
+ * held to that: the chat has to be shown to be internal, and where that cannot be found out
+ * nothing is lent. One an operator made by hand, of which nothing was verified, is held to what
+ * can be asked: a chat app the tenant is reached through has to say that it is in the chat and
+ * that nobody from outside is; where none does, nothing is lent for now.
+ *
+ * (A link also keeps the repository's number and installation as they were when it was made, where
+ * that was verified. Nothing here reads them yet: they are for holding a self-made link to the very
+ * repository it was made for, when such links can be made, and are to be checked here then.)
+ */
+/**
+ * Whether a right found a moment ago is still good to hand a credential over under, said at once
+ * with nothing waited for: a chat's link, only while what was found out of the chat is still taken
+ * for now, counted from when it was found out (being asked again does not make it newer).
+ */
+export function knownStill(scope: string, under: string): boolean {
+  if (!under.startsWith("link:")) return true;
+  const [tenant, , ...rest] = scope.split(":");
+  const known = INTERNAL.get(`${tenant}:${rest.join(":")}:${under.slice(5)}`);
+  return known !== undefined && Date.now() - known < INTERNAL_FOR_MS;
+}
+
+async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<false | "known" | "asked"> {
+  const key = `${tenant}:${chat}:${link.version}`;
+  const known = INTERNAL.get(key);
+  if (known !== undefined && Date.now() - known < INTERNAL_FOR_MS) return "known";
+  let is = false;
+  try {
+    // (Through the app it was verified through, for as long as that app is this tenant's.)
+    if (link.app_id && link.tenant_key) is = (await registry(env).feishuApp(link.app_id))?.tenant === tenant && chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
+    else {
+      // Made by hand, with nothing verified of the chat. A tenant that is reached through no chat
+      // app has no chat service to ask, and its chats are as its operator set them up. Reached
+      // through one or more: one of them has to say, of this chat, that it is in it and that nobody
+      // from outside is. Where none says so (not its chat, no answer, or it cannot be asked), or one
+      // says outright that outsiders are in it, nothing is lent for now: asked again the next time.
+      const apps = await registry(env).feishuAppsOf(tenant);
+      if (apps.length === 0) is = true;
+      // (Every one is asked, in whatever order: one that says outsiders are in it settles it, whatever another said.)
+      const said = await Promise.all(apps.map((app) => chatFactsFor(env, app, chat).catch(() => undefined)));
+      const answered = said.filter((facts) => facts !== undefined && facts.info.status === 200 && facts.info.code === 0);
+      if (apps.length > 0) is = !answered.some((facts) => facts!.info.external === true) && answered.some((facts) => facts!.info.external === false && facts!.member.status === 200 && facts!.member.code === 0 && facts!.member.is_in_chat === true);
+    }
+  } catch {
+    is = false;
+  }
+  if (!is) return void INTERNAL.delete(key), false;
+  if (INTERNAL.size > 500) INTERNAL.clear();
+  INTERNAL.set(key, Date.now());
+  return "asked";
 }
 
 /** The App's own identity: a JWT signed with its private key, valid for a few minutes. */

@@ -75,6 +75,14 @@ export class Registry extends DurableObject<Env> {
       );
       CREATE TABLE IF NOT EXISTS task_slots (task_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, taken_at INTEGER NOT NULL, until INTEGER);
       CREATE TABLE IF NOT EXISTS chat_repos (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, PRIMARY KEY (tenant, chat));
+      -- The repositories a group chat may work on: several to a chat, each a link of its own with a
+      -- name (version) that is never used again, so that one taken away and made anew is another.
+      -- What was verified of the chat and the repository as it was made is kept with it, where it was.
+      CREATE TABLE IF NOT EXISTS chat_repo_links (
+        tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, linked_at INTEGER NOT NULL,
+        linked_by TEXT, repo_id INTEGER, installation TEXT, app_id TEXT, tenant_key TEXT,
+        PRIMARY KEY (tenant, chat, repo)
+      );
       CREATE TABLE IF NOT EXISTS doubao_apps (
         chat_app_id TEXT PRIMARY KEY, chat_connector TEXT NOT NULL, tenant TEXT NOT NULL, app_id TEXT NOT NULL, app_secret TEXT NOT NULL,
         match TEXT NOT NULL, version TEXT NOT NULL
@@ -91,6 +99,48 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
     this.#addColumn("github_repos", "secret TEXT");
+    // Links kept from when a chat had one repository are links like any other from now on. The rows
+    // they were kept in are left (and a link taken away here is taken from there too), so that an
+    // earlier version of this code, brought back, finds what there is. And what that version does
+    // while it runs is taken up when this one is back, with nothing of it lost in between. To tell:
+    // each such row is marked with the link it stands for here, and the mark does not outlast
+    // anything that version does to the row (a row it makes has none; one it changes loses it);
+    // and whatever it takes away, or puts another in place of, is noted as it does (the triggers
+    // are in the database, and fire whoever writes).
+    this.#addColumn("chat_repos", "link TEXT");
+    const sql = ctx.storage.sql;
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS chat_repos_gone (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL);
+      DROP TRIGGER IF EXISTS chat_repos_changed;
+      CREATE TRIGGER IF NOT EXISTS chat_repos_replaced AFTER UPDATE OF repo ON chat_repos BEGIN
+        UPDATE chat_repos SET link = NULL WHERE tenant = NEW.tenant AND chat = NEW.chat;
+        INSERT INTO chat_repos_gone (tenant, chat, repo) VALUES (OLD.tenant, OLD.chat, OLD.repo);
+      END;
+      CREATE TRIGGER IF NOT EXISTS chat_repos_removed AFTER DELETE ON chat_repos BEGIN
+        INSERT INTO chat_repos_gone (tenant, chat, repo) VALUES (OLD.tenant, OLD.chat, OLD.repo);
+      END;
+    `);
+    // What it took away is gone here, however the link was made (also one made here, which it had made again first).
+    sql.exec("DELETE FROM chat_repo_links WHERE EXISTS (SELECT 1 FROM chat_repos_gone gone WHERE gone.tenant = chat_repo_links.tenant AND gone.chat = chat_repo_links.chat AND gone.repo = chat_repo_links.repo)");
+    sql.exec("DELETE FROM chat_repos_gone");
+    for (const old of sql.exec<{ tenant: string; chat: string; repo: string; link: string | null }>("SELECT tenant, chat, repo, link FROM chat_repos").toArray()) {
+      const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", old.tenant, old.chat, old.repo).toArray()[0];
+      // Still the link it was marked with: nothing was done to it.
+      if (old.link !== null && there?.version === old.link) continue;
+      // Made there, or made again there: a link of its own here, never the one there was, so that
+      // nothing done under that one is gone on from. (No more to a chat than there may be: one too
+      // many is not taken up, now or later. Its row goes, so that it is not a link some day when
+      // there is room, which nobody would have asked for then; it is to be made again here.)
+      if (there) sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", old.tenant, old.chat, old.repo);
+      else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", old.tenant, old.chat).toArray().length >= MAX_CHAT_REPOS) {
+        sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", old.tenant, old.chat);
+        continue;
+      }
+      const version = crypto.randomUUID();
+      sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, version);
+      sql.exec("UPDATE chat_repos SET link = ? WHERE tenant = ? AND chat = ?", version, old.tenant, old.chat);
+    }
+    sql.exec("DELETE FROM chat_repos_gone");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -303,25 +353,81 @@ export class Registry extends DurableObject<Env> {
   }
 
   /**
-   * Lets one group chat work on one repository: tasks started in that chat are lent the tenant's
+   * Lets a group chat work on a repository: tasks started in that chat are lent the tenant's
    * credential for that repository, as tasks started in the repository's own conversation are.
-   * An operator's decision, made per chat. Without it a chat's tasks get no repository credential
-   * at all, since a chat can name any repository. Passing no repository removes the link.
+   * Without it a chat's tasks get no repository credential at all, since a chat can name any
+   * repository. A chat may be let work on several, up to a fixed number; each is a link of its
+   * own. One that is there already stays as it was made. Passing no repository removes them all.
+   * `as`: what was verified of the chat and the repository as the link was made, and by whom.
    */
-  async linkChatRepo(tenant: string, chat: string, repo: string | null): Promise<void> {
+  async linkChatRepo(tenant: string, chat: string, repo: string | null, as: { by?: string; repo_id?: number; installation?: string; app_id?: string; tenant_key?: string } = {}): Promise<{ version: string; made: boolean } | undefined> {
     this.#requireTenant(tenant);
+    const sql = this.ctx.storage.sql;
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
-    if (repo === null) {
-      this.ctx.storage.sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat);
-      return;
-    }
+    // (Also where it was kept before: an earlier version of this code, brought back, reads that, and
+    // must not find a link there that has been taken away since.)
+    if (repo === null) return void (sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos_gone"));
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
-    this.ctx.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET repo = excluded.repo", tenant, chat, repo.toLowerCase());
+    const name = repo.toLowerCase();
+    const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, name).toArray()[0];
+    if (there) return { version: there.version, made: false };
+    if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat).toArray().length >= MAX_CHAT_REPOS) throw new Error(`a chat can be linked to at most ${MAX_CHAT_REPOS} repositories; unlink one first`);
+    const version = crypto.randomUUID();
+    sql.exec(
+      "INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      tenant,
+      chat,
+      name,
+      version,
+      Date.now(),
+      as.by ?? null,
+      as.repo_id ?? null,
+      as.installation ?? null,
+      as.app_id ?? null,
+      as.tenant_key ?? null,
+    );
+    return { version, made: true };
   }
 
-  /** The repository a chat's tasks may be lent a credential for, as lowercase owner/name, if any. */
-  async chatRepo(tenant: string, chat: string): Promise<string | null> {
-    return this.ctx.storage.sql.exec<{ repo: string }>("SELECT repo FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat).toArray()[0]?.repo ?? null;
+  /**
+   * Whether a lending still holds, asked as the credential is about to be handed over: the link it
+   * is lent under is still that link (none for a repository's own conversation), and the
+   * installation the credential was issued from is still this tenant's (none for a deployment's own
+   * token). Both in one answer: nothing changes between the one and the other.
+   */
+  async lendingHolds(tenant: string, link: { chat: string; repo: string; version: string } | null, installation: string | null): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ?", tenant, link.chat, link.repo.toLowerCase(), link.version).toArray().length === 0) return false;
+    if (installation !== null && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", installation).toArray()[0]?.tenant !== tenant) return false;
+    return true;
+  }
+
+  /** Takes one of a chat's links away: that repository's, and (where it is said which) only that very link. Says whether one was there. */
+  async unlinkChatRepo(tenant: string, chat: string, repo: string, version?: string): Promise<boolean> {
+    this.#requireTenant(tenant);
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
+    const sql = this.ctx.storage.sql;
+    const gone = version === undefined
+      ? sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray()
+      : sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? RETURNING repo", tenant, chat, repo.toLowerCase(), version).toArray();
+    // (Also where it was kept before, as when all are taken away. What is noted of rows going is
+    // of what an earlier version does, not of this.)
+    if (gone.length > 0) sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, repo.toLowerCase());
+    sql.exec("DELETE FROM chat_repos_gone");
+    return gone.length > 0;
+  }
+
+  /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */
+  async chatRepos(tenant: string, chat: string): Promise<ChatRepoLink[]> {
+    return this.ctx.storage.sql
+      .exec<ChatRepoLink>("SELECT repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key FROM chat_repo_links WHERE tenant = ? AND chat = ? ORDER BY linked_at, repo", tenant, chat)
+      .toArray()
+      .map((each) => ({ ...each }));
+  }
+
+  /** The chat apps a tenant is reached through, by id. */
+  async feishuAppsOf(tenant: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ app_id: string }>("SELECT app_id FROM feishu_apps WHERE tenant = ? ORDER BY app_id", tenant).toArray().map((each) => each.app_id);
   }
 
   /**
@@ -531,6 +637,21 @@ async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+/** How many repositories one chat can be linked to. */
+export const MAX_CHAT_REPOS = 10;
+
+/** One repository a chat may work on, as the link was made: by whom, and what was verified then of the repository and of the chat (nothing, where an operator made it by hand). */
+export type ChatRepoLink = {
+  repo: string;
+  version: string;
+  linked_at: number;
+  linked_by: string | null;
+  repo_id: number | null;
+  installation: string | null;
+  app_id: string | null;
+  tenant_key: string | null;
+};
 
 export function registry(env: Env) {
   return env.REGISTRY.getByName("global");
