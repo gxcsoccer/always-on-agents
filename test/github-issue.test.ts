@@ -1445,6 +1445,8 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT result FROM tasks"))).not.toContain("密钥名");
     // (Nor is anything kept of what it reports once it has ended here.)
     await hers.stub.taskEvent(tasks[0].id, 2, "result", { text: "又一个密钥名" });
+    await hers.stub.taskEvent(tasks[0].id, 3, "failed", { error: "读不到密钥名" });
+    await hers.stub.taskEvent(tasks[0].id, 4, "needs_input", { source: "gate", id: "q-9", command: "cat 密钥名" });
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", tasks[0].id))).not.toContain("密钥名");
     expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("密钥名");
 

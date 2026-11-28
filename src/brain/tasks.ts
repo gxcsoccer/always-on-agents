@@ -204,7 +204,6 @@ export class Tasks implements Wakes {
     return earlier;
   }
 
-  /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
   /** Under what a piece of work's end may be said, as its worker says of what was kept with it (see Worker.guard). Nothing for work bound to nothing, or whose worker is not known or has no such word. */
   guardOf(taskId: string): { connector: string; condition: string } | undefined {
     const bound = this.#lendOf(taskId).lend;
@@ -223,6 +222,7 @@ export class Tasks implements Wakes {
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
 
+  /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
   #lendOf(taskId: string): { lend?: unknown } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     return kept === undefined ? {} : { lend: JSON.parse(kept) as unknown };
@@ -1397,10 +1397,10 @@ export class Tasks implements Wakes {
       // one ended here as lost, whose worker then repeats a mere progress report, has not been said to have ended.)
       const before = this.#s.rows<{ kind: string }>("SELECT kind FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq)[0];
       if (before) return { known: true, wake: true, terminal: TERMINAL_TASK.has(task.status) && ["result", "failed", "lost"].includes(before.kind) };
-      // What work came to, reported after the work has ended here: nobody was asked whether what
-      // it was allowed under stands, and nothing of it is taken in. So nothing of what it
+      // What work came to, or failed on, or asks, reported after the work has ended here: nobody was
+      // asked whether what it was allowed under stands, and nothing of it is taken in. So nothing of what it
       // says is kept either, only that it was reported and what was spent.
-      if (kind === "result" && TERMINAL_TASK.has(String(task.status))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
+      if ((kind === "result" || kind === "failed" || kind === "needs_input") && TERMINAL_TASK.has(String(task.status))) body = { ...(body.usage !== undefined ? { usage: body.usage } : {}), ...(body.model_calls !== undefined ? { model_calls: body.model_calls } : {}) };
       this.#s.sql.exec("INSERT INTO task_events (task_id, seq, kind, body, at) VALUES (?, ?, ?, ?, ?)", taskId, seq, kind, JSON.stringify(body), Date.now());
 
       const text = typeof body.message === "string" ? body.message : typeof body.text === "string" ? body.text : "";

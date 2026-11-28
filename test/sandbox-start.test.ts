@@ -846,6 +846,7 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     for (const other of [boundTo({ scope: "t:chat:oc_2" }), boundTo({ repo: "acme/other" })]) {
       expect(await fixture().task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", lend: other })).toMatchObject({ phase: "failed" });
     }
+    expect(await fixture().task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", lend: boundTo(), seed: { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", under: "link:v1" } })).toMatchObject({ phase: "failed" });
     // Its container is lost. Brought back from what it kept only while that right stands: gone, it ends there, with
     // nothing brought back; not known just now, it is neither brought back nor ended, and looked at again.
     const lost = bound.records.get("state");
