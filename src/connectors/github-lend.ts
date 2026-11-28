@@ -17,7 +17,7 @@ import { privateSessionKey, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
 import { covers } from "./github-app";
 import type { Actor, Prepared } from "../workers/types";
-import { grantName, reposIn, repositoryOf, setUp } from "./github-grant";
+import { grantName, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 
 /** What a piece of work was lent, and on the strength of what: kept with the work, read again by this connector alone. */
 export interface PersonLend {
@@ -55,7 +55,7 @@ const LATER = "it could not be found out from GitHub just now whether that repos
  * been shown to be able to read it.
  */
 const UNREADABLE =
-  "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which. Asking them to authorise from here is not built yet";
+  "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which";
 
 /** Whether anyone at all may read a repository with git: asked as a stranger would. "unknown" where GitHub gave no answer about that. */
 async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
@@ -76,7 +76,7 @@ async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
  * is not public and they can read it, the work is bound to their authorisation. If anyone may
  * read it, the work is as ever. Otherwise it is not started (it could read nothing).
  */
-export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor }): Promise<Prepared> {
+export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call?: string }): Promise<Prepared> {
   const { scope, actor } = about;
   const repo = nameOf(about.options.repository);
   // Work that goes on from earlier work is on what that left, and is lent nothing new.
@@ -114,12 +114,28 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person });
   const grant = env.GITHUB_GRANTS.getByName(name);
   let authorised: boolean | "later";
+  let generation = 0;
   try {
-    authorised = (await grant.standing()).authorised;
+    ({ authorised, generation } = await grant.standing());
   } catch {
     authorised = "later";
   }
   if (authorised === "later") return refused(LATER);
+  // They have given no authorisation that stands: they are asked for one, whichever repository
+  // they named (nothing of the repository goes into whether they are asked), and the work waits
+  // for it. Once they have given it, the work is looked at again from the start.
+  const redirect = redirectUri(env);
+  if (authorised === false && redirect && about.call) {
+    const what = actor.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repo;
+    let invitation: Awaited<ReturnType<typeof grant.invite>> | undefined;
+    try {
+      invitation = await grant.invite({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person }, redirect, generation, { brain: scopeName(scope), call: about.call, text: what, where: "private", action: `用 git 读取仓库 ${repo}` });
+    } catch {
+      invitation = undefined;
+    }
+    if (invitation === undefined || invitation === "superseded" || invitation === "full") return refused(LATER);
+    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}` } };
+  }
   // Last, whether they can read this one: only where it is one of the tenant's. Anything short
   // of "yes" is said as for every other name that cannot be read.
   if (connected && authorised) {

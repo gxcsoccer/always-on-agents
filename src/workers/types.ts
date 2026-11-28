@@ -11,6 +11,7 @@
  */
 import type { Env } from "../env";
 import type { Scope } from "../events";
+import type { Waiting } from "../connectors/types";
 import type { QuestionFate } from "./result";
 
 /**
@@ -37,7 +38,18 @@ export interface Actor {
  * is something that can be kept as JSON and read again, with a version of its own that the worker
  * checks as it reads it: the Brain only keeps it.
  */
-export type Prepared = { kind: "ordinary" } | { kind: "refused"; reason: string } | { kind: "bound"; record: Record<string, unknown> };
+export type Prepared =
+  | { kind: "ordinary" }
+  | { kind: "refused"; reason: string }
+  | { kind: "bound"; record: Record<string, unknown> }
+  /**
+   * Not yet: something has to happen first that is not the worker's to do (the person has to
+   * authorise something, say), described as a connector's tool describes what it waits for.
+   * Nothing is written or started. The Brain keeps the hand-over as a request that waits, puts
+   * the way in before the person, and makes this same hand-over again once what is waited for
+   * holds: the work is then looked at anew, from the start.
+   */
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request"> };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
@@ -107,8 +119,9 @@ export interface Worker {
    * `by`: the one person the Brain established asked, if one did. `actor`: what the host knows of
    * them where the run acts for one person (through which connector and verified origin, and what
    * they wrote, each with a reference to the message): for the worker to check, never to store whole.
+   * `call`: which hand-over this is, the same however often it is made again (also after a wait).
    */
-  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor }): Promise<Prepared>;
+  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call: string }): Promise<Prepared>;
   /**
    * For a worker that binds work (see `prepareStart`): whether what a piece of work was bound to
    * still stands, by the record kept with it. Asked before the good end of such work is taken in:

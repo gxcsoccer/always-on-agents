@@ -665,7 +665,7 @@ describe("tasks, by themselves", () => {
         expect(slots.acquired).toEqual([]);
         expect(started).toEqual([]);
         // What it is asked with: where, who (the one person who asked), what was asked for, and what the host knows of who asked.
-        expect(asked).toEqual([{ scope: store.scope(), sessionKey: SESSION_KEY, by: "alice", options: { where: "acme/app" }, continueFrom: null, actor }]);
+        expect(asked).toEqual([{ scope: store.scope(), sessionKey: SESSION_KEY, by: "alice", options: { where: "acme/app" }, continueFrom: null, actor, call: "call_r" }]);
 
         // As ever: nothing is kept beside the task, and the work is started with nothing more.
         answer = { kind: "ordinary" };

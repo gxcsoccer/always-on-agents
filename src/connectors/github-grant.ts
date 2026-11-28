@@ -741,7 +741,7 @@ export function grantName(who: Who): Promise<string> {
   return hex(JSON.stringify(["github", who.tenant, who.chat_app_id, who.tenant_key, who.open_id]));
 }
 
-function redirectUri(env: Env): string | undefined {
+export function redirectUri(env: Env): string | undefined {
   const origin = env.PUBLIC_ORIGIN?.replace(/\/+$/, "");
   return origin && /^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(origin) ? `${origin}/v1/github/oauth/callback` : undefined;
 }

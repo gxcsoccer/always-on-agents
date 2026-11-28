@@ -2291,13 +2291,86 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await alone.stub.taskEvent(id, 99, "failed", { error: "the test is over" });
       await rest(alone.stub);
 
-      // Someone who has given no authorisation: nothing is written, nothing started, and the model is told why.
+    });
+
+    it("asks someone who has given no authorisation for one, starts nothing meanwhile, and starts the work they asked for, once, when they have given it", async () => {
       const bob = someone();
       const his = bob.at();
       model.replies([handed()], [say("")]);
       await his.says(`看下 ${PRIVATE} 的测试为什么挂了`);
-      expect(JSON.stringify(toolOutputs())).toContain("nothing was started");
+      // Told to wait; nothing written or started; the way in is put before him, saying what it is for.
+      const waited = toolOutputs()[0];
+      expect(waited).toMatchObject({ waiting: true, request: expect.any(String) });
       expect(await rowsOf(his.stub, "SELECT id FROM tasks")).toEqual([]);
+      expect(his.cards()).toHaveLength(1);
+      expect(JSON.stringify(his.cards()[0])).toContain(`读取仓库 ${PRIVATE}`);
+      // He authorises: the same hand-over is made again by itself, and the work starts with his authorisation lent to it.
+      model.replies(...done("开始看了"));
+      expect((await consent(linkOn(his.cards()[0]), bob.account)).status).toBe(200);
+      await his.settle();
+      const tasks = await rowsOf(his.stub, "SELECT id, op_id, requested_by, title, brief FROM tasks");
+      expect(tasks).toEqual([{ id: expect.any(String), op_id: waited.request, requested_by: bob.openId, title: "看测试", brief: "看看测试为什么挂了。" }]);
+      const started = await startsOf(tasks[0].id);
+      expect(started).toHaveLength(1);
+      expect(started[0].args).toMatchObject({ repository: `https://github.com/${PRIVATE}`, requested_by: bob.openId, lend: { kind: "github-person", person: bob.openId, repo: PRIVATE, account: bob.account } });
+      expect(his.heard().join("\n")).toContain("开始看了");
+      // Brought round again (the word that he authorised arrives twice): still that one piece of work, started once.
+      await his.settle();
+      await his.later();
+      expect(await rowsOf(his.stub, "SELECT id FROM tasks")).toHaveLength(1);
+      expect(await startsOf(tasks[0].id)).toHaveLength(1);
+      model.replies([say("")], [say("")]);
+      await his.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
+      await rest(his.stub);
+    });
+
+    it("asks for it whichever repository was named, and says the same afterwards of one that cannot be read", async () => {
+      const cal = someone();
+      const hers = cal.at();
+      const of = (repo: string) => call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${repo}`, then: null });
+      // One that is not there at all: asked just the same.
+      model.replies([of("acme/no-such-thing")], [say("")]);
+      await hers.says("看下 acme/no-such-thing");
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      expect(hers.cards()).toHaveLength(1);
+      // Authorised: now it is said that it cannot be read, and nothing is started.
+      model.replies(...done("读不到这个仓库"));
+      expect((await consent(linkOn(hers.cards()[0]), cal.account)).status).toBe(200);
+      await hers.settle();
+      expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
+      expect(JSON.stringify(modelCalls.map((each: any) => each.input))).toContain("cannot be read from here");
+      // One anyone may read is started at once, with nobody asked for anything.
+      const dee = someone();
+      const open = dee.at();
+      model.replies([of(PUBLIC)], [say("")]);
+      await open.says(`看下 ${PUBLIC}`);
+      expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
+      expect(open.cards()).toEqual([]);
+      model.replies([say("")], [say("")]);
+      await open.stub.taskEvent(toolOutputs()[0].work_id, 99, "failed", { error: "the test is over" });
+      await rest(open.stub);
+    });
+
+    it("starts nothing where the wait is called off, or runs out, or something is named to follow the work", async () => {
+      const eve = someone();
+      const hers = eve.at();
+      // Something named to follow: said before she is asked for anything.
+      model.replies([call("hand_over", { worker: "sandbox", title: "看测试", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue"] })], [say("")]);
+      await hers.says(`看下 ${PRIVATE} 的测试，有问题就提个 issue`);
+      expect(JSON.stringify(toolOutputs())).toContain("nothing can be named to follow such work");
+      expect(hers.cards()).toEqual([]);
+      // Asked, and the time runs out with nothing done: nothing is started, then or after.
+      model.replies([handed()], [say("")]);
+      await hers.says(`看下 ${PRIVATE} 的测试为什么挂了`);
+      const waited = toolOutputs()[0];
+      expect(waited).toMatchObject({ waiting: true });
+      await rowsOf(hers.stub, "UPDATE continuations SET until = 1 WHERE id = ?", waited.request);
+      await hers.later();
+      expect((await rowsOf(hers.stub, "SELECT status FROM continuations WHERE id = ?", waited.request))[0].status).toBe("expired");
+      model.replies([say("")], [say("")]);
+      expect((await consent(linkOn(hers.cards()[0]), eve.account)).status).toBeGreaterThanOrEqual(200);
+      await hers.settle().catch(() => undefined);
+      expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
     });
 
     it("starts nothing where something is named to follow work that would be lent it", async () => {

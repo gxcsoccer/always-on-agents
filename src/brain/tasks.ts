@@ -7,7 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
-import type { ApprovalQuestion, Outcome, Receipt, Standing } from "../connectors";
+import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
 import type { registry } from "../registry";
@@ -214,8 +214,12 @@ export class Tasks implements Wakes {
    * more than one): then the worker the deployment names for that tool (`firstWorker`), while it is offered. `options`
    * are that worker's own, and it is the worker that says whether they will do.
    */
-  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[] } }, actor?: Actor): Promise<unknown> {
+  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[] } }, actor?: Actor, asker?: string): Promise<unknown> {
     const scope = this.#s.scope();
+    // Whose call this is: the people whose word counts in the run it is made in; or, where the run
+    // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
+    // as whoever makes it again established from what they wrote.
+    const asked = () => (asker !== undefined ? [asker] : [...new Set(this.#b.deciders(run.id).map((p) => p.id))]);
 
     // The row is written before anything is started. A retry of this tool call finds it by op_id
     // and continues with the same task id, so a lost response can never start a second task.
@@ -232,7 +236,7 @@ export class Tasks implements Wakes {
     if (task && from !== wrote) throw new Error("this call was first made for something else; nothing further was started");
     // (So with one that was bound to something for the one who asked: how it stands is theirs to be told, and nobody else's.)
     if (task && (wrote !== null || this.#s.rows("SELECT 1 FROM task_lends WHERE task_id = ?", task.id).length > 0)) {
-      const people = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+      const people = asked();
       if (people.length !== 1 || people[0] !== task.requested_by) throw new Error("this call was first made for someone else; nothing further was started");
     }
     if (task && task.status !== "dispatching") return this.#told(task);
@@ -255,11 +259,11 @@ export class Tasks implements Wakes {
       // word of it reaches the worker. (Both are looked at again as the task is written.)
       if (this.#limits().scope_active_tasks === 0) throw new Error(NONE_HERE);
       if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from);
-      const who = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+      const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(actor ? { actor } : {}) });
+        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -271,6 +275,14 @@ export class Tasks implements Wakes {
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
       const kind = (prepared as { kind?: unknown } | null)?.kind;
       if (kind === "refused") throw new Error(typeof (prepared as { reason?: unknown }).reason === "string" && (prepared as { reason: string }).reason !== "" ? (prepared as { reason: string }).reason : UNSAID);
+      // Not yet: nothing is written or started, and whoever handed it over keeps it to make again.
+      if (kind === "waiting") {
+        const waiting = (prepared as { waiting?: unknown }).waiting;
+        if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
+        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
+        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        return { waiting };
+      }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
       if (prepared.kind === "bound") {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
@@ -287,7 +299,7 @@ export class Tasks implements Wakes {
         }
         if (typeof kept !== "string" || !kept.startsWith("{")) throw new Error(UNSAID);
         // And it was bound for the one who asked when it was looked at: whoever that is now has to be the same.
-        const now = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+        const now = asked();
         if (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by)) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
         bound = { record: kept, by, options: mine };
       }
@@ -331,7 +343,7 @@ export class Tasks implements Wakes {
       const now = Date.now();
       // A task has a requester only when exactly one person asked. With several speakers in the
       // batch there is no telling whose request it was, so nobody is credited (and nobody can approve).
-      const askers = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+      const askers = asked();
       const requestedBy = askers.length === 1 ? askers[0] : null;
       const id = crypto.randomUUID();
       // The task and its row in the index of work exist together or not at all.
@@ -398,7 +410,7 @@ export class Tasks implements Wakes {
     // the one who asked then, whatever this making of the call says.
     const lent = this.#s.rows<{ options: string }>("SELECT options FROM task_lends WHERE task_id = ?", task.id)[0];
     if (lent) {
-      const people = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+      const people = asked();
       if (people.length !== 1 || people[0] !== task.requested_by) throw new Error("this call was first made for someone else; nothing further was started");
       options = JSON.parse(lent.options) as Record<string, unknown>;
       brief = String(task.brief);
