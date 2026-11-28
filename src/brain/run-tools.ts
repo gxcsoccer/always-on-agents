@@ -6,7 +6,8 @@
  * is told about them and how a call is dispatched.
  */
 import { type WorkEnd, workIs } from "./work";
-import { type ConnectorTool, isSettled, isWaiting } from "../connectors";
+import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
+
 import type { Env } from "../env";
 import type { Worker } from "../workers";
 import { chainLevels, type Target } from "../events";
@@ -14,7 +15,7 @@ import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
-import { type Acting, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
+import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import type { Tasks } from "./tasks";
 import { MAX_MESSAGE_TEXT, type ToolHost } from "./tools";
@@ -48,7 +49,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice">;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
@@ -172,6 +173,9 @@ export class RunTools {
       this.#b.requests.cancel(chosen.record, callId, chosen.choosing);
       return { ok: true, cancelled: chosen.record.id, note: "It will not be carried on and nothing of it will be sent. Tell the person it has been cancelled." };
     };
+    // A hand-over that waited is known to the model by the id it was told then; once the work has
+    // been started, that id is the work's too: asked about, told or stopped under either.
+    const started = (id: string) => this.#s.rows<{ id: string }>("SELECT id FROM tasks WHERE op_id = ? AND session_key = ?", id, session.session_key)[0]?.id ?? id;
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
         // Decided afresh at the moment of use, from what is stored: also after an interruption.
@@ -496,12 +500,28 @@ export class RunTools {
       },
 
       handOver: async (callId, name, title, brief, options, continueFrom, replaces, then = []) => {
+        // A hand-over that had to wait (see Prepared's "waiting") and is now made again for the
+        // person, by the run that carries it on: the one call that run makes, and the work it
+        // starts is the work of the hand-over as it was first made.
+        const carried = this.#b.requests.continuationOf(run.id);
+        if (carried && (carried.status !== "resuming" || carried.call_id !== callId || carried.tool !== HAND_OVER)) throw new Error("this run can only answer the request it carries on");
+        const key = carried ? carried.id : callId;
+        // (For whom it is made again has to be established, from what they wrote: not otherwise.)
+        if (carried && this.#b.actingFor(run.id)?.person !== carried.person) throw new Error("it can no longer be told for whom this was kept; nothing was handed over");
         // A call made before and made again is the piece of work it was, whatever the deployment lists now.
-        if (this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) {
-          const again = (await this.#b.tasks.dispatch(run, session.session_key, callId, name, title, brief, options, continueFrom)) as { task_id: string; status: string; note?: string };
+        if (this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", key).length > 0) {
+          const again = (await this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, options, continueFrom, undefined, undefined, carried ? this.#b.actingFor(run.id)?.person : undefined)) as { task_id: string; status: string; note?: string };
           return { work_id: again.task_id, status: again.status, ...(again.note ? { note: again.note } : {}) };
         }
-        const kept = this.#b.requests.record(callId) ?? this.#b.requests.record((JSON.parse(this.#s.meta(`waited:${callId}`) ?? "null") as { request?: string } | null)?.request ?? "");
+        const kept = carried ? undefined : (this.#b.requests.record(callId) ?? this.#b.requests.record((JSON.parse(this.#s.meta(`waited:${callId}`) ?? "null") as { request?: string } | null)?.request ?? ""));
+        // One that was told to wait has that for its answer, also when the call is made again:
+        // nobody is asked a second time. Carrying it on is another run's to do. One that has ended
+        // without the work being started is said to have.
+        if (kept && kept.tool === HAND_OVER) {
+          if (!["waiting", "resuming", "answering"].includes(kept.status)) return { error: "this was waiting for something the person had to do, and that wait has ended without the work being started; nothing was handed over. If they still want it, it is handed over anew" };
+          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+          return { waiting: true, request: kept.id, note: WAITING_NOTE };
+        }
         if (kept) return host.connectorTool(callId, kept.tool, { brief, continue_from: continueFrom, replaces });
         const worker = workersIn(this.#b.actingFor(run.id), this.#b.toolsOf, this.#b.workers()).find((each) => each.name === name);
         if (!worker) throw new Error(`there is no worker "${name}" to hand this to here`);
@@ -540,15 +560,34 @@ export class RunTools {
               recent: acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])),
             }
           : undefined;
-        const started = (await this.#b.tasks.dispatch(run, session.session_key, callId, name, title, brief, own, continueFrom, following, actor)) as { task_id: string; status: string; note?: string };
+        // Made again for a request that waited: for the person it was kept for, and only while what
+        // it waited for still holds as it was waited for, asked again once the worker has looked.
+        const stillWaited = carried ? () => this.#b.requests.mayNotDisclose(carried).then((why) => why === undefined && this.#b.requests.continuationOf(run.id)?.status === "resuming") : undefined;
+        const started = (await (carried && acting && stillWaited
+          ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, acting.person, stillWaited)
+          : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as { task_id: string; status: string; note?: string } | { waiting: Omit<Waiting["waiting"], "request"> };
+        // Not yet: something has to happen first. Kept as a request that waits, with the hand-over
+        // as it was made (never what a later call says), and the way in put before the person; made
+        // again, by itself, once what it waits for holds.
+        if ("waiting" in started) {
+          if (!acting) throw new Error("this cannot be started yet, and there is nobody here it could wait for; nothing was handed over");
+          // (Told to wait again while being carried on: only as the request this very run still carries.)
+          if (carried && (this.#b.requests.continuationOf(run.id)?.id !== key || this.#b.requests.continuationOf(run.id)?.status !== "resuming")) throw new Error("what this was waiting as has ended; nothing was handed over");
+          const again = { worker: name, title, brief, continue_from: continueFrom, replaces: null, then: then.length > 0 ? then : null, ...own };
+          const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: acting.recentIds } }, key, HAND_OVER, { ...started.waiting, request: again });
+          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+          return answer;
+        }
         return { work_id: started.task_id, status: started.status, ...(started.note ? { note: started.note } : {}) };
       },
-      workStatus: async (workId) => {
+      workStatus: async (asked) => {
+        const workId = started(asked);
         const work = await this.#work(run, session.session_key, workId);
         // Work done in a person's name: how it stands, and nothing of what it brought back.
         return work.task ? this.#b.tasks.status(workId, session.session_key) : { work_id: workId, worker: work.worker, state: work.standing };
       },
-      cancelWork: async (callId, workId, onlyWhatFollows = false) => {
+      cancelWork: async (callId, asked, onlyWhatFollows = false) => {
+        const workId = started(asked);
         const work = await this.#work(run, session.session_key, workId);
         if (onlyWhatFollows) {
           if (!work.task) throw new Error("only what was to follow a task can be taken back by itself");
@@ -583,7 +622,7 @@ export class RunTools {
           : { ok: true, cancelled: workId, how: "no_longer_waited_for", note: "Nothing of it will be brought back here. The worker may still finish it over there: tell the person that, not that it was stopped." };
       },
       // Only a task can be told anything (work carried by a connector's tool goes on through that tool).
-      tellWork: async (callId, workId, message) => this.#b.tasks.tell(run, session.session_key, callId, workId, message),
+      tellWork: async (callId, workId, message) => this.#b.tasks.tell(run, session.session_key, callId, started(workId), message),
       dispatchTask: async (callId, title, brief, repository) => {
         // The tool from before there was more than one worker: for the one this deployment starts, with what was then its one option.
         return this.#b.tasks.dispatch(run, session.session_key, callId, null, title, brief, { repository });

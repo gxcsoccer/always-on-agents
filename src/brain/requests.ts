@@ -105,6 +105,20 @@ export interface RequestsHost {
 /** `shared` is set where the conversation is one several people share: only tools that say they may be used there are. */
 export type Acting = { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[] };
 
+/** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
+export const HAND_OVER = "hand_over";
+
+/** The worker a kept hand-over is for, by what it was kept with; nothing for any other kept request. */
+export function handedOverTo(record: { tool: string; args: string }): string | undefined {
+  if (record.tool !== HAND_OVER) return undefined;
+  try {
+    const worker = (JSON.parse(record.args) as { worker?: unknown }).worker;
+    return typeof worker === "string" && worker !== "" ? worker : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class Requests implements Wakes {
   readonly #s: BrainStore;
   readonly #b: RequestsHost;
@@ -576,7 +590,7 @@ export class Requests implements Wakes {
   /** A request kept for a tool that hands work to a worker is a piece of work, under the request's own id. */
   #work(id: string, as: "open" | WorkEnd, handed = false): void {
     const record = this.#s.rows<Continuation & { session_key: string | null }>("SELECT c.*, s.session_key FROM continuations c LEFT JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", id)[0];
-    const worker = record && this.#b.handsTo(record.connector, record.tool);
+    const worker = record && (this.#b.handsTo(record.connector, record.tool) ?? handedOverTo(record));
     if (worker) workIs(this.#s, { id, worker, sessionKey: record.session_key ?? "", person: record.person ?? null, under: { condition: record.condition, generation: record.generation }, handed }, as);
   }
 

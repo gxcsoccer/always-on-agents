@@ -668,7 +668,7 @@ describe("tasks, by themselves", () => {
         expect(slots.acquired).toEqual([]);
         expect(started).toEqual([]);
         // What it is asked with: where, who (the one person who asked), what was asked for, and what the host knows of who asked.
-        expect(asked).toEqual([{ scope: store.scope(), sessionKey: SESSION_KEY, by: "alice", options: { where: "acme/app" }, continueFrom: null, actor }]);
+        expect(asked).toEqual([{ scope: store.scope(), sessionKey: SESSION_KEY, by: "alice", options: { where: "acme/app" }, continueFrom: null, actor, call: "call_r" }]);
 
         // As ever: nothing is kept beside the task, and the work is started with nothing more.
         answer = { kind: "ordinary" };
@@ -751,6 +751,51 @@ describe("tasks, by themselves", () => {
         await expect(tasks.dispatch(RUN, SESSION_KEY, "call_then", "careful", "t", "b", { where: "acme/app" }, null, { tools: ["some_tool"], events: { said: [], recent: [] } }, actor)).rejects.toThrow("nothing can be named to follow such work");
         expect(store.rows("SELECT 1 FROM tasks WHERE op_id = 'call_then'")).toEqual([]);
         expect(started).toHaveLength(startedBefore);
+      });
+    });
+
+    it("starts a kept hand-over that is made again only while its request is still being carried on, by that run, for that person", async () => {
+      const kept = (store: { sql: { exec: (query: string, ...args: unknown[]) => unknown } }, id: string, status: string, run: string | null, person = "alice") =>
+        store.sql.exec(
+          "INSERT INTO continuations (direct, person, id, session_id, events, connector, tool, args, target, subject, condition, generation, interaction, until, status, created_at, run_id) VALUES (0, ?, ?, 's1', '{}', 'feishu', 'hand_over', '{}', ?, 'sub', 'cond', 1, '', 9e15, ?, 1, ?)",
+          person,
+          id,
+          TARGET,
+          status,
+          run,
+        );
+      await within(async ({ tasks, store, settings }) => {
+        // Called off, out of time, waiting again, taken up by another run, or kept for someone else: nothing is written or started.
+        kept(store, "r-off", "cancelled", RUN.id);
+        kept(store, "r-late", "expired", RUN.id);
+        kept(store, "r-waits", "waiting", null);
+        kept(store, "r-other-run", "resuming", "another-run");
+        kept(store, "r-other", "resuming", RUN.id, "bob");
+        for (const id of ["r-off", "r-late", "r-waits", "r-other-run", "r-other", "r-none"]) {
+          await expect(tasks.dispatch(RUN, SESSION_KEY, id, "sandbox", "t", "b", {}, null, undefined, undefined, "alice"), id).rejects.toThrow(/has ended, or is no longer this run's to carry on; nothing was started/);
+        }
+        expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
+        // Still being carried on, but what it waited for no longer holds as it was waited for (asked once the worker has looked), or that cannot be asked: nothing.
+        kept(store, "r-gone", "resuming", RUN.id);
+        for (const still of [async () => false, async () => Promise.reject(new Error("down"))]) {
+          await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", still)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
+        }
+        expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
+        // The same where the worker says to wait again: a request waits again only for something that follows what it waited for.
+        const again: Worker = { name: "later", description: "", acts_as: "agent", prepareStart: async () => ({ kind: "waiting", waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } }), start: async () => ({ state: "started" }) };
+        settings.others = [again];
+        kept(store, "r-again", "resuming", RUN.id);
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for/);
+        expect(await tasks.dispatch(RUN, SESSION_KEY, "r-again", "later", "t", "b", {}, null, undefined, undefined, "alice", async () => true)).toEqual({ waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } });
+        settings.others = [];
+        // Still being carried on by this run, for her: started, as hers, under the request's own id; made again, the same one.
+        kept(store, "r-on", "resuming", RUN.id);
+        const first = (await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => true)) as { task_id: string; status: string };
+        expect(first.status).toBe("running");
+        expect(store.rows("SELECT op_id, requested_by FROM tasks")).toEqual([{ op_id: "r-on", requested_by: "alice" }]);
+        expect(((await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice")) as { task_id: string }).task_id).toBe(first.task_id);
+        // Made again once it is written, where what it waited for can no longer be asked about: it is the work it is, not "nothing was started".
+        expect(((await tasks.dispatch(RUN, SESSION_KEY, "r-on", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))) as { task_id: string }).task_id).toBe(first.task_id);
       });
     });
 
