@@ -9,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { normalize } from "../src/connectors/feishu";
 import { lendsTo } from "../src/connectors/github-app";
-import { grantName, grantStillIs, grantWrites } from "../src/connectors/github-grant";
+import { linkCallback } from "../src/connectors/github-link";
+import { sealForVisit } from "../src/connectors/link-token";
+import { grantName, grantStillIs, grantWrites, hex } from "../src/connectors/github-grant";
 import { lendForStart, lentToken, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -60,6 +62,11 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
+  admins: new Set<string>(),
+  /** GitHub does not take tokens back just now. */
+  backDown: false,
+  givenBack: [] as string[],
   /** Chats the bot is not in. */
   left: new Set<string>(),
   /** Accounts that cannot see the repositories that are not public. */
@@ -91,6 +98,9 @@ function installWorld() {
   world.renewals = 0;
   world.lasts = 28_800;
   world.external.clear();
+  world.admins.clear();
+  world.backDown = false;
+  world.givenBack = [];
   world.chatsDown = false;
   world.left.clear();
   world.strangers.clear();
@@ -155,6 +165,14 @@ function installWorld() {
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
       return Response.json({ token: `ghs_${installation[1]}`, expires_at: new Date(Date.now() + 3_600_000).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private })) }, { status: 201 });
     }
+    // The app gives one token back: it is no good from then on.
+    if (/^\/applications\/test-client-id\/token$/.test(url.pathname) && init?.method === "DELETE") {
+      if (world.backDown) return Response.json({ message: "unavailable" }, { status: 503 });
+      const back = JSON.parse(String(init.body)).access_token;
+      world.givenBack.push(back);
+      if (world.tokens.has(back)) world.tokens.set(back, { ...world.tokens.get(back)!, good: false });
+      return new Response(null, { status: 204 });
+    }
     // The tenant's own credential for its repositories, or a person's token.
     const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_");
     const user = world.tokens.get(bearer);
@@ -191,7 +209,7 @@ function installWorld() {
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
-    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: false } });
+    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
     if ((init?.method ?? "GET") === "GET") {
       if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
       return Response.json(world.issues.filter((each) => each.repo === at[1].toLowerCase() && loginOf(each.user.id) === url.searchParams.get("creator")));
@@ -978,6 +996,464 @@ describe("whether someone may write to a repository, asked before their approval
     const brain = (env as any).BRAIN.getByName(scopeName(REPO)) as any;
     await signed("issue_comment", { action: "created", repository: { full_name: PUBLIC }, sender: { id: 4_242, login: "dana", type: "User" }, issue: { number: 3, pull_request: {} }, comment: { id: 8_801, body: "@always-on-agent please look", user: { id: 4_242, login: "dana" }, author_association: "MEMBER", created_at: "2026-11-28T01:00:00Z", updated_at: "2026-11-28T01:00:00Z" } }, webhook_secret);
     expect(JSON.parse((await rowsOf(brain, "SELECT data FROM inbox WHERE source_id = 'comment:8801'"))[0].data)).toMatchObject({ account: 4_242 });
+  });
+});
+
+describe("linking a group chat to a repository by oneself, in a browser", () => {
+  const web = (path: string, init?: RequestInit): Promise<Response> => (exports as any).default.fetch(new Request(`https://agent.test/v1/github/${path}`, { redirect: "manual", ...init }));
+  /** The cookies of this browser, by the visit each is for. Another browser has none of them. */
+  const cookies = new Map<string, string>();
+  const carried = (visit: string | undefined, browser: "this" | "another") => (browser === "this" && visit && cookies.has(visit) ? { cookie: cookies.get(visit)! } : {});
+  const post = (path: string, form: Record<string, string> = {}, browser: "this" | "another" = "this") => web(path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", ...carried(form.visit, browser) }, body: new URLSearchParams(form) });
+  const back = (query: string, browser: "this" | "another" = "this") => web(`oauth/callback?${query}`, { headers: carried(/state=l\.([^&]+)/.exec(query)?.[1], browser) });
+  /** What is over is seen to: its token given back. */
+  const seenTo = () => runDurableObjectAlarm(registry());
+  /** The tokens given back that this test's GitHub issued, by whose they were. */
+  const backOf = () => world.givenBack.map((token) => world.tokens.get(token)?.account).filter((account) => account !== undefined);
+  // (What earlier tests left over is seen to first, and is not this test's.)
+  beforeEach(async () => {
+    await seenTo();
+    world.givenBack = [];
+  });
+  let n = 0;
+  const name = () => `${"i".repeat(40)}${String(++n).padStart(3, "0")}`;
+  const ORIGIN = { app_id: CHAT_APP, tenant_key: ORG, chat_name: "后端 <b>组</b>" };
+  const invite = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link") => (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, ORIGIN)) as { id: string; until: number; made: boolean };
+  /** Opens the address and signs in as an account: what the browser is shown when it is back from GitHub. */
+  const signIn = async (id: string, account: number, browser: "this" | "another" = "this"): Promise<Response> => {
+    const begun = await post(`link/${id}/login`);
+    if (begun.status !== 303) return begun;
+    const authorize = new URL(begun.headers.get("location")!);
+    expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
+    const state = authorize.searchParams.get("state")!;
+    const given = begun.headers.get("set-cookie")!;
+    expect(given).toMatch(/^__Host-lv-[A-Za-z0-9_-]{16}=[A-Za-z0-9_-]{40,}; Path=\/; Max-Age=600; Secure; HttpOnly; SameSite=Lax$/);
+    cookies.set(state.slice(2), given.split(";")[0]);
+    const code = `code${Math.random().toString(36).slice(2)}`;
+    world.codes.set(code, { account, challenge: authorize.searchParams.get("code_challenge")!, redirect: authorize.searchParams.get("redirect_uri")! });
+    return back(`state=${state}&code=${code}`, browser);
+  };
+  const confirmOf = (html: string) => ({ visit: /name="visit" value="([^"]+)"/.exec(html)![1], confirm: /name="confirm" value="([^"]+)"/.exec(html)![1] });
+  const links = async (chat: string) => (await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo);
+  const admin = (account: number, repo = PRIVATE) => world.admins.add(`${repo}:${account}`);
+  let chats = 0;
+  const fresh = () => `oc_self_${++chats}`;
+
+  it("links it when one who administers the repository signs in and confirms; nothing before that, and nothing of their sign-in kept", async () => {
+    const chat = fresh();
+    const { id } = await invite(chat);
+    // The address says nothing of what it is about, however often it is opened; opening settles nothing.
+    for (let i = 0; i < 3; i++) {
+      const opened = await web(`link/${id}`);
+      expect(opened.status).toBe(200);
+      const html = await opened.text();
+      for (const told of ["acme", "core", chat, "后端"]) expect(html, told).not.toContain(told);
+      expect(opened.headers.get("content-security-policy")).toContain("form-action 'self' https://github.com");
+    }
+    admin(7007);
+    const shown = await signIn(id, 7007);
+    expect(shown.status).toBe(200);
+    const html = await shown.text();
+    // What they would confirm: the repository, the chat by its name as plain text, and who they are.
+    expect(html).toContain("acme/core");
+    expect(html).toContain("@user7007");
+    expect(html).toContain("后端 &#60;b&#62;组&#60;/b&#62;");
+    expect(html).not.toContain("<b>");
+    // (The page loaded again, as a browser does: nothing new comes of it, and what it held is still to be confirmed.)
+    expect((await back(`state=l.${confirmOf(html).visit}&code=again`)).status).toBe(400);
+    expect(shown.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    // What the page holds is good in the browser the visit began in, and in no other.
+    expect((await post("link/confirm", confirmOf(html), "another")).status).toBe(400);
+    // Signing in linked nothing, and their token is still held (to ask again with).
+    expect(await links(chat)).toEqual([]);
+    expect(world.givenBack).toEqual([]);
+    const done = await post("link/confirm", confirmOf(html));
+    expect(done.status).toBe(200);
+    expect(await done.text()).toContain("已绑定");
+    expect(await registry().chatRepos(TENANT, chat)).toMatchObject([{ repo: PRIVATE, linked_by: "github:user7007", repo_id: 102, app_id: CHAT_APP, tenant_key: ORG }]);
+    expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: chat }) }, PRIVATE, "read")).toBe(true);
+    // Their token went back to GitHub, and nothing is kept of the visit: neither it nor the address does anything again.
+    await seenTo();
+    expect(world.givenBack).toHaveLength(1);
+    expect(world.tokens.get(world.givenBack[0])).toMatchObject({ account: 7007, good: false });
+    expect((await post("link/confirm", confirmOf(html))).status).toBe(400);
+    expect((await web(`link/${id}`)).status).toBe(400);
+    expect((await signIn(id, 7007)).status).toBe(400);
+    // (No account is tied to anyone by it: the one who confirmed is nobody's here.)
+    expect(await registry().githubPersonGrant(TENANT, "7007")).toBeFalsy();
+  });
+
+  it("shows everyone who may not confirm the same words, whatever the reason, and leaves the invitation as it was", async () => {
+    admin(8, "other/thing");
+    admin(8, "acme/ghost");
+    admin(8);
+    const outside = fresh();
+    world.external.add(outside);
+    const told: string[] = [];
+    for (const [chat, repo, account] of [[fresh(), PRIVATE, 9], [fresh(), "acme/ghost", 8], [fresh(), "other/thing", 8], [outside, PRIVATE, 8]] as const) {
+      const { id } = await invite(chat, repo);
+      const shown = await signIn(id, account);
+      expect(shown.status, repo).toBe(403);
+      await seenTo();
+      told.push(await shown.text());
+      expect(told.at(-1)).not.toContain(repo);
+      expect(await links(chat)).toEqual([]);
+      expect(await registry().chatLinkInvitation(id)).toMatchObject({ id });
+    }
+    // (Also a chat verified through an app that is no longer this tenant's.)
+    await registry().createTenant("elsewhere-l", "elsewhere");
+    await registry().setFeishuApp("elsewhere-l", { app_id: "cli_moved_l", app_secret: "s", bot_open_id: "ou_b", transport: "long_connection" });
+    const moved = (await registry().inviteChatLink(name(), "link", TENANT, fresh(), PRIVATE, { ...ORIGIN, app_id: "cli_moved_l" })) as { id: string };
+    const refused = await signIn(moved.id, 8);
+    await seenTo();
+    expect(refused.status).toBe(403);
+    told.push(await refused.text());
+    // (And a name that means one repository to them and another to the tenant, by GitHub's numbers.)
+    const two = await invite(fresh());
+    let asked = 0;
+    // (What they are answered was read before this; what the tenant is answered, after.)
+    world.duringRepo = async () => void (++asked === 1 && world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 998 }));
+    const differs = await signIn(two.id, 8);
+    world.duringRepo = undefined;
+    await seenTo();
+    expect(asked).toBe(2);
+    expect(differs.status).toBe(403);
+    told.push(await differs.text());
+    expect(new Set(told).size).toBe(1);
+    // Each of their tokens went back.
+    expect(world.givenBack).toHaveLength(6);
+    // An address there is none of, one of another shape, a visit there is none of, a visit come back twice.
+    expect((await web(`link/${"x".repeat(43)}`)).status).toBe(400);
+    expect((await post(`link/${"x".repeat(43)}/login`)).status).toBe(400);
+    expect((await back(`state=l.${"v".repeat(43)}&code=abc`)).status).toBe(400);
+    const { id } = await invite(fresh());
+    const first = await post(`link/${id}/login`);
+    const state = new URL(first.headers.get("location")!).searchParams.get("state")!;
+    cookies.set(state.slice(2), first.headers.get("set-cookie")!.split(";")[0]);
+    expect((await back(`state=${state}&error=access_denied`)).status).toBe(200);
+    expect((await back(`state=${state}&error=access_denied`)).status).toBe(400);
+    // A sign-in someone else began is not finished in this browser: handed on, the address GitHub is asked at is of no use to another.
+    world.givenBack = [];
+    admin(8);
+    expect((await signIn((await invite(fresh())).id, 8, "another")).status).toBe(400);
+    await seenTo();
+    expect(world.givenBack).toEqual([]);
+  });
+
+  it("asks everything again as they confirm: no longer administering, another repository under the name, a chat that took in outsiders, a word that is not the page's", async () => {
+    const changes: [string, (chat: string) => void][] = [
+      ["demoted", () => world.admins.delete(`${PRIVATE}:11`)],
+      ["renamed", () => world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 999 })],
+      ["outsiders", (chat) => world.external.add(chat)],
+    ];
+    for (const [what, change] of changes) {
+      installWorld();
+      admin(11);
+      const chat = fresh();
+      const { id } = await invite(chat);
+      const html = await (await signIn(id, 11)).text();
+      change(chat);
+      const done = await post("link/confirm", confirmOf(html));
+      expect(done.status, what).toBe(403);
+      await seenTo();
+      expect(await links(chat), what).toEqual([]);
+      expect(world.givenBack, what).toHaveLength(1);
+      // The visit is over; the invitation is not.
+      expect((await post("link/confirm", confirmOf(html))).status).toBe(400);
+      expect(await registry().chatLinkInvitation(id)).toMatchObject({ id });
+    }
+    installWorld();
+    admin(11);
+    const chat = fresh();
+    const { id } = await invite(chat);
+    const page = confirmOf(await (await signIn(id, 11)).text());
+    expect((await post("link/confirm", { ...page, confirm: "w".repeat(43) })).status).toBe(400);
+    expect(await links(chat)).toEqual([]);
+    // (Their own word still does.)
+    expect((await post("link/confirm", page)).status).toBe(200);
+    // And in the very step that links, of what is kept here: the installation the repository was seen under, and the app
+    // the chat was verified through, are the tenant's still. (Given away in the moment after GitHub and the chat were asked.)
+    const last = await invite(fresh());
+    const word = confirmOf(await (await signIn(last.id, 11)).text());
+    const settle = async (seen: Record<string, unknown>) => registry().settleChatLink(word.visit, await hex(word.confirm), await hex(cookies.get(word.visit)!.split("=")[1]), { repo_id: 102, login: "user11", ...seen });
+    expect(await settle({ installation: "not-this-tenants" })).toBeNull();
+    const move = (to: string) => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE feishu_apps SET tenant = ? WHERE app_id = ?", to, CHAT_APP));
+    await registry().createTenant("elsewhere-s", "elsewhere");
+    await move("elsewhere-s");
+    expect(await settle({})).toBeNull();
+    await move(TENANT);
+    expect(await settle({})).toMatchObject({ outcome: "linked" });
+    // A visit is good for a few minutes from its beginning.
+    const late = await invite(fresh());
+    const held = confirmOf(await (await signIn(late.id, 11)).text());
+    vi.useFakeTimers({ now: Date.now() + 11 * 60_000, toFake: ["Date"] });
+    try {
+      expect((await post("link/confirm", held)).status).toBe(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is settled once: of two who confirm, one links; and there is one invitation at a time for a chat and a repository, a few for a chat, none where there is nothing to confirm", async () => {
+    admin(12);
+    admin(13);
+    const chat = fresh();
+    const first = await invite(chat);
+    expect(first.made).toBe(true);
+    // Asked for again while it is open: the same one.
+    expect(await invite(chat)).toEqual({ id: first.id, until: first.until, made: false });
+    const [a, b] = [confirmOf(await (await signIn(first.id, 12)).text()), confirmOf(await (await signIn(first.id, 13)).text())];
+    // (And a third, who was shown the page and never came back to it.)
+    admin(16);
+    await signIn(first.id, 16);
+    const ended = await Promise.all([post("link/confirm", a), post("link/confirm", b)]);
+    expect(ended.map((each) => each.status).sort()).toEqual([200, 400]);
+    expect(await registry().chatRepos(TENANT, chat)).toHaveLength(1);
+    // (Nothing is kept of either visit, the other's sealed token least of all.)
+    world.givenBack = [];
+    await seenTo();
+    expect(backOf().sort()).toEqual([12, 13, 16]);
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => expect(state.storage.sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ?", first.id).toArray()).toEqual([]));
+    // Linked by other means between their being shown and their confirming: found linked, the link left as it was made.
+    const other = fresh();
+    const meanwhile = confirmOf(await (await signIn((await invite(other)).id, 12)).text());
+    const made = await registry().linkChatRepo(TENANT, other, PRIVATE);
+    const found = await post("link/confirm", meanwhile);
+    expect([found.status, await found.text()]).toEqual([200, expect.stringContaining("已经绑定过了")]);
+    expect(await registry().chatRepos(TENANT, other)).toMatchObject([{ version: made.version, linked_by: null }]);
+    // Linked: nothing to invite to. Not linked: nothing to take away.
+    expect(await registry().inviteChatLink(name(), "link", TENANT, chat, PRIVATE, ORIGIN)).toBe("linked");
+    expect(await registry().inviteChatLink(name(), "unlink", TENANT, chat, PUBLIC, ORIGIN)).toBe("not_linked");
+    // A few open at a time for one chat.
+    const busy = fresh();
+    for (let i = 0; i < 5; i++) expect(await registry().inviteChatLink(name(), "link", TENANT, busy, `acme/r${i}`, ORIGIN)).toMatchObject({ made: true });
+    expect(await registry().inviteChatLink(name(), "link", TENANT, busy, "acme/r5", ORIGIN)).toBe("busy");
+    // A chat that has as many as it may: none; and one that filled up after the invitation is told so as it confirms, with the invitation left for when there is room.
+    const full = fresh();
+    const waiting = await invite(full);
+    const page = confirmOf(await (await signIn(waiting.id, 12)).text());
+    for (let i = 0; i < 10; i++) await registry().linkChatRepo(TENANT, full, `acme/r${i}`);
+    expect(await registry().inviteChatLink(name(), "link", TENANT, full, PUBLIC, ORIGIN)).toBe("full");
+    const refused = await post("link/confirm", page);
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).not.toContain("acme/r");
+    expect(await registry().chatLinkInvitation(waiting.id)).toMatchObject({ id: waiting.id });
+    // Only so many openings of one invitation are under way at a time. Beginning them keeps nobody out: the oldest that
+    // never came back from signing in makes room, and whoever administers the repository still gets through.
+    const crowded = await invite(fresh());
+    const firstBegun = await post(`link/${crowded.id}/login`);
+    for (let i = 0; i < 25; i++) expect((await post(`link/${crowded.id}/login`)).status).toBe(303);
+    expect((await signIn(crowded.id, 12)).status).toBe(200);
+    expect((await back(`state=${new URL(firstBegun.headers.get("location")!).searchParams.get("state")}&code=x`)).status).toBe(400);
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => expect(state.storage.sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ?", crowded.id).toArray()).toHaveLength(20));
+    // Those that did come back are not put out for new ones: where every one is such, another waits.
+    const signedIn = await invite(fresh());
+    const pages: string[] = [];
+    for (let i = 0; i < 20; i++) pages.push(await (await signIn(signedIn.id, 12)).text());
+    expect((await post(`link/${signedIn.id}/login`)).status).toBe(400);
+    expect((await post("link/confirm", confirmOf(pages[0]))).status).toBe(200);
+  });
+
+  it("gives every token back, also where the browser never returns or the visit is over before the token comes, and tries each again by itself where GitHub does not say it is no good", async () => {
+    admin(15);
+    const kept = () => runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT tries FROM chat_link_tokens ORDER BY tries DESC").toArray());
+    // (Nothing of what earlier tests left under way.)
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => void state.storage.sql.exec("DELETE FROM chat_link_tokens; DELETE FROM chat_link_visits"));
+    const { id } = await invite(fresh());
+    await signIn(id, 15);
+    // They close the page. Nothing happens until the visit's time is over.
+    await seenTo();
+    expect(backOf()).toEqual([]);
+    expect(await kept()).toEqual([{ tries: 0 }]);
+    const began = await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec<{ created_at: number }>("SELECT created_at FROM chat_link_visits").one().created_at);
+    // (At the very moment its time is over, not a moment after.)
+    vi.useFakeTimers({ now: began + 10 * 60_000, toFake: ["Date"] });
+    try {
+      // GitHub does not take it back just now: kept, to be tried again a minute on, and not before.
+      world.backDown = true;
+      await seenTo();
+      expect(await kept()).toEqual([{ tries: 1 }]);
+      expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.getAlarm())).toBe(began + 11 * 60_000);
+      // (Of the visit itself nothing is kept once its time is over.)
+      expect(await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT 1 FROM chat_link_visits").toArray())).toEqual([]);
+      // Something else ending meanwhile wakes the alarm: this one is not tried before its time, nor counted.
+      const other = await invite(fresh());
+      expect((await signIn(other.id, 99)).status).toBe(403);
+      await seenTo();
+      expect(await kept()).toEqual([{ tries: 1 }, { tries: 1 }]);
+      vi.setSystemTime(Date.now() + 61_000);
+      world.backDown = false;
+      await seenTo();
+      expect(backOf().sort()).toEqual([15, 99]);
+      expect(await kept()).toEqual([]);
+      // GitHub says something other than "done" of a token that is in fact no good any more: seen by trying it, and nothing kept.
+      await signIn((await invite(fresh())).id, 15);
+      for (const [token, each] of world.tokens) if (each.account === 15) world.tokens.set(token, { ...each, good: false });
+      world.backDown = true;
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await seenTo();
+      expect(await kept()).toEqual([]);
+      // Never taken back: removed all the same after a few tries, each a minute after the last.
+      world.backDown = true;
+      await signIn((await invite(fresh())).id, 15);
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      for (let i = 0; i < 4; i++) {
+        await seenTo();
+        expect(await kept()).toEqual([{ tries: i + 1 }]);
+        vi.setSystemTime(Date.now() + 61_000);
+      }
+      await seenTo();
+      expect(await kept()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+    // The visit is over (someone else confirmed, or its time ran out) while GitHub is still being asked about them: they
+    // are shown nothing to confirm, and their token, in keeping since it was issued, goes back.
+    world.backDown = false;
+    world.givenBack = [];
+    const late = await invite(fresh());
+    let visit = "";
+    world.duringRepo = async () => void (await registry().endChatLinkVisit(visit));
+    const begun = await post(`link/${late.id}/login`);
+    const state = new URL(begun.headers.get("location")!).searchParams.get("state")!;
+    visit = state.slice(2);
+    cookies.set(visit, begun.headers.get("set-cookie")!.split(";")[0]);
+    const code = "code-late";
+    world.codes.set(code, { account: 15, challenge: new URL(begun.headers.get("location")!).searchParams.get("code_challenge")!, redirect: new URL(begun.headers.get("location")!).searchParams.get("redirect_uri")! });
+    expect((await back(`state=${state}&code=${code}`)).status).toBe(400);
+    world.duringRepo = undefined;
+    await seenTo();
+    expect(backOf()).toEqual([15]);
+    expect(await kept()).toEqual([]);
+    // Handing a token into keeping fails, before it was taken in or after (the answer lost): either way they are shown
+    // nothing to confirm, and the token is given back from where it still is in hand; one that was taken in after all
+    // is found no good when its time comes, and nothing is kept.
+    for (const lost of ["before", "after"] as const) {
+      world.givenBack = [];
+      const begun = await post(`link/${(await invite(fresh())).id}/login`);
+      const to = new URL(begun.headers.get("location")!);
+      const state = to.searchParams.get("state")!;
+      world.codes.set(`code-${lost}`, { account: 15, challenge: to.searchParams.get("code_challenge")!, redirect: to.searchParams.get("redirect_uri")! });
+      const real = registry();
+      const failing = new Proxy(real, { get: (target, name) => (name === "keepChatLinkToken" ? async (...args: unknown[]) => { if (lost === "after") await target.keepChatLinkToken(...(args as [string, string])); throw new Error("the registry gave no answer"); } : (target as any)[name]) });
+      const shown = await linkCallback(new Request(`https://agent.test/v1/github/oauth/callback?state=${state}&code=code-${lost}`, { headers: { cookie: begun.headers.get("set-cookie")!.split(";")[0] } }), { ...(env as any), REGISTRY: { getByName: () => failing } });
+      expect(shown.status, lost).toBe(403);
+      expect(backOf(), lost).toEqual([15]);
+      await seenTo();
+      expect(await kept(), lost).toEqual([]);
+    }
+    // Whoever keeps the visits cannot be told that one is over: the page is shown all the same, not an error.
+    {
+      const begun = await post(`link/${(await invite(fresh())).id}/login`);
+      const state = new URL(begun.headers.get("location")!).searchParams.get("state")!;
+      const real = registry();
+      const deaf = new Proxy(real, { get: (target, name) => (name === "endChatLinkVisit" ? async () => { throw new Error("the registry gave no answer"); } : (target as any)[name]) });
+      const shown = await linkCallback(new Request(`https://agent.test/v1/github/oauth/callback?state=${state}&error=access_denied`, { headers: { cookie: begun.headers.get("set-cookie")!.split(";")[0] } }), { ...(env as any), REGISTRY: { getByName: () => deaf } });
+      expect(shown.status).toBe(200);
+    }
+    // What is in keeping cannot be unsealed just now (the key it was sealed with is not the one there is): kept, and
+    // tried again like any other; given back once the key is right again.
+    world.givenBack = [];
+    world.tokens.set("ghu_sealed", { account: 15, good: true });
+    await registry().keepChatLinkToken("u".repeat(43), await sealForVisit(env as any, "u".repeat(43), "ghu_sealed"));
+    const keyed = (key: string) => runInDurableObject(registry(), async (instance: any) => { const was = instance.env.GRANTS_KEY; instance.env.GRANTS_KEY = key; return was as string; });
+    const right = await keyed("k".repeat(40));
+    await seenTo();
+    expect(await kept()).toEqual([{ tries: 1 }]);
+    expect(world.givenBack).toEqual([]);
+    await keyed(right);
+    vi.useFakeTimers({ now: Date.now() + 61_000, toFake: ["Date"] });
+    try {
+      await seenTo();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(world.givenBack).toEqual(["ghu_sealed"]);
+    expect(await kept()).toEqual([]);
+    // (And one handed into keeping for a visit there is nothing of any more is due at once.)
+    world.tokens.set("ghu_stray", { account: 15, good: true });
+    await registry().keepChatLinkToken("s".repeat(43), await sealForVisit(env as any, "s".repeat(43), "ghu_stray"));
+    await seenTo();
+    expect(world.givenBack).toContain("ghu_stray");
+  });
+
+  it("takes a link away the same way, and only the very link the invitation was made for", async () => {
+    admin(14);
+    const chat = fresh();
+    await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102 });
+    await registry().linkChatRepo(TENANT, chat, PUBLIC);
+    const { id } = await invite(chat, PRIVATE, "unlink");
+    const html = await (await signIn(id, 14)).text();
+    expect(html).toContain("确认解除");
+    expect(await links(chat)).toHaveLength(2);
+    const done = await post("link/confirm", confirmOf(html));
+    expect(done.status).toBe(200);
+    // (The browser is told to forget the visit's cookie with the last page.)
+    expect(done.headers.get("set-cookie")).toMatch(/^__Host-lv-[A-Za-z0-9_-]{16}=; Path=\/; Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
+    expect(await links(chat)).toEqual([PUBLIC]);
+    // A repository that is no longer the tenant's at all (taken out of what the tenant has): its link can still be taken
+    // away by whoever administers it, though not made.
+    const left = fresh();
+    world.repos.set("gone/away", { id: 777, private: true, full_name: "gone/away", members: [] });
+    admin(14, "gone/away");
+    await registry().linkChatRepo(TENANT, left, "gone/away", { repo_id: 777 });
+    expect((await signIn((await invite(left, "gone/away", "unlink")).id, 14)).status).toBe(200);
+    expect((await signIn((await invite(fresh(), "gone/away")).id, 14)).status).toBe(403);
+    // (Not where the name has come to mean another repository than the link was made for.)
+    const other = fresh();
+    await registry().linkChatRepo(TENANT, other, "gone/away", { repo_id: 778 });
+    expect((await signIn((await invite(other, "gone/away", "unlink")).id, 14)).status).toBe(403);
+    // A link made by hand says only a name. Whoever administers what that name means now, where it is not the tenant's,
+    // is not shown to administer what was linked: told what everyone is told, nothing of the chat, and the link stays.
+    const byHand = fresh();
+    await registry().linkChatRepo(TENANT, byHand, "gone/away");
+    const stranger = await signIn((await invite(byHand, "gone/away", "unlink")).id, 14);
+    expect(stranger.status).toBe(403);
+    expect(await stranger.text()).not.toContain("后端");
+    expect(await links(byHand)).toEqual(["gone/away"]);
+    // (Nor where the name means a repository that is the tenant's: it need not be the one that was linked.)
+    const mine = fresh();
+    await registry().linkChatRepo(TENANT, mine, PRIVATE);
+    const reused = await signIn((await invite(mine, PRIVATE, "unlink")).id, 14);
+    expect(reused.status).toBe(403);
+    expect(await reused.text()).not.toContain("后端");
+    expect(await links(mine)).toEqual([PRIVATE]);
+    // The link made anew while they are signing in: not the link the invitation was for, and nothing of the chat is shown.
+    const swapped = fresh();
+    await registry().linkChatRepo(TENANT, swapped, PRIVATE, { repo_id: 102 });
+    const before = await invite(swapped, PRIVATE, "unlink");
+    await registry().unlinkChatRepo(TENANT, swapped, PRIVATE);
+    await registry().linkChatRepo(TENANT, swapped, PRIVATE, { repo_id: 102 });
+    expect((await signIn(before.id, 14)).status).toBe(403);
+    // The link taken away and made anew after the invitation: another link, which that invitation does not take away.
+    // One asked for now is another invitation, for the link there is.
+    const again = fresh();
+    await registry().linkChatRepo(TENANT, again, PRIVATE, { repo_id: 102 });
+    const old = await invite(again, PRIVATE, "unlink");
+    const page = confirmOf(await (await signIn(old.id, 14)).text());
+    const second = confirmOf(await (await signIn(old.id, 14)).text());
+    await registry().unlinkChatRepo(TENANT, again, PRIVATE);
+    const anew = await registry().linkChatRepo(TENANT, again, PRIVATE, { repo_id: 102 });
+    // (Seen as they confirm, and they are told what everyone is told; and held to in the very step that would take it away,
+    // should it be made anew in the moment after that look.)
+    expect((await post("link/confirm", page)).status).toBe(403);
+    expect(await registry().settleChatLink(second.visit, await hex(second.confirm), await hex(cookies.get(second.visit)!.split("=")[1]), { repo_id: 102, login: "user14" })).toMatchObject({ outcome: "changed" });
+    expect(await registry().chatRepos(TENANT, again)).toMatchObject([{ version: anew.version }]);
+    const stale = await invite(again, PRIVATE, "unlink");
+    // (Whoever has the stale one's page open: their token goes back as the next one is made, not when the visit's time is over.)
+    expect((await signIn(stale.id, 14)).status).toBe(200);
+    await registry().unlinkChatRepo(TENANT, again, PRIVATE);
+    await registry().linkChatRepo(TENANT, again, PRIVATE, { repo_id: 102 });
+    await seenTo();
+    world.givenBack = [];
+    const current = await invite(again, PRIVATE, "unlink");
+    await seenTo();
+    expect(backOf()).toEqual([14]);
+    expect(current).toMatchObject({ made: true });
+    expect(current.id).not.toBe(stale.id);
+    expect(await registry().chatLinkInvitation(stale.id)).toBeNull();
+    // (One that cannot be named to whoever confirms is not made.)
+    expect(await registry().inviteChatLink(name(), "link", TENANT, fresh(), PRIVATE, { ...ORIGIN, chat_name: " " }).then(() => "made", () => "not made")).toBe("not made");
   });
 });
 
