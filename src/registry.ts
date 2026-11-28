@@ -332,7 +332,9 @@ export class Registry extends DurableObject<Env> {
     this.#requireTenant(tenant);
     const sql = this.ctx.storage.sql;
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
-    if (repo === null) return void sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat);
+    // (Also where it was kept before: an earlier version of this code, brought back, reads that, and
+    // must not find a link there that has been taken away since.)
+    if (repo === null) return void (sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat), sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat));
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
     const name = repo.toLowerCase();
     const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, name).toArray()[0];
@@ -361,6 +363,8 @@ export class Registry extends DurableObject<Env> {
     const gone = version === undefined
       ? sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray()
       : sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? RETURNING repo", tenant, chat, repo.toLowerCase(), version).toArray();
+    // (Also where it was kept before, as when all are taken away.)
+    if (gone.length > 0) sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, repo.toLowerCase());
     return gone.length > 0;
   }
 

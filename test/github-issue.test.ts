@@ -1078,8 +1078,14 @@ describe("the repositories a group chat may work on", () => {
       expect(links()).toEqual([{ tenant: "old", chat: "oc_old", repo: "acme/kept", linked_at: 0, linked_by: null, app_id: null }]);
       // Where they were kept is left as it was, for an earlier version of the code brought back.
       expect(state.storage.sql.exec("SELECT repo FROM chat_repos").toArray()).toEqual([{ repo: "acme/kept" }]);
-      // Taken over once: one taken away since does not come back when the object is brought up again.
-      state.storage.sql.exec("DELETE FROM chat_repo_links");
+      // Taken away since: gone from where it was kept before too (an earlier version brought back must not find it there),
+      // and not back when the object is brought up again.
+      state.storage.sql.exec("INSERT INTO tenants (id, name, created_at) VALUES ('old', 'old', 0) ON CONFLICT DO NOTHING");
+      state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_other', 'acme/other')");
+      state.storage.sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES ('old', 'oc_other', 'acme/other', 'v', 0)");
+      expect(await instance.unlinkChatRepo("old", "oc_old", "acme/kept")).toBe(true);
+      await instance.linkChatRepo("old", "oc_other", null);
+      expect(state.storage.sql.exec("SELECT repo FROM chat_repos").toArray()).toEqual([]);
       new instance.constructor(state, env);
       expect(links()).toEqual([]);
     });

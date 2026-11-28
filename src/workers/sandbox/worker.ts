@@ -54,22 +54,24 @@ export const sandboxWorker: Worker = {
       // where that repository may still be worked on from here (a chat's link to it may have been
       // taken away since, or the chat may have taken in outsiders).
       // (Under the very right it was done under: a chat's link taken away and made anew is another, and
-      // what was done under the earlier one is not gone on from under the later. What was kept before
-      // it was written down under which right, is gone on from where the repository may be worked on now.)
+      // what was done under the earlier one is not gone on from under the later. Where it was not
+      // written down under which right (work from before it was), it is gone on from only in the
+      // repository's own conversation, whose right is the same whenever: a chat's link now cannot be
+      // shown to be the one there was then, and the work is to be handed over anew.)
       const on = (left.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "");
-      const now = left.credentialed && on ? await lentUnder(env, { scope: work.brain }, on) : undefined;
-      if (left.credentialed && (now === undefined || (left.under !== undefined && left.under !== now))) {
+      const now = left.under !== undefined && on ? await lentUnder(env, { scope: work.brain }, on) : undefined;
+      if (left.under !== undefined && (now === undefined || (left.under === "unknown" ? now !== "repo" : left.under !== now))) {
         if ((await child.claimed()) === "there") {
           const now = await child.status();
           if ("phase" in now) return told(now as { phase: string; error?: string });
         }
-        return { state: "refused", error: "that earlier piece of work was on a repository this conversation is no longer let work on, so what it left is not gone on from here; nothing was started" };
+        return { state: "refused", error: "what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief" };
       }
       // It works where the earlier one worked. Another repository is other work.
       const same = (url: string) => url.replace(/\.git$/, "").toLowerCase();
       if (repository !== undefined && (left.repository === undefined || same(repository) !== same(left.repository))) return { state: "refused", error: `that earlier piece of work was ${left.repository ? `on ${left.repository}` : "not on a repository"}: to go on with it leave repository null; for another repository hand this over as something new` };
       // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
-      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.credentialed && now !== undefined ? { under: left.under ?? now } : {}) };
+      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}) };
     }
     const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}) });
     return told(started);
