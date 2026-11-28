@@ -80,7 +80,7 @@ export class Registry extends DurableObject<Env> {
       -- What was verified of the chat and the repository as it was made is kept with it, where it was.
       CREATE TABLE IF NOT EXISTS chat_repo_links (
         tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, linked_at INTEGER NOT NULL,
-        linked_by TEXT, repo_id INTEGER, installation TEXT, app_id TEXT, tenant_key TEXT,
+        linked_by TEXT, repo_id INTEGER, installation TEXT, app_id TEXT, tenant_key TEXT, mirrored INTEGER,
         PRIMARY KEY (tenant, chat, repo)
       );
       CREATE TABLE IF NOT EXISTS doubao_apps (
@@ -102,12 +102,27 @@ export class Registry extends DurableObject<Env> {
     // Links kept from when a chat had one repository are links like any other from now on. The rows
     // they were kept in are left (and a link taken away here is taken from there too), so that an
     // earlier version of this code, brought back, finds what there is. And what that version did
-    // while it ran is taken up when this one is back: a link it made is here, one it took away (or
-    // put another in place of) is gone. Those taken over are known by having no time of making.
-    for (const old of ctx.storage.sql.exec<{ tenant: string; chat: string; repo: string }>("SELECT tenant, chat, repo FROM chat_repos").toArray()) {
-      ctx.storage.sql.exec("INSERT OR IGNORE INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, crypto.randomUUID());
+    // while it ran is taken up when this one is back. To tell: each such row is marked with the
+    // link it stands for here, and the mark does not outlast anything that version does to the row
+    // (a row it makes has none; one it changes loses it, by the trigger, which it keeps firing).
+    this.#addColumn("chat_repos", "link TEXT");
+    const sql = ctx.storage.sql;
+    sql.exec("CREATE TRIGGER IF NOT EXISTS chat_repos_changed AFTER UPDATE OF repo ON chat_repos BEGIN UPDATE chat_repos SET link = NULL WHERE tenant = NEW.tenant AND chat = NEW.chat; END");
+    for (const old of sql.exec<{ tenant: string; chat: string; repo: string; link: string | null }>("SELECT tenant, chat, repo, link FROM chat_repos").toArray()) {
+      const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", old.tenant, old.chat, old.repo).toArray()[0];
+      // Still the link it was marked with: nothing was done to it.
+      if (old.link !== null && there?.version === old.link) continue;
+      // Made there, or made again there (whatever was in between, a taking away among it): a link of
+      // its own here, never the one there was, so that nothing done under that one is gone on from.
+      // (No more to a chat than there may be: one too many waits, unmarked, for room.)
+      if (there) sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", old.tenant, old.chat, old.repo);
+      else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", old.tenant, old.chat).toArray().length >= MAX_CHAT_REPOS) continue;
+      const version = crypto.randomUUID();
+      sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, mirrored) VALUES (?, ?, ?, ?, 0, 1)", old.tenant, old.chat, old.repo, version);
+      sql.exec("UPDATE chat_repos SET link = ? WHERE tenant = ? AND chat = ?", version, old.tenant, old.chat);
     }
-    ctx.storage.sql.exec("DELETE FROM chat_repo_links WHERE linked_at = 0 AND NOT EXISTS (SELECT 1 FROM chat_repos old WHERE old.tenant = chat_repo_links.tenant AND old.chat = chat_repo_links.chat AND old.repo = chat_repo_links.repo)");
+    // One that stood for such a row, whose row is gone (taken away there, or another put in its place): gone here.
+    sql.exec("DELETE FROM chat_repo_links WHERE mirrored = 1 AND NOT EXISTS (SELECT 1 FROM chat_repos old WHERE old.tenant = chat_repo_links.tenant AND old.chat = chat_repo_links.chat AND old.repo = chat_repo_links.repo)");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -357,7 +372,22 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** Takes one of a chat's links away: that repository's, and (where it is said which) only that very link. Says whether one was there. */
+  /**
+   * Whether a lending still holds, asked as the credential is about to be handed over: the link it
+   * is lent under is still that link (none for a repository's own conversation), and the
+   * installation the credential was issued from is still this tenant's (none for a deployment's own
+   * token). Both in one answer: nothing changes between the one and the other.
+   */
+  async lendingHolds(tenant: string, link: { chat: string; repo: string; version: string } | null, installation: string | null): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ?", tenant, link.chat, link.repo.toLowerCase(), link.version).toArray().length === 0) return false;
+    if (installation !== null && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", installation).toArray()[0]?.tenant !== tenant) return false;
+    return true;
+  }
+
   async unlinkChatRepo(tenant: string, chat: string, repo: string, version?: string): Promise<boolean> {
+    this.#requireTenant(tenant);
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
     const sql = this.ctx.storage.sql;
     const gone = version === undefined
       ? sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray()

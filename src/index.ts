@@ -75,7 +75,7 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
     const { chat, repo, unlink } = await body();
     // A repository: one more the chat may work on (or, with `unlink`, one fewer). None: none at all any more.
     // (Taking one away names it: with none named, nothing is taken away, least of all every one.)
-    if (unlink !== undefined) {
+    if (unlink !== undefined && unlink !== false) {
       if (unlink !== true || typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return json({ error: "to take one away, name it: unlink is true and repo is owner/name" }, 400);
       const unlinked = await registry(env).unlinkChatRepo(path[1], String(chat ?? ""), repo);
       return json({ ok: true, unlinked, repos: (await registry(env).chatRepos(path[1], String(chat ?? ""))).map((each) => each.repo) });

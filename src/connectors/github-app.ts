@@ -153,8 +153,13 @@ export const INTERNAL_FOR_MS = 30_000;
  * Whether a linked chat is still one of the organisation's own, as the chat service says now.
  * A link made with what was verified of the chat (through which app, of which organisation) is
  * held to that: the chat has to be shown to be internal, and where that cannot be found out
- * nothing is lent. One an operator made by hand, of which nothing was verified, is refused only
- * where the chat service says outright that the chat takes in outsiders.
+ * nothing is lent. One an operator made by hand, of which nothing was verified, is held to what
+ * can be asked: a chat app the tenant is reached through has to say that it is in the chat and
+ * that nobody from outside is; where none does, nothing is lent for now.
+ *
+ * (A link also keeps the repository's number and installation as they were when it was made, where
+ * that was verified. Nothing here reads them yet: they are for holding a self-made link to the very
+ * repository it was made for, when such links can be made, and are to be checked here then.)
  */
 async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<boolean> {
   const key = `${tenant}:${chat}:${link.version}`;
@@ -162,19 +167,22 @@ async function stillInternal(env: Env, tenant: string, chat: string, link: ChatR
   if (known !== undefined && Date.now() - known < INTERNAL_FOR_MS) return true;
   let is = false;
   try {
-    if (link.app_id && link.tenant_key) is = chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
+    // (Through the app it was verified through, for as long as that app is this tenant's.)
+    if (link.app_id && link.tenant_key) is = (await registry(env).feishuApp(link.app_id))?.tenant === tenant && chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
     else {
       // Made by hand, with nothing verified of the chat. A tenant that is reached through no chat
       // app has no chat service to ask, and its chats are as its operator set them up. Reached
-      // through one or more: one of them has to say, of this chat, that nobody from outside is in
-      // it. Where none says so (not its chat, no answer, or it cannot be asked), nothing is lent
-      // for now: asked again the next time.
+      // through one or more: one of them has to say, of this chat, that it is in it and that nobody
+      // from outside is. Where none says so (not its chat, no answer, or it cannot be asked), or one
+      // says outright that outsiders are in it, nothing is lent for now: asked again the next time.
       const apps = await registry(env).feishuAppsOf(tenant);
       if (apps.length === 0) is = true;
       for (const app of apps) {
         if (is) break;
         const facts = await chatFactsFor(env, app, chat).catch(() => undefined);
-        is = facts !== undefined && facts.info.status === 200 && facts.info.code === 0 && facts.info.external === false;
+        if (facts === undefined || facts.info.status !== 200 || facts.info.code !== 0) continue;
+        if (facts.info.external === true) break;
+        is = facts.info.external === false && facts.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === true;
       }
     }
   } catch {

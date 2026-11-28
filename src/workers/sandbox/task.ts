@@ -485,6 +485,11 @@ export class TaskSandbox extends DurableObject<Env> {
         // this task's own container. From here on the two have nothing to do with each other:
         // this one's checkpoints are its own, and the earlier one's being removed later changes nothing here.
         const t1 = Date.now();
+        // What the earlier one left came to be under a right: its files are brought here only under
+        // that same right, asked now, when they are about to be (bringing the container up took a while).
+        if (input.seed.under !== undefined && (!input.brain || (await lentUnder(this.env, { scope: input.brain }, await this.repository())) !== input.seed.under)) {
+          throw new Error("this conversation is no longer let work on the repository the earlier piece of work was on, so what it left was not brought here: hand this over as something new");
+        }
         await this.#backupsOf(input.seed.from).restore(input.seed.record, { dir: WORKSPACE_DIRECTORY });
         state.timings.seed_ms = Date.now() - t1;
         // What the earlier run left of its own ending and its own logs is not this task's: its files and the agent's record are.
@@ -963,23 +968,31 @@ export class TaskSandbox extends DurableObject<Env> {
     const theirs = async (installation?: string) => fromTheirs(source, installation, tenant, (id) => registry(this.env).tenantForGithubInstallation(id));
     // Handed over only under the right as it is at that moment (asked last, with nothing awaited after), and that
     // right written down the first time: what the task's files come to hold is of it from then on.
-    const hand = async (token: string, keep?: NonNullable<TaskState["github_token"]>): Promise<string | undefined> => {
+    const hand = async (token: string, installation: string | undefined, keep?: NonNullable<TaskState["github_token"]>): Promise<string | undefined> => {
       const under = to === "public" ? undefined : await right();
+      if (to !== "public" && under === undefined) return undefined;
+      // Last of all, and in one asking: that the link is still that link (finding that out took a
+      // while: the chat was asked about), and that the installation the credential came from is
+      // still this tenant's.
+      if (installation === undefined && source !== "token") return undefined;
+      const link = under?.startsWith("link:") ? { chat: state.brain!.split(":").slice(2).join(":"), repo, version: under.slice(5) } : null;
+      if (!(await registry(this.env).lendingHolds(tenant, link, installation ?? null))) return undefined;
       const now = this.#state();
       if (!now || (!ACTIVE.has(now.phase) && now.phase !== "starting")) return undefined;
-      if (to !== "public" && under === undefined) return undefined;
       if (keep) now[kept] = keep;
-      if (under !== undefined && now.credential_under === undefined) now.credential_under = under;
-      if (keep || under !== undefined) this.#save(now);
+      const first = under !== undefined && now.credential_under === undefined;
+      if (first) now.credential_under = under;
+      if (keep || first) this.#save(now);
       return token;
     };
     const held = still[kept];
-    if (held && held.source === source && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) return hand(held.token);
+    if (held && held.source === source && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) return hand(held.token, held.installation);
     const issued = await githubTokenFor(this.env, tenant, repo, to);
     if (!issued) return undefined;
     // Issuing took time. If the link was removed, the installation given away or the task ended meanwhile, the token is not handed over.
-    if (!(await entitled()) || !(await theirs(issued.installation))) return undefined;
-    return hand(issued.token, { ...issued, source });
+    // (Whether it is still lent one that reads or writes is asked as it is handed over.)
+    if ((to === "public" && !(await entitled())) || !(await theirs(issued.installation))) return undefined;
+    return hand(issued.token, issued.installation, { ...issued, source });
   }
 
   /** Counts a model call against the task's allowance. Returns false once it is used up. */

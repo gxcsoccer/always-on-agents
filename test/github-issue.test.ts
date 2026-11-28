@@ -60,6 +60,8 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  /** Chats the bot is not in. */
+  left: new Set<string>(),
   /** Accounts that cannot see the repositories that are not public. */
   strangers: new Set<number>(),
   issued: 0,
@@ -90,6 +92,7 @@ function installWorld() {
   world.lasts = 28_800;
   world.external.clear();
   world.chatsDown = false;
+  world.left.clear();
   world.strangers.clear();
   world.repos.clear();
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
@@ -112,7 +115,7 @@ function installWorld() {
       if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
-      if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: true } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       if (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {
         const content = JSON.parse(body.content);
         const words = body.msg_type === "text" || body.msg_type === "post";
@@ -1024,7 +1027,12 @@ describe("the repositories a group chat may work on", () => {
     for (const body of [{ chat, unlink: true }, { chat, repo: null, unlink: true }, { chat, repo: PUBLIC, unlink: "yes" }, { chat, repo: "not a repository", unlink: true }]) {
       expect((await admin("POST", `tenants/${TENANT}/chat-repos`, body)).status, JSON.stringify(body)).toBe(400);
     }
+    // (Nor of a tenant there is not, or with no chat named: said, not answered as if nothing had been there.)
+    expect((await admin("POST", `tenants/no-such-tenant/chat-repos`, { chat, repo: PUBLIC, unlink: true })).ok).toBe(false);
+    expect((await admin("POST", `tenants/${TENANT}/chat-repos`, { repo: PUBLIC, unlink: true })).ok).toBe(false);
     expect((await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo)).toEqual([PUBLIC]);
+    // (unlink given as false is the adding it would be without.)
+    expect(await post({ chat, repo: PUBLIC, unlink: false })).toEqual({ ok: true, repos: [PUBLIC] });
     expect(await post({ chat, repo: null })).toEqual({ ok: true, repos: [] });
   });
 
@@ -1040,6 +1048,11 @@ describe("the repositories a group chat may work on", () => {
     expect(await lendsTo(env as any, from(unasked), PRIVATE, "write")).toBe(false);
     world.chatsDown = false;
     expect(await lendsTo(env as any, from(unasked), PRIVATE, "write")).toBe(true);
+    // Said of a chat the app is no longer in: not said by one that is in it, and not taken.
+    const without = fresh();
+    await registry().linkChatRepo(TENANT, without, PRIVATE);
+    world.left.add(without);
+    expect(await lendsTo(env as any, from(without), PRIVATE, "write")).toBe(false);
     // Outsiders come in afterwards: lent no more, at the latest once what was found out a moment ago is no longer taken for now.
     world.external.add(inside);
     vi.useFakeTimers({ now: Date.now() + 31_000, toFake: ["Date"] });
@@ -1060,6 +1073,12 @@ describe("the repositories a group chat may work on", () => {
     await registry().linkChatRepo(TENANT, elsewhere, PRIVATE, { ...verified, tenant_key: "org_other" });
     await registry().linkChatRepo(TENANT, dark, PRIVATE, verified);
     world.external.add(theirs);
+    // (Through the app it was verified through, for as long as that app is this tenant's.)
+    const moved = fresh();
+    await registry().createTenant("elsewhere", "elsewhere");
+    await registry().setFeishuApp("elsewhere", { app_id: "cli_moved", app_secret: "s", bot_open_id: "ou_b", transport: "long_connection" });
+    await registry().linkChatRepo(TENANT, moved, PRIVATE, { ...verified, app_id: "cli_moved" });
+    expect(await lendsTo(env as any, from(moved), PRIVATE, "read")).toBe(false);
     expect(await lendsTo(env as any, from(mine), PRIVATE, "read")).toBe(true);
     expect(await lendsTo(env as any, from(theirs), PRIVATE, "read")).toBe(false);
     expect(await lendsTo(env as any, from(elsewhere), PRIVATE, "read")).toBe(false);
@@ -1087,16 +1106,46 @@ describe("the repositories a group chat may work on", () => {
       expect(state.storage.sql.exec("SELECT repo FROM chat_repos").toArray()).toEqual([]);
       new instance.constructor(state, env);
       expect(links()).toEqual([]);
-      // What an earlier version did while it was brought back is taken up: a link it made is one here; one it took away,
-      // or put another in place of, is gone here. Links made here since are not touched.
+      // What an earlier version did while it was brought back is taken up. (It wrote as below: one row to a chat, the
+      // repository put in place of the one there was.) Links made here since are not touched.
+      const version = (chat: string) => state.storage.sql.exec("SELECT version FROM chat_repo_links WHERE chat = ?", chat).toArray()[0]?.version;
+      const earlier = (chat: string, repo: string | null) =>
+        repo === null
+          ? state.storage.sql.exec("DELETE FROM chat_repos WHERE tenant = 'old' AND chat = ?", chat)
+          : state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', ?, ?) ON CONFLICT DO UPDATE SET repo = excluded.repo", chat, repo);
       await instance.linkChatRepo("old", "oc_new", "acme/made-here");
-      state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_a', 'acme/a'), ('old', 'oc_b', 'acme/b')");
+      await instance.linkChatRepo("old", "oc_d", "acme/d", { app_id: "an-app", tenant_key: "an-org" });
+      for (const chat of ["oc_a", "oc_b", "oc_same", "oc_back", "oc_still"]) earlier(chat, `acme/${chat.slice(3)}`);
       new instance.constructor(state, env);
-      state.storage.sql.exec("DELETE FROM chat_repos WHERE chat = 'oc_a'");
-      state.storage.sql.exec("UPDATE chat_repos SET repo = 'acme/b2' WHERE chat = 'oc_b'");
-      state.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES ('old', 'oc_c', 'acme/c')");
+      const was = Object.fromEntries(["oc_same", "oc_back", "oc_still", "oc_d", "oc_new"].map((chat) => [chat, version(chat)]));
+      // Brought back, it: takes one away; puts another in place of one; makes one that was not; takes one away and makes it
+      // again by the same name; puts another in place of one and the first back again; makes again one that was made here,
+      // and (for another) makes it again and then takes it away.
+      earlier("oc_a", null);
+      earlier("oc_b", "acme/b2");
+      earlier("oc_c", "acme/c");
+      earlier("oc_same", null);
+      earlier("oc_same", "acme/same");
+      earlier("oc_back", "acme/other");
+      earlier("oc_back", "acme/back");
+      earlier("oc_d", "acme/d");
+      await instance.linkChatRepo("old", "oc_e", "acme/e");
+      earlier("oc_e", "acme/e");
       new instance.constructor(state, env);
-      expect(links().map((each: any) => `${each.chat} ${each.repo}`).sort()).toEqual(["oc_b acme/b2", "oc_c acme/c", "oc_new acme/made-here"]);
+      earlier("oc_e", null);
+      new instance.constructor(state, env);
+      expect(links().map((each: any) => `${each.chat} ${each.repo}`).sort()).toEqual(["oc_b acme/b2", "oc_back acme/back", "oc_c acme/c", "oc_d acme/d", "oc_new acme/made-here", "oc_same acme/same", "oc_still acme/still"]);
+      // Whatever it made again is another link (nothing done under the one there was is gone on from); what it left alone is the link it was.
+      for (const chat of ["oc_same", "oc_back", "oc_d"]) expect(version(chat), chat).not.toBe(was[chat]);
+      for (const chat of ["oc_still", "oc_new"]) expect(version(chat), chat).toBe(was[chat]);
+      // No more to a chat than there may be: one too many it made waits for room.
+      for (let i = 0; i < 10; i++) await instance.linkChatRepo("old", "oc_full", `acme/r${i}`);
+      earlier("oc_full", "acme/eleventh");
+      new instance.constructor(state, env);
+      expect(state.storage.sql.exec("SELECT 1 FROM chat_repo_links WHERE chat = 'oc_full'").toArray()).toHaveLength(10);
+      await instance.unlinkChatRepo("old", "oc_full", "acme/r0");
+      new instance.constructor(state, env);
+      expect(state.storage.sql.exec("SELECT repo FROM chat_repo_links WHERE chat = 'oc_full' AND repo = 'acme/eleventh'").toArray()).toHaveLength(1);
     });
   });
 });
