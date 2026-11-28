@@ -9,7 +9,9 @@
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
 import type { Env } from "../env";
-import { registry } from "../registry";
+import { type ChatRepoLink, registry } from "../registry";
+import { chatFactsFor } from "./feishu-api";
+import { chatIs } from "./feishu-docs";
 
 const API = "https://api.github.com";
 
@@ -117,7 +119,46 @@ export async function lendsTo(env: Env, task: { scope: string; by?: string }, re
   const [tenant, kind, ...rest] = task.scope.split(":");
   const id = rest.join(":");
   if (kind === "repo") return id.toLowerCase() === wanted;
-  return kind === "chat" && (await registry(env).chatRepo(tenant, id)) === wanted;
+  if (kind !== "chat") return false;
+  const link = (await registry(env).chatRepos(tenant, id)).find((each) => each.repo === wanted);
+  // And the chat has to be one of the organisation's own still: a link is for the people who
+  // were in it, and a chat that takes in outsiders afterwards is no longer what was linked.
+  return link !== undefined && (await stillInternal(env, tenant, id, link));
+}
+
+/** What was found out a moment ago of whether a chat is still the organisation's own: asked of the chat service once for many lendings close together. */
+const INTERNAL = new Map<string, { at: number; is: boolean }>();
+const INTERNAL_FOR_MS = 30_000;
+
+/**
+ * Whether a linked chat is still one of the organisation's own, as the chat service says now.
+ * A link made with what was verified of the chat (through which app, of which organisation) is
+ * held to that: the chat has to be shown to be internal, and where that cannot be found out
+ * nothing is lent. One an operator made by hand, of which nothing was verified, is refused only
+ * where the chat service says outright that the chat takes in outsiders.
+ */
+async function stillInternal(env: Env, tenant: string, chat: string, link: ChatRepoLink): Promise<boolean> {
+  const key = `${tenant}:${chat}:${link.version}`;
+  const known = INTERNAL.get(key);
+  if (known && Date.now() - known.at < INTERNAL_FOR_MS) return known.is;
+  let is: boolean;
+  if (link.app_id && link.tenant_key) {
+    try {
+      is = chatIs(await chatFactsFor(env, link.app_id, chat), link.tenant_key) === "internal";
+    } catch {
+      is = false;
+    }
+  } else {
+    const apps = await registry(env).feishuAppsOf(tenant);
+    try {
+      is = apps.length !== 1 || (await chatFactsFor(env, apps[0], chat)).info.external !== true;
+    } catch {
+      is = true;
+    }
+  }
+  if (INTERNAL.size > 500) INTERNAL.clear();
+  INTERNAL.set(key, { at: Date.now(), is });
+  return is;
 }
 
 /** The App's own identity: a JWT signed with its private key, valid for a few minutes. */

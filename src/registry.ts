@@ -75,6 +75,14 @@ export class Registry extends DurableObject<Env> {
       );
       CREATE TABLE IF NOT EXISTS task_slots (task_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, taken_at INTEGER NOT NULL, until INTEGER);
       CREATE TABLE IF NOT EXISTS chat_repos (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, PRIMARY KEY (tenant, chat));
+      -- The repositories a group chat may work on: several to a chat, each a link of its own with a
+      -- name (version) that is never used again, so that one taken away and made anew is another.
+      -- What was verified of the chat and the repository as it was made is kept with it, where it was.
+      CREATE TABLE IF NOT EXISTS chat_repo_links (
+        tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, linked_at INTEGER NOT NULL,
+        linked_by TEXT, repo_id INTEGER, installation TEXT, app_id TEXT, tenant_key TEXT,
+        PRIMARY KEY (tenant, chat, repo)
+      );
       CREATE TABLE IF NOT EXISTS doubao_apps (
         chat_app_id TEXT PRIMARY KEY, chat_connector TEXT NOT NULL, tenant TEXT NOT NULL, app_id TEXT NOT NULL, app_secret TEXT NOT NULL,
         match TEXT NOT NULL, version TEXT NOT NULL
@@ -91,6 +99,11 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
     this.#addColumn("github_repos", "secret TEXT");
+    // Links kept from when a chat had one repository are links like any other from now on.
+    for (const old of ctx.storage.sql.exec<{ tenant: string; chat: string; repo: string }>("SELECT tenant, chat, repo FROM chat_repos").toArray()) {
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO chat_repo_links (tenant, chat, repo, version, linked_at) VALUES (?, ?, ?, ?, 0)", old.tenant, old.chat, old.repo, crypto.randomUUID());
+    }
+    ctx.storage.sql.exec("DELETE FROM chat_repos");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -303,25 +316,60 @@ export class Registry extends DurableObject<Env> {
   }
 
   /**
-   * Lets one group chat work on one repository: tasks started in that chat are lent the tenant's
+   * Lets a group chat work on a repository: tasks started in that chat are lent the tenant's
    * credential for that repository, as tasks started in the repository's own conversation are.
-   * An operator's decision, made per chat. Without it a chat's tasks get no repository credential
-   * at all, since a chat can name any repository. Passing no repository removes the link.
+   * Without it a chat's tasks get no repository credential at all, since a chat can name any
+   * repository. A chat may be let work on several, up to a fixed number; each is a link of its
+   * own. One that is there already stays as it was made. Passing no repository removes them all.
+   * `as`: what was verified of the chat and the repository as the link was made, and by whom.
    */
-  async linkChatRepo(tenant: string, chat: string, repo: string | null): Promise<void> {
+  async linkChatRepo(tenant: string, chat: string, repo: string | null, as: { by?: string; repo_id?: number; installation?: string; app_id?: string; tenant_key?: string } = {}): Promise<{ version: string; made: boolean } | undefined> {
     this.#requireTenant(tenant);
+    const sql = this.ctx.storage.sql;
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
-    if (repo === null) {
-      this.ctx.storage.sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat);
-      return;
-    }
+    if (repo === null) return void sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat);
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
-    this.ctx.storage.sql.exec("INSERT INTO chat_repos (tenant, chat, repo) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET repo = excluded.repo", tenant, chat, repo.toLowerCase());
+    const name = repo.toLowerCase();
+    const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, name).toArray()[0];
+    if (there) return { version: there.version, made: false };
+    if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat).toArray().length >= MAX_CHAT_REPOS) throw new Error(`a chat can be linked to at most ${MAX_CHAT_REPOS} repositories; unlink one first`);
+    const version = crypto.randomUUID();
+    sql.exec(
+      "INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      tenant,
+      chat,
+      name,
+      version,
+      Date.now(),
+      as.by ?? null,
+      as.repo_id ?? null,
+      as.installation ?? null,
+      as.app_id ?? null,
+      as.tenant_key ?? null,
+    );
+    return { version, made: true };
   }
 
-  /** The repository a chat's tasks may be lent a credential for, as lowercase owner/name, if any. */
-  async chatRepo(tenant: string, chat: string): Promise<string | null> {
-    return this.ctx.storage.sql.exec<{ repo: string }>("SELECT repo FROM chat_repos WHERE tenant = ? AND chat = ?", tenant, chat).toArray()[0]?.repo ?? null;
+  /** Takes one of a chat's links away: that repository's, and (where it is said which) only that very link. Says whether one was there. */
+  async unlinkChatRepo(tenant: string, chat: string, repo: string, version?: string): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    const gone = version === undefined
+      ? sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? RETURNING repo", tenant, chat, repo.toLowerCase()).toArray()
+      : sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? RETURNING repo", tenant, chat, repo.toLowerCase(), version).toArray();
+    return gone.length > 0;
+  }
+
+  /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */
+  async chatRepos(tenant: string, chat: string): Promise<ChatRepoLink[]> {
+    return this.ctx.storage.sql
+      .exec<ChatRepoLink>("SELECT repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key FROM chat_repo_links WHERE tenant = ? AND chat = ? ORDER BY linked_at, repo", tenant, chat)
+      .toArray()
+      .map((each) => ({ ...each }));
+  }
+
+  /** The chat apps a tenant is reached through, by id. */
+  async feishuAppsOf(tenant: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ app_id: string }>("SELECT app_id FROM feishu_apps WHERE tenant = ? ORDER BY app_id", tenant).toArray().map((each) => each.app_id);
   }
 
   /**
@@ -531,6 +579,21 @@ async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+/** How many repositories one chat can be linked to. */
+export const MAX_CHAT_REPOS = 10;
+
+/** One repository a chat may work on, as the link was made: by whom, and what was verified then of the repository and of the chat (nothing, where an operator made it by hand). */
+export type ChatRepoLink = {
+  repo: string;
+  version: string;
+  linked_at: number;
+  linked_by: string | null;
+  repo_id: number | null;
+  installation: string | null;
+  app_id: string | null;
+  tenant_key: string | null;
+};
 
 export function registry(env: Env) {
   return env.REGISTRY.getByName("global");

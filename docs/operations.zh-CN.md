@@ -63,7 +63,7 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 | `POST /v1/admin/tenants/:id/github-repos` | `{"repo":"owner/name"}` | 为单仓库 webhook 登记一个仓库。返回 `webhook_secret`，只显示一次。对同一个仓库再次调用会立刻更换 secret，用旧 secret 配置的 webhook 在更新之前将不再被接受 |
 | `POST /v1/admin/tenants/:id/identities` | `{"provider","external_id","user_id"}` | 声明某个外部账号（GitHub 用数字 id）是这个租户的用户 |
 | `POST /v1/admin/tenants/:id/feishu-apps` | `{"app_id","app_secret","bot_open_id","transport", ...}` | 登记或更新一个飞书应用。`transport` 取 `long_connection` 或 `webhook`（后者还需要 `encrypt_key`） |
-| `POST /v1/admin/tenants/:id/chat-repos` | `{"chat","repo"}` | 允许某个群里派出的任务使用某个仓库。`"repo": null` 表示解除 |
+| `POST /v1/admin/tenants/:id/chat-repos` | `{"chat","repo"}` | 允许某个群里派出的任务使用某个仓库：每调用一次多绑一个，一个群最多十个（以前一个群只能绑一个，再调用是替换）。`{"chat","repo","unlink":true}` 解除这一个；`"repo": null` 全部解除。返回这个群现在绑定的仓库。群里之后进了组织外的人，就不再借出凭据 |
 
 ### 查看内部状态
 

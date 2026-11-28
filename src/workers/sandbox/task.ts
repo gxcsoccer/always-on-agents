@@ -525,7 +525,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; until: number } | "lent" | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; until: number; credentialed?: true } | "lent" | null> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, and not that it is no longer kept.
     if (state?.lend) return "lent";
@@ -533,7 +533,10 @@ export class TaskSandbox extends DurableObject<Env> {
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
     if (Date.now() > until - 5 * 60_000) return null;
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until };
+    // (Whether it worked with a credential of the tenant's for its repository: then what it left is of something
+    // not everyone may read, and going on from it is for where that repository may still be worked on.)
+    const credentialed = state.github_token !== undefined || state.github_read_token !== undefined;
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(credentialed ? { credentialed: true as const } : {}) };
   }
 
   async status(): Promise<TaskState | { error: string }> {
@@ -778,7 +781,10 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async githubFetchToken(): Promise<string | false | undefined> {
     const state = this.#state();
-    if (!state?.lend) return this.#lend("write");
+    // What git reads with can only read: one that can write is lent for a push, and for nothing
+    // else. (Without an App there is no credential that only reads: local development reads with
+    // the one it has.)
+    if (!state?.lend) return (await this.#lend("read")) ?? (this.env.GITHUB_APP_ID || this.env.GITHUB_APP_PRIVATE_KEY ? undefined : this.#lend("write"));
     // Lent a person's own authorisation: theirs is what it reads with, asked of the connector that
     // holds it each time and kept nowhere here. Only for this: a push and the API are lent as ever.
     const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");

@@ -1,4 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
+import { lendsTo } from "../../connectors/github-app";
 import { lendForStart, lendHolds } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
@@ -48,6 +49,16 @@ export const sandboxWorker: Worker = {
           if ("phase" in now) return told(now as { phase: string; error?: string });
         }
         return { state: "refused", error: "what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief" };
+      }
+      // What the earlier one left is of a repository it was lent a credential for: gone on from only
+      // where that repository may still be worked on from here (a chat's link to it may have been
+      // taken away since, or the chat may have taken in outsiders).
+      if (left.credentialed && left.repository && !(await lendsTo(env, { scope: work.brain }, left.repository.replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, ""), "read"))) {
+        if ((await child.claimed()) === "there") {
+          const now = await child.status();
+          if ("phase" in now) return told(now as { phase: string; error?: string });
+        }
+        return { state: "refused", error: "that earlier piece of work was on a repository this conversation is no longer let work on, so what it left is not gone on from here; nothing was started" };
       }
       // It works where the earlier one worked. Another repository is other work.
       const same = (url: string) => url.replace(/\.git$/, "").toLowerCase();

@@ -1,6 +1,7 @@
 import { expect, it, describe, vi } from "vitest";
 
 import { TaskSandbox } from "../src/workers/sandbox/task";
+import { sandboxWorker } from "../src/workers/sandbox/worker";
 
 /**
  * The sandbox task's own part in starting and stopping, on the real class with stand-ins for
@@ -734,5 +735,49 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     await plain.task.revoked();
     expect(plain.container.running).toBe(true);
     expect(await plain.task.status()).toMatchObject({ phase: expect.not.stringMatching(/failed/) });
+  });
+});
+
+describe("a sandbox task and the tenant's credential for its repository", () => {
+  it("reads with one that can only read; where there is no such thing (no App), with the one there is", async () => {
+    const { task, records } = fixture();
+    await task.start({ id: "fixture", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    // Local development: one token for everything.
+    (task as any).env.GITHUB_TOKEN = "dev-token";
+    expect(await task.githubFetchToken()).toBe("dev-token");
+    // An App: what git reads with is asked for as one that only reads, and where none is to be had, none (never the one that writes).
+    Object.assign((task as any).env, { GITHUB_APP_ID: "1" });
+    expect(await task.githubFetchToken()).toBeUndefined();
+    expect(records.get("state").github_token).toMatchObject({ token: "dev-token" });
+  });
+
+  it("says of what it left whether it worked with such a credential, and what was is gone on from only where the repository may still be worked on", async () => {
+    const made = fixture();
+    await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    ended(made.container, { code: "0", events: DONE });
+    await made.task.alarm();
+    expect(await made.task.snapshot()).not.toHaveProperty("credentialed");
+    const state = made.records.get("state");
+    made.records.set("state", { ...state, github_read_token: { token: "x", expires_at: 9e15, source: "app:1" } });
+    const left = (await made.task.snapshot()) as any;
+    expect(left).toMatchObject({ credentialed: true, repository: "https://github.com/acme/core" });
+
+    // Going on from it, from the chat it was done in: only while that chat is still linked to the repository.
+    const starts: unknown[] = [];
+    let linked: { repo: string; version: string; app_id: null; tenant_key: null }[] = [{ repo: "acme/core", version: "v1", app_id: null, tenant_key: null }];
+    const env = {
+      TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => left } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) },
+      REGISTRY: { getByName: () => ({ chatRepos: async () => linked, feishuAppsOf: async () => [] }) },
+    } as never;
+    const work = { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" };
+    expect(await sandboxWorker.start!(env, work)).toEqual({ state: "started" });
+    expect(starts).toHaveLength(1);
+    linked = [];
+    expect(await sandboxWorker.start!(env, { ...work, id: "after" })).toMatchObject({ state: "refused", error: expect.stringContaining("no longer let work on") });
+    expect(starts).toHaveLength(1);
+    // What was done without such a credential (a repository anyone may read) is gone on from as ever.
+    const { credentialed: _, ...open } = left;
+    const plain = { ...env, TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => open } : (env as any).TASKS.getByName(id)) } } as never;
+    expect(await sandboxWorker.start!(plain, { ...work, id: "open" })).toEqual({ state: "started" });
   });
 });

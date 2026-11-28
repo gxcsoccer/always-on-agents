@@ -1153,7 +1153,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     // repository is set up for it by name, and a name can come to mean another one.
     const now = await repositoryOf(env, scope.tenant, repo);
     if (typeof now !== "object" || now.id !== op.repo_id) return true;
-    return now.private && (await registry(env).chatRepo(scope.tenant, scope.id)) !== repo;
+    return now.private && !(await registry(env).chatRepos(scope.tenant, scope.id)).some((each) => each.repo === repo);
   };
   const made = done.stage === "posted" ? receipt(done, repository.name) : undefined;
   if (!made) {
