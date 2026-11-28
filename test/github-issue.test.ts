@@ -8,11 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { normalize } from "../src/connectors/feishu";
-import { lendsTo } from "../src/connectors/github-app";
+import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { grantName, grantStillIs, grantWrites, hex } from "../src/connectors/github-grant";
-import { lendForStart, lentToken, type PersonLend } from "../src/connectors/github-lend";
+import { lendForStart, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
@@ -1377,6 +1377,145 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(world.givenBack).toContain("ghu_stray");
   });
 
+  it("is asked for in a group chat by someone naming a repository the chat is not set up for: the chat is given the address, the work waits, and once whoever administers the repository has confirmed, the chat is told and the work starts by itself", async () => {
+    const ann = someone();
+    const room = fresh();
+    const hers = ann.at(room);
+    const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+    // (Every piece of work started here is ended when the test is over: places for work are the tenant's, and few.)
+    const started_: { stub: any; id: string }[] = [];
+    const ending = (stub: any) => started_.push({ stub, id: toolOutputs()[0].work_id as string });
+    const handed = (repo = PRIVATE) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then: null });
+    model.replies([handed()], [say("")]);
+    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+    // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
+    const waited = toolOutputs()[0];
+    expect(waited).toMatchObject({ waiting: true, request: expect.any(String) });
+    expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
+    expect(hers.cards()).toHaveLength(1);
+    expect(ann.directly("interactive")).toEqual([]);
+    const address = linkOn(hers.cards()[0]);
+    expect(address.pathname).toMatch(/^\/v1\/github\/link\/[A-Za-z0-9_-]{40,50}$/);
+    expect(JSON.stringify(hers.cards()[0])).toContain(`GitHub 仓库 ${PRIVATE}`);
+    const id = address.pathname.split("/").pop()!;
+    expect(await registry().chatLinkInvitation(id)).toMatchObject({ kind: "link", tenant: TENANT, chat: room, repo: PRIVATE, app_id: CHAT_APP, tenant_key: ORG, chat_name: "team" });
+    // Whoever administers the repository confirms, in their browser. They need not be in the chat, or anyone here.
+    admin(31);
+    expect((await post("link/confirm", confirmOf(await (await signIn(id, 31)).text()))).status).toBe(200);
+    // What came of it is told to the chat's Brain: the chat is told, in fixed words, and the same hand-over is made again by itself.
+    model.replies(...done("开始看了"));
+    await seenTo();
+    await rest(hers.stub);
+    const tasks = await rowsOf(hers.stub, "SELECT id, op_id, requested_by, title, brief FROM tasks");
+    expect(tasks).toEqual([{ id: expect.any(String), op_id: waited.request, requested_by: ann.openId, title: "看构建", brief: "看看构建为什么挂了。" }]);
+    const started = await startsOf(tasks[0].id);
+    expect(started).toHaveLength(1);
+    expect(started[0].args).toMatchObject({ repository: `https://github.com/${PRIVATE}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: room }) });
+    expect(started[0].args.lend).toBeUndefined();
+    const said = hers.heard().join("\n");
+    expect(said).toContain(`这个群已绑定 GitHub 仓库 ${PRIVATE}`);
+    expect(said).toContain("@user31");
+    expect(said).toContain("开始看了");
+    // Told again (the telling is tried until it is known to have been heard): said once, started once.
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE chat_link_invitations SET tell_at = 1 WHERE id = ?", id);
+      await state.storage.setAlarm(Date.now());
+    });
+    expect(await seenTo()).toBe(true);
+    await rest(hers.stub);
+    expect(hers.heard().filter((each) => each.includes("这个群已绑定"))).toHaveLength(1);
+    expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toHaveLength(1);
+    // What the work comes to is taken in only while the chat may still work on the repository, as the task itself knows
+    // it: no longer, and it is taken as failed, with nothing of what it found said in the chat.
+    await (env as any).TASKS.getByName(tasks[0].id).configure({ stands: "gone" } as never);
+    model.replies(...done("没能完成"));
+    await hers.stub.taskEvent(tasks[0].id, 1, "result", { text: "构建里有一个只有里面的人知道的密钥名" });
+    await rest(hers.stub);
+    expect((await rowsOf(hers.stub, "SELECT status, result FROM tasks"))[0]).toMatchObject({ status: "failed" });
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT result FROM tasks"))).not.toContain("密钥名");
+    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("密钥名");
+
+    // Asked for again in a chat set up for it: as ever, with nothing to confirm (and nothing asked of GitHub as a stranger would).
+    const before = hers.cards().length;
+    world.gitDown = true;
+    model.replies([handed()], [say("")]);
+    await hers.says(`再看下 ${PRIVATE} 的构建`);
+    world.gitDown = false;
+    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
+    ending(hers.stub);
+    expect(hers.cards()).toHaveLength(before);
+    // Which repository is for someone there to say: one only the model names is no reason to put an address before the chat.
+    const unnamed = ann.at(fresh());
+    model.replies([handed()], [say("")]);
+    await unnamed.says("看下构建为什么挂了");
+    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
+    ending(unnamed.stub);
+    expect(unnamed.cards()).toEqual([]);
+    // The same is said and shown for a name there is no repository of: nothing of that is told to the chat.
+    const other = ann.at(fresh());
+    model.replies([handed("acme/ghost")], [say("")]);
+    await other.says("看下 acme/ghost 的构建");
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    expect(other.cards()).toHaveLength(1);
+    // (But for the address, and the few characters that stand for it in the title.)
+    const shape = (card: unknown) => JSON.stringify(card).replace(/link\/[A-Za-z0-9_-]+/, "").replace(/ · [A-Z0-9]{4}"/, '"');
+    expect(shape(other.cards()[0]).replaceAll("acme/ghost", PRIVATE)).toBe(shape(hers.cards()[0]));
+    // One anyone may read needs no setting up; a chat with people from outside in it is offered none.
+    const open = ann.at(fresh());
+    model.replies([handed(PUBLIC)], [say("")]);
+    await open.says(`看下 ${PUBLIC} 的构建`);
+    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
+    ending(open.stub);
+    const outside = fresh();
+    world.external.add(outside);
+    const theirs = ann.at(outside);
+    model.replies([handed()], [say("")]);
+    await theirs.says(`看下 ${PRIVATE} 的构建`);
+    expect(toolOutputs()[0].error).toContain("nothing was started");
+    expect(theirs.cards()).toEqual([]);
+    expect(await rowsOf(theirs.stub, "SELECT id FROM tasks")).toEqual([]);
+    model.replies(...Array(started_.length * 2).fill([say("")]));
+    for (const each of started_) await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+    for (const each of started_) await rest(each.stub);
+  });
+
+  it("is taken away again by asking in the chat, outright and by name: whoever administers the repository confirms, and the chat is told", async () => {
+    const ann = someone();
+    const room = fresh();
+    const hers = ann.at(room);
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    const asks = (repo = PRIVATE) => call("github_unlink_chat", { repository: repo });
+    model.replies([asks()], [say("")]);
+    await hers.says(`解除这个群和 ${PRIVATE} 的绑定`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    expect(hers.cards()).toHaveLength(1);
+    expect(JSON.stringify(hers.cards()[0])).toContain("解除");
+    // Nothing is taken away before it is confirmed.
+    expect(await links(room)).toEqual([PRIVATE]);
+    admin(32);
+    const id = linkOn(hers.cards()[0]).pathname.split("/").pop()!;
+    expect((await post("link/confirm", confirmOf(await (await signIn(id, 32)).text()))).status).toBe(200);
+    expect(await links(room)).toEqual([]);
+    model.replies([asks()], [say("")]);
+    await seenTo();
+    await rest(hers.stub);
+    expect(hers.heard().join("\n")).toContain(`这个群与 GitHub 仓库 ${PRIVATE} 的绑定已解除`);
+    expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: room }) }, PRIVATE, "read")).toBe(false);
+    // Not on the model's word alone (the person did not name it); not a link the operator made; not alone with the agent.
+    const other = ann.at(fresh());
+    model.replies([asks()], [say("")]);
+    await other.says("把绑定解除掉");
+    expect(toolOutputs()[0].error).toContain("name the repository themselves");
+    const byHand = fresh();
+    await registry().linkChatRepo(TENANT, byHand, PRIVATE);
+    const theirs = ann.at(byHand);
+    model.replies([asks()], [say("")]);
+    await theirs.says(`解除这个群和 ${PRIVATE} 的绑定`);
+    expect(toolOutputs()[0].error).toContain("the operator's to take away");
+    expect(theirs.cards()).toEqual([]);
+    expect(await links(byHand)).toEqual([PRIVATE]);
+  });
+
   it("takes a link away the same way, and only the very link the invitation was made for", async () => {
     admin(14);
     const chat = fresh();
@@ -2390,6 +2529,9 @@ describe("doing for a person what they asked to have done once some work has bee
     await authorised(ann, PRIVATE);
     reported(PRIVATE, 7, "只有里面的人知道的事");
     const room = "oc_two";
+    // (A chat set up for that repository as the work is handed over: one that is not is first asked to be. It is no
+    // longer set up for it by the time the work ends, which is what this is about.)
+    await registry().linkChatRepo(TENANT, room, PRIVATE);
     const [hers, his] = [ann.at(room), bob.at(room)];
     const privately = () => call("hand_over", { worker: "sandbox", title: "查", brief: "找相关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: BOTH });
     const asking = `帮我看看 https://github.com/${PRIVATE} 有没有时区相关的 issue，如果没有就提一个，如果有可以追加你的评论`;
@@ -2401,6 +2543,7 @@ describe("doing for a person what they asked to have done once some work has bee
     await his.says(asking);
     const theirs = toolOutputs()[0].work_id as string;
     left.push({ stub: his.stub, id: theirs });
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     // His ends first. He has not authorised: the way to is sent to him alone, and nothing is posted.
     model.replies([comments(PRIVATE, 7, "我也遇到了。")], [say("")]);
     await his.stub.taskEvent(theirs, 1, "result", { text: FOUND });
@@ -2777,6 +2920,56 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     delete (env as any).GITHUB_APP_ID;
     delete (env as any).GITHUB_APP_PRIVATE_KEY;
   });
+  it("holds a chat's link made for a repository known by its number to that repository and its installation: when lending, and when what the work came to is taken in", async () => {
+    const chat = "oc_numbered";
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: chat });
+    const made = await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+    const under = `link:${made.version}`;
+    expect(await lendsTo(env as any, { scope }, PRIVATE, "read")).toBe(true);
+    expect(await standsUnder(env as any, scope, PRIVATE, under)).toBe("holds");
+    // Another link's name, or the link taken away: gone. (The repository's own conversation stands by itself.)
+    expect(await standsUnder(env as any, scope, PRIVATE, "link:another")).toBe("gone");
+    expect(await standsUnder(env as any, scopeName({ tenant: TENANT, kind: "repo", id: PRIVATE }), PRIVATE, "repo")).toBe("holds");
+    expect(await standsUnder(env as any, scope, PRIVATE, "repo")).toBe("gone");
+    // GitHub gives no answer about the installation: not known, which is neither. Nothing is lent meanwhile.
+    world.appDown = true;
+    await expect(standsUnder(env as any, scope, PRIVATE, under)).rejects.toThrow(/could not be found out/);
+    vi.useFakeTimers({ now: Date.now() + 31_000, toFake: ["Date"] });
+    try {
+      expect(await lendsTo(env as any, { scope }, PRIVATE, "read")).toBe(false);
+      world.appDown = false;
+      expect(await lendsTo(env as any, { scope }, PRIVATE, "read")).toBe(true);
+      // The name comes to mean another repository: said outright, and it is gone.
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 9102 });
+      expect(await standsUnder(env as any, scope, PRIVATE, under)).toBe("gone");
+      vi.setSystemTime(Date.now() + 31_000);
+      expect(await lendsTo(env as any, { scope }, PRIVATE, "read")).toBe(false);
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 102 });
+      // The chat takes in someone from outside: gone. The chat service gives no answer: not known.
+      world.external.add(chat);
+      expect(await standsUnder(env as any, scope, PRIVATE, under)).toBe("gone");
+      world.external.delete(chat);
+      world.chatsDown = true;
+      await expect(standsUnder(env as any, scope, PRIVATE, under)).rejects.toThrow(/could not be found out/);
+      world.chatsDown = false;
+      // The installation is given to another tenant: gone.
+      await registry().createTenant("elsewhere-i", "elsewhere");
+      await registry().linkGithubInstallation(INSTALLED, "elsewhere-i");
+      expect(await standsUnder(env as any, scope, PRIVATE, under)).toBe("gone");
+      await registry().linkGithubInstallation(INSTALLED, TENANT);
+    } finally {
+      vi.useRealTimers();
+    }
+    // What a request that waits on a link is told: it holds once the chat is linked and lent to; not yet while an
+    // invitation is open; never where there is neither.
+    const waiting = { tenant: TENANT, kind: "chat" as const, id: "oc_waits" };
+    expect(await linkHolds(env as any, waiting, "link", PRIVATE)).toEqual({ state: "gone" });
+    await registry().inviteChatLink("w".repeat(43), "link", TENANT, waiting.id, PRIVATE, { app_id: CHAT_APP, tenant_key: ORG, chat_name: "team" });
+    expect(await linkHolds(env as any, waiting, "link", PRIVATE)).toEqual({ state: "not_yet" });
+    expect(await linkHolds(env as any, { tenant: TENANT, kind: "chat", id: chat }, "link", PRIVATE)).toEqual({ state: "holds", since: expect.any(Number) });
+    expect(await linkHolds(env as any, { tenant: TENANT, kind: "user", id: "ou_x" }, "link", PRIVATE)).toEqual({ state: "gone" });
+  });
+
   /** A piece of sandbox work as it is looked at before it is written: asked by this person, alone with the agent, on a repository they named. */
   const about = (person: ReturnType<typeof someone>, repo = PRIVATE, over: Record<string, unknown> = {}, actor: Record<string, unknown> = {}) =>
     ({

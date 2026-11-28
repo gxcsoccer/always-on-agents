@@ -20,7 +20,8 @@ export const sandboxWorker: Worker = {
   goes_on: true,
   // Whether it is lent anything for the repository is the GitHub connector's to say.
   prepareStart: (env, about) => lendForStart(env, about),
-  holds: (env, record) => lendHolds(env, record),
+  // (Work bound to a person's authorisation: by that. Any other: by the right its files came to be under, which the task itself keeps.)
+  holds: (env, record, work) => (record !== undefined ? lendHolds(env, record) : work ? env.TASKS.getByName(work.id).standsUnder() : Promise.resolve("holds" as const)),
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.

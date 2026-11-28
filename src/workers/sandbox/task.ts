@@ -21,7 +21,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
-import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed } from "../../connectors/github-app";
+import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -571,6 +571,21 @@ export class TaskSandbox extends DurableObject<Env> {
     // or went on from other work (which may have): "unknown", which is not taken for nothing of the kind.)
     const under = cameUnder(state);
     return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(under ? { under } : {}) };
+  }
+
+  /**
+   * Whether the right this task's files came to hold what they hold under stands now: asked by its
+   * Brain before what it came to is taken in. A task that worked with no credential of the
+   * tenant's holds nothing of the kind. One from before that was written down, of which it cannot
+   * be told, stands only in the repository's own conversation. Throws where it cannot be found out.
+   */
+  async standsUnder(): Promise<"holds" | "gone"> {
+    const state = this.#state();
+    const under = state ? cameUnder(state) : undefined;
+    if (!state || under === undefined) return "holds";
+    const repo = await this.repository();
+    if (!state.brain || !repo) return "gone";
+    return standsUnder(this.env, state.brain, repo, under === "unknown" ? "repo" : under);
   }
 
   async status(): Promise<TaskState | { error: string }> {

@@ -825,12 +825,21 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     expect(racing.records.get("state").credential_under).toBeUndefined();
     linked = [link("v1")];
 
+    // Asked, before what it came to is taken in, whether that right stands: by the task itself, of what it keeps.
+    expect(await made.task.standsUnder()).toBe("holds");
+    linked = [link("v2")];
+    expect(await made.task.standsUnder()).toBe("gone");
+    linked = [link("v1")];
     // One that used no such credential says nothing of the kind.
     const open = fixture();
     await open.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
     ended(open.container, { code: "0", events: DONE });
     await open.task.alarm();
     const free = (await open.task.snapshot()) as any;
+    // (One that worked with no such credential holds nothing of the kind, whatever the chat's links.)
+    linked = [];
+    expect(await open.task.standsUnder()).toBe("holds");
+    linked = [link("v1")];
     expect(free).not.toHaveProperty("under");
 
     // Going on from it, from that chat.

@@ -496,6 +496,25 @@ export class BrainAgent extends DurableObject<Env> {
     return "go";
   }
 
+  /**
+   * Called by a connector that has something to say in one of this scope's conversations that is
+   * its own to say and nobody's answer: what became of something set up outside the conversation
+   * (a chat linked to a repository, say). Said once for a name, however often it is called with
+   * it, in the connector's own fixed words, where that conversation is answered. Where it does not
+   * say which conversation (it was not told one), the one of this scope's last spoken in. Nothing
+   * where the conversation is not one of this scope's.
+   */
+  async announce(sessionKey: string | null, name: string, text: string): Promise<{ ok: true }> {
+    const session = sessionKey
+      ? this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]
+      : this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE target IS NOT NULL ORDER BY updated_at DESC LIMIT 1")[0];
+    if (session && this.#outbox.whereTo(session.id).own) {
+      this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
+      await this.#wakeBy(Date.now());
+    }
+    return { ok: true };
+  }
+
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {
     return this.#requests.conditionReported(connector, subject, event);
   }

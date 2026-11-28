@@ -1329,7 +1329,7 @@ export class Tasks implements Wakes {
     // while that still stands, as its worker says now: asked before anything is written, and only
     // of a report not taken before. Gone, it is taken as failed, so that nothing follows it.
     if (kind === "result") {
-      const task = bound === undefined ? undefined : this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
+      const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
       // (Of work that has ended here already nothing is taken in whatever is said: nobody is asked.)
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
@@ -1340,9 +1340,11 @@ export class Tasks implements Wakes {
         } catch {
           worker = undefined;
         }
-        if (!worker || (worker.holds && (await worker.holds(this.#b.env, bound)) !== "holds")) {
+        // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
+        // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
+        if ((bound !== undefined && !worker) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           kind = "failed";
-          report = { error: "what this work was allowed for it no longer stands (the person's authorisation was given up, or is no longer taken); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
+          report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
         }
       }

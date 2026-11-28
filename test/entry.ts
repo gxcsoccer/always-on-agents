@@ -43,6 +43,12 @@ export class FakeTask extends DurableObject {
     if (first.lend !== undefined) return "lent";
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000 };
   }
+  /** As the real task: whether what it was allowed under still stands. A test can say that it does not, or that it cannot be asked. */
+  async standsUnder(): Promise<"holds" | "gone"> {
+    const stands = (this.#policy() as { stands?: "gone" | "unknown" }).stands;
+    if (stands === "unknown") throw new Error("it could not be found out just now");
+    return stands ?? "holds";
+  }
   /** As the real task: whether it was ever started here. (The real one also closes an id it never took; nothing here starts one afterwards.) */
   async claimed() {
     return this.ctx.storage.kv.get("started") === true ? "there" : "none";

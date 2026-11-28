@@ -14,7 +14,8 @@ import type { Env } from "../env";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
-import { LINK_STATE, linkCallback, linkConfirm, linkLogin, linkOpened } from "./github-link";
+import { githubUnlinkChat, linkHolds } from "./github-lend";
+import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkLogin, linkOpened } from "./github-link";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -27,12 +28,20 @@ export const githubConnector: Connector = {
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubCreateIssue, githubComment, githubDisconnect],
-  holds: grantHolds,
+  tools: [githubCreateIssue, githubComment, githubDisconnect, githubUnlinkChat],
+  // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
+  holds: (env, scope, condition, generation) => {
+    const link = /^github\|(link|unlink)\|([\w.-]+\/[\w.-]+)$/.exec(condition);
+    return link ? linkHolds(env, scope, link[1] as "link" | "unlink", link[2]) : grantHolds(env, scope, condition, generation);
+  },
   writes: grantWrites,
   stillIs: grantStillIs,
-  offers: grantOffers,
-  invitation: grantInvitation,
+  // (In a chat several share, also the taking away of the chat's link to a repository.)
+  offers: async (env, event) => {
+    const offered = await grantOffers(env, event);
+    return offered.length > 0 && event.data?.group === true ? [...offered, githubUnlinkChat.name] : offered;
+  },
+  invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   async http(request, env, path) {
     if (path[0] === "webhook" && request.method === "POST") return handleGithubWebhook(request, env);
     // What comes back from GitHub's sign-in is one of two things, told apart by the shape of its state:

@@ -89,6 +89,7 @@ function bench(state: DurableObjectState) {
         return (worker.cancelled.push(taskId), { ok: true });
       },
       snapshot: async () => worker.left[taskId] ?? null,
+      standsUnder: async () => "holds" as const,
       tell: async (note: { id: string; text: string }) => (worker.told.push([taskId, note]), worker.tell(taskId, note)),
       told: async (noteId: string) => (worker.fates.push(noteId), worker.fateOf(noteId)),
       status: async () => worker.took[taskId] ?? { error: "no such task" },
@@ -707,6 +708,8 @@ describe("tasks, by themselves", () => {
         const checked: unknown[] = [];
         let stands: "holds" | "gone" | Error = new Error("cannot be asked just now");
         careful.holds = async (_env, record) => {
+          // (Work bound to nothing is asked about too; this worker keeps nothing of such work, and it stands.)
+          if (record === undefined) return "holds";
           checked.push(record);
           if (stands instanceof Error) throw stands;
           return stands;
