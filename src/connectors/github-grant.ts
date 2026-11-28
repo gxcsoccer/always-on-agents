@@ -106,9 +106,9 @@ type Acting = { token: string; version: string; account: number; login: string }
 type Issued = { access_token: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number };
 
 const same = (a: Who, b: Who) => a.tenant === b.tenant && a.chat_app_id === b.chat_app_id && a.tenant_key === b.tenant_key && a.open_id === b.open_id;
-const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" });
+export const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" });
 /** One call to GitHub's API. A redirect is not followed: the token goes to the address asked and no other. */
-const github = (token: string, path: string, init: RequestInit = {}) => fetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) });
+export const github = (token: string, path: string, init: RequestInit = {}) => fetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) });
 
 function tokensOf(issued: Issued, now: number) {
   // An App whose tokens do not run out gives no lifetime and nothing to renew with.
@@ -760,7 +760,7 @@ export class GithubGrant extends DurableObject<Env> {
   }
 }
 
-const hex = async (text: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+export const hex = async (text: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 /**
  * What an issue or a comment carries so that it can be found again: made from the call alone, it
@@ -1270,7 +1270,7 @@ export async function grantConfirm(request: Request, env: Env): Promise<Response
 }
 
 /** A page of this module's own words: nothing from the request is written into it but what was checked letter by letter first. */
-function page(title: string, body: string, status = 200, form = ""): Response {
+export function page(title: string, body: string, status = 200, form = "", formTo = "'self'"): Response {
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#1f2329}h1{font-size:1.4rem}p{line-height:1.7;color:#51565d}button{font-size:1rem;padding:.6rem 1.2rem;border:0;border-radius:.4rem;background:#1f2329;color:#fff}</style></head><body><h1>${title}</h1><p>${body}</p>${form}</body></html>`;
-  return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'", "x-content-type-options": "nosniff" } });
+  return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formTo}`, "x-content-type-options": "nosniff" } });
 }

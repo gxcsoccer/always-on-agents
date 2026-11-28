@@ -14,6 +14,7 @@ import type { Env } from "../env";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
+import { LINK_STATE, linkCallback, linkConfirm, linkLogin, linkOpened } from "./github-link";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -34,7 +35,13 @@ export const githubConnector: Connector = {
   invitation: grantInvitation,
   async http(request, env, path) {
     if (path[0] === "webhook" && request.method === "POST") return handleGithubWebhook(request, env);
+    // What comes back from GitHub's sign-in is one of two things, told apart by the shape of its state:
+    // a visit to confirm a chat's link (which ends there, whatever happens), or a person's own authorisation.
+    if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET" && LINK_STATE.test(new URL(request.url).searchParams.get("state") ?? "")) return linkCallback(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET") return grantCallback(request, env);
+    if (path[0] === "link" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return linkConfirm(request, env);
+    if (path[0] === "link" && path.length === 2 && request.method === "GET") return linkOpened(env, path[1]);
+    if (path[0] === "link" && path[2] === "login" && path.length === 3 && request.method === "POST") return linkLogin(env, path[1]);
     if (path[0] === "oauth" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return grantConfirm(request, env);
     return json({ error: "not found" }, 404);
   },

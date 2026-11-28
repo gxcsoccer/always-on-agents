@@ -60,6 +60,9 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
+  admins: new Set<string>(),
+  givenBack: [] as string[],
   /** Chats the bot is not in. */
   left: new Set<string>(),
   /** Accounts that cannot see the repositories that are not public. */
@@ -91,6 +94,8 @@ function installWorld() {
   world.renewals = 0;
   world.lasts = 28_800;
   world.external.clear();
+  world.admins.clear();
+  world.givenBack = [];
   world.chatsDown = false;
   world.left.clear();
   world.strangers.clear();
@@ -155,6 +160,13 @@ function installWorld() {
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
       return Response.json({ token: `ghs_${installation[1]}`, expires_at: new Date(Date.now() + 3_600_000).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private })) }, { status: 201 });
     }
+    // The app gives one token back: it is no good from then on.
+    if (/^\/applications\/test-client-id\/token$/.test(url.pathname) && init?.method === "DELETE") {
+      const back = JSON.parse(String(init.body)).access_token;
+      world.givenBack.push(back);
+      if (world.tokens.has(back)) world.tokens.set(back, { ...world.tokens.get(back)!, good: false });
+      return new Response(null, { status: 204 });
+    }
     // The tenant's own credential for its repositories, or a person's token.
     const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_");
     const user = world.tokens.get(bearer);
@@ -191,7 +203,7 @@ function installWorld() {
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
-    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: false } });
+    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
     if ((init?.method ?? "GET") === "GET") {
       if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
       return Response.json(world.issues.filter((each) => each.repo === at[1].toLowerCase() && loginOf(each.user.id) === url.searchParams.get("creator")));
@@ -978,6 +990,218 @@ describe("whether someone may write to a repository, asked before their approval
     const brain = (env as any).BRAIN.getByName(scopeName(REPO)) as any;
     await signed("issue_comment", { action: "created", repository: { full_name: PUBLIC }, sender: { id: 4_242, login: "dana", type: "User" }, issue: { number: 3, pull_request: {} }, comment: { id: 8_801, body: "@always-on-agent please look", user: { id: 4_242, login: "dana" }, author_association: "MEMBER", created_at: "2026-11-28T01:00:00Z", updated_at: "2026-11-28T01:00:00Z" } }, webhook_secret);
     expect(JSON.parse((await rowsOf(brain, "SELECT data FROM inbox WHERE source_id = 'comment:8801'"))[0].data)).toMatchObject({ account: 4_242 });
+  });
+});
+
+describe("linking a group chat to a repository by oneself, in a browser", () => {
+  const web = (path: string, init?: RequestInit): Promise<Response> => (exports as any).default.fetch(new Request(`https://agent.test/v1/github/${path}`, { redirect: "manual", ...init }));
+  const post = (path: string, form: Record<string, string> = {}) => web(path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(form) });
+  let n = 0;
+  const name = () => `${"i".repeat(40)}${String(++n).padStart(3, "0")}`;
+  const ORIGIN = { app_id: CHAT_APP, tenant_key: ORG, chat_name: "后端 <b>组</b>" };
+  const invite = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link") => (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, ORIGIN)) as { id: string; until: number; made: boolean };
+  /** Opens the address and signs in as an account: what the browser is shown when it is back from GitHub. */
+  const signIn = async (id: string, account: number): Promise<Response> => {
+    const begun = await post(`link/${id}/login`);
+    if (begun.status !== 303) return begun;
+    const authorize = new URL(begun.headers.get("location")!);
+    expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
+    const back = new URL(authorize.searchParams.get("redirect_uri")!);
+    back.searchParams.set("state", authorize.searchParams.get("state")!);
+    const code = `code${Math.random().toString(36).slice(2)}`;
+    world.codes.set(code, { account, challenge: authorize.searchParams.get("code_challenge")!, redirect: authorize.searchParams.get("redirect_uri")! });
+    back.searchParams.set("code", code);
+    return (exports as any).default.fetch(new Request(back));
+  };
+  const confirmOf = (html: string) => ({ visit: /name="visit" value="([^"]+)"/.exec(html)![1], confirm: /name="confirm" value="([^"]+)"/.exec(html)![1] });
+  const links = async (chat: string) => (await registry().chatRepos(TENANT, chat)).map((each: any) => each.repo);
+  const admin = (account: number, repo = PRIVATE) => world.admins.add(`${repo}:${account}`);
+  let chats = 0;
+  const fresh = () => `oc_self_${++chats}`;
+
+  it("links it when one who administers the repository signs in and confirms; nothing before that, and nothing of their sign-in kept", async () => {
+    const chat = fresh();
+    const { id } = await invite(chat);
+    // The address says nothing of what it is about, however often it is opened; opening settles nothing.
+    for (let i = 0; i < 3; i++) {
+      const opened = await web(`link/${id}`);
+      expect(opened.status).toBe(200);
+      const html = await opened.text();
+      for (const told of ["acme", "core", chat, "后端"]) expect(html, told).not.toContain(told);
+      expect(opened.headers.get("content-security-policy")).toContain("form-action 'self' https://github.com");
+    }
+    admin(7007);
+    const shown = await signIn(id, 7007);
+    expect(shown.status).toBe(200);
+    const html = await shown.text();
+    // What they would confirm: the repository, the chat by its name as plain text, and who they are.
+    expect(html).toContain("acme/core");
+    expect(html).toContain("@user7007");
+    expect(html).toContain("后端 &#60;b&#62;组&#60;/b&#62;");
+    expect(html).not.toContain("<b>");
+    // (The page loaded again, as a browser does: nothing new comes of it, and what it held is still to be confirmed.)
+    expect((await web(`oauth/callback?state=l.${confirmOf(html).visit}&code=again`)).status).toBe(400);
+    // Signing in linked nothing, and their token is still held (to ask again with).
+    expect(await links(chat)).toEqual([]);
+    expect(world.givenBack).toEqual([]);
+    const done = await post("link/confirm", confirmOf(html));
+    expect(done.status).toBe(200);
+    expect(await done.text()).toContain("已绑定");
+    expect(await registry().chatRepos(TENANT, chat)).toMatchObject([{ repo: PRIVATE, linked_by: "github:user7007", repo_id: 102, app_id: CHAT_APP, tenant_key: ORG }]);
+    expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: chat }) }, PRIVATE, "read")).toBe(true);
+    // Their token went back to GitHub, and nothing is kept of the visit: neither it nor the address does anything again.
+    expect(world.givenBack).toHaveLength(1);
+    expect(world.tokens.get(world.givenBack[0])).toMatchObject({ account: 7007, good: false });
+    expect((await post("link/confirm", confirmOf(html))).status).toBe(400);
+    expect((await web(`link/${id}`)).status).toBe(400);
+    expect((await signIn(id, 7007)).status).toBe(400);
+    // (No account is tied to anyone by it: the one who confirmed is nobody's here.)
+    expect(await registry().githubPersonGrant(TENANT, "7007")).toBeFalsy();
+  });
+
+  it("shows everyone who may not confirm the same words, whatever the reason, and leaves the invitation as it was", async () => {
+    admin(8, "other/thing");
+    admin(8, "acme/ghost");
+    admin(8);
+    const outside = fresh();
+    world.external.add(outside);
+    const told: string[] = [];
+    for (const [chat, repo, account] of [[fresh(), PRIVATE, 9], [fresh(), "acme/ghost", 8], [fresh(), "other/thing", 8], [outside, PRIVATE, 8]] as const) {
+      const { id } = await invite(chat, repo);
+      const shown = await signIn(id, account);
+      expect(shown.status, repo).toBe(403);
+      told.push(await shown.text());
+      expect(told.at(-1)).not.toContain(repo);
+      expect(await links(chat)).toEqual([]);
+      expect(await registry().chatLinkInvitation(id)).toMatchObject({ id });
+    }
+    // (Also a chat verified through an app that is no longer this tenant's.)
+    await registry().createTenant("elsewhere-l", "elsewhere");
+    await registry().setFeishuApp("elsewhere-l", { app_id: "cli_moved_l", app_secret: "s", bot_open_id: "ou_b", transport: "long_connection" });
+    const moved = (await registry().inviteChatLink(name(), "link", TENANT, fresh(), PRIVATE, { ...ORIGIN, app_id: "cli_moved_l" })) as { id: string };
+    const refused = await signIn(moved.id, 8);
+    expect(refused.status).toBe(403);
+    told.push(await refused.text());
+    // (And a name that means one repository to them and another to the tenant, by GitHub's numbers.)
+    const two = await invite(fresh());
+    let asked = 0;
+    // (What they are answered was read before this; what the tenant is answered, after.)
+    world.duringRepo = async () => void (++asked === 1 && world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 998 }));
+    const differs = await signIn(two.id, 8);
+    world.duringRepo = undefined;
+    expect(asked).toBe(2);
+    expect(differs.status).toBe(403);
+    told.push(await differs.text());
+    expect(new Set(told).size).toBe(1);
+    // Each of their tokens went back.
+    expect(world.givenBack).toHaveLength(6);
+    // An address there is none of, one of another shape, a visit there is none of, a visit come back twice.
+    expect((await web(`link/${"x".repeat(43)}`)).status).toBe(400);
+    expect((await post(`link/${"x".repeat(43)}/login`)).status).toBe(400);
+    expect((await web(`oauth/callback?state=l.${"v".repeat(43)}&code=abc`)).status).toBe(400);
+    const { id } = await invite(fresh());
+    const begun = new URL((await post(`link/${id}/login`)).headers.get("location")!);
+    const back = `oauth/callback?state=${begun.searchParams.get("state")}&error=access_denied`;
+    expect((await web(back)).status).toBe(200);
+    expect((await web(back)).status).toBe(400);
+  });
+
+  it("asks everything again as they confirm: no longer administering, another repository under the name, a chat that took in outsiders, a word that is not the page's", async () => {
+    const changes: [string, (chat: string) => void][] = [
+      ["demoted", () => world.admins.delete(`${PRIVATE}:11`)],
+      ["renamed", () => world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 999 })],
+      ["outsiders", (chat) => world.external.add(chat)],
+    ];
+    for (const [what, change] of changes) {
+      installWorld();
+      admin(11);
+      const chat = fresh();
+      const { id } = await invite(chat);
+      const html = await (await signIn(id, 11)).text();
+      change(chat);
+      const done = await post("link/confirm", confirmOf(html));
+      expect(done.status, what).toBe(403);
+      expect(await links(chat), what).toEqual([]);
+      expect(world.givenBack, what).toHaveLength(1);
+      // The visit is over; the invitation is not.
+      expect((await post("link/confirm", confirmOf(html))).status).toBe(400);
+      expect(await registry().chatLinkInvitation(id)).toMatchObject({ id });
+    }
+    installWorld();
+    admin(11);
+    const chat = fresh();
+    const { id } = await invite(chat);
+    const page = confirmOf(await (await signIn(id, 11)).text());
+    expect((await post("link/confirm", { ...page, confirm: "w".repeat(43) })).status).toBe(400);
+    expect(await links(chat)).toEqual([]);
+    // (Their own word still does.)
+    expect((await post("link/confirm", page)).status).toBe(200);
+    // A visit is good for a few minutes from its beginning.
+    const late = await invite(fresh());
+    const held = confirmOf(await (await signIn(late.id, 11)).text());
+    vi.useFakeTimers({ now: Date.now() + 11 * 60_000, toFake: ["Date"] });
+    try {
+      expect((await post("link/confirm", held)).status).toBe(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is settled once: of two who confirm, one links; and there is one invitation at a time for a chat and a repository, a few for a chat, none where there is nothing to confirm", async () => {
+    admin(12);
+    admin(13);
+    const chat = fresh();
+    const first = await invite(chat);
+    expect(first.made).toBe(true);
+    // Asked for again while it is open: the same one.
+    expect(await invite(chat)).toEqual({ id: first.id, until: first.until, made: false });
+    const [a, b] = [confirmOf(await (await signIn(first.id, 12)).text()), confirmOf(await (await signIn(first.id, 13)).text())];
+    const ended = await Promise.all([post("link/confirm", a), post("link/confirm", b)]);
+    expect(ended.map((each) => each.status).sort()).toEqual([200, 400]);
+    expect(await registry().chatRepos(TENANT, chat)).toHaveLength(1);
+    // (Nothing is kept of either visit, the other's sealed token least of all.)
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => expect(state.storage.sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ?", first.id).toArray()).toEqual([]));
+    // Linked by other means between their being shown and their confirming: found linked, the link left as it was made.
+    const other = fresh();
+    const meanwhile = confirmOf(await (await signIn((await invite(other)).id, 12)).text());
+    const made = await registry().linkChatRepo(TENANT, other, PRIVATE);
+    const found = await post("link/confirm", meanwhile);
+    expect([found.status, await found.text()]).toEqual([200, expect.stringContaining("已经绑定过了")]);
+    expect(await registry().chatRepos(TENANT, other)).toMatchObject([{ version: made.version, linked_by: null }]);
+    // Linked: nothing to invite to. Not linked: nothing to take away.
+    expect(await registry().inviteChatLink(name(), "link", TENANT, chat, PRIVATE, ORIGIN)).toBe("linked");
+    expect(await registry().inviteChatLink(name(), "unlink", TENANT, chat, PUBLIC, ORIGIN)).toBe("not_linked");
+    // A few open at a time for one chat.
+    const busy = fresh();
+    for (let i = 0; i < 5; i++) expect(await registry().inviteChatLink(name(), "link", TENANT, busy, `acme/r${i}`, ORIGIN)).toMatchObject({ made: true });
+    expect(await registry().inviteChatLink(name(), "link", TENANT, busy, "acme/r5", ORIGIN)).toBe("busy");
+    // A chat that has as many as it may: none; and one that filled up after the invitation is told so as it confirms, with the invitation left for when there is room.
+    const full = fresh();
+    const waiting = await invite(full);
+    const page = confirmOf(await (await signIn(waiting.id, 12)).text());
+    for (let i = 0; i < 10; i++) await registry().linkChatRepo(TENANT, full, `acme/r${i}`);
+    expect(await registry().inviteChatLink(name(), "link", TENANT, full, PUBLIC, ORIGIN)).toBe("full");
+    const refused = await post("link/confirm", page);
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).not.toContain("acme/r");
+    expect(await registry().chatLinkInvitation(waiting.id)).toMatchObject({ id: waiting.id });
+    // Only so many openings of one invitation are under way at a time.
+    const crowded = await invite(fresh());
+    for (let i = 0; i < 20; i++) expect((await post(`link/${crowded.id}/login`)).status).toBe(303);
+    expect((await post(`link/${crowded.id}/login`)).status).toBe(400);
+  });
+
+  it("takes a link away the same way", async () => {
+    admin(14);
+    const chat = fresh();
+    await registry().linkChatRepo(TENANT, chat, PRIVATE);
+    await registry().linkChatRepo(TENANT, chat, PUBLIC);
+    const { id } = await invite(chat, PRIVATE, "unlink");
+    const html = await (await signIn(id, 14)).text();
+    expect(html).toContain("确认解除");
+    expect(await links(chat)).toHaveLength(2);
+    expect((await post("link/confirm", confirmOf(html))).status).toBe(200);
+    expect(await links(chat)).toEqual([PUBLIC]);
   });
 });
 
