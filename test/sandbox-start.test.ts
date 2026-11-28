@@ -754,9 +754,9 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
   it("keeps, with what it left, under what it worked with such a credential; that is lent on and gone on from only under that same right, however often", async () => {
     const link = (version: string) => ({ repo: "acme/core", version, app_id: null, tenant_key: null });
     let linked = [link("v1")];
-    // (after: what the links are from the second asking on, for a link taken away while a credential is being lent.)
-    let after: typeof linked | undefined;
-    const registryOf = { getByName: () => ({ chatRepos: async () => { const now = linked; if (after) [linked, after] = [after, undefined]; return now; }, feishuAppsOf: async () => [], tenantForGithubInstallation: async () => "t" }) };
+    // (gone: after how many more askings the links are none, for a link taken away while a credential is being lent.)
+    let gone: number | undefined;
+    const registryOf = { getByName: () => ({ chatRepos: async () => { const now = linked; if (gone !== undefined && --gone === 0) [linked, gone] = [[], undefined]; return now; }, feishuAppsOf: async () => [], tenantForGithubInstallation: async () => "t" }) };
     // A task of a chat linked to its repository reads with the tenant's credential: under which link is kept from then on.
     const made = fixture();
     Object.assign((made.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
@@ -770,9 +770,11 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
       expect(await made.task.githubToken()).toBeUndefined();
     }
     // Taken away in the moment between its being asked for and its being handed over: not handed over.
+    // (Asked once for one that reads, of which there is none here, and once for the one there is; then once more as it is handed over.)
     linked = [link("v1")];
-    after = [];
+    gone = 2;
     expect(await made.task.githubFetchToken()).toBeUndefined();
+    expect(linked).toEqual([]);
     linked = [link("v1")];
     expect(await made.task.githubFetchToken()).toBe("dev-token");
     ended(made.container, { code: "0", events: DONE });
