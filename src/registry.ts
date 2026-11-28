@@ -6,6 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "./env";
+import { giveBack, openForVisit } from "./connectors/link-token";
 import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits";
 
 /** Which Doubao app a chat app's people are served with, and how a person is known to be the same on both sides. */
@@ -148,11 +149,11 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS chat_link_invitations (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL,
         app_id TEXT NOT NULL, tenant_key TEXT NOT NULL, created_at INTEGER NOT NULL, until INTEGER NOT NULL,
-        settled_at INTEGER, settled_by TEXT, outcome TEXT, version TEXT, chat_name TEXT
+        settled_at INTEGER, settled_by TEXT, outcome TEXT, version TEXT, chat_name TEXT, link_version TEXT
       );
       CREATE TABLE IF NOT EXISTS chat_link_visits (
         visit TEXT PRIMARY KEY, invitation TEXT NOT NULL, verifier TEXT NOT NULL, created_at INTEGER NOT NULL,
-        stage TEXT NOT NULL, token TEXT, confirm TEXT, account TEXT, repo_id INTEGER
+        stage TEXT NOT NULL, token TEXT, confirm TEXT, account TEXT, repo_id INTEGER, browser TEXT NOT NULL, ended INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0
       );
     `);
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
@@ -443,111 +444,175 @@ export class Registry extends DurableObject<Env> {
    * An invitation to link a chat to a repository, or to take that link away: made where there is
    * something to confirm (no link yet and room for one; or a link to take away). While one for the
    * same chat, repository and purpose is open, that one is answered with, not another; and a chat
-   * has only so many open at a time.
+   * has only so many open at a time. One to take a link away is for that very link: where the link
+   * has since been taken away and made anew, it is over, and another is made for the one there is.
    */
-  async inviteChatLink(id: string, kind: "link" | "unlink", tenant: string, chat: string, repo: string, origin: { app_id: string; tenant_key: string; chat_name?: string }, now = Date.now()): Promise<{ id: string; until: number; made: boolean } | "linked" | "not_linked" | "full" | "busy"> {
+  async inviteChatLink(id: string, kind: "link" | "unlink", tenant: string, chat: string, repo: string, origin: { app_id: string; tenant_key: string; chat_name: string }, now = Date.now()): Promise<{ id: string; until: number; made: boolean } | "linked" | "not_linked" | "full" | "busy"> {
     this.#requireTenant(tenant);
     if (!/^[A-Za-z0-9_-]{40,50}$/.test(id)) throw new Error("an invitation is named by a long random word");
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("repo must be owner/name");
     if (!origin.app_id || !origin.tenant_key) throw new Error("an invitation is for a chat verified through an app, of an organisation");
+    // (Whoever confirms may never have seen the chat: they are told which it is, by its name.)
+    if (!origin.chat_name?.trim()) throw new Error("an invitation is for a chat that can be named to whoever confirms");
     const sql = this.ctx.storage.sql;
     const name = repo.toLowerCase();
     sql.exec("DELETE FROM chat_link_invitations WHERE until < ?", now - 7 * 24 * 60 * 60_000);
-    const links = sql.exec<{ repo: string }>("SELECT repo FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat).toArray();
-    const linked = links.some((each) => each.repo === name);
+    const links = sql.exec<{ repo: string; version: string }>("SELECT repo, version FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat).toArray();
+    const linked = links.find((each) => each.repo === name);
     if (kind === "link" && linked) return "linked";
     if (kind === "link" && links.length >= MAX_CHAT_REPOS) return "full";
     if (kind === "unlink" && !linked) return "not_linked";
+    const of = kind === "unlink" ? linked!.version : null;
+    sql.exec("UPDATE chat_link_invitations SET until = ? WHERE tenant = ? AND chat = ? AND repo = ? AND kind = 'unlink' AND settled_at IS NULL AND link_version IS NOT ?", now, tenant, chat, name, kind === "unlink" ? of : "");
     const open = sql.exec<{ id: string; repo: string; kind: string; until: number }>("SELECT id, repo, kind, until FROM chat_link_invitations WHERE tenant = ? AND chat = ? AND settled_at IS NULL AND until > ?", tenant, chat, now).toArray();
     const there = open.find((each) => each.repo === name && each.kind === kind);
     if (there) return { id: there.id, until: there.until, made: false };
     if (open.length >= MAX_OPEN_CHAT_LINK_INVITATIONS) return "busy";
     const until = now + CHAT_LINK_INVITATION_MS;
-    sql.exec("INSERT INTO chat_link_invitations (id, kind, tenant, chat, repo, app_id, tenant_key, created_at, until, chat_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, kind, tenant, chat, name, origin.app_id, origin.tenant_key, now, until, origin.chat_name?.slice(0, 100) ?? null);
+    sql.exec("INSERT INTO chat_link_invitations (id, kind, tenant, chat, repo, app_id, tenant_key, created_at, until, chat_name, link_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, kind, tenant, chat, name, origin.app_id, origin.tenant_key, now, until, origin.chat_name.trim().slice(0, 100), of);
     return { id, until, made: true };
+  }
+
+  #invitation(id: string, now: number): ChatLinkInvitation | null {
+    const row = this.ctx.storage.sql.exec<ChatLinkInvitation>("SELECT id, kind, tenant, chat, repo, app_id, tenant_key, until, chat_name, link_version FROM chat_link_invitations WHERE id = ? AND settled_at IS NULL AND until > ?", id, now).toArray()[0];
+    return row ? { ...row } : null;
   }
 
   /** An invitation, while it is open: not settled, and not past its time. */
   async chatLinkInvitation(id: string, now = Date.now()): Promise<ChatLinkInvitation | null> {
-    const row = this.ctx.storage.sql.exec<ChatLinkInvitation>("SELECT id, kind, tenant, chat, repo, app_id, tenant_key, until, chat_name FROM chat_link_invitations WHERE id = ? AND settled_at IS NULL AND until > ?", id, now).toArray()[0];
-    return row ? { ...row } : null;
+    return this.#invitation(id, now);
   }
 
   /**
    * One opening of an invitation in a browser, about to sign in. An invitation can be opened many
-   * times, by whoever has its address: none of that settles it. No more at a time than a few, and
-   * each is forgotten (with what it kept) a few minutes on.
+   * times, by whoever has its address: none of that settles it. No more at a time than a few. A
+   * visit is of the browser it began in (by the digest of a word only that browser was given), and
+   * is over a few minutes on, whatever became of it: seen to by the alarm.
    */
-  async openChatLinkVisit(id: string, visit: string, verifier: string, now = Date.now()): Promise<boolean> {
+  async openChatLinkVisit(id: string, visit: string, verifier: string, browser: string, now = Date.now()): Promise<boolean> {
     const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM chat_link_visits WHERE created_at < ?", now - CHAT_LINK_VISIT_MS);
-    if (!/^[A-Za-z0-9_-]{40,50}$/.test(visit) || !(await this.chatLinkInvitation(id, now))) return false;
-    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ?", id).toArray().length >= MAX_CHAT_LINK_VISITS) return false;
-    sql.exec("INSERT INTO chat_link_visits (visit, invitation, verifier, created_at, stage) VALUES (?, ?, ?, ?, 'opened')", visit, id, verifier, now);
+    if (!/^[A-Za-z0-9_-]{40,50}$/.test(visit) || !/^[0-9a-f]{64}$/.test(browser) || !this.#invitation(id, now)) return false;
+    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND ended = 0 AND created_at >= ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) return false;
+    sql.exec("INSERT INTO chat_link_visits (visit, invitation, verifier, created_at, stage, browser) VALUES (?, ?, ?, ?, 'opened', ?)", visit, id, verifier, now, browser);
+    await this.#seeTo(now + CHAT_LINK_VISIT_MS);
     return true;
   }
 
-  /** The browser of a visit came back from signing in: once. With what the sign-in is finished with, and the invitation. */
-  async returnChatLinkVisit(visit: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; verifier: string } | null> {
+  /** The browser of a visit came back from signing in: once, and only the browser it began in. With what the sign-in is finished with, and the invitation. */
+  async returnChatLinkVisit(visit: string, browser: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; verifier: string } | null> {
     const sql = this.ctx.storage.sql;
-    const row = sql.exec<{ invitation: string; verifier: string }>("UPDATE chat_link_visits SET stage = 'returned' WHERE visit = ? AND stage = 'opened' AND created_at >= ? RETURNING invitation, verifier", visit, now - CHAT_LINK_VISIT_MS).toArray()[0];
     // (One that has come back already is left as it is: the page shown then may be loaded again, and what it holds is still to be confirmed.)
+    const row = sql.exec<{ invitation: string; verifier: string }>("UPDATE chat_link_visits SET stage = 'returned' WHERE visit = ? AND browser = ? AND stage = 'opened' AND ended = 0 AND created_at >= ? RETURNING invitation, verifier", visit, browser, now - CHAT_LINK_VISIT_MS).toArray()[0];
     if (!row) return null;
-    const invitation = await this.chatLinkInvitation(row.invitation, now);
-    if (!invitation) return void sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", visit), null;
+    const invitation = this.#invitation(row.invitation, now);
+    if (!invitation) return void (await this.endChatLinkVisit(visit)), null;
     return { invitation, verifier: row.verifier };
   }
 
   /** What is kept of a visit between the person being shown what they would confirm and their confirming: their token, sealed; the word their page was given (by its digest); and which repository, by GitHub's number, they were shown. */
   async holdChatLinkVisit(visit: string, token: string, confirm: string, account: string, repoId: number): Promise<boolean> {
-    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', token = ?, confirm = ?, account = ?, repo_id = ? WHERE visit = ? AND stage = 'returned' RETURNING visit", token, confirm, account, repoId, visit).toArray().length > 0;
+    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', token = ?, confirm = ?, account = ?, repo_id = ? WHERE visit = ? AND stage = 'returned' AND ended = 0 RETURNING visit", token, confirm, account, repoId, visit).toArray().length > 0;
   }
 
-  /** A visit that is held, to whoever has the word its page was given. */
-  async heldChatLinkVisit(visit: string, confirm: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null> {
-    const row = this.ctx.storage.sql.exec<{ invitation: string; token: string; account: string; repo_id: number }>("SELECT invitation, token, account, repo_id FROM chat_link_visits WHERE visit = ? AND stage = 'held' AND confirm = ? AND created_at >= ?", visit, confirm, now - CHAT_LINK_VISIT_MS).toArray()[0];
-    const invitation = row ? await this.chatLinkInvitation(row.invitation, now) : null;
+  #held(visit: string, confirm: string, browser: string, now: number): { invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null {
+    const row = this.ctx.storage.sql.exec<{ invitation: string; token: string; account: string; repo_id: number }>("SELECT invitation, token, account, repo_id FROM chat_link_visits WHERE visit = ? AND stage = 'held' AND ended = 0 AND confirm = ? AND browser = ? AND created_at >= ?", visit, confirm, browser, now - CHAT_LINK_VISIT_MS).toArray()[0];
+    const invitation = row ? this.#invitation(row.invitation, now) : null;
     return row && invitation ? { invitation, token: row.token, account: row.account, repo_id: row.repo_id } : null;
   }
 
-  /** A visit is over, however: nothing is kept of it. */
-  async dropChatLinkVisit(visit: string): Promise<void> {
-    this.ctx.storage.sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", visit);
+  /** A visit that is held, to whoever has the word its page was given, in the browser it began in. */
+  async heldChatLinkVisit(visit: string, confirm: string, browser: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null> {
+    return this.#held(visit, confirm, browser, now);
+  }
+
+  /** A visit is over, however. What it kept is seen to at once: the token given back to GitHub, and then nothing kept. */
+  async endChatLinkVisit(visit: string, token?: string): Promise<void> {
+    // (With a token, sealed, that it had not come to keep yet: kept now, to be given back like any other.)
+    this.ctx.storage.sql.exec("UPDATE chat_link_visits SET ended = 1, token = COALESCE(?, token) WHERE visit = ?", token ?? null, visit);
+    await this.#seeTo(Date.now());
   }
 
   /**
    * The person of a held visit confirmed, and what they confirm was checked again just now: the
-   * invitation is settled, once, and in the same step the link is made (or taken away). Two who
-   * confirm the same invitation, or two invitations for the same link: one makes it, the other
-   * finds it made. Nothing where the visit or the invitation is no longer good. Every visit of the
-   * invitation is forgotten with it.
+   * invitation is settled, once, and in the same step the link is made (or taken away), with
+   * nothing able to come between. Asked again in that step, of what is kept here: that the app the
+   * chat was verified through is still the tenant's, and the installation the repository was seen
+   * under too. Two who confirm the same invitation: one makes the link, the other finds the
+   * invitation settled. A link there is already (made by other means meanwhile) is left as it
+   * was. Taking away is of the very link the invitation was made for: another by that name is not
+   * touched. Every visit of the invitation is over with it.
    */
-  async settleChatLink(visit: string, confirm: string, seen: { repo_id: number; installation?: string; login: string }, now = Date.now()): Promise<{ outcome: "linked" | "already" | "full" | "unlinked"; invitation: ChatLinkInvitation; version?: string } | null> {
-    const held = await this.heldChatLinkVisit(visit, confirm, now);
-    if (!held) return null;
+  async settleChatLink(visit: string, confirm: string, browser: string, seen: { repo_id: number; installation?: string; login: string }, now = Date.now()): Promise<{ outcome: "linked" | "already" | "full" | "unlinked" | "changed"; invitation: ChatLinkInvitation; version?: string } | null> {
     const sql = this.ctx.storage.sql;
-    const { invitation } = held;
-    const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];
-    let outcome: "linked" | "already" | "full" | "unlinked";
-    let version: string | undefined = there?.version;
-    if (invitation.kind === "unlink") {
-      if (there) await this.unlinkChatRepo(invitation.tenant, invitation.chat, invitation.repo);
-      outcome = "unlinked";
-      version = undefined;
-    } else if (there) outcome = "already";
-    else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", invitation.tenant, invitation.chat).toArray().length >= MAX_CHAT_REPOS) outcome = "full";
-    else {
-      const made = await this.linkChatRepo(invitation.tenant, invitation.chat, invitation.repo, { by: `github:${seen.login}`, repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), app_id: invitation.app_id, tenant_key: invitation.tenant_key });
-      outcome = "linked";
-      version = made!.version;
+    const settled = this.ctx.storage.transactionSync(() => {
+      const held = this.#held(visit, confirm, browser, now);
+      if (!held) return null;
+      const { invitation } = held;
+      if (sql.exec<{ tenant: string }>("SELECT tenant FROM feishu_apps WHERE app_id = ?", invitation.app_id).toArray()[0]?.tenant !== invitation.tenant) return null;
+      if (seen.installation !== undefined && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", seen.installation).toArray()[0]?.tenant !== invitation.tenant) return null;
+      const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];
+      let outcome: "linked" | "already" | "full" | "unlinked" | "changed";
+      let version: string | undefined = there?.version;
+      if (invitation.kind === "unlink") {
+        if (there && there.version !== invitation.link_version) outcome = "changed";
+        else {
+          sql.exec("DELETE FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo);
+          sql.exec("DELETE FROM chat_repos WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo);
+          sql.exec("DELETE FROM chat_repos_gone");
+          outcome = "unlinked";
+          version = undefined;
+        }
+      } else if (there) outcome = "already";
+      else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", invitation.tenant, invitation.chat).toArray().length >= MAX_CHAT_REPOS) outcome = "full";
+      else {
+        version = crypto.randomUUID();
+        sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", invitation.tenant, invitation.chat, invitation.repo, version, now, `github:${seen.login}`, seen.repo_id, seen.installation ?? null, invitation.app_id, invitation.tenant_key);
+        outcome = "linked";
+      }
+      // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
+      if (outcome === "full") sql.exec("UPDATE chat_link_visits SET ended = 1 WHERE visit = ?", visit);
+      else {
+        sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ? WHERE id = ?", now, seen.login, outcome, version ?? null, invitation.id);
+        sql.exec("UPDATE chat_link_visits SET ended = 1 WHERE invitation = ?", invitation.id);
+      }
+      return { outcome, invitation, ...(version ? { version } : {}) };
+    });
+    await this.#seeTo(now);
+    return settled;
+  }
+
+  /** The alarm is set for no later than this. */
+  async #seeTo(at: number): Promise<void> {
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || set > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * Sees to the visits that are over (ended, or past their time, whatever became of the browser):
+   * each one's token is given back to GitHub, and only then is nothing kept of it. Where GitHub
+   * does not say the token is no good now, it is tried again a little later, a few times; after
+   * that what is kept is removed all the same, and that it was not given back is noted (never the
+   * token, nor whose).
+   */
+  async alarm(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec("UPDATE chat_link_visits SET ended = 1 WHERE created_at < ?", now - CHAT_LINK_VISIT_MS);
+    let again = false;
+    for (const over of sql.exec<{ visit: string; token: string | null; tries: number }>("SELECT visit, token, tries FROM chat_link_visits WHERE ended = 1").toArray()) {
+      const back = over.token === null ? true : await openForVisit(this.env, over.visit, over.token).then((token) => giveBack(this.env, token), () => true);
+      if (back || over.tries + 1 >= CHAT_LINK_TOKEN_TRIES) {
+        if (!back) console.log(JSON.stringify({ chat_link_token: "not_given_back" }));
+        sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", over.visit);
+      } else {
+        sql.exec("UPDATE chat_link_visits SET tries = tries + 1 WHERE visit = ?", over.visit);
+        again = true;
+      }
     }
-    // (Full: nothing was done, and the invitation stays open for when there is room.)
-    if (outcome !== "full") {
-      sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ? WHERE id = ?", now, seen.login, outcome, version ?? null, invitation.id);
-      sql.exec("DELETE FROM chat_link_visits WHERE invitation = ?", invitation.id);
-    } else sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", visit);
-    return { outcome, invitation, ...(version ? { version } : {}) };
+    const next = sql.exec<{ at: number | null }>("SELECT MIN(created_at) AS at FROM chat_link_visits WHERE ended = 0").one().at;
+    const at = Math.min(again ? Date.now() + 60_000 : Infinity, next === null ? Infinity : next + CHAT_LINK_VISIT_MS);
+    if (Number.isFinite(at)) await this.ctx.storage.setAlarm(at);
   }
 
   /** A tenant's name, as its operator gave it. */
@@ -774,11 +839,13 @@ export const CHAT_LINK_INVITATION_MS = 24 * 60 * 60_000;
 export const CHAT_LINK_VISIT_MS = 10 * 60_000;
 /** How many invitations one chat can have open at a time. */
 export const MAX_OPEN_CHAT_LINK_INVITATIONS = 5;
+/** How often GitHub is asked to take a visit's token back before what is kept of it is removed all the same. */
+export const CHAT_LINK_TOKEN_TRIES = 5;
 /** How many openings of one invitation are under way at a time. */
 export const MAX_CHAT_LINK_VISITS = 20;
 
 /** An open invitation: which chat (verified through which app, of which organisation), which repository, to link or to unlink, and until when. */
-export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string | null };
+export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string; link_version: string | null };
 
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;

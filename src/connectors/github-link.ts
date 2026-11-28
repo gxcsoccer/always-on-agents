@@ -16,7 +16,10 @@
  *     consequence and asked, and what they send back carries a word only their page was given.
  *   - Their sign-in is for this alone. It is tied to nobody in the chat, kept nowhere but sealed
  *     with the visit for the minutes between being shown and confirming (so that GitHub can be
- *     asked again at that moment), and given back to GitHub when the visit is over.
+ *     asked again at that moment), and given back to GitHub when the visit is over, however it
+ *     ends: whoever keeps the visit sees to that, also where the browser never comes back.
+ *   - A visit is of the browser it began in. The address can be handed on, and whoever opens it
+ *     begins a visit of their own; a sign-in that someone else began cannot be finished by them.
  *   - At the moment of confirming everything is asked again: the invitation, that the chat is
  *     still the organisation's own, that they still administer the same repository, and that the
  *     repository is still one of the tenant's.
@@ -24,8 +27,9 @@
 import type { Env } from "../env";
 import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
-import { challengeOf, grantsKey, open, random, seal } from "./feishu-grant";
+import { challengeOf, random } from "./feishu-grant";
 import { github, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
+import { openForVisit, sealForVisit } from "./link-token";
 import type { ChatLinkInvitation } from "../registry";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -50,19 +54,12 @@ export function linkAddress(env: Env, id: string): string | undefined {
 /** A new name for an invitation. */
 export const linkName = () => random(32);
 
-async function key(env: Env, visit: string): Promise<CryptoKey> {
-  const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(grantsKey(env)!), "HKDF", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("always-on-agents chat link visit"), info: new TextEncoder().encode(visit) }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-}
-
-/** Gives a token back to GitHub: it was for one look, and is not kept. Tried once; it runs out by itself otherwise. */
-async function giveBack(env: Env, token: string): Promise<void> {
-  await fetch(`https://api.github.com/applications/${env.GITHUB_CLIENT_ID}/token`, {
-    method: "DELETE",
-    headers: { authorization: `Basic ${btoa(`${env.GITHUB_CLIENT_ID}:${env.GITHUB_CLIENT_SECRET}`)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "content-type": "application/json" },
-    body: JSON.stringify({ access_token: token }),
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => undefined);
+/** The cookie one visit's browser carries: named for the visit, so that several can be under way in one browser. */
+const cookieOf = (visit: string) => `__Host-lv-${visit.slice(0, 16)}`;
+/** The digest of the word this browser was given for the visit, if it carries one. */
+async function browserOf(request: Request, visit: string): Promise<string> {
+  const word = new RegExp(`(?:^|;\\s*)${cookieOf(visit)}=([A-Za-z0-9_-]{20,100})(?:;|$)`).exec(request.headers.get("cookie") ?? "")?.[1];
+  return word ? hex(word) : "";
 }
 
 /**
@@ -105,9 +102,11 @@ export async function linkLogin(env: Env, id: string): Promise<Response> {
   if (!NAME.test(id) || !setUp(env) || !redirect) return gone();
   const visit = random(32);
   const verifier = random(48);
-  if (!(await registry(env).openChatLinkVisit(id, visit, verifier))) return gone();
+  // A word for this browser alone: what comes back from GitHub, and the confirmation, are taken only from the browser that carries it.
+  const word = random(32);
+  if (!(await registry(env).openChatLinkVisit(id, visit, verifier, await hex(word)))) return gone();
   const to = `${AUTHORIZE}?${new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID!, redirect_uri: redirect, state: `l.${visit}`, code_challenge: await challengeOf(verifier), code_challenge_method: "S256" })}`;
-  return new Response(null, { status: 303, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  return new Response(null, { status: 303, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer", "set-cookie": `${cookieOf(visit)}=${word}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` } });
 }
 
 /** Their browser came back from GitHub. If they may confirm, they are shown what; nothing is linked yet. */
@@ -116,11 +115,11 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
   const visit = LINK_STATE.exec(url.searchParams.get("state") ?? "")?.[1];
   const redirect = redirectUri(env);
   if (!visit || !setUp(env) || !redirect) return gone();
-  const came = await registry(env).returnChatLinkVisit(visit);
+  const came = await registry(env).returnChatLinkVisit(visit, await browserOf(request, visit));
   if (!came) return gone();
+  // (However it ends short of being held: the visit is over, and a token that was issued goes with it, sealed, to be given back.)
   const over = async (shown: Response, token?: string) => {
-    await registry(env).dropChatLinkVisit(visit);
-    if (token) await giveBack(env, token);
+    await registry(env).endChatLinkVisit(visit, token ? await sealForVisit(env, visit, token).catch(() => undefined) : undefined);
     return shown;
   };
   let token: string | undefined;
@@ -137,10 +136,10 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
     const seen = await judged(env, came.invitation, token);
     if (!seen) return await over(notYours(), token);
     const confirm = random(32);
-    if (!(await registry(env).holdChatLinkVisit(visit, await seal(await key(env, visit), token, visit), await hex(confirm), account.login, seen.repo_id))) return await over(gone(), token);
+    if (!(await registry(env).holdChatLinkVisit(visit, await sealForVisit(env, visit, token), await hex(confirm), account.login, seen.repo_id))) return await over(gone(), token);
     const tenant = text((await registry(env).tenantName(came.invitation.tenant)) ?? came.invitation.tenant);
     // (The tenant's and the chat's names are as kept here with the invitation, never from the address, and written as plain text.)
-    const chat = came.invitation.chat_name ? `「${text(came.invitation.chat_name)}」` : "（发起请求的那个群）";
+    const chat = `「${text(came.invitation.chat_name)}」`;
     const repo = text(seen.name);
     const form = `<form method="post" action="/v1/github/link/confirm"><input type="hidden" name="visit" value="${visit}"><input type="hidden" name="confirm" value="${confirm}"><button type="submit">${came.invitation.kind === "link" ? "确认绑定" : "确认解除"}</button></form>`;
     return came.invitation.kind === "link"
@@ -163,27 +162,25 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
   const confirm = String(form?.get("confirm") ?? "");
   if (!NAME.test(visit) || !/^[A-Za-z0-9_-]{20,100}$/.test(confirm) || !setUp(env)) return gone();
   const word = await hex(confirm);
-  const held = await registry(env).heldChatLinkVisit(visit, word);
+  const browser = await browserOf(request, visit);
+  const held = await registry(env).heldChatLinkVisit(visit, word, browser);
   if (!held) return gone();
-  let token: string | undefined;
   try {
-    token = await open(await key(env, visit), held.token, visit);
-    const seen = await judged(env, held.invitation, token);
+    const seen = await judged(env, held.invitation, await openForVisit(env, visit, held.token));
     // (And the repository is the one they were shown: a name can come to mean another.)
     if (!seen || seen.repo_id !== held.repo_id) {
-      await registry(env).dropChatLinkVisit(visit);
+      await registry(env).endChatLinkVisit(visit);
       return notYours();
     }
-    const settled = await registry(env).settleChatLink(visit, word, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
-    if (!settled) return gone();
+    const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
+    if (!settled) return (await registry(env).endChatLinkVisit(visit), gone());
+    if (settled.outcome === "changed") return page("这项绑定已经变了", "这个群与这个仓库的绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请回到群里重新发起。", 409);
     console.log(JSON.stringify({ chat_link: settled.outcome, kind: held.invitation.kind }));
     if (settled.outcome === "full") return page("这个群的绑定已满", "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个。", 409);
     if (settled.outcome === "unlinked") return page("已解除", "这个群不再能使用这个仓库。可以关闭这个页面。");
-    return page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面；群里还在等待的请求会接着处理。");
+    return page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面。");
   } catch {
-    await registry(env).dropChatLinkVisit(visit);
+    await registry(env).endChatLinkVisit(visit);
     return notYours();
-  } finally {
-    if (token) await giveBack(env, token);
   }
 }
