@@ -416,8 +416,9 @@ export class TaskSandbox extends DurableObject<Env> {
       // (Nor lent anything while it goes on from other work: the two never go together.)
       // (Bound to a chat's link: that is the right its files come to be under, from the first, and nothing of a person's.)
       const chat = readChatLend(input.lend);
-      // (Nor together with going on from other work: that brings the right its files came under with it, and the two are not mixed.)
-      if (chat && (chat.scope !== input.brain || input.seed !== undefined || repositoryNamed(input.repository) !== chat.repo.toLowerCase())) {
+      // (Nor together with going on from other work, which names no repository of its own: that brings the right its
+      // files came under with it, and the two are not mixed.)
+      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase())) {
         this.ctx.storage.kv.put("closed", true);
         return { phase: "failed", error: "what this work was allowed under is not for this conversation and repository" };
       }
