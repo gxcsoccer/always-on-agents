@@ -220,7 +220,12 @@ export class GithubGrant extends DurableObject<Env> {
       return true;
     });
     if (!written) {
-      if (claimed.how === "new") await registry(this.env).releaseGithubPerson(name, account, claimed.binding, before.generation);
+      // The note made for this try is taken back, unless another try of the same giving-up count
+      // has meanwhile been confirmed under that same binding: then the note is that one's, the
+      // grant holds it, and it stays. (Looked at now, as the grant stands.)
+      const now = await this.#load();
+      const held = now !== undefined && now.bound === Number(account) && now.binding === claimed.binding;
+      if (claimed.how === "new" && !held) await registry(this.env).releaseGithubPerson(name, account, claimed.binding, before.generation);
       return undefined;
     }
     void this.ctx.storage.setAlarm(now);
