@@ -56,6 +56,11 @@ export const linkName = () => random(32);
 
 /** The cookie one visit's browser carries: named for the visit, so that several can be under way in one browser. */
 const cookieOf = (visit: string) => `__Host-lv-${visit.slice(0, 16)}`;
+/** A last page of a visit: the browser is told to forget the visit's cookie with it. */
+function forgetting(shown: Response, visit: string): Response {
+  shown.headers.append("set-cookie", `${cookieOf(visit)}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax`);
+  return shown;
+}
 /** The digest of the word this browser was given for the visit, if it carries one. */
 async function browserOf(request: Request, visit: string): Promise<string> {
   const word = new RegExp(`(?:^|;\\s*)${cookieOf(visit)}=([A-Za-z0-9_-]{20,100})(?:;|$)`).exec(request.headers.get("cookie") ?? "")?.[1];
@@ -76,6 +81,13 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     const seen = await github(token, `/repos/${invitation.repo}`);
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
     if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo || theirs.permissions?.admin !== true) return undefined;
+    // Taking a link away asks less: the repository may no longer be one of the tenant's at all (taken out of the
+    // installation since), and the link is then all the more to be taken away. It is the repository the link was
+    // made for, by GitHub's number, where the link has one.
+    if (invitation.kind === "unlink") {
+      const link = (await registry(env).chatRepos(invitation.tenant, invitation.chat)).find((each) => each.repo === invitation.repo);
+      return link && (link.repo_id === null || link.repo_id === theirs.id) ? { repo_id: theirs.id, name: theirs.full_name } : undefined;
+    }
     const ours = await repositoryOf(env, invitation.tenant, invitation.repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
     if (typeof ours !== "object" || ours.id !== theirs.id) return undefined;
     return { repo_id: ours.id, name: ours.name, ...(ours.installation ? { installation: ours.installation } : {}) };
@@ -120,7 +132,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
   // (However it ends short of being held, the visit is over. A token that was issued is in keeping by then, and goes back with it.)
   const over = async (shown: Response) => {
     await registry(env).endChatLinkVisit(visit);
-    return shown;
+    return forgetting(shown, visit);
   };
   let token: string | undefined;
   try {
@@ -183,17 +195,17 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
     // (And the repository is the one they were shown: a name can come to mean another.)
     if (!seen || seen.repo_id !== held.repo_id) {
       await registry(env).endChatLinkVisit(visit);
-      return notYours();
+      return forgetting(notYours(), visit);
     }
     const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
-    if (!settled) return (await registry(env).endChatLinkVisit(visit), gone());
-    if (settled.outcome === "changed") return page("这项绑定已经变了", "这个群与这个仓库的绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请回到群里重新发起。", 409);
+    if (!settled) return (await registry(env).endChatLinkVisit(visit), forgetting(gone(), visit));
     console.log(JSON.stringify({ chat_link: settled.outcome, kind: held.invitation.kind }));
-    if (settled.outcome === "full") return page("这个群的绑定已满", "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个。", 409);
-    if (settled.outcome === "unlinked") return page("已解除", "这个群不再能使用这个仓库。可以关闭这个页面。");
-    return page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面。");
+    if (settled.outcome === "changed") return forgetting(page("这项绑定已经变了", "这个群与这个仓库的绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请回到群里重新发起。", 409), visit);
+    if (settled.outcome === "full") return forgetting(page("这个群的绑定已满", "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个。", 409), visit);
+    if (settled.outcome === "unlinked") return forgetting(page("已解除", "这个群不再能使用这个仓库。可以关闭这个页面。"), visit);
+    return forgetting(page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面。"), visit);
   } catch {
     await registry(env).endChatLinkVisit(visit);
-    return notYours();
+    return forgetting(notYours(), visit);
   }
 }

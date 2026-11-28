@@ -467,7 +467,11 @@ export class Registry extends DurableObject<Env> {
     if (kind === "link" && links.length >= MAX_CHAT_REPOS) return "full";
     if (kind === "unlink" && !linked) return "not_linked";
     const of = kind === "unlink" ? linked!.version : null;
-    sql.exec("UPDATE chat_link_invitations SET until = ? WHERE tenant = ? AND chat = ? AND repo = ? AND kind = 'unlink' AND settled_at IS NULL AND link_version IS NOT ?", now, tenant, chat, name, kind === "unlink" ? of : "");
+    // (With every visit of it: whoever has its page open can do nothing with it any more, and their token goes back now.)
+    for (const stale of sql.exec<{ id: string }>("UPDATE chat_link_invitations SET until = ? WHERE tenant = ? AND chat = ? AND repo = ? AND kind = 'unlink' AND settled_at IS NULL AND until > ? AND link_version IS NOT ? RETURNING id", now, tenant, chat, name, now, kind === "unlink" ? of : "").toArray()) {
+      this.#over("invitation = ?", stale.id, now);
+      await this.#seeTo(now);
+    }
     const open = sql.exec<{ id: string; repo: string; kind: string; until: number }>("SELECT id, repo, kind, until FROM chat_link_invitations WHERE tenant = ? AND chat = ? AND settled_at IS NULL AND until > ?", tenant, chat, now).toArray();
     const there = open.find((each) => each.repo === name && each.kind === kind);
     if (there) return { id: there.id, until: there.until, made: false };
@@ -496,7 +500,14 @@ export class Registry extends DurableObject<Env> {
   async openChatLinkVisit(id: string, visit: string, verifier: string, browser: string, now = Date.now()): Promise<boolean> {
     const sql = this.ctx.storage.sql;
     if (!/^[A-Za-z0-9_-]{40,50}$/.test(visit) || !/^[0-9a-f]{64}$/.test(browser) || !this.#invitation(id, now)) return false;
-    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND created_at > ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) return false;
+    // No more at a time than a few. Beginning one costs nothing and asks for nobody, so where there are that many, the
+    // oldest that has not come back from signing in makes room: whoever only begins visits cannot keep others out.
+    // (Those that have come back, each a sign-in someone made, are not put out; where all are such, this one waits.)
+    if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND created_at > ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) {
+      const oldest = sql.exec<{ visit: string }>("SELECT visit FROM chat_link_visits WHERE invitation = ? AND stage = 'opened' ORDER BY created_at, rowid LIMIT 1", id).toArray()[0];
+      if (!oldest) return false;
+      sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", oldest.visit);
+    }
     sql.exec("INSERT INTO chat_link_visits (visit, invitation, verifier, created_at, stage, browser) VALUES (?, ?, ?, ?, 'opened', ?)", visit, id, verifier, now, browser);
     await this.#seeTo(now + CHAT_LINK_VISIT_MS);
     return true;

@@ -1238,10 +1238,20 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(refused.status).toBe(409);
     expect(await refused.text()).not.toContain("acme/r");
     expect(await registry().chatLinkInvitation(waiting.id)).toMatchObject({ id: waiting.id });
-    // Only so many openings of one invitation are under way at a time.
+    // Only so many openings of one invitation are under way at a time. Beginning them keeps nobody out: the oldest that
+    // never came back from signing in makes room, and whoever administers the repository still gets through.
     const crowded = await invite(fresh());
-    for (let i = 0; i < 20; i++) expect((await post(`link/${crowded.id}/login`)).status).toBe(303);
-    expect((await post(`link/${crowded.id}/login`)).status).toBe(400);
+    const firstBegun = await post(`link/${crowded.id}/login`);
+    for (let i = 0; i < 25; i++) expect((await post(`link/${crowded.id}/login`)).status).toBe(303);
+    expect((await signIn(crowded.id, 12)).status).toBe(200);
+    expect((await back(`state=${new URL(firstBegun.headers.get("location")!).searchParams.get("state")}&code=x`)).status).toBe(400);
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => expect(state.storage.sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ?", crowded.id).toArray()).toHaveLength(20));
+    // Those that did come back are not put out for new ones: where every one is such, another waits.
+    const signedIn = await invite(fresh());
+    const pages: string[] = [];
+    for (let i = 0; i < 20; i++) pages.push(await (await signIn(signedIn.id, 12)).text());
+    expect((await post(`link/${signedIn.id}/login`)).status).toBe(400);
+    expect((await post("link/confirm", confirmOf(pages[0]))).status).toBe(200);
   });
 
   it("gives every token back, also where the browser never returns or the visit is over before the token comes, and tries each again by itself where GitHub does not say it is no good", async () => {
@@ -1348,8 +1358,23 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const html = await (await signIn(id, 14)).text();
     expect(html).toContain("确认解除");
     expect(await links(chat)).toHaveLength(2);
-    expect((await post("link/confirm", confirmOf(html))).status).toBe(200);
+    const done = await post("link/confirm", confirmOf(html));
+    expect(done.status).toBe(200);
+    // (The browser is told to forget the visit's cookie with the last page.)
+    expect(done.headers.get("set-cookie")).toMatch(/^__Host-lv-[A-Za-z0-9_-]{16}=; Path=\/; Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
     expect(await links(chat)).toEqual([PUBLIC]);
+    // A repository that is no longer the tenant's at all (taken out of what the tenant has): its link can still be taken
+    // away by whoever administers it, though not made.
+    const left = fresh();
+    world.repos.set("gone/away", { id: 777, private: true, full_name: "gone/away", members: [] });
+    admin(14, "gone/away");
+    await registry().linkChatRepo(TENANT, left, "gone/away", { repo_id: 777 });
+    expect((await signIn((await invite(left, "gone/away", "unlink")).id, 14)).status).toBe(200);
+    expect((await signIn((await invite(fresh(), "gone/away")).id, 14)).status).toBe(403);
+    // (Not where the name has come to mean another repository than the link was made for.)
+    const other = fresh();
+    await registry().linkChatRepo(TENANT, other, "gone/away", { repo_id: 778 });
+    expect((await signIn((await invite(other, "gone/away", "unlink")).id, 14)).status).toBe(403);
     // The link taken away and made anew after the invitation: another link, which that invitation does not take away.
     // One asked for now is another invitation, for the link there is.
     const again = fresh();
@@ -1363,7 +1388,13 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const stale = await invite(again, PRIVATE, "unlink");
     await registry().unlinkChatRepo(TENANT, again, PRIVATE);
     await registry().linkChatRepo(TENANT, again, PRIVATE);
+    // (Whoever has the stale one's page open: their token goes back now, not when the visit's time is over.)
+    await signIn(stale.id, 14);
+    await seenTo();
+    world.givenBack = [];
     const current = await invite(again, PRIVATE, "unlink");
+    await seenTo();
+    expect(backOf()).toEqual([14]);
     expect(current).toMatchObject({ made: true });
     expect(current.id).not.toBe(stale.id);
     expect(await registry().chatLinkInvitation(stale.id)).toBeNull();
