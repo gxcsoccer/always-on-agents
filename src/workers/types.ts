@@ -42,11 +42,13 @@ export type Prepared =
   | { kind: "ordinary" }
   | { kind: "refused"; reason: string }
   /**
-   * `follows`: that something may be named to follow such work all the same (see `then`). Left
-   * out, nothing may: what the work is bound to is lent for it alone, and may be gone by the time
-   * anything would follow.
+   * `shared`: what the work is bound to is the conversation's, not something lent to the one who
+   * asked. Such work need not have one person who asked for it (a timer's run may hand it over),
+   * and something may be named to follow it (see `then`). Left out, it is bound for the one person
+   * who asked, and nothing may follow: what it is bound to is lent for it alone, and may be gone
+   * by the time anything would follow.
    */
-  | { kind: "bound"; record: Record<string, unknown>; follows?: true }
+  | { kind: "bound"; record: Record<string, unknown>; shared?: true }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.
@@ -54,7 +56,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; follows?: true };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {

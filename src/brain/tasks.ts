@@ -249,7 +249,8 @@ export class Tasks implements Wakes {
     const wrote = task ? (this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", task.id)[0]?.from_id ?? null) : null;
     if (task && from !== wrote) throw new Error("this call was first made for something else; nothing further was started");
     // (So with one that was bound to something for the one who asked: how it stands is theirs to be told, and nobody else's.)
-    if (task && (wrote !== null || this.#s.rows("SELECT 1 FROM task_lends WHERE task_id = ?", task.id).length > 0)) {
+    // (One bound to something of the conversation's is not anyone's in particular.)
+    if (task && (wrote !== null || this.#s.rows("SELECT 1 FROM task_lends WHERE task_id = ? AND task_id NOT IN (SELECT task_id FROM task_lends_shared)", task.id).length > 0)) {
       const people = asked();
       if (people.length !== 1 || people[0] !== task.requested_by) throw new Error("this call was first made for someone else; nothing further was started");
     }
@@ -264,7 +265,7 @@ export class Tasks implements Wakes {
     // (see Worker.prepareStart). It may ask others, which takes time: so it comes first, and
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
     // run) is looked at once it is back, with nothing awaited before the task is written.
-    let bound: { record: string; by: string; options: Record<string, unknown> } | undefined;
+    let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
       offered.accepts?.(mine, scope);
@@ -304,7 +305,7 @@ export class Tasks implements Wakes {
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
         // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.
         // Unless its worker says something may.)
-        if (then && then.tools.length > 0 && (prepared as { follows?: unknown }).follows !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        if (then && then.tools.length > 0 && (prepared as { shared?: unknown }).shared !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
@@ -313,7 +314,7 @@ export class Tasks implements Wakes {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
         // strength of whatever stands then, and what this work was bound to may be gone by then.
         // (Unless its worker says something may: what it is bound to is then not lent for it alone.)
-        if (then && then.tools.length > 0 && prepared.follows !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        if (then && then.tools.length > 0 && prepared.shared !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -325,9 +326,11 @@ export class Tasks implements Wakes {
         }
         if (typeof kept !== "string" || !kept.startsWith("{")) throw new Error(UNSAID);
         // And it was bound for the one who asked when it was looked at: whoever that is now has to be the same.
+        // (Not where it is bound to something of the conversation's: that is whoever's, or nobody's, a timer's run.)
         const now = asked();
-        if (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by)) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
-        bound = { record: kept, by, options: mine };
+        const shared = prepared.shared === true;
+        if (!shared && (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by))) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
+        bound = { record: kept, by, shared, options: mine };
       }
     }
     /** Whether this is put after a piece of work that has not ended, to wait for it. */
@@ -415,8 +418,9 @@ export class Tasks implements Wakes {
         // What its worker bound it to, as the worker gave it: its own to read when the work is started, and nobody else's.
         // (With what it was asked with then: one that is bound is started with that, however the call is made again.)
         if (bound !== undefined) {
-          if (bound.by !== requestedBy) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
+          if (!bound.shared && bound.by !== requestedBy) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
           this.#s.sql.exec("INSERT INTO task_lends (task_id, record, options) VALUES (?, ?, ?)", id, bound.record, JSON.stringify(bound.options));
+          if (bound.shared) this.#s.sql.exec("INSERT OR IGNORE INTO task_lends_shared (task_id) VALUES (?)", id);
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
       });
@@ -444,8 +448,10 @@ export class Tasks implements Wakes {
     // the one who asked then, whatever this making of the call says.
     const lent = this.#s.rows<{ options: string }>("SELECT options FROM task_lends WHERE task_id = ?", task.id)[0];
     if (lent) {
+      // (Unless it is bound to something of the conversation's, which is nobody's in particular.)
       const people = asked();
-      if (people.length !== 1 || people[0] !== task.requested_by) throw new Error("this call was first made for someone else; nothing further was started");
+      const shared = this.#s.rows("SELECT 1 FROM task_lends_shared WHERE task_id = ?", task.id).length > 0;
+      if (!shared && (people.length !== 1 || people[0] !== task.requested_by)) throw new Error("this call was first made for someone else; nothing further was started");
       options = JSON.parse(lent.options) as Record<string, unknown>;
       brief = String(task.brief);
     }

@@ -867,6 +867,39 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     expect(await bound.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands") });
     expect(backups.restored).toHaveLength(broughtBack);
     linked = [link("v1")];
+    // (Stopped while that was being asked: it stays stopped, and nothing is brought back. And the link gone while its
+    // files were being brought back: it ends there, and nothing is run on them.)
+    const lostAgain = () => {
+      const made = fixture();
+      Object.assign((made.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+      return made;
+    };
+    const losing = async (made: ReturnType<typeof fixture>) => {
+      await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", lend: boundTo() });
+      const state = made.records.get("state");
+      state.checkpoint = { record: { id: "cp" }, at: Date.now() - 60_000, took_ms: 10 };
+      made.records.set("state", state);
+      made.container.running = false;
+    };
+    const stopped = lostAgain();
+    await losing(stopped);
+    const asked = registryOf.getByName();
+    (stopped.task as any).env.REGISTRY = { getByName: () => ({ ...asked, chatRepos: async () => (stopped.records.set("state", { ...stopped.records.get("state"), phase: "cancelled" }), linked) }) };
+    const restoredBefore = backups.restored.length;
+    await stopped.task.alarm();
+    await Promise.all(stopped.background);
+    expect(await stopped.task.status()).toMatchObject({ phase: "cancelled" });
+    expect(backups.restored).toHaveLength(restoredBefore);
+    const midway = lostAgain();
+    await losing(midway);
+    const launches: string[] = [];
+    midway.container.exec = async (argv) => (argv[0] === "/bin/sh" && launches.push("agent"), midway.process);
+    midway.restoring = async () => void (linked = []);
+    await midway.task.alarm();
+    await Promise.all(midway.background);
+    expect(launches).toEqual([]);
+    expect(await midway.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands") });
+    linked = [link("v1")];
 
     // One that used no such credential says nothing of the kind.
     const open = fixture();

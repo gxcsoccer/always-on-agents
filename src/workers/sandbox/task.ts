@@ -330,6 +330,8 @@ function cameUnder(state: TaskState): string | undefined {
   return before && (state.github_token !== undefined || state.github_read_token !== undefined || (state.follows !== undefined && state.repository !== undefined)) ? "unknown" : undefined;
 }
 
+const RIGHT_GONE = "what this work was allowed under no longer stands, so it was not carried on after its container was lost";
+
 export class TaskSandbox extends DurableObject<Env> {
   readonly #container: Container;
   readonly #files: Files;
@@ -1343,22 +1345,23 @@ export class TaskSandbox extends DurableObject<Env> {
 
   /** The container is gone. Puts the last checkpoint into a new one and continues the same session. */
   async #recover(): Promise<void> {
-    const before = this.#state();
-    if (!before?.checkpoint || before.lend) return;
+    const first = this.#state();
+    if (!first?.checkpoint || first.lend) return;
     // What it kept is of something not everyone may read, where it worked under a right: brought
     // back only while that right stands. Gone, the task ends here, and nothing is brought back.
     // Not known just now: not brought back yet, and looked at again the next time round.
-    if (cameUnder(before) !== undefined) {
-      const stands = await this.standsUnder().catch(() => "unknown" as const);
-      if (stands === "unknown") return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
-      if (stands === "gone") {
-        before.phase = "failed";
-        before.error = "what this work was allowed under no longer stands, so it was not carried on after its container was lost";
-        this.#emit(before, "failed", { error: before.error });
-        this.#save(before);
-        this.ctx.waitUntil(this.#flush());
-        return;
-      }
+    // (Asking takes time: the task is read again after it, and may have been stopped meanwhile.)
+    const stands = cameUnder(first) === undefined ? "holds" : await this.standsUnder().catch(() => "unknown" as const);
+    const before = this.#state();
+    if (!before?.checkpoint || before.lend || !ACTIVE.has(before.phase) || before.run !== first.run || before.checkpoint.record.id !== first.checkpoint.record.id) return;
+    if (stands === "unknown") return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
+    if (stands === "gone") {
+      before.phase = "failed";
+      before.error = RIGHT_GONE;
+      this.#emit(before, "failed", { error: before.error });
+      this.#save(before);
+      this.ctx.waitUntil(this.#flush());
+      return;
     }
     const started = Date.now();
     before.recoveries += 1;
@@ -1387,6 +1390,20 @@ export class TaskSandbox extends DurableObject<Env> {
           state.error = "exceeded the maximum lifetime";
           this.#emit(state, "failed", { error: state.error });
           this.#save(state);
+          this.ctx.waitUntil(this.#flush());
+        }
+        if (this.#container.running) await this.#container.destroy();
+        return;
+      }
+      // And bringing it back took time: what it holds is of that right still, asked once more before anything is run
+      // on it. Anything but a yes, and it ends here with nothing run.
+      if (cameUnder(state) !== undefined && (await this.standsUnder().catch(() => "unknown" as const)) !== "holds") {
+        const now = this.#state();
+        if (now && now.phase === "starting") {
+          now.phase = "failed";
+          now.error = RIGHT_GONE;
+          this.#emit(now, "failed", { error: now.error });
+          this.#save(now);
           this.ctx.waitUntil(this.#flush());
         }
         if (this.#container.running) await this.#container.destroy();

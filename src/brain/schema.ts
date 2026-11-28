@@ -380,6 +380,8 @@ export const MIGRATIONS: string[] = [
   // Messages that said "approve" to a push and were not taken, because whoever wrote them could
   // not be shown to be allowed to write to the repository: they are not taken later either.
   `CREATE TABLE IF NOT EXISTS approvals_void (event_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL);`,
+  // Whether what a task was bound to is the conversation's (see Prepared's "shared"), not lent to the one who asked.
+  `CREATE TABLE IF NOT EXISTS task_lends_shared (task_id TEXT PRIMARY KEY);`,
 ];
 
 export function migrate(storage: DurableObjectStorage): void {

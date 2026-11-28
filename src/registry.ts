@@ -422,7 +422,7 @@ export class Registry extends DurableObject<Env> {
   async lendingHolds(tenant: string, link: { chat: string; repo: string; version: string } | null, installation: string | null): Promise<boolean> {
     const sql = this.ctx.storage.sql;
     // (Where the link was made for a repository under one installation, the credential is from that very one.)
-    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? AND (installation IS NULL OR ? IS NULL OR installation = ?)", tenant, link.chat, link.repo.toLowerCase(), link.version, installation, installation).toArray().length === 0) return false;
+    if (link && sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? AND (installation IS NULL OR installation = ?)", tenant, link.chat, link.repo.toLowerCase(), link.version, installation).toArray().length === 0) return false;
     if (installation !== null && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", installation).toArray()[0]?.tenant !== tenant) return false;
     return true;
   }
@@ -668,6 +668,8 @@ export class Registry extends DurableObject<Env> {
       const told = await (async () => {
         await brain.conditionReported("feishu", linkSubject(due.repo), `${due.outcome}:${due.id}`);
         // (Said where it was asked for; where that is not known, or is no more, it is not said anywhere else.)
+        // (An invitation from before it was kept where it was asked for: noted, and not tried again for that.)
+        if (text !== undefined && !due.session_key) console.log(JSON.stringify({ chat_link: "not_announced", why: "no_conversation_kept" }));
         return text === undefined || !due.session_key || (await brain.announce(due.session_key, `chat-link:${due.id}`, text)).ok;
       })().catch(() => false);
       if (told) sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);

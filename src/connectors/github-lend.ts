@@ -200,7 +200,7 @@ export const chatLendCondition = (lend: ChatLend) => `github|under|${lend.repo}|
 async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string; repo: string; actor?: Actor; call?: string }): Promise<Prepared> {
   const { scope, actor, repo } = about;
   const name = scopeName(scope);
-  const bound = (under: string): Prepared => ({ kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo, under } satisfies ChatLend as unknown as Record<string, unknown>, follows: true });
+  const bound = (under: string): Prepared => ({ kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo, under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true });
   // How the chat stands to it now, asked afresh. Set up for it: bound to that. Set up for it on
   // something that no longer stands: said, with what can be done. Not known just now: later.
   const stands = await linkedNow(env, name, repo);
@@ -236,7 +236,7 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
     const now = await linkedNow(env, name, repo);
     return typeof now === "object" ? bound(now.under) : refused(now === "no" ? NO_LONGER : LATER);
   }
-  return { kind: "waiting", follows: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: invited.until, interaction: `github.link.${invited.id}` } };
+  return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repo), condition: `github|link|${repo}`, generation: 0, until: invited.until, interaction: `github.link.${invited.id}` } };
 }
 
 /**

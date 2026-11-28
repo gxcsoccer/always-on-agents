@@ -1484,6 +1484,15 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT body FROM task_events WHERE task_id = ?", third))).not.toContain("secrets.env");
     await vi.waitFor(async () => expect(((await (env as any).TASKS.getByName(third).calls()) as { method: string }[]).some((each) => each.method === "cancel")).toBe(true), { interval: 5 });
     expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toEqual({ state: "gone" });
+    // Handed over in a run nobody asked for in particular (a timer's, say), in a chat that is set up: bound to the chat's
+    // link all the same, which is nobody's in particular.
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    await hers.stub.ingest({ source: "timer", source_id: `tick-${room}`, kind: "timer.fired", session_key: (await rowsOf(hers.stub, "SELECT session_key FROM sessions LIMIT 1"))[0].session_key, principal: { kind: "automation", id: "timer", explicit: false }, text: "每天看一下构建" });
+    model.replies([handed(PRIVATE, null)], [say("")]);
+    await rest(hers.stub);
+    expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
+    ending(hers.stub);
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     // The chat is set up for it on something that no longer stands (outsiders came in): said, with what can be done; nothing started.
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
     world.external.add(room);
@@ -1563,7 +1572,10 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const link = { chat: numbered, repo: PRIVATE, version: made.version };
     expect(await registry().lendingHolds(TENANT, link, "77")).toBe(true);
     expect(await registry().lendingHolds(TENANT, link, "78")).toBe(false);
-    expect(await registry().lendingHolds(TENANT, link, null)).toBe(true);
+    expect(await registry().lendingHolds(TENANT, link, null)).toBe(false);
+    // (A link that names no installation, made by hand, is held to none.)
+    const byHand = await registry().linkChatRepo(TENANT, fresh(), PRIVATE);
+    expect(await registry().lendingHolds(TENANT, { chat: `oc_self_${chats}`, repo: PRIVATE, version: byHand.version }, "78")).toBe(true);
   });
 
   it("is taken away again by asking in the chat, outright and by name: whoever administers the repository confirms, and the chat is told", async () => {
