@@ -81,12 +81,16 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     const seen = await github(token, `/repos/${invitation.repo}`);
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
     if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo || theirs.permissions?.admin !== true) return undefined;
-    // Taking a link away asks less: the repository may no longer be one of the tenant's at all (taken out of the
-    // installation since), and the link is then all the more to be taken away. It is the repository the link was
-    // made for, by GitHub's number, where the link has one.
+    // Taking a link away is of the very link the invitation was made for, and where that link was made for a
+    // repository known by GitHub's number, it asks less: the repository may no longer be one of the tenant's at all
+    // (taken out of the installation since), and the link is then all the more to be taken away, by whoever
+    // administers that very repository. A link with no such number (made by hand) says only a name, and a name can
+    // come to mean another repository, with other administrators: for that one, as for making a link, the
+    // repository has to be the tenant's, the very one they administer.
     if (invitation.kind === "unlink") {
       const link = (await registry(env).chatRepos(invitation.tenant, invitation.chat)).find((each) => each.repo === invitation.repo);
-      return link && (link.repo_id === null || link.repo_id === theirs.id) ? { repo_id: theirs.id, name: theirs.full_name } : undefined;
+      if (!link || link.version !== invitation.link_version) return undefined;
+      if (link.repo_id !== null) return link.repo_id === theirs.id ? { repo_id: theirs.id, name: theirs.full_name } : undefined;
     }
     const ours = await repositoryOf(env, invitation.tenant, invitation.repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
     if (typeof ours !== "object" || ours.id !== theirs.id) return undefined;

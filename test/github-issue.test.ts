@@ -1375,21 +1375,45 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const other = fresh();
     await registry().linkChatRepo(TENANT, other, "gone/away", { repo_id: 778 });
     expect((await signIn((await invite(other, "gone/away", "unlink")).id, 14)).status).toBe(403);
+    // A link made by hand says only a name. Whoever administers what that name means now, where it is not the tenant's,
+    // is not shown to administer what was linked: told what everyone is told, nothing of the chat, and the link stays.
+    const byHand = fresh();
+    await registry().linkChatRepo(TENANT, byHand, "gone/away");
+    const stranger = await signIn((await invite(byHand, "gone/away", "unlink")).id, 14);
+    expect(stranger.status).toBe(403);
+    expect(await stranger.text()).not.toContain("后端");
+    expect(await links(byHand)).toEqual(["gone/away"]);
+    // (One made by hand for a repository that is the tenant's is taken away as it would be made.)
+    const mine = fresh();
+    await registry().linkChatRepo(TENANT, mine, PRIVATE);
+    const shown = await signIn((await invite(mine, PRIVATE, "unlink")).id, 14);
+    expect(shown.status).toBe(200);
+    // The link made anew while they are signing in: not the link the invitation was for, and nothing of the chat is shown.
+    const swapped = fresh();
+    await registry().linkChatRepo(TENANT, swapped, PRIVATE, { repo_id: 102 });
+    const before = await invite(swapped, PRIVATE, "unlink");
+    await registry().unlinkChatRepo(TENANT, swapped, PRIVATE);
+    await registry().linkChatRepo(TENANT, swapped, PRIVATE, { repo_id: 102 });
+    expect((await signIn(before.id, 14)).status).toBe(403);
     // The link taken away and made anew after the invitation: another link, which that invitation does not take away.
     // One asked for now is another invitation, for the link there is.
     const again = fresh();
     await registry().linkChatRepo(TENANT, again, PRIVATE);
     const old = await invite(again, PRIVATE, "unlink");
     const page = confirmOf(await (await signIn(old.id, 14)).text());
+    const second = confirmOf(await (await signIn(old.id, 14)).text());
     await registry().unlinkChatRepo(TENANT, again, PRIVATE);
     const anew = await registry().linkChatRepo(TENANT, again, PRIVATE);
-    expect((await post("link/confirm", page)).status).toBe(409);
+    // (Seen as they confirm, and they are told what everyone is told; and held to in the very step that would take it away,
+    // should it be made anew in the moment after that look.)
+    expect((await post("link/confirm", page)).status).toBe(403);
+    expect(await registry().settleChatLink(second.visit, await hex(second.confirm), await hex(cookies.get(second.visit)!.split("=")[1]), { repo_id: 102, login: "user14" })).toMatchObject({ outcome: "changed" });
     expect(await registry().chatRepos(TENANT, again)).toMatchObject([{ version: anew.version }]);
     const stale = await invite(again, PRIVATE, "unlink");
+    // (Whoever has the stale one's page open: their token goes back as the next one is made, not when the visit's time is over.)
+    expect((await signIn(stale.id, 14)).status).toBe(200);
     await registry().unlinkChatRepo(TENANT, again, PRIVATE);
     await registry().linkChatRepo(TENANT, again, PRIVATE);
-    // (Whoever has the stale one's page open: their token goes back now, not when the visit's time is over.)
-    await signIn(stale.id, 14);
     await seenTo();
     world.givenBack = [];
     const current = await invite(again, PRIVATE, "unlink");

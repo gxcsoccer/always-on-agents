@@ -504,7 +504,7 @@ export class Registry extends DurableObject<Env> {
     // oldest that has not come back from signing in makes room: whoever only begins visits cannot keep others out.
     // (Those that have come back, each a sign-in someone made, are not put out; where all are such, this one waits.)
     if (sql.exec("SELECT 1 FROM chat_link_visits WHERE invitation = ? AND created_at > ?", id, now - CHAT_LINK_VISIT_MS).toArray().length >= MAX_CHAT_LINK_VISITS) {
-      const oldest = sql.exec<{ visit: string }>("SELECT visit FROM chat_link_visits WHERE invitation = ? AND stage = 'opened' ORDER BY created_at, rowid LIMIT 1", id).toArray()[0];
+      const oldest = sql.exec<{ visit: string }>("SELECT visit FROM chat_link_visits WHERE invitation = ? AND stage = 'opened' AND created_at > ? ORDER BY created_at, rowid LIMIT 1", id, now - CHAT_LINK_VISIT_MS).toArray()[0];
       if (!oldest) return false;
       sql.exec("DELETE FROM chat_link_visits WHERE visit = ?", oldest.visit);
     }
