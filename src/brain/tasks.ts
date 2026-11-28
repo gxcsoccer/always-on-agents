@@ -270,6 +270,15 @@ export class Tasks implements Wakes {
       // The same call may have been written meanwhile, by another making of it: then it is that
       // task, with what was kept for it, whatever this look came to, also where it failed.
       if (this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
+      // Made again for a kept hand-over that waited: what it waited for has to hold still, as it
+      // was waited for (the same authorisation, not one given anew meanwhile), asked now that the
+      // worker has looked, whatever the worker said: also where it says to wait again, which the
+      // request does only for something that follows what it waited for, not in place of it.
+      // Asking takes time: whether this very call has been written meanwhile is looked at first,
+      // and only where it has not is it said that nothing was started.
+      const waitedFor = stillWaited ? await stillWaited().catch(() => false) : true;
+      if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
+      if (!waitedFor) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
       if (prepared instanceof Error) throw prepared;
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
@@ -284,11 +293,7 @@ export class Tasks implements Wakes {
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
-      // Made again for a kept hand-over that waited: what it waited for has to hold still, as it
-      // was waited for (the same authorisation, not one given anew meanwhile), asked now that the
-      // worker has looked. Then nothing more is waited for until the task is written.
-      if (stillWaited && !(await stillWaited().catch(() => false))) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
-      if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
+
       if (prepared.kind === "bound") {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
         // strength of whatever stands then, and what this work was bound to may be gone by then.

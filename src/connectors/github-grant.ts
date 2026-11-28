@@ -149,7 +149,7 @@ export class GithubGrant extends DurableObject<Env> {
       // What it is for, in the words of what was asked: an issue, or a comment and where (as the person themselves named it).
       text: `要以你的名义${pending.what?.action ?? "在 GitHub 上建 issue"}，需要你先授权。\n\n授权是给这个 GitHub 应用的：它在 GitHub 上被允许做的事，在你有权限的仓库里都能以你的身份做，不只是建 issue 或评论。我只用它来做你明确要求的这件事。${about}`,
       action: { label: "去授权", url },
-      note: "链接 10 分钟内有效。请只由你本人打开，不要转给别人：谁打开并确认，就是把谁的 GitHub 账号交给你在这里使用。授权完成后我会接着处理，你不用再发一遍。之后随时可以让我取消，或在 GitHub 的 Settings → Applications 里撤销。",
+      note: "链接 10 分钟内有效。请只由你本人打开，不要转给别人：谁打开并确认，就是把谁的 GitHub 账号交给你在这里使用。授权完成后我会接着处理，你不用再发一遍；其他正在等你这份授权的事也会一起继续。之后随时可以让我取消，或在 GitHub 的 Settings → Applications 里撤销。",
     };
   }
 

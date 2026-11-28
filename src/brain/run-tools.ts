@@ -571,6 +571,8 @@ export class RunTools {
         // again, by itself, once what it waits for holds.
         if ("waiting" in started) {
           if (!acting) throw new Error("this cannot be started yet, and there is nobody here it could wait for; nothing was handed over");
+          // (Told to wait again while being carried on: only as the request this very run still carries.)
+          if (carried && (this.#b.requests.continuationOf(run.id)?.id !== key || this.#b.requests.continuationOf(run.id)?.status !== "resuming")) throw new Error("what this was waiting as has ended; nothing was handed over");
           const again = { worker: name, title, brief, continue_from: continueFrom, replaces: null, then: then.length > 0 ? then : null, ...own };
           const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: acting.recentIds } }, key, HAND_OVER, { ...started.waiting, request: again });
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
