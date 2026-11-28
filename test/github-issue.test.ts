@@ -1351,9 +1351,24 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const shown = await linkCallback(new Request(`https://agent.test/v1/github/oauth/callback?state=${state}&error=access_denied`, { headers: { cookie: begun.headers.get("set-cookie")!.split(";")[0] } }), { ...(env as any), REGISTRY: { getByName: () => deaf } });
       expect(shown.status).toBe(200);
     }
-    // What is in keeping but cannot be unsealed is given up on at once (trying again would change nothing), and nothing kept.
-    await registry().keepChatLinkToken("u".repeat(43), "not-a-sealed-token");
+    // What is in keeping cannot be unsealed just now (the key it was sealed with is not the one there is): kept, and
+    // tried again like any other; given back once the key is right again.
+    world.givenBack = [];
+    world.tokens.set("ghu_sealed", { account: 15, good: true });
+    await registry().keepChatLinkToken("u".repeat(43), await sealForVisit(env as any, "u".repeat(43), "ghu_sealed"));
+    const keyed = (key: string) => runInDurableObject(registry(), async (instance: any) => { const was = instance.env.GRANTS_KEY; instance.env.GRANTS_KEY = key; return was as string; });
+    const right = await keyed("k".repeat(40));
     await seenTo();
+    expect(await kept()).toEqual([{ tries: 1 }]);
+    expect(world.givenBack).toEqual([]);
+    await keyed(right);
+    vi.useFakeTimers({ now: Date.now() + 61_000, toFake: ["Date"] });
+    try {
+      await seenTo();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(world.givenBack).toEqual(["ghu_sealed"]);
     expect(await kept()).toEqual([]);
     // (And one handed into keeping for a visit there is nothing of any more is due at once.)
     world.tokens.set("ghu_stray", { account: 15, good: true });
