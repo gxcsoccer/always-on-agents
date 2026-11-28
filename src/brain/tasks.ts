@@ -106,6 +106,8 @@ export interface TasksHost {
   enqueue: Outbox["enqueue"];
   /** Marks a delivered question as closed where it is shown. */
   amend(target: Target, receipt: Receipt, ask: ApprovalQuestion, outcome: Outcome): Promise<void>;
+  /** Why what was said under these conditions may be said no longer, if so (see Requests.over). Throws where one cannot be asked. */
+  over(guards: { connector: string; condition: string; generation: number }[]): Promise<string | undefined>;
   /** Lets something finish after the current invocation has answered. */
   waitUntil(promise: Promise<unknown>): void;
   wakeBy(at: number): Promise<void>;
@@ -204,16 +206,20 @@ export class Tasks implements Wakes {
     return earlier;
   }
 
-  /** Under what a piece of work's end may be said, as its worker says of what was kept with it (see Worker.guard). Nothing for work bound to nothing, or whose worker is not known or has no such word. */
-  guardOf(taskId: string): { connector: string; condition: string } | undefined {
-    const bound = this.#lendOf(taskId).lend;
-    const worker = bound === undefined ? undefined : this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker;
-    if (worker === undefined) return undefined;
+  /**
+   * Under what a piece of work's words may be read and said, as its worker says (see Worker.guard).
+   * Nothing for work that needs no such thing. Throws where the worker cannot say just now.
+   */
+  async guardOf(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
+    const name = this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker;
+    if (name === undefined) return undefined;
+    let worker: Worker;
     try {
-      return this.#b.workerOf(worker).guard?.(bound);
+      worker = this.#b.workerOf(name);
     } catch {
       return undefined;
     }
+    return worker.guard?.(this.#b.env, this.#lendOf(taskId).lend, { id: taskId });
   }
 
   /** Whether what a piece of work was allowed under stands now, as its worker says. Throws where that cannot be found out, or the worker is not known. */
@@ -300,7 +306,7 @@ export class Tasks implements Wakes {
       // (Where that cannot be found out just now, and the worker for its part says to wait: it waits again, as it was.)
       const waitedFor = stillWaited ? await stillWaited().catch(() => "unknown" as const) : true;
       if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
-      if (waitedFor === "unknown" && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new Error("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
+      if (waitedFor === "unknown" && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new NotKnownYet("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
       if (waitedFor === false) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
       if (prepared instanceof Error) throw prepared;
       // Anything but one of the three answers is no answer: never taken for work as ever.
@@ -311,9 +317,8 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
-        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.
-        // Unless its worker says something may.)
-        if (then && then.tools.length > 0 && (prepared as { shared?: unknown }).shared !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
+        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
@@ -321,8 +326,7 @@ export class Tasks implements Wakes {
       if (prepared.kind === "bound") {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
         // strength of whatever stands then, and what this work was bound to may be gone by then.
-        // (Unless its worker says something may: what it is bound to is then not lent for it alone.)
-        if (then && then.tools.length > 0 && prepared.shared !== true) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -1358,6 +1362,7 @@ export class Tasks implements Wakes {
    */
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
+    let gone = false;
     const bound = this.#lendOf(taskId).lend;
     // What work says that goes on into the conversation (its end, good or bad, and a question it
     // asks) is taken in only while what the work was allowed under still stands, as its worker says
@@ -1381,11 +1386,17 @@ export class Tasks implements Wakes {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
+          gone = true;
           report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
         }
       }
     }
+    // Work whose words may be read and said only under a condition: what it reports is kept with the
+    // work, and what goes into the conversation of it is only that it reported, in fixed words. A run
+    // reads it by asking how the work stands, as text from outside read under that condition is.
+    // (Found out before anything is written; where it cannot be, the report is not taken yet, and comes again.)
+    const guard = gone ? undefined : await this.guardOf(taskId);
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
     if (Array.isArray(body.notes_not_read)) body = { ...body, notes_not_read: (body.notes_not_read as { id?: unknown; at?: unknown }[]).map((note) => ({ id: String(note?.id ?? ""), ...(typeof note?.at === "number" ? { at: note.at } : {}) })) };
     const outcome: { known: boolean; wake: boolean; terminal: boolean; spent?: number } = this.#s.transaction(() => {
@@ -1467,7 +1478,6 @@ export class Tasks implements Wakes {
           this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question);
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
-          const guard = this.guardOf(taskId);
           if (guard) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
@@ -1502,8 +1512,8 @@ export class Tasks implements Wakes {
         kind: `worker.${kind}`,
         session_key: task.session_key,
         principal: { kind: "worker", id: taskId, explicit: false },
-        text: renderWorkerEvent(task, kind, body),
-        data: { task_id: taskId, ...body },
+        text: guard ? `[Task ${taskId}: "${String(task.title)}"] ${GUARDED[kind] ?? "reported something."} What it says is not given here: read it with work_status (or task_status), which says it only while what the work was allowed under still stands.` : renderWorkerEvent(task, kind, body),
+        data: guard ? { task_id: taskId, guarded: true } : { task_id: taskId, ...body },
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });
@@ -1671,15 +1681,24 @@ export class Tasks implements Wakes {
 
   /** Replaces a delivered question by its closed form. Never holds anything up. */
   showClosed(ask: string): void {
-    const row = this.#s.rows<{ target: string; receipt: string | null; ask: string | null; closed: string | null }>("SELECT target, receipt, ask, closed FROM outbox WHERE idem = ?", ask)[0];
+    const row = this.#s.rows<{ target: string; receipt: string | null; ask: string | null; closed: string | null; guard: string | null }>("SELECT target, receipt, ask, closed, guard FROM outbox WHERE idem = ?", ask)[0];
     if (!row?.receipt || !row.ask || !row.closed) return;
+    // (Shown as closed by drawing it again, with what it asked: where that is said only under a condition, only
+    // while the condition holds. Otherwise it stays as it was delivered.)
+    const may = row.guard ? this.#b.over(JSON.parse(row.guard) as { connector: string; condition: string; generation: number }[]).then((over) => over === undefined, () => false) : Promise.resolve(true);
     this.#b.waitUntil(
-      this.#b.amend(JSON.parse(row.target) as Target, JSON.parse(row.receipt) as Receipt, JSON.parse(row.ask) as ApprovalQuestion, JSON.parse(row.closed) as Outcome).catch((err) =>
+      may.then((yes) => (yes ? this.#b.amend(JSON.parse(row.target) as Target, JSON.parse(row.receipt!) as Receipt, JSON.parse(row.ask!) as ApprovalQuestion, JSON.parse(row.closed!) as Outcome) : undefined)).catch((err) =>
         this.#s.log("question_not_closed", { ask, error: String(err).slice(0, 300) }),
       ),
     );
   }
 }
+
+/** What is said in the conversation of a report from work whose words are read only under a condition: that it reported, and nothing of what. */
+const GUARDED: Partial<Record<WorkerEventKind, string>> = { result: "finished.", failed: "ended without finishing.", lost: "was lost.", needs_input: "is paused on a question, which has been put to the people here.", progress: "reported how far it is." };
+
+/** Nothing was started, for something that could not be found out just now and may be found out later: whoever keeps the hand-over as a request that waited keeps it waiting. */
+export class NotKnownYet extends Error {}
 
 /** What a held request would do, in words. Built from the worker's structured report. */
 function describeRequest(body: Record<string, unknown>): string {

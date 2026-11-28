@@ -116,6 +116,7 @@ export class BrainAgent extends DurableObject<Env> {
       standingOf: (source, subject) => standingOf(this.env, source, this.#store.scope(), subject),
       enqueue: (...args) => this.#outbox.enqueue(...args),
       amend: (target, receipt, ask, outcome) => amend(this.env, target, receipt, ask, outcome),
+      over: (guards) => this.#requests.over(guards),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
       wakeBy: (at) => this.#wakeBy(at),
       // The same count the run loop adds its own calls to, written at once.
@@ -127,7 +128,6 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       outside: this.#outside,
-      guardOfWork: (taskId) => this.#tasks.guardOf(taskId),
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
       reminders: this.#reminders,
@@ -160,7 +160,6 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       outside: this.#outside,
-      guarded: (runId, guard) => this.#runner.guarded(runId, guard),
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
       following: (runId) => this.#runner.following(runId),

@@ -201,6 +201,8 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   const { scope, actor, repo } = about;
   const name = scopeName(scope);
   const bound = (under: string): Prepared => ({ kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo, under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true });
+  // (Nothing may be named to follow such work: what it says is read only under the link, by a run that may then do nothing
+  // on the strength of it. Said before anyone is asked to confirm anything.)
   // How the chat stands to it now, asked afresh. Set up for it: bound to that. Set up for it on
   // something that no longer stands: said, with what can be done. Not known just now: later.
   const stands = await linkedNow(env, name, repo);

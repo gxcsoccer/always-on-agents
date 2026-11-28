@@ -15,6 +15,7 @@ import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
+import { NotKnownYet } from "./tasks";
 import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import type { Tasks } from "./tasks";
@@ -33,8 +34,6 @@ export interface RunToolsHost {
   readonly env: Env;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
-  /** This run takes in something work said that may be said only under a condition: see Runner.guarded. */
-  guarded(runId: string, guard: { connector: string; condition: string }): void;
   /** The one person this run acts for, decided from what is stored. */
   actingFor(runId: string): Acting | undefined;
   /** Whether this run may still use a tool, given what it has read. */
@@ -178,6 +177,28 @@ export class RunTools {
     // A hand-over that waited is known to the model by the id it was told then; once the work has
     // been started, that id is the work's too: asked about, told or stopped under either.
     const started = (id: string) => this.#s.rows<{ id: string }>("SELECT id FROM tasks WHERE op_id = ? AND session_key = ?", id, session.session_key)[0]?.id ?? id;
+    /**
+     * How a task stands, with what it reported. Where its words may be read only under a condition
+     * (see Worker.guard), this is a read under that condition, like a connector's tool reading
+     * text from outside: only while the condition holds, asked now; from here on the run is one
+     * that read such text (the condition is asked about again before each thing the model is
+     * given and each message that goes out, nothing may be done on the strength of it, and none
+     * of it is kept when the run is over).
+     */
+    const read = async (callId: string, taskId: string): Promise<unknown> => {
+      const guard = await this.#b.tasks.guardOf(taskId);
+      if (!guard) return this.#b.tasks.status(taskId, session.session_key);
+      if ((await this.#b.tasks.stands(taskId)) !== "holds") {
+        const { status } = (await this.#b.tasks.status(taskId, session.session_key)) as { status?: unknown };
+        return { id: taskId, status, note: "what this work was allowed under no longer stands: nothing of what it found or asked can be read or said here any more" };
+      }
+      const told = await this.#b.tasks.status(taskId, session.session_key);
+      this.#b.outside.add(callId);
+      // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
+      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
+      return told;
+    };
+
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
         // Decided afresh at the moment of use, from what is stored: also after an interruption.
@@ -565,9 +586,19 @@ export class RunTools {
         // Made again for a request that waited: for the person it was kept for, and only while what
         // it waited for still holds as it was waited for, asked again once the worker has looked.
         const stillWaited = carried ? () => this.#b.requests.mayNotDisclose(carried).then((why) => why === undefined && this.#b.requests.continuationOf(run.id)?.status === "resuming") : undefined;
-        const started = (await (carried && acting && stillWaited
-          ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, acting.person, stillWaited)
-          : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as { task_id: string; status: string; note?: string } | { waiting: Omit<Waiting["waiting"], "request"> };
+        let started: { task_id: string; status: string; note?: string } | { waiting: Omit<Waiting["waiting"], "request"> };
+        try {
+          started = (await (carried && acting && stillWaited
+            ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, acting.person, stillWaited)
+            : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
+        } catch (err) {
+          // Made again for a request that waited, and whether what it waited for still holds could not be found out
+          // just now: the request goes back to waiting as it was, and is taken up again by itself. Nothing is said.
+          if (!(err instanceof NotKnownYet) || !carried || this.#b.requests.continuationOf(run.id)?.id !== key) throw err;
+          this.#b.requests.putOff(carried.id, run.id);
+          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+          return { waiting: true, note: "it could not be found out just now whether this can be started; it waits as it did, and is looked at again by itself" };
+        }
         // Not yet: something has to happen first. Kept as a request that waits, with the hand-over
         // as it was made (never what a later call says), and the way in put before the person; made
         // again, by itself, once what it waits for holds.
@@ -582,19 +613,11 @@ export class RunTools {
         }
         return { work_id: started.task_id, status: started.status, ...(started.note ? { note: started.note } : {}) };
       },
-      workStatus: async (asked) => {
+      workStatus: async (callId, asked) => {
         const workId = started(asked);
         const work = await this.#work(run, session.session_key, workId);
         // Work done in a person's name: how it stands, and nothing of what it brought back.
-        if (!work.task) return { work_id: workId, worker: work.worker, state: work.standing };
-        // Work whose end may be said only under a condition: what it brought back is read only while that holds, asked
-        // now; and this run is from here on one that took it in (what it writes is tied to it, and nothing of it is kept).
-        const guard = this.#b.tasks.guardOf(workId);
-        if (guard) {
-          if ((await this.#b.tasks.stands(workId)) !== "holds") return { work_id: workId, note: "what this work was allowed under no longer stands: nothing of what it found or asked can be read or said here any more" };
-          this.#b.guarded(run.id, guard);
-        }
-        return this.#b.tasks.status(workId, session.session_key);
+        return work.task ? read(callId, workId) : { work_id: workId, worker: work.worker, state: work.standing };
       },
       cancelWork: async (callId, asked, onlyWhatFollows = false) => {
         const workId = started(asked);
@@ -637,7 +660,7 @@ export class RunTools {
         // The tool from before there was more than one worker: for the one this deployment starts, with what was then its one option.
         return this.#b.tasks.dispatch(run, session.session_key, callId, null, title, brief, { repository });
       },
-      taskStatus: (taskId) => this.#b.tasks.status(taskId, session.session_key),
+      taskStatus: (callId, taskId) => read(callId, taskId),
       answerTask: (callId, taskId, decision, reason) => this.#b.tasks.answer(run, session.session_key, callId, taskId, decision, reason),
       cancelTask: (taskId) => this.#b.tasks.cancel(session.session_key, taskId),
     };

@@ -27,9 +27,13 @@ export const sandboxWorker: Worker = {
     if (chat) return chatLendHolds(env, chat);
     return record !== undefined ? lendHolds(env, record) : work ? env.TASKS.getByName(work.id).standsUnder() : Promise.resolve("holds" as const);
   },
-  guard: (record) => {
+  // (By the chat's link it was bound to; or, bound to nothing, by the right the task itself says its files came under:
+  // one handed over before such things were kept with the work, or one that goes on from such work.)
+  guard: async (env, record, work) => {
     const chat = readChatLend(record);
-    return chat ? { connector: "github", condition: chatLendCondition(chat) } : undefined;
+    if (chat) return { connector: "github", condition: chatLendCondition(chat) };
+    const came = record === undefined ? await env.TASKS.getByName(work.id).cameUnder() : undefined;
+    return came ? { connector: "github", condition: `github|under|${came.repo}|${came.under}` } : undefined;
   },
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;

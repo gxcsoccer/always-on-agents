@@ -901,6 +901,28 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     expect(launches).toEqual([]);
     expect(await midway.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands") });
     linked = [link("v1")];
+    // (It cannot be found out, while its files were being brought back, whether the link stands: nothing is run on
+    // them, the container made for it is not kept, and it is as it was, to be looked at again; not ended.)
+    const unsure = lostAgain();
+    await losing(unsure);
+    const ran: string[] = [];
+    unsure.container.exec = async (argv) => (argv[0] === "/bin/sh" && ran.push("agent"), unsure.process);
+    unsure.restoring = async () => void ((unsure.task as any).env.REGISTRY = { getByName: () => ({ ...asked, chatRepos: async () => Promise.reject(new Error("no answer")) }) });
+    await unsure.task.alarm();
+    await Promise.all(unsure.background);
+    expect(ran).toEqual([]);
+    expect(await unsure.task.status()).toMatchObject({ phase: "running" });
+    // What says under what its files came, for whoever decides whether what it says may be read: the link, with the
+    // repository; nothing for one that holds nothing of the kind.
+    expect(await made.task.cameUnder()).toEqual({ repo: "acme/core", under: "link:v1" });
+    // Going on from earlier work under a link, with the link gone while those files were being brought in: nothing is run on them.
+    const follows = lostAgain();
+    const launched: string[] = [];
+    follows.container.exec = async (argv) => (argv[0] === "/bin/sh" && launched.push("agent"), follows.process);
+    follows.restoring = async () => void (linked = [link("v2")]);
+    expect(await follows.task.start({ id: "fixture", prompt: "go on", brain: "t:chat:oc_1", seed: { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", under: "link:v1" } })).toMatchObject({ phase: "failed", error: expect.stringContaining("nothing was run") });
+    expect(launched).toEqual([]);
+    linked = [link("v1")];
 
     // One that used no such credential says nothing of the kind.
     const open = fixture();
@@ -908,6 +930,7 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     ended(open.container, { code: "0", events: DONE });
     await open.task.alarm();
     const free = (await open.task.snapshot()) as any;
+    expect(await open.task.cameUnder()).toBeUndefined();
     // (One that worked with no such credential holds nothing of the kind, whatever the chat's links.)
     linked = [];
     expect(await open.task.standsUnder()).toBe("holds");

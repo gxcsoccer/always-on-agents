@@ -6,7 +6,7 @@ import type { Standing } from "../src/connectors";
 import type { Principal } from "../src/events";
 import { Revisions } from "../src/brain/revisions";
 import { BrainStore, type RunRow } from "../src/brain/store";
-import { Tasks, type TasksHost } from "../src/brain/tasks";
+import { Tasks, type TasksHost, NotKnownYet } from "../src/brain/tasks";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import type { Worker } from "../src/workers/types";
 
@@ -90,6 +90,7 @@ function bench(state: DurableObjectState) {
       },
       snapshot: async () => worker.left[taskId] ?? null,
       standsUnder: async () => "holds" as const,
+      cameUnder: async () => undefined,
       tell: async (note: { id: string; text: string }) => (worker.told.push([taskId, note]), worker.tell(taskId, note)),
       told: async (noteId: string) => (worker.fates.push(noteId), worker.fateOf(noteId)),
       status: async () => worker.took[taskId] ?? { error: "no such task" },
@@ -784,6 +785,8 @@ describe("tasks, by themselves", () => {
         await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => false)).rejects.toThrow(/no longer holds as it was waited for; nothing was started/);
         // (That it cannot be asked just now is said as that, not as its no longer holding: nothing is started either way.)
         await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).rejects.toThrow(/could not be found out just now; nothing was started/);
+        // (Said as its own kind of refusal, so that whoever keeps the hand-over as a request keeps it waiting.)
+        await expect(tasks.dispatch(RUN, SESSION_KEY, "r-gone", "sandbox", "t", "b", {}, null, undefined, undefined, "alice", async () => Promise.reject(new Error("down")))).rejects.toBeInstanceOf(NotKnownYet);
         expect(store.rows("SELECT 1 FROM tasks")).toEqual([]);
         // The same where the worker says to wait again: a request waits again only for something that follows what it waited for.
         const again: Worker = { name: "later", description: "", acts_as: "agent", prepareStart: async () => ({ kind: "waiting", waiting: { on: "authorisation", subject: "s", condition: "c2", generation: 2, until: 9e15, interaction: "i2" } }), start: async () => ({ state: "started" }) };

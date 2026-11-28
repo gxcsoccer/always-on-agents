@@ -44,6 +44,10 @@ export class FakeTask extends DurableObject {
     if (first.lend !== undefined && first.lend?.kind !== "github-chat") return "lent";
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000 };
   }
+  /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
+  async cameUnder(): Promise<{ repo: string; under: string } | undefined> {
+    return (this.#policy() as { cameUnder?: { repo: string; under: string } }).cameUnder;
+  }
   /** As the real task: whether what it was allowed under still stands. A test can say that it does not, or that it cannot be asked. */
   async standsUnder(): Promise<"holds" | "gone"> {
     const stands = (this.#policy() as { stands?: "gone" | "unknown" }).stands;

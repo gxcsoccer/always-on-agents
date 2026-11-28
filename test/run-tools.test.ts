@@ -109,7 +109,9 @@ function bench(state: DurableObjectState) {
       status: async (...args: unknown[]) => (calls.push(["status", ...args]), { status: "running" }),
       answer: async (...args: unknown[]) => (calls.push(["answer", ...args]), { ok: true }),
       cancel: async (...args: unknown[]) => (calls.push(["cancelTask", ...args]), { ok: true }),
-    } as RunToolsHost["tasks"],
+      // (No work here says anything that is read only under a condition.)
+      guardOf: async () => undefined,
+    } as unknown as RunToolsHost["tasks"],
   };
   store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES (?, ?, '{}', 1, 1)", SESSION, SESSION_KEY);
   store.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES ('r1', ?, 'running', 1)", SESSION);
@@ -376,7 +378,7 @@ describe("a run's tools", () => {
     await within(async ({ tools, of, run, calls, settings }) => {
       const t = tools();
       await t.dispatchTask("c2", "title", "brief", null);
-      await t.taskStatus("t1");
+      await t.taskStatus("c-status", "t1");
       await t.answerTask("c3", "t1", "allow", "ok");
       await t.cancelTask("t1");
       // Handed over for the one person the run acts for: what is known here of them goes along for the worker's own look, each thing they wrote with the message it is of.

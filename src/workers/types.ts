@@ -43,10 +43,9 @@ export type Prepared =
   | { kind: "refused"; reason: string }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
-   * asked. Such work need not have one person who asked for it (a timer's run may hand it over),
-   * and something may be named to follow it (see `then`). Left out, it is bound for the one person
-   * who asked, and nothing may follow: what it is bound to is lent for it alone, and may be gone
-   * by the time anything would follow.
+   * asked. Such work need not have one person who asked for it (a timer's run may hand it over).
+   * Left out, it is bound for the one person who asked. Either way nothing may be named to follow
+   * bound work (see `then`): what it is bound to may be gone by the time anything would follow.
    */
   | { kind: "bound"; record: Record<string, unknown>; shared?: true }
   /**
@@ -138,12 +137,14 @@ export interface Worker {
    */
   holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
   /**
-   * Under what, as a condition one of the connectors answers for, what a piece of bound work came
-   * to may be said: by the record kept with it. What a run goes on to write once it has taken in
-   * such work's end is tied to that, and asked about again as each message goes out. Nothing for
-   * work that needs no such thing.
+   * Under what, as a condition one of the connectors answers for, what a piece of work says may be
+   * read and said: by the record kept with it, or, where it was bound to nothing, by whatever the
+   * worker itself keeps of the work. What such work says is then not told to a run as it comes
+   * in: it is read, by a run that asks how the work stands, as text from outside read under that
+   * condition is (asked about again before each thing the model is given and each message that
+   * goes out, and not kept when the run is over). Nothing for work that needs no such thing.
    */
-  guard?(record: unknown): { connector: string; condition: string } | undefined;
+  guard?(env: Env, record: unknown, work: { id: string }): Promise<{ connector: string; condition: string } | undefined>;
   /**
    * For a worker the Brain starts: it can go on from an earlier piece of its own work that ended
    * well (see `Work.continue_from`), for as long as it keeps what that left. Said to the model

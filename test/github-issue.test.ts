@@ -1386,8 +1386,18 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     // (Every piece of work started here is ended when the test is over: places for work are the tenant's, and few.)
     const started_: { stub: any; id: string }[] = [];
     const ending = (stub: any) => started_.push({ stub, id: toolOutputs()[0].work_id as string });
-    // (Handed over with something named to follow it, as work in a chat may be: what it is allowed under is the chat's, not lent to it alone.)
-    const handed = (repo = PRIVATE, then: string[] | null = ["github_comment"]) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then });
+    const endAll = async () => {
+      // (One at a time, each given exactly what its ending takes to be taken up: nothing is left over for what comes after.)
+      for (const each of started_.splice(0)) {
+        const before = model.remaining();
+        model.replies([say("")]);
+        await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+        await rest(each.stub);
+        // (One that had ended already takes nothing up.)
+        model.keep(before);
+      }
+    };
+    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then });
     model.replies([handed()], [say("")]);
     await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
     // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
@@ -1459,26 +1469,36 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(toolOutputs()[0]).toMatchObject({ work_id: expect.any(String) });
     ending(hers.stub);
     expect(hers.cards()).toHaveLength(before);
-    // What such work comes to is taken up by a run whose messages are tied to that link: asked about again as each goes
-    // out, and no longer said once the link is gone.
+    // What such work says is not told to a run as it comes in: only that it reported, in fixed words. The run reads it
+    // by asking how the work stands, which is a read under the link: what it found is given while the link stands,
+    // and when the run is over none of it is kept in the conversation's record.
     const second = toolOutputs()[0].work_id as string;
-    model.replies(...done("看完了"));
-    await hers.stub.taskEvent(second, 1, "progress", { message: "还在看" });
     const under = `github|under|${PRIVATE}|link:${(await registry().chatRepos(TENANT, room))[0].version}`;
     expect(await holds(env as any, "github", { tenant: TENANT, kind: "chat", id: room }, under, 0)).toMatchObject({ state: "holds" });
-    // The link is taken away in the moment after the work's end was taken in, and before what the run writes of it goes out: it does not go out.
+    await hers.stub.taskEvent(second, 1, "progress", { message: "看到第三步，密钥名是 K" });
+    model.replies([call("work_status", { work_id: second })], ...done("构建是好的"));
     await hers.stub.taskEvent(second, 2, "result", { text: "构建没问题" });
-    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     await rest(hers.stub);
-    expect(hers.heard().join("\n")).not.toContain("看完了");
-    // Nor is what the work said kept in the conversation's record for a later turn to say: neither as that run was told
-    // it, nor in what the run made of it. Asked how the work stands, once the link is gone: nothing of what it found.
+    expect(JSON.stringify(modelCalls.at(-3).input)).not.toContain("构建没问题");
+    expect(JSON.stringify(modelCalls.at(-3).input)).toContain("read it with work_status");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("构建没问题");
+    expect(hers.heard().join("\n")).toContain("构建是好的");
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("构建没问题");
+    expect(JSON.stringify(await rowsOf(hers.stub, "SELECT text, data FROM inbox WHERE source = 'worker'"))).not.toContain("构建没问题");
+    expect(JSON.stringify([modelCalls.at(-3).input, modelCalls.at(-3).instructions])).not.toContain("密钥名是 K");
+    // (Having read it, the run may do nothing on the strength of it: nothing that acts is among its tools any more.)
+    expect(modelCalls.at(-2).tools.map((each: any) => each.name)).not.toContain("hand_over");
+    // Asked how the work stands once the link is gone: nothing of what it found.
+    await registry().unlinkChatRepo(TENANT, room, PRIVATE);
     model.replies([call("work_status", { work_id: second })], ...done("查不到了"));
     await hers.says("刚才那个构建看得怎么样了");
     expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).not.toContain("构建没问题");
     expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("构建没问题");
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    // Something named to follow such work is turned down as it is handed over: what it says is read only under the link.
+    model.replies([handed(PRIVATE, ["github_comment"])], [say("")]);
+    await hers.says(`看一下 ${PRIVATE}，有问题就评论`);
+    expect(toolOutputs()[0].error).toContain("nothing can be named to follow such work");
     // A question it asks, once the link is gone, is put to nobody: the work is taken as failed, and stopped.
     model.replies([handed()], [say("")]);
     await hers.says(`再看一次 ${PRIVATE} 的构建`);
@@ -1572,6 +1592,22 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     // (But for the address, and the few characters that stand for it in the title.)
     const shape = (card: unknown) => JSON.stringify(card).replace(/link\/[A-Za-z0-9_-]+/, "").replace(/ · [A-Z0-9]{4}"/, '"');
     expect(shape(other.cards()[0]).replaceAll("acme/ghost", PRIVATE)).toBe(shape(hers.cards()[0]));
+    await endAll();
+    // Work bound to nothing whose task says its files came under a right that cannot be told (one from before such
+    // things were kept): what it says is not told as it comes in either, and is not read in a chat.
+    const older = ann.at(fresh());
+    model.replies([handed(PUBLIC)], [say("")]);
+    await older.says(`看下 ${PUBLIC} 的构建`);
+    const old = toolOutputs()[0].work_id as string;
+    started_.push({ stub: older.stub, id: old });
+    await (env as any).TASKS.getByName(old).configure({ cameUnder: { repo: PRIVATE, under: "unknown" } } as never);
+    // (The run that asks is given nothing more once it has: what it would read is of a right that does not stand here.)
+    model.replies([call("work_status", { work_id: old })]);
+    await older.stub.taskEvent(old, 1, "progress", { message: "旧任务读到的内部内容" });
+    await older.stub.taskEvent(old, 2, "needs_input", { source: "gate", id: "q-old", command: "echo 旧任务读到的内部内容" });
+    await rest(older.stub);
+    expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => [each.input, each.instructions]))).not.toContain("旧任务读到的内部内容");
+    expect(older.heard().join("\n")).not.toContain("旧任务读到的内部内容");
     // One anyone may read needs no setting up; a chat with people from outside in it is offered none.
     const open = ann.at(fresh());
     model.replies([handed(PUBLIC)], [say("")]);
@@ -1586,9 +1622,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(toolOutputs()[0].error).toContain("nothing was started");
     expect(theirs.cards()).toEqual([]);
     expect(await rowsOf(theirs.stub, "SELECT id FROM tasks")).toEqual([]);
-    model.replies(...Array(started_.length * 2).fill([say("")]));
-    for (const each of started_) await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
-    for (const each of started_) await rest(each.stub);
+    await endAll();
   });
 
   it("takes up what waits in the chat however the invitation was settled, and says what was done where it was asked, or not at all", async () => {
