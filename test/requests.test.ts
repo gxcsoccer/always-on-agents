@@ -24,6 +24,8 @@ const ELSEWHERE = JSON.stringify({ connector: "feishu", address: { chat_id: "oc_
 const PERSON: Acting = { connector: "feishu", person: "ou_1", origin: { app_id: "cli_1", tenant_key: "org_1" }, said: [], recent: [], recentIds: [] };
 
 afterEach(() => vi.restoreAllMocks());
+/** Lets what was put off until the present step is over happen. */
+const tick = () => new Promise<void>((done) => setTimeout(done, 0));
 
 let scopes = 0;
 function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>): Promise<T> {
@@ -895,30 +897,63 @@ describe("keeping a request that has to wait", () => {
       );
     });
 
+    it("a failed enqueue leaves the private fallback live for its retry", async () => {
+      await asking(async ({ requests, store, host, kept, unshown, sent }, invite) => {
+        store.sql.exec("UPDATE outbox SET status='dead', started=1, attempts=1 WHERE idem=?", invite().idem);
+        const enqueue=host.enqueueMessage;
+        host.enqueueMessage=(key,...args)=>{ if(key.endsWith(":direct")) throw new Error("temporary queue error"); return enqueue(key,...args); };
+        requests.shown(invite() as never,"failed");
+        expect(kept("call_1").direct).toBe(2);
+        host.enqueueMessage=enqueue;
+        requests.deadlines(Date.now());
+        expect(sent("invite:grant_1.nonce:direct")).toBeDefined();
+        await Promise.resolve();
+        expect(unshown).toEqual([]);
+      });
+    });
+    it("a rolled back replacement leaves the original card actionable", async () => {
+      await asking(async ({requests,store,host,kept,unshown})=>{
+        const active=store.rows<RunRow>("SELECT * FROM runs WHERE id='r1'")[0];
+        const old=kept("call_1");
+        const enqueue=host.enqueueMessage;
+        host.enqueueMessage=(key,...args)=>{if(key==="invite:replacement-card") throw new Error("temporary queue error"); return enqueue(key,...args);};
+        expect(()=>requests.wait(active,{...acting,events:JSON.parse(old.events)},"new-request",old.tool,{...waiting,interaction:"replacement-card",privately:true},{record:old,by:"change"})).toThrow("temporary queue error");
+        expect(kept("call_1").status).toBe("waiting");
+        expect(kept("new-request")).toBeUndefined();
+        await tick();
+        // (The card that was to replace it, which nothing came to wait on, is said to be before nobody; the original is not.)
+        expect(unshown).toEqual(["replacement-card"]);
+      });
+    });
     it("tells whoever made the way in once it is before nobody: the request ended without it, or it certainly reached no one and goes nowhere else", async () => {
       // Called off while it waits: told. Used (the request went on and was done): not.
-      await asking(({ requests, unshown }) => {
+      await asking(async ({ requests, unshown }) => {
         requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
         expect(unshown).toEqual(["grant_1.nonce"]);
       });
-      await asking(({ requests, store, unshown }) => {
+      await asking(async ({ requests, store, unshown }) => {
         store.sql.exec("UPDATE continuations SET status = 'resuming' WHERE id = 'call_1'");
         requests.endRequest("call_1", "done", "answered");
+        await tick();
         expect(unshown).toEqual([]);
       });
       // Certainly not shown where they asked: it goes to them directly, and is still on its way. Not there either: told.
-      await asking(({ requests, store, unshown, sent }, invite) => {
+      await asking(async ({ requests, store, unshown, sent }, invite) => {
         store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce'");
         requests.shown(invite() as never, "failed");
+        await tick();
         expect(unshown).toEqual([]);
         store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce:direct'");
         requests.shown(sent("invite:grant_1.nonce:direct") as never, "failed");
+        await tick();
         expect(unshown).toEqual(["grant_1.nonce"]);
       });
       // One that may have arrived is not said to be before nobody.
-      await asking(({ requests, store, unshown }, invite) => {
+      await asking(async ({ requests, store, unshown }, invite) => {
         store.sql.exec("UPDATE outbox SET status = 'unverified', attempts = 1, started = 1, uncertain = 1 WHERE idem = 'invite:grant_1.nonce'");
         requests.shown(invite() as never, "unknown");
+        await tick();
         expect(unshown).toEqual([]);
       });
     });

@@ -102,6 +102,7 @@ function bench(state: DurableObjectState) {
     requests: {
       continuationOf: () => settings.carried as Continuation | undefined,
       draft: (carried: Continuation, run: RunRow, text: string) => (log.push(["draft", carried.id, run.id, text]), { ok: true as const }),
+      owed: async () => undefined,
       mayNotDisclose: async () => {
         if (settings.mayNotDisclose instanceof Error) throw settings.mayNotDisclose;
         return settings.mayNotDisclose;

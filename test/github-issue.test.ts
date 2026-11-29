@@ -4035,6 +4035,77 @@ describe("confirming an issue whose repository the person did not write out whol
     await registry().linkGithubRepo(REPO, TENANT);
   });
 
+  it("a fresh request can recover a confirmation whose original wait never committed",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at();
+    const prior=here.cards().length;
+    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("CREATE TRIGGER review_stop_wait BEFORE INSERT ON continuations WHEN NEW.interaction LIKE 'github.confirm.%' BEGIN SELECT RAISE(ABORT,'queue write failed'); END");});
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(here.cards()).toHaveLength(prior);
+    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("DROP TRIGGER review_stop_wait");});
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
+  });
+  it("cancelling an approved draft during the OAuth wait prevents a later write",async()=>{
+    const ann=someone(), here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("给这个仓库建一个 issue，仓库叫 always-on-agents，owner 是 gxcsoccer");
+    const original=here.cards()[0];
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(here.cards()).toHaveLength(2);
+    const oauth=linkOn(here.cards()[1]);
+    await press(original,"cancel",ann);await after(here.stub);
+    model.replies(...done("finished"));
+    await consent(oauth,ann.account);await here.settle();
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(0);
+    expect(Object.values(await ops(ann)).filter((o)=>o.confirm).map((o)=>o.confirm.state)).toEqual(["cancelled"]);
+  });
+
+  it("expiring a waiting Brain request closes a card without creating an issue",async()=>{
+    const ann=someone(), here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("请在上面的仓库提 issue");
+    const original=here.cards()[0];
+    const req=(await rowsOf(here.stub,"SELECT id FROM continuations WHERE status='waiting'"))[0].id;
+    await rowsOf(here.stub,"UPDATE continuations SET until=1,check_at=1 WHERE id=?",req);
+    await runInDurableObject(here.stub,async(_x:unknown,state:DurableObjectState)=>{await state.storage.setAlarm(Date.now());});
+    await after(here.stub);
+    expect((await rowsOf(here.stub,"SELECT status FROM continuations WHERE id=?",req))[0].status).not.toBe("waiting");
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(0);
+  });
+
+  it("replacing an existing draft with an unavailable repo retires the earlier card",async()=>{
+    const ann=someone(); await authorised(ann); const here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
+    const old=here.cards().at(-1), n=created().length;
+    model.replies([proposes("acme/absent-repo",TITLE,"改用新的仓库")],[say("")]);await here.says("改一下，刚才的 issue 改到 acme/absent-repo");
+    model.replies(...done("done"));await press(old,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(n);
+  });
+
+  it("after a transient withdrawal RPC failure the next identical request gets a working card",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at();
+    const prior=here.cards().length;
+    model.replies([proposes()],[say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request=toolOutputs()[0].request;
+    expect(here.cards()).toHaveLength(prior+1);
+    await runInDurableObject(await ann.grant(),async(inst:any)=>{
+      const proto=Object.getPrototypeOf(inst);
+      const actual=proto.confirmUnshown;
+      proto.confirmUnshown=async function(..._args: any[]) {proto.confirmUnshown=actual;throw new Error("temporary delivery failure");};
+    });
+    model.replies([call("cancel_request",{request_id:request})],...done("好，不建了"));
+    await here.says("算了，先不建");
+    await after(here.stub);
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:2,outputs:"waiting"});
+    expect(created()).toEqual([]);
+  });
   it("shows them, alone, the exact repository, title and whole body when the name and the owner came in separate messages, and creates it once when they press confirm: never on a word in the chat", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
