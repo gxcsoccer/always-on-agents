@@ -867,7 +867,13 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   return { subject: `feishu:message:${result.data.message_id}`, holder: "", ...(parent ? { in_reply_to: `feishu:message:${parent}` } : {}) };
 }
 
-/** A card with a title, words, one button that opens a link, and a note: for what another connector asks to have shown. */
+/**
+ * A card with a title, words, what is to be done on it, and a note: for what another connector asks
+ * to have shown. What is to be done is one thing to press: the link, as a button, where the link is
+ * all there is; the choices, where there are any, with the link then set under them as a line of
+ * text (another way to the same end, for whoever the buttons are not for). Never two buttons that
+ * do the same.
+ */
 function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
   // What is put before the person to decide on is shown whole or not at all: never cut.
@@ -883,7 +889,9 @@ function plainCard(invitation: Invitation): unknown {
       { tag: "div", text: plain(invitation.text) },
       ...(invitation.parts ?? []).flatMap((each) => [{ tag: "hr" }, { tag: "div", text: whole(`${each.label}\n${each.text}`) }]),
       ...(invitation.parts?.length ? [{ tag: "hr" }] : []),
-      ...(invitation.action || choices.length > 0 ? [{ tag: "action", actions: [...(invitation.action ? [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] : []), ...choices] }] : []),
+      ...(choices.length > 0 ? [{ tag: "action", actions: choices }] : invitation.action ? [{ tag: "action", actions: [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] }] : []),
+      // (The label is the connector's own fixed words and the address its own: nothing anyone wrote is read as markup here.)
+      ...(choices.length > 0 && invitation.action ? [{ tag: "div", text: { tag: "lark_md", content: `[${invitation.action.label.replace(/[\[\]()<>]/g, "")}](${invitation.action.url})` } }] : []),
       ...(invitation.note ? [{ tag: "note", elements: [plain(invitation.note)] }] : []),
     ],
   };

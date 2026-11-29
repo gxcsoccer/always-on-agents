@@ -333,7 +333,8 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
   return { openId, account, who, grant, stored, at, directly };
 }
 
-const linkOn = (card: any) => new URL(card.elements.find((e: any) => e.tag === "action").actions[0].url);
+/** Where a card leads: its one button's address; or, where what is pressed on it is a choice, the address in the line under that. */
+const linkOn = (card: any) => new URL(card.elements.find((e: any) => e.tag === "action").actions[0].url ?? /\]\((https:[^)]+)\)/.exec(card.elements.find((e: any) => e.text?.tag === "lark_md").text.content)![1]);
 /** The person goes through GitHub's page as some account, comes back, and says on the page they are shown that the account is to be used. */
 async function consent(authorize: URL, account: number, confirms = true): Promise<Response> {
   const back = new URL(authorize.searchParams.get("redirect_uri")!);
@@ -1817,7 +1818,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     return { id: made.id, word: (await registry().chatLinkInvitation(made.id))!.press as string };
   };
   const connected = async () => (async (p) => (await authorised(p), p))(someone());
-  const REFUSED = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
+  const REFUSED = "没能在这里确认。请点卡片上的「用链接确认」，用 GitHub 登录后确认";
 
   describe("confirmed in the chat, by a press on the card", () => {
 
@@ -1830,9 +1831,9 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const card = (await (await import("../src/connectors/github-link")).linkCard(env as any, id))!;
       expect(card.text).toContain("群「后端 <b>组</b>」");
       expect(card.text).toContain(`GitHub 仓库 ${PRIVATE}`);
-      expect(card.text).toContain("现在和以后的成员");
+      expect(card.text).toContain("包括以后加入的");
       expect(card.text).toContain("每一次推送仍然要单独批准");
-      expect(card.choices).toEqual([{ label: "我是管理员，直接确认", press: word, kind: "go" }]);
+      expect(card.choices).toEqual([{ label: "确认绑定", press: word, kind: "go" }]);
       expect(card.action!.url).toContain(`/v1/github/link/${id}`);
       expect(await links(chat)).toEqual([]);
       expect(await press(word, ann)).toEqual({ type: "info", content: "已绑定，这个群现在可以使用这个仓库" });
@@ -1861,9 +1862,11 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       // The repository was fixed by GitHub's number as the card was made.
       expect(await registry().chatLinkInvitation(id)).toMatchObject({ repo: PRIVATE, repo_id: 102, chat_name: "team" });
       const buttons = card.elements.find((each: any) => each.tag === "action").actions;
-      expect(buttons.map((each: any) => each.text.content)).toEqual(["去确认", "我是管理员，直接确认"]);
-      const word = buttons[1].value.press;
-      expect(buttons[1].value).toEqual({ aoa: "press", press: expect.stringMatching(/^link-[0-9a-f]{64}$/) });
+      // One thing to press. The address is a line of words under it, for whoever the button is not for.
+      expect(buttons.map((each: any) => each.text.content)).toEqual(["确认绑定"]);
+      expect(card.elements.filter((each: any) => each.text?.tag === "lark_md").map((each: any) => each.text.content)).toEqual([expect.stringMatching(/^\[按钮不能用？用链接确认（可转给仓库管理员）\]\(https:\/\/[^)]+\/v1\/github\/link\/[A-Za-z0-9_-]{40,50}\)$/)]);
+      const word = buttons[0].value.press;
+      expect(buttons[0].value).toEqual({ aoa: "press", press: expect.stringMatching(/^link-[0-9a-f]{64}$/) });
       expect(await press(word, ann)).toEqual({ type: "info", content: "已绑定，这个群现在可以使用这个仓库" });
       model.replies(...done("开始看了"));
       await seenTo();
@@ -2325,8 +2328,8 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const { id } = await invite(chat, repo);
       // The card says, to everyone, that the page leads on where the App is not installed; so does the address, before anyone signs in.
       const card = await (await import("../src/connectors/github-link")).linkCard(env as any, id);
-      expect(card!.text).toContain("页面上会带他先去装好");
-      expect(card!.note).toContain("一并接入");
+      // (What else confirming does for an installation that is nobody's here yet is said on the page, to the one person it is said to.)
+      expect(card!.note).toContain("页面上会带你先去装好");
       const opened = await web(`link/${id}`);
       expect(await opened.text()).toContain('<a href="https://github.com/apps/test-app/installations/new" target="_blank" rel="noopener noreferrer">');
       expect(opened.headers.get("set-cookie")).toBe(`__Host-li=${id}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax`);
