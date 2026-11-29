@@ -88,7 +88,7 @@ export interface RequestsHost {
   append(sessionId: string, runId: string, item: Item, outside?: boolean): void;
   actingFor(runId: string): Acting | undefined;
   actingOn(events: InboxRow[], kept?: number[]): Acting | undefined;
-  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean }): { ok: true };
+  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
   notice(which: NoticeKey, sessionId: string): string;
   /** Where a person is reached directly through a connector, from a verified origin; undefined where they cannot be. */
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -535,6 +535,8 @@ export class Requests implements Wakes {
       }
       this.#s.sql.exec("UPDATE inbox SET status = 'claimed', run_id = ? WHERE id = ?", runId, event.id);
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, now.session_id, Date.now());
+      // (The run's place is the request's: where it came from, as it was then.)
+      if (now.target) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, now.target);
       const asked = basis.map((each) => each.text ?? "").join("\n");
       this.#b.append(now.session_id, runId, {
         role: "user",
@@ -754,7 +756,7 @@ export class Requests implements Wakes {
     // which message asked, about which requests, and when it reached the person. Its opening
     // words are the model's, so that it is in the person's language; the list is their own words.
     const key = `which:${by}`;
-    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`);
+    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id });
     this.#s.setMeta(which, JSON.stringify({ ids: candidates.map((each) => each.id), question: key }));
     throw new Error(`more than one request could be meant, so none was cancelled. The person has been asked which one, by the system itself; do not ask again. They could mean: ${describe(candidates)}`);
   }

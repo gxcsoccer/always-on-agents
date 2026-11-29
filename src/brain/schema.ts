@@ -408,6 +408,12 @@ export const MIGRATIONS: string[] = [
          = (SELECT json_group_object(key, value ORDER BY key) FROM json_each(s.target, '$.address') WHERE key != 'message_id')
        AND (json_extract(a.target, '$.address.thread') IS NOT '1' OR 'thread:' || json_extract(a.target, '$.address.thread_id') = s.session_key)
        AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = a.receipt_subject AND r.deleted = 1);`,
+  // Where things are said that come later than what was asked. A run has one place, fixed as it
+  // begins: everything it sends goes there. A piece of work and a timer keep the place of the run
+  // that made them, and what comes of them is said there, wherever the conversation has gone since.
+  `CREATE TABLE IF NOT EXISTS run_place (run_id TEXT PRIMARY KEY, target TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS task_where (task_id TEXT PRIMARY KEY, target TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS timer_where (timer_id TEXT PRIMARY KEY, target TEXT NOT NULL);`,
 ];
 
 export function migrate(storage: DurableObjectStorage): void {

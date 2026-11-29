@@ -337,7 +337,7 @@ export class RunTools {
               const text = this.#b.outbox.notice(say, run.session_id);
               try {
                 // A failure to keep the line undoes the whole step: the run is not closed with nothing said.
-                this.#b.outbox.enqueue(`settled:${run.id}`, run.session_id, null, text, undefined, undefined, carried ? { target: carried.target } : undefined);
+                this.#b.outbox.enqueue(`settled:${run.id}`, run.session_id, null, text, undefined, undefined, carried ? { target: carried.target } : { run: run.id });
               } catch (err) {
                 // Only where there is nowhere to say it at all is it left unsaid.
                 if (!(err instanceof Error) || !err.message.startsWith("there is nowhere to send")) throw err;
@@ -501,6 +501,8 @@ export class RunTools {
         const asked = this.#b.reminders.asked(run.id);
         const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
         sql.exec("INSERT OR IGNORE INTO timers (id, due_at, every_s, session_key, note, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, due, repeat, session.session_key, note, kept, Date.now());
+        // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
+        sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?, target FROM run_place WHERE run_id = ?", id, run.id);
         // A replayed call set nothing new: it is told when the timer it set fires next, or, if
         // that timer has fired for the last time or been cancelled since, that it will not.
         const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];

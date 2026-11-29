@@ -595,7 +595,8 @@ describe("a run's tools", () => {
           expect(await tools().connectorTool("c1", "feishu_read_document", { url: "u" })).toEqual({ settled: true, note: expect.stringMatching(/^The system has dealt with this/) });
           expect(store.rows<{ closed: string | null }>("SELECT closed FROM runs WHERE id = 'r1'")[0].closed).toBe("settled");
           // Said by the system, not as something this run wrote.
-          expect(of("enqueue")).toEqual([["settled:r1", SESSION, null, "notice:externalChat", undefined, undefined, undefined]]);
+          // (Kept apart from the run, and said at the run's own place.)
+          expect(of("enqueue")).toEqual([["settled:r1", SESSION, null, "notice:externalChat", undefined, undefined, { run: "r1" }]]);
           expect(outside.has("c1")).toBe(false);
           expect(of("noteSource")).toEqual([]);
           expect(store.rows<{ private: number }>("SELECT private FROM outbox")[0].private).toBe(0);

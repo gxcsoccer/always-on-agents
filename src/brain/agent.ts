@@ -441,6 +441,10 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends_shared WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (A place is kept as long as what it is the place of: not by how old the words asked with are.)
+      this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
+      this.#store.sql.exec("DELETE FROM run_place WHERE run_id NOT IN (SELECT id FROM runs)");
       this.#store.sql.exec("DELETE FROM outbox_reminds WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM outbox_names WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM reminded WHERE at < ?", old);
@@ -505,10 +509,15 @@ export class BrainAgent extends DurableObject<Env> {
    * (now, or by an earlier calling) on its way: not where the conversation is not one of this
    * scope's, or there is nowhere of its own to answer it.
    */
-  async announce(sessionKey: string, name: string, text: string): Promise<{ ok: boolean }> {
+  async announce(sessionKey: string, name: string, text: string, chat: { connector: string; app_id: string; chat_id: string }): Promise<{ ok: boolean }> {
     const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
-    if (!session || !this.#outbox.whereTo(session.id).own) return { ok: false };
-    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
+    // What changed for a whole chat is said to the chat, as a message of its own: under nobody's question (several
+    // may have waited for it, each answered where they asked), and never wherever the conversation was last
+    // answered. Only to the very chat this scope is: named by which chat and nothing else, so that it cannot be
+    // one message's, one thread's or one person's. Anything else is said nowhere.
+    const scope = this.#store.scope();
+    if (!session || scope.kind !== "chat" || chat.chat_id !== scope.id) return { ok: false };
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }) });
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

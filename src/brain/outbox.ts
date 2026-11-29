@@ -103,17 +103,21 @@ export class Outbox implements Wakes {
 
   /**
    * Where a message of this conversation goes: the answer to a request that waited, where the
-   * request came from, as it was then; otherwise where it is told, then where the conversation is
-   * answered, then the scope's last known place. `own` says it is one of the first three: the
-   * last is not known to be this conversation's, and nobody is reminded there.
+   * request came from, as it was then; otherwise where it is told; then the place of the run it
+   * is of (fixed as that run began: see run_place), which is where the thing the run is about was
+   * asked for. Only a run that has none (begun before places were kept, or by a timer set before
+   * they were) falls back on where the conversation was last answered, and then the scope's last
+   * known place. `own` says it is not that last one: that is not known to be this
+   * conversation's, and nobody is reminded there.
    */
-  whereTo(sessionId: string, bound?: { continuation?: Pick<Continuation, "target">; target?: string }): { target: string | undefined; own: boolean } {
-    const own = bound?.continuation?.target ?? bound?.target ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
+  whereTo(sessionId: string, bound?: { continuation?: Pick<Continuation, "target">; target?: string; run?: string | null }): { target: string | undefined; own: boolean } {
+    const of = bound?.run ? this.#s.rows<{ target: string }>("SELECT target FROM run_place WHERE run_id = ?", bound.run)[0]?.target : undefined;
+    const own = bound?.continuation?.target ?? bound?.target ?? of ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
     return { target: own ?? this.#s.meta("default_target") ?? undefined, own: own !== undefined };
   }
 
-  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string> }): { ok: true } {
-    const { target, own } = this.whereTo(sessionId, bound);
+  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null }): { ok: true } {
+    const { target, own } = this.whereTo(sessionId, { ...bound, run: bound?.run ?? runId });
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
     const already = this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0;
@@ -172,9 +176,10 @@ export class Outbox implements Wakes {
   }
 
   /** A message from the system rather than the model. Having nowhere to send it must never fail the caller. */
-  notify(idem: string, sessionId: string, runId: string | null, text: string, continuation?: Continuation): void {
+  /** (`where`: for one that is kept apart from its run (`runId` null), the run whose place it goes to, or the very place.) */
+  notify(idem: string, sessionId: string, runId: string | null, text: string, continuation?: Continuation, where?: { run?: string; target?: string }): void {
     try {
-      this.enqueue(idem, sessionId, runId, text, undefined, undefined, continuation ? { continuation } : undefined);
+      this.enqueue(idem, sessionId, runId, text, undefined, undefined, continuation || where ? { ...(continuation ? { continuation } : {}), ...where } : undefined);
     } catch {
       // Conversations started by automation (a CI run on a branch, say) can have no reply address.
     }
@@ -232,7 +237,7 @@ export class Outbox implements Wakes {
           // because they called it off: they are told so, in fixed words, rather than left waiting.
           const calledOff = row.continuation ? this.#s.rows<{ status: string }>("SELECT status FROM continuations WHERE id = ?", row.continuation)[0]?.status === "cancelled" : false;
           const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", row.run_id ?? "")[0]?.session_id;
-          if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session));
+          if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session), undefined, { target: row.target });
           if (row.continuation) this.#b.requests.endRequest(row.continuation, how, how === "void" ? "it no longer stood when its answer was to be sent" : "its answer may have been delivered; that could not be verified");
           if (how === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
           // A way in whose one attempt was begun and never heard of (the process stopped in between, say): where it was to be shown is told so.

@@ -240,8 +240,9 @@ describe("the run loop, by itself", () => {
           return runs;
         }, "chat:oc_1");
       expect(await taken([read])).toEqual([["a1", "a2"], ["b1"], ["a3"], ["approve AB12"], [""], ["a4"], ["approve CD34"], ["deny CD34"], ["deny EF56"], ["a5"], ["aside"], ["a6"]]);
-      // Where no tool acts for a person, a conversation's messages are taken together as before.
-      expect(await taken([])).toEqual([["a1", "a2", "b1", "a3", "approve AB12", "", "a4", "approve CD34", "deny CD34", "deny EF56", "a5", "aside", "a6"]]);
+      // Where no tool acts for a person, a conversation's messages are taken together as before: but for what a timer
+      // (or a piece of work) brought, which is by itself everywhere, being answered where it was set and not where these are.
+      expect(await taken([])).toEqual([["a1", "a2", "b1", "a3", "approve AB12"], [""], ["a4", "approve CD34", "deny CD34", "deny EF56", "a5", "aside", "a6"]]);
     });
 
     it("takes the result of a task that something was to follow in a person's name alone, after what that person has said since, and passes over nobody else's turn for it", async () => {
@@ -257,7 +258,7 @@ describe("the run loop, by itself", () => {
         task("t3", false);
         result("t1");
         result("t2");
-        // One nothing was to follow, and something no person wrote: taken together, as they always were.
+        // One nothing was to follow, and something no person wrote: each by itself (each is answered where it was asked for).
         result("t3");
         event("", { source: "timer", kind: "timer", principal: { kind: "system", id: "timer" } });
         // What the person said after the results had come in.
@@ -271,7 +272,7 @@ describe("the run loop, by itself", () => {
         return taken;
       });
       // Those two wait for her words; nothing else is passed over for them, and they are done after, each alone.
-      expect(runs).toEqual([["result of t3", ""], ["do not post it after all"], ["result of t1"], ["result of t2"]]);
+      expect(runs).toEqual([["result of t3"], [""], ["do not post it after all"], ["result of t1"], ["result of t2"]]);
     });
 
     it("tells the model what its messages come to where the conversation is answered, in fixed words chosen by the connector's answers", async () => {
@@ -326,7 +327,7 @@ describe("the run loop, by itself", () => {
         task("c", false);
         store.sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at) VALUES ('tmr_hers', 1, NULL, ?, 'n', ?, 1)", PRIVATE, JSON.stringify({ by: PERSON }));
         store.sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, created_at) VALUES ('tmr_nobodys', 1, NULL, ?, 'n', 1)", PRIVATE);
-        // Its progress and its end, come together; the end of another; and what nothing is kept of, as before.
+        // Its progress and its end, come together; the end of another; and what nothing is kept of: by itself too, each of them.
         from("a", "worker.progress", "a going");
         from("a", "worker.result", "a done");
         from("b", "worker.failed", "b failed");
@@ -341,7 +342,7 @@ describe("the run loop, by itself", () => {
         }
         return taken;
       });
-      expect(runs).toEqual([["a going"], ["a done"], ["b failed"], ["hers"], ["c done", "nobody's"]]);
+      expect(runs).toEqual([["a going"], ["a done"], ["b failed"], ["hers"], ["c done"], ["nobody's"]]);
     });
 
     it("finds the words that are waited for however many things wait for them ahead in the line", async () => {

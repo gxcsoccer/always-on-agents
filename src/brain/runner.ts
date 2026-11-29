@@ -153,12 +153,27 @@ export class Runner {
     // So with the end of a task, and the firing of a timer, of which it is kept who asked for it:
     // a message about it may remind them, and whose thing a run is about has to be one thing.
     if (this.#asked(event)) return `event:${event.id}`;
+    // What work or a timer brought is about the one thing it was asked for, and is answered where that was asked:
+    // taken up with nothing but more of the same piece of work, or the same timer, so that a run has one place.
+    if (event.source === "worker" || event.source === "timer") return `${event.source}:${(JSON.parse(event.principal) as Principal).id}`;
     if (this.#b.toolsOf(event.source).length === 0) return null;
     const principal = JSON.parse(event.principal) as Principal;
     const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
     const ordinary = event.kind === "message" && this.#b.isDecider(principal, event.source) && plain(data);
     // Told apart by kind and by connector, so that no id can read as another's or as an event's.
     return ordinary ? `person:${event.source}:${principal.id}` : `event:${event.id}`;
+  }
+
+  /** Where the thing an event is about was asked for, for an event that does not say where to answer it: of work, where the work was asked for; of a timer, where it was set (or, of one that watches over work, where that work was asked for). */
+  #placeOf(event: InboxRow): string | undefined {
+    if (event.source !== "worker" && event.source !== "timer") return undefined;
+    const id = (JSON.parse(event.principal) as Principal).id;
+    if (event.source === "worker") return this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", id)[0]?.target;
+    const watched = event.data ? (JSON.parse(event.data) as { task_id?: unknown }).task_id : undefined;
+    return (
+      this.#s.rows<{ target: string }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target ??
+      (typeof watched === "string" ? this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", watched)[0]?.target : undefined)
+    );
   }
 
   /** Starts a run over exactly these messages, those of them still pending. Anything that arrived since waits for the next. */
@@ -203,6 +218,12 @@ export class Runner {
       if (target) this.#s.sql.exec("UPDATE sessions SET target = ? WHERE id = ?", target, session.id);
 
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, session.id, now);
+      // The run's own place, fixed here for all it sends: where what it takes up came from (an event that says
+      // where to answer it), or, of what work or a timer brought, where that was asked for. One with neither (a
+      // timer set before places were kept, an event of automation with nowhere to answer) has none, and what it
+      // sends goes as it did before.
+      const place = target ?? this.#placeOf(first);
+      if (place) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, place);
       // A reply to one of the agent's own delivered messages points at those words (see #transcript); it does not hold them.
       // Likewise an earlier message of the person's own that one of these leads back to: named, not copied.
       const replied: number[] = [];
@@ -560,7 +581,7 @@ export class Runner {
           leave();
           if (still) {
             this.#b.requests.endRequest(making.id, "void", why!);
-            this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id));
+            this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
           }
           break;
         }
@@ -655,7 +676,7 @@ export class Runner {
           if (!this.#stillActive(runId)) return;
           this.#b.requests.endRequest(carried.id, "void", why ?? "it is no longer the person's to ask here");
           // They were waiting for this: told, in fixed words, that it stopped.
-          this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id));
+          this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
           break;
         }
       }
@@ -678,7 +699,7 @@ export class Runner {
           // Nothing more of it goes out; the person is told, in fixed words, that it stopped.
           this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', review = NULL WHERE run_id = ? AND status = 'pending' AND started = 0", runId);
           if (carried) this.#b.requests.endRequest(carried.id, "void", over);
-          this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id));
+          this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
           break;
         }
       }
@@ -692,7 +713,7 @@ export class Runner {
           if (!this.#stillActive(runId)) return;
           if (still?.status === "resuming") {
             this.#b.requests.endRequest(still.id, "void", "it was not finished in time");
-            this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("notSent", run.session_id));
+            this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("notSent", run.session_id), undefined, { run: runId });
           }
           break;
         }
@@ -751,7 +772,7 @@ export class Runner {
     this.#s.transaction(() => {
       for (const call of danglingCalls(this.#transcript(run.session_id, runId))) this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output: JSON.stringify({ error: "not carried out" }) });
       this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', review = NULL WHERE run_id = ? AND status IN ('pending', 'draft') AND started = 0", runId);
-      this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("retired", run.session_id));
+      this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("retired", run.session_id), undefined, { run: runId });
     });
     this.#finish(runId, "done");
   }
@@ -1407,7 +1428,7 @@ export class Runner {
   #shows(runId: string, sessionId: string | undefined): { markdown: boolean; reminds: boolean } | undefined {
     if (!sessionId) return undefined;
     try {
-      const { target, own } = this.#b.outbox.whereTo(sessionId, { continuation: this.#b.requests.continuationOf(runId) });
+      const { target, own } = this.#b.outbox.whereTo(sessionId, { continuation: this.#b.requests.continuationOf(runId), run: runId });
       const said = target ? this.#b.shows(JSON.parse(target) as Target) : undefined;
       return said && { markdown: said.markdown, reminds: said.reminds && own };
     } catch {

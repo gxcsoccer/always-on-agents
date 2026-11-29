@@ -22,7 +22,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(46);
+    expect(MIGRATIONS).toHaveLength(47);
+    expect(MIGRATIONS[46]).toContain("CREATE TABLE IF NOT EXISTS run_place ");
     expect(MIGRATIONS[44]).toContain("CREATE TABLE IF NOT EXISTS task_lends_shared ");
     // A database as the version before this one left it: brought up to date, it has the new table.
     await within((store, state) => {
@@ -38,7 +39,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (4, 'old_topic', ?, '', 'sent', 1, 1)", legacyTopic);
       store.setMeta("schema_version", "43");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("46");
+      expect(store.meta("schema_version")).toBe("47");
+      expect(store.rows("SELECT run_id FROM run_place UNION ALL SELECT task_id FROM task_where UNION ALL SELECT timer_id FROM timer_where")).toEqual([]);
       expect(store.meta("legacy_delivery_through")).toBe("4");
       store.sql.exec("UPDATE sessions SET target = json_set(target, '$.address.thread_id', 't1') WHERE id = 'topic'");
       store.sql.exec("DELETE FROM outbox");
