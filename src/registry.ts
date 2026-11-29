@@ -607,6 +607,9 @@ export class Registry extends DurableObject<Env> {
       const owner = seen.installation !== undefined ? sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", seen.installation).toArray()[0]?.tenant : undefined;
       const claiming = seen.installation !== undefined && owner === undefined && seen.claim === true && invitation.kind === "link" && held.claim === seen.installation;
       if (seen.installation !== undefined && owner !== invitation.tenant && !claiming) return null;
+      // (They were told it would be connected, and it is somebody's by now, this tenant's or not: what they were
+      // shown is no longer what would be done. Nothing is, and the invitation is theirs to open again.)
+      if (held.claim !== null && !claiming) return null;
       // (Nor is one connected for a repository an operator has meanwhile given, by name, to another tenant.)
       if (claiming && sql.exec("SELECT 1 FROM github_repos WHERE repo = ? AND tenant != ?", invitation.repo, invitation.tenant).toArray().length > 0) return null;
       const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];

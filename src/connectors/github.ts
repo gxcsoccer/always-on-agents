@@ -15,7 +15,7 @@ import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type 
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
 import { githubUnlinkChat, linkHolds, underHolds } from "./github-lend";
-import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkLogin, linkOpened } from "./github-link";
+import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkLogin, linkOpened, linkResumed } from "./github-link";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -48,6 +48,9 @@ export const githubConnector: Connector = {
     if (path[0] === "webhook" && request.method === "POST") return handleGithubWebhook(request, env);
     // What comes back from GitHub's sign-in is one of two things, told apart by the shape of its state:
     // a visit to confirm a chat's link (which ends there, whatever happens), or a person's own authorisation.
+    // Back from GitHub after the App was installed or given a repository: at the address set for that, or (where the
+    // App asks for a person's authorisation as it is installed) at the callback, with no state of ours.
+    if (request.method === "GET" && ((path[0] === "setup" && path.length === 1) || (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && !new URL(request.url).searchParams.has("state") && new URL(request.url).searchParams.has("installation_id")))) return linkResumed(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET" && LINK_STATE.test(new URL(request.url).searchParams.get("state") ?? "")) return linkCallback(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET") return grantCallback(request, env);
     if (path[0] === "link" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return linkConfirm(request, env);

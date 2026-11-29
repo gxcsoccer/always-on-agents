@@ -1033,8 +1033,9 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
   const ORIGIN = { app_id: CHAT_APP, tenant_key: ORG, chat_name: "后端 <b>组</b>" };
   const invite = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link") => (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, ORIGIN)) as { id: string; until: number; made: boolean };
   /** Opens the address and signs in as an account: what the browser is shown when it is back from GitHub. */
-  const signIn = async (id: string, account: number, browser: "this" | "another" = "this"): Promise<Response> => {
-    const begun = await post(`link/${id}/login`);
+  const signIn = async (id: string, account: number, browser: "this" | "another" = "this"): Promise<Response> => signedIn(await post(`link/${id}/login`), account, browser);
+  /** From the browser being sent to GitHub to sign in, on: as an account, back here. */
+  const signedIn = async (begun: Response, account: number, browser: "this" | "another" = "this"): Promise<Response> => {
     if (begun.status !== 303) return begun;
     const authorize = new URL(begun.headers.get("location")!);
     expect(authorize.origin + authorize.pathname).toBe("https://github.com/login/oauth/authorize");
@@ -1875,7 +1876,9 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect(shown.status).toBe(200);
       const html = await shown.text();
       expect(html).toContain(`你的 GitHub 账号 solo${made} 上安装的这个应用还没有接入任何组织`);
-      expect(html).toContain("确认的同时会把这个安装接入 gh");
+      expect(html).toContain("确认的同时会把这个安装整个接入 gh");
+      // (And what that brings, beyond this chat: what happens in every repository it covers; and that taking this chat's link away does not undo it.)
+      for (const said of ["CI 失败", "以后覆盖的每个仓库", "不会撤销安装的接入"]) expect(html, said).toContain(said);
       expect(await tenantOf(installation)).toBeNull();
       const done = await post("link/confirm", confirmOf(html));
       expect(await done.text()).toContain("已绑定");
@@ -1945,6 +1948,13 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       for (let i = 0; i < 10; i++) await registry().linkChatRepo(TENANT, second, `acme/fill${i}`, {});
       expect(await settle({ installation: quiet.installation, claim: true })).toMatchObject({ outcome: "full" });
       expect(await tenantOf(quiet.installation)).toBeNull();
+      // Told it would be connected, and it is this very tenant's by the time they confirm (an operator's doing): not what they were shown either.
+      const ours2 = personal();
+      const third = fresh();
+      const told = confirmOf(await (await signIn((await invite(third, ours2.repo)).id, OWNER)).text());
+      await registry().linkGithubInstallation(ours2.installation, TENANT);
+      expect(await registry().settleChatLink(told.visit, await hex(told.confirm), await hex(cookies.get(told.visit)!.split("=")[1]), { repo_id: 400 + made, installation: ours2.installation, login: `user${OWNER}` })).toBeNull();
+      expect(await links(third)).toEqual([]);
       // Shown as the tenant's (only linking); nobody's by the time they confirm: connecting it was never said.
       const ours = fresh();
       admin(22);
@@ -1954,6 +1964,56 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect((await post("link/confirm", plain)).status).toBe(403);
       expect(await tenantOf("77")).toBeNull();
       expect(await links(ours)).toEqual([]);
+    });
+
+    it("takes the owner of the account a repository is under from the card to a link in three steps: told plainly what is missing, brought back from GitHub, and confirming once", async () => {
+      // A repository under a person's own account; the App is on that account, connected to no tenant, and does not cover it yet.
+      const repo = "user7500/thing";
+      world.repos.set(repo, { id: 470, private: true, full_name: "user7500/thing", members: [] });
+      admin(7500, repo);
+      world.installed.set("700", { id: 7500, login: "user7500", type: "User" });
+      const chat = fresh();
+      const { id } = await invite(chat, repo);
+      // The card says, to everyone, that the page leads on where the App is not installed; so does the address, before anyone signs in.
+      const card = await (await import("../src/connectors/github-link")).linkCard(env as any, id);
+      expect(card!.text).toContain("页面上会带他先去装好");
+      expect(card!.note).toContain("一并接入");
+      const opened = await web(`link/${id}`);
+      expect(await opened.text()).toContain('<a href="https://github.com/apps/test-app/installations/new">');
+      expect(opened.headers.get("set-cookie")).toBe(`__Host-li=${id}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax`);
+      // Signed in as that very account: told that the App does not see it under their account, and sent to their own account's settings.
+      const missing = await signIn(id, 7500);
+      expect(missing.status).toBe(403);
+      const html = await missing.text();
+      expect(html).toContain("你登录的是 user7500");
+      expect(html).toContain('<a href="https://github.com/apps/test-app/installations/new/permissions?suggested_target_id=7500">');
+      expect(html).not.toContain("thing");
+      expect(missing.headers.get("set-cookie")).toContain(`__Host-li=${id};`);
+      // (Anyone else is told what everyone is.)
+      const other = await (await signIn(id, 7501)).text();
+      expect(other).not.toContain("user7501");
+      expect(other).toContain("如果你是这个仓库的管理员");
+      // They add the repository on GitHub, and GitHub sends their browser back: with the cookie of this browser it goes
+      // straight on to signing in, whatever GitHub sent along; without it, nothing is begun.
+      world.repos.get(repo)!.installation = "700";
+      expect((await web("setup?installation_id=999&setup_action=update")).status).toBe(200);
+      expect((await web("setup?installation_id=999", { headers: { cookie: `__Host-li=${"z".repeat(43)}` } })).status).toBe(200);
+      for (const path of ["setup?installation_id=999&setup_action=update", "oauth/callback?installation_id=999&setup_action=install&code=abc"]) {
+        const resumed = await web(path, { headers: { cookie: `__Host-li=${id}` } });
+        expect(resumed.status, path).toBe(303);
+        expect(resumed.headers.get("location")).toContain("https://github.com/login/oauth/authorize");
+      }
+      const shown = await signedIn(await web("setup?installation_id=999", { headers: { cookie: `__Host-li=${id}` } }), 7500);
+      expect(shown.status).toBe(200);
+      const page = await shown.text();
+      expect(page).toContain("user7500/thing");
+      expect(page).toContain("确认的同时会把这个安装整个接入 gh");
+      // One confirmation: the chat is linked, and their installation is the tenant's.
+      expect(await (await post("link/confirm", confirmOf(page))).text()).toContain("已绑定");
+      expect(await links(chat)).toEqual([repo]);
+      expect(await tenantOf("700")).toBe(TENANT);
+      // (The invitation is settled: coming back again begins nothing.)
+      expect((await web("setup", { headers: { cookie: `__Host-li=${id}` } })).status).toBe(200);
     });
   });
 });
