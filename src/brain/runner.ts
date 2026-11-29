@@ -825,8 +825,15 @@ export class Runner {
       this.#s.sql.exec("DELETE FROM meta WHERE key LIKE 'waited:%' AND json_valid(value) AND json_extract(value, '$.run') = ?", runId);
       const carried = this.#b.requests.continuationOf(runId);
       if (carried?.status === "resuming") {
-        // A run that stopped without answering has not answered: the person is told so.
-        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ? AND status = 'draft'", `answer:${carried.id}`).length === 0) this.#b.requests.draft(carried, run, this.#b.outbox.notice("notAnswered", run.session_id));
+        // A run that stopped without answering has not answered: the person is told so. Unless the hand-over it
+        // carried on was made: then what comes of that work is the answer, and they are told how it stands. Which
+        // work that is, is known exactly: a hand-over carried on is made under the request's own name (see run-tools).
+        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ? AND status = 'draft'", `answer:${carried.id}`).length === 0) {
+          const handed = this.#s.rows<{ status: string; queued: number }>("SELECT status, EXISTS (SELECT 1 FROM task_queued WHERE task_id = tasks.id AND started_at IS NULL) AS queued FROM tasks WHERE op_id = ?", carried.id)[0];
+          // (In line: its turn has not come. A row of the line that has been let through is kept a while, and says nothing of how the work stands.)
+          const how = !handed ? "notAnswered" : handed.queued && ["queued", "dispatching"].includes(handed.status) ? "handedQueued" : ["running", "needs_input", "succeeded"].includes(handed.status) ? "underWay" : ["dispatching", "unconfirmed"].includes(handed.status) ? "handedUnconfirmed" : "notAnswered";
+          this.#b.requests.draft(carried, run, this.#b.outbox.notice(how, run.session_id));
+        }
         // Whom the answer reminds is settled now that it is let go, and taken for the thing in this same step.
         const draft = this.#s.rows<{ notify: string | null }>("SELECT notify FROM outbox_reminds WHERE idem = ? AND mention IS NULL", `answer:${carried.id}`)[0];
         // (Against where the answer goes: where the request came from.)
