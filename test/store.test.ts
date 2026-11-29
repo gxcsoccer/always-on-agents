@@ -18,11 +18,44 @@ function within<T>(use: (store: BrainStore, state: DurableObjectState) => T | Pr
 afterEach(() => vi.restoreAllMocks());
 
 describe("the steps a Brain's database is brought up to date by", () => {
+  it.each(["without the columns", "with a view made without one of them", "with the mark of earlier deliveries missing", "as it should be"])("make sure of what is kept beside what was said, in a database that ran that step in an earlier form: %s", async (how) => {
+    await within((store, state) => {
+      const target = JSON.stringify({ connector: "feishu", address: { chat_id: "room", message_id: "om_root" } });
+      store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s', 'chat', ?, 1, 1)", target);
+      store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (1, 'old', ?, '', 'sent', 1, 1)", target);
+      if (how === "without the columns") {
+        store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted; DELETE FROM meta WHERE key = 'legacy_delivery_through'");
+        store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at) VALUES (1, 's', 'old words', 1)");
+      } else {
+        store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at, target, in_reply_to, restricted) VALUES (1, 's', 'old words', 1, ?, 'feishu:message:om_root', 0)", target);
+        // (As the earlier form left it: the three columns, the view made without one of them, and no mark of what came before.)
+        if (how === "with a view made without one of them") store.sql.exec("DROP VIEW group_answers; CREATE VIEW group_answers AS SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.text FROM said a");
+        // (Either sign alone is enough. And a column that was made and never filled is filled.)
+        if (how === "with the mark of earlier deliveries missing") store.sql.exec("DELETE FROM meta WHERE key = 'legacy_delivery_through'; UPDATE said SET target = NULL, in_reply_to = NULL");
+      }
+      // The view read as the code reads it fails on such a database, before the step.
+      const read = () => store.rows<{ restricted: number | null; text: string }>("SELECT s.restricted, s.text, s.target, s.in_reply_to FROM group_answers s WHERE s.session_id = 's'");
+      if (how === "with a view made without one of them") expect(read).toThrow(/no such column/);
+      store.sql.exec("UPDATE meta SET value = '48' WHERE key = 'schema_version'");
+      migrate(state.storage);
+      expect(store.meta("schema_version")).toBe(String(MIGRATIONS.length));
+      // What such a database kept of whether words may be given again is taken as not known; one that is whole keeps it.
+      expect(read()).toEqual([how !== "as it should be" ? expect.objectContaining({ restricted: null, target, in_reply_to: "feishu:message:om_root", text: expect.stringContaining("An answer was delivered here") }) : { restricted: 0, text: "old words", target, in_reply_to: "feishu:message:om_root" }]);
+      // (And the mark of what was delivered before stands at everything queued so far.)
+      expect(store.meta("legacy_delivery_through")).toBe(how === "as it should be" ? "0" : "1");
+      // Run again, it changes nothing.
+      store.sql.exec("UPDATE meta SET value = '48' WHERE key = 'schema_version'");
+      migrate(state.storage);
+      expect(read()).toHaveLength(1);
+    });
+  });
+
   it("are only ever added at the end: a database that had the earlier ones gets the new one, and none again", async () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(48);
+    expect(MIGRATIONS).toHaveLength(49);
+    expect(MIGRATIONS[48]).toBe("SELECT 1;");
     expect(MIGRATIONS[47]).toContain("CREATE TABLE IF NOT EXISTS task_material ");
     expect(MIGRATIONS[46]).toContain("CREATE TABLE IF NOT EXISTS run_place ");
     expect(MIGRATIONS[44]).toContain("CREATE TABLE IF NOT EXISTS task_lends_shared ");
@@ -40,7 +73,7 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (4, 'old_topic', ?, '', 'sent', 1, 1)", legacyTopic);
       store.setMeta("schema_version", "43");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("48");
+      expect(store.meta("schema_version")).toBe("49");
       expect(store.rows("SELECT run_id FROM run_place UNION ALL SELECT task_id FROM task_where UNION ALL SELECT timer_id FROM timer_where")).toEqual([]);
       // What is attached to tasks is kept from here on: tasks from before have nothing kept, and are as they were.
       expect(store.rows("SELECT task_id FROM task_material")).toEqual([]);
