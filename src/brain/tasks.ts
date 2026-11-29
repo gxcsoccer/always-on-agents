@@ -372,7 +372,6 @@ export class Tasks implements Wakes {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
         // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
@@ -380,7 +379,6 @@ export class Tasks implements Wakes {
       if (prepared.kind === "bound") {
         // Nothing is named to follow work that is bound: what would follow is done later, on the
         // strength of whatever stands then, and what this work was bound to may be gone by then.
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -403,7 +401,6 @@ export class Tasks implements Wakes {
       if (prepared.kind === "ordinary" && from !== null) {
         const earlier = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ? AND task_id IN (SELECT task_id FROM task_lends_shared)", from)[0];
         // (And nothing is named to follow it, as nothing is named to follow any bound work.)
-        if (earlier && then && then.tools.length > 0) throw new Error("this goes on from work that was bound to something of this conversation's, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null)");
         if (earlier) bound = { record: earlier.record, by, shared: true, options: mine };
       }
     }

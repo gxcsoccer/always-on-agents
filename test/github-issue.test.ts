@@ -1543,10 +1543,6 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).not.toContain("构建没问题");
     expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("构建没问题");
     await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
-    // Something named to follow such work is turned down as it is handed over: what it says is read only under the link.
-    model.replies([handed(PRIVATE, ["github_comment"])], [say("")]);
-    await hers.says(`看一下 ${PRIVATE}，有问题就评论`);
-    expect(toolOutputs()[0].error).toContain("nothing can be named to follow such work");
     // A question it asks, once the link is gone, is put to nobody: the work is taken as failed, and stopped.
     model.replies([handed()], [say("")]);
     await hers.says(`再看一次 ${PRIVATE} 的构建`);
@@ -1582,10 +1578,6 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await hers.says("刚才的测试看得怎么样");
     expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("测试没问题");
     expect(JSON.stringify(await rowsOf(hers.stub, "SELECT item FROM items"))).not.toContain("测试没问题");
-    // (With something named to follow it: turned down, as for any bound work, though it is bound only by what it goes on from.)
-    model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: ["github_comment"] })], [say("")]);
-    await hers.says("接着刚才的再看一下，有问题就评论");
-    expect(toolOutputs()[0].error).toContain("goes on from work that was bound");
     model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看一下。", continue_from: parent, repository: null, then: null })], [say("")]);
     await hers.says("接着刚才的再看一下");
     const child = toolOutputs()[0].work_id as string;
@@ -4219,14 +4211,9 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await rest(hers.stub);
     });
 
-    it("starts nothing where the wait is runs out, or something is named to follow the work", async () => {
+    it("starts nothing where the wait runs out", async () => {
       const eve = someone();
       const hers = eve.at();
-      // Something named to follow: said before she is asked for anything.
-      model.replies([call("hand_over", { worker: "sandbox", title: "看测试", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue"] })], [say("")]);
-      await hers.says(`看下 ${PRIVATE} 的测试，有问题就提个 issue`);
-      expect(JSON.stringify(toolOutputs())).toContain("nothing can be named to follow such work");
-      expect(hers.cards()).toEqual([]);
       // Asked, and the time runs out with nothing done: nothing is started, then or after.
       model.replies([handed()], [say("")]);
       await hers.says(`看下 ${PRIVATE} 的测试为什么挂了`);
@@ -4239,15 +4226,6 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect((await consent(linkOn(hers.cards()[0]), eve.account)).status).toBeGreaterThanOrEqual(200);
       await hers.settle().catch(() => undefined);
       expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toEqual([]);
-    });
-
-    it("starts nothing where something is named to follow work that would be lent it", async () => {
-      const ann = someone();
-      const alone = await authorised(ann);
-      model.replies([call("hand_over", { worker: "sandbox", title: "看测试", brief: "看看测试为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue"] })], [say("")]);
-      await alone.says(`看下 ${PRIVATE} 的测试为什么挂了，有问题就提个 issue`);
-      expect(JSON.stringify(toolOutputs())).toContain("nothing can be named to follow such work");
-      expect(await rowsOf(alone.stub, "SELECT id FROM tasks WHERE worker = 'sandbox' AND title = '看测试'")).toEqual([]);
     });
 
     it("does not take in what the work came to once the authorisation it was lent is gone, though the work was not yet told to stop", async () => {
@@ -4711,6 +4689,41 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(only("oc_open", ann)).toHaveLength(1);
     model.replies(...done("建好了"));
     expect(await press(only("oc_open", ann)[0], "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("is asked of her once work she asked for in a chat set up for a repository has ended, and what the work found goes into the issue she confirms: looked at and opened on one asking", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
+    const room = "oc_plan";
+    await registry().linkChatRepo(TENANT, room, REPO, { repo_id: 136, app_id: CHAT_APP, tenant_key: ORG });
+    const here = ann.at(room);
+    // She names the repository by its name only, and asks for both things at once: look, then open an issue with what is found.
+    model.replies([call("hand_over", { worker: "sandbox", title: "规划", brief: "看看这个仓库，规划接下来的计划。", continue_from: null, repository: `https://github.com/${REPO}`, then: ["github_create_issue"] })], [say("")]);
+    await here.says("给 always-on-agents 提一个 issue，规划下这个 repo 接下来的计划");
+    // Handed over, with what is to follow: work done under the chat's link may be followed by something done in her name.
+    const id = toolOutputs()[0].work_id as string;
+    expect(id).toEqual(expect.any(String));
+    expect(only(room, ann)).toEqual([]);
+    // The work ends; the run that takes its result drafts the issue from it. Nothing is created: it is put before her, alone, whole.
+    model.replies([proposes(REPO, "Roadmap", "背景：……\n\n分阶段计划：……")], [say("")]);
+    await here.stub.taskEvent(id, 1, "result", { text: "计划：分四个阶段。" });
+    await rest(here.stub);
+    expect(created()).toEqual([]);
+    const card = only(room, ann).at(-1);
+    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
+    expect(part(card, "标题")).toBe("Roadmap");
+    expect(part(card, "正文")).toBe("背景：……\n\n分阶段计划：……");
+    // She confirms: created once, as her.
+    model.replies(...done("建好了"));
+    expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+    expect(world.tokens.get(created()[0].bearer)).toMatchObject({ account: ann.account });
+    expect(created()[0].body.title).toBe("Roadmap");
+    // Pressed again: nothing more.
+    await press(card, "confirm", { ...ann, chat: room });
     await after(here.stub);
     expect(created()).toHaveLength(1);
   });

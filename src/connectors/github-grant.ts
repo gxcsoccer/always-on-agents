@@ -1306,7 +1306,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     // call names is then a proposal: it is put before them, with what would be sent, and nothing
     // is created unless they confirm that very thing (see Confirm). For anything else (a comment,
     // what follows a piece of work) it stays theirs to name.
-    proposed = named < 0 && kind === "issue" && !context.after && context.said.length > 0;
+    proposed = named < 0 && kind === "issue" && context.said.length > 0;
     if (named < 0 && !proposed) return { error: `the person has not named that repository themselves; ${none}. Ask them which repository they mean (as owner/name)` };
     if (context.after) {
       // After a piece of work: in the repository that work was given to look into, and no other
