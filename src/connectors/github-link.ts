@@ -23,11 +23,15 @@
  *   - At the moment of confirming everything is asked again: the invitation, that the chat is
  *     still the organisation's own, that they still administer the same repository, and that the
  *     repository is still one of the tenant's.
+ *   - Whoever is not shown the confirmation is told, in the same words whatever was wrong, what
+ *     an administrator of the repository can do about it on GitHub (the App may not be installed
+ *     over it), and how to come back.
  */
 import type { Env } from "../env";
 import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, random } from "./feishu-grant";
+import { installAddress } from "./github-app";
 import { github, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
 import type { ChatLinkInvitation } from "../registry";
@@ -42,8 +46,21 @@ const registry = (env: Env) => env.REGISTRY.getByName("global");
 const text = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const gone = () => page("这个链接无法使用", "链接可能已经过期或已经处理完。需要的话，请回到群里重新发起。", 400);
-/** One answer for everyone who is not shown the confirmation, whatever the reason. */
-const notYours = () => page("无法在这里确认", "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。", 403);
+/**
+ * One answer for everyone who is not shown the confirmation, whatever the reason. Of an invitation
+ * to link, it goes on to say what can be done where the App is not installed over the repository:
+ * said to everyone alike and of no repository, so that nothing is told by it. (A person's token of
+ * the App sees nothing the App is not installed over, so that this is the reason cannot be known.)
+ */
+async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_signed_in"): Promise<Response> {
+  console.log(JSON.stringify({ chat_link_refused: why }));
+  const install = invitation?.kind === "link" ? await installAddress(env).catch(() => undefined) : undefined;
+  const more =
+    invitation?.kind === "link"
+      ? `<p>如果你是这个仓库的管理员，可能是 GitHub 应用还没有装到这个仓库上，或者安装时没有选中它。${install ? `可以<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>` : "可以先在 GitHub 上把应用装到这个仓库"}，完成后<a href="/v1/github/link/${invitation.id}">重新打开这个链接</a>。如果仓库已经选中仍然无法确认，请联系这项服务的管理员，核对这个安装是否已经接入你所在的组织。</p>`
+      : "";
+  return page("无法在这里确认", "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。", 403, more);
+}
 
 /** The address an invitation is opened at. */
 export function linkAddress(env: Env, id: string): string | undefined {
@@ -89,14 +106,15 @@ async function browserOf(request: Request, visit: string): Promise<string> {
  * GitHub says to their token that they administer the repository; and the repository is the
  * tenant's, the very one (by GitHub's number for it) their token sees. With what was seen.
  */
-async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string } | undefined> {
+async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string } | string> {
   try {
-    if ((await registry(env).feishuApp(invitation.app_id))?.tenant !== invitation.tenant) return undefined;
+    if ((await registry(env).feishuApp(invitation.app_id))?.tenant !== invitation.tenant) return "app_moved";
     const facts = await chatFactsFor(env, invitation.app_id, invitation.chat);
-    if (chatIs(facts, invitation.tenant_key) !== "internal") return undefined;
+    if (chatIs(facts, invitation.tenant_key) !== "internal") return "chat_not_internal";
     const seen = await github(token, `/repos/${invitation.repo}`);
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
-    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo || theirs.permissions?.admin !== true) return undefined;
+    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo) return "repo_unseen";
+    if (theirs.permissions?.admin !== true) return "not_admin";
     // Taking a link away is of the very link the invitation was made for, and of the very repository that link was
     // made for, by GitHub's number: then it asks less than making one (the repository may no longer be the tenant's
     // at all, taken out of the installation since, and the link is all the more to be taken away, by whoever
@@ -106,13 +124,13 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     // to take away.
     if (invitation.kind === "unlink") {
       const link = (await registry(env).chatRepos(invitation.tenant, invitation.chat)).find((each) => each.repo === invitation.repo);
-      return link && link.version === invitation.link_version && link.repo_id !== null && link.repo_id === theirs.id ? { repo_id: theirs.id, name: theirs.full_name } : undefined;
+      return link && link.version === invitation.link_version && link.repo_id !== null && link.repo_id === theirs.id ? { repo_id: theirs.id, name: theirs.full_name } : "link_changed";
     }
     const ours = await repositoryOf(env, invitation.tenant, invitation.repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-    if (typeof ours !== "object" || ours.id !== theirs.id) return undefined;
-    return { repo_id: ours.id, name: ours.name, ...(ours.installation ? { installation: ours.installation } : {}) };
+    if (typeof ours === "object") return ours.id === theirs.id ? { repo_id: ours.id, name: ours.name, ...(ours.installation ? { installation: ours.installation } : {}) } : "repo_moved";
+    return ours;
   } catch {
-    return undefined;
+    return "unknown";
   }
 }
 
@@ -160,26 +178,27 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
     if (url.searchParams.has("error") || !/^[A-Za-z0-9_-]{1,512}$/.test(code)) return await over(page("没有登录", "你没有完成 GitHub 登录，什么都没有发生。需要时可以重新打开链接。"));
     const exchange = await fetch(TOKEN, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: env.GITHUB_CLIENT_ID!, client_secret: env.GITHUB_CLIENT_SECRET!, code, redirect_uri: redirect, code_verifier: came.verifier }), signal: AbortSignal.timeout(20_000) });
     const issued = ((await exchange.json().catch(() => null)) ?? {}) as { access_token?: unknown };
-    if (!exchange.ok || typeof issued.access_token !== "string" || !issued.access_token) return await over(notYours());
+    if (!exchange.ok || typeof issued.access_token !== "string" || !issued.access_token) return await over(await notYours(env, came.invitation));
     token = issued.access_token;
     // Into keeping first, before anything else is waited for: from here it is given back whatever happens to this
     // request or to the visit. (Where it cannot be sealed, it is given back here and now, and the visit is over.)
     const sealed = await sealForVisit(env, visit, token).catch(() => undefined);
     if (sealed === undefined) {
       console.log(JSON.stringify({ chat_link_token: "not_kept", given_back: await giveBack(env, token) }));
-      return await over(notYours());
+      return await over(await notYours(env, came.invitation));
     }
     // (And where handing it into keeping is not known to have worked, the same: given back from here, with the token
     // still in hand. If it was taken in after all, whoever keeps it finds it no good when its time comes, and is done.)
     if (!(await registry(env).keepChatLinkToken(visit, sealed).then(() => true, () => false))) {
       console.log(JSON.stringify({ chat_link_token: "not_handed_over", given_back: await giveBack(env, token) }));
-      return await over(notYours());
+      return await over(await notYours(env, came.invitation));
     }
     const asked = await github(token, "/user");
     const account = (asked.ok ? await asked.json().catch(() => null) : null) as { login?: unknown } | null;
-    if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(notYours());
-    const seen = await judged(env, came.invitation, token);
-    if (!seen) return await over(notYours());
+    if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(await notYours(env, came.invitation));
+    const judgement = await judged(env, came.invitation, token);
+    if (typeof judgement === "string") return await over(await notYours(env, came.invitation, judgement));
+    const seen = judgement;
     const confirm = random(32);
     if (!(await registry(env).holdChatLinkVisit(visit, await hex(confirm), account.login, seen.repo_id))) return await over(gone());
     const tenant = text((await registry(env).tenantName(came.invitation.tenant)) ?? came.invitation.tenant);
@@ -196,7 +215,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
         )
       : page("确认解除这个群与这个仓库的绑定", `你（@${account.login}）是 ${repo} 的管理员。确认后，${tenant} 的群${chat}不再能让 agent 使用 ${repo}，正在进行的工作也会停止取得它的凭据。这次登录只用来核对你是管理员，不保留你的授权。`, 200, form);
   } catch {
-    return await over(notYours());
+    return await over(await notYours(env, came.invitation, "unknown"));
   }
 }
 
@@ -213,9 +232,9 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
   try {
     const seen = await judged(env, held.invitation, await openForVisit(env, visit, held.token));
     // (And the repository is the one they were shown: a name can come to mean another.)
-    if (!seen || seen.repo_id !== held.repo_id) {
+    if (typeof seen === "string" || seen.repo_id !== held.repo_id) {
       await ended(env, visit);
-      return forgetting(notYours(), visit);
+      return forgetting(await notYours(env, held.invitation, typeof seen === "string" ? seen : "changed_since_shown"), visit);
     }
     const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
     if (!settled) return (await ended(env, visit), forgetting(gone(), visit));
@@ -226,6 +245,6 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
     return forgetting(page(settled.outcome === "linked" ? "已绑定" : "已经绑定过了", "这个群现在可以使用这个仓库。可以关闭这个页面。"), visit);
   } catch {
     await ended(env, visit);
-    return forgetting(notYours(), visit);
+    return forgetting(await notYours(env, held.invitation, "unknown"), visit);
   }
 }

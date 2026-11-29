@@ -166,6 +166,8 @@ function installWorld() {
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
       return Response.json({ token: `ghs_${installation[1]}`, expires_at: new Date(Date.now() + 3_600_000).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private })) }, { status: 201 });
     }
+    // The App asks, as itself, what it is called.
+    if (bearer.split(".").length === 3 && url.pathname === "/app") return world.appDown ? Response.json({ message: "unavailable" }, { status: 503 }) : Response.json({ slug: "test-app" });
     // The app gives one token back: it is no good from then on.
     if (/^\/applications\/test-client-id\/token$/.test(url.pathname) && init?.method === "DELETE") {
       if (world.backDown) return Response.json({ message: "unavailable" }, { status: 503 });
@@ -207,6 +209,8 @@ function installWorld() {
     const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
     if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+    // (Where there is an App, a person's token of it sees nothing that is not public and that the App is not installed over.)
+    if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
@@ -1096,8 +1100,12 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const shown = await signIn(id, account);
       expect(shown.status, repo).toBe(403);
       await seenTo();
-      told.push(await shown.text());
+      told.push((await shown.text()).replace(id, "ID"));
       expect(told.at(-1)).not.toContain(repo);
+      // What an administrator could do about it on GitHub, and the way back: said to each alike. (No App here to name.)
+      expect(told.at(-1)).toContain('<a href="/v1/github/link/ID">');
+      expect(told.at(-1)).toContain("联系这项服务的管理员");
+      expect(told.at(-1)).not.toContain("github.com/apps");
       expect(await links(chat)).toEqual([]);
       expect(await registry().chatLinkInvitation(id)).toMatchObject({ id });
     }
@@ -1108,7 +1116,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const refused = await signIn(moved.id, 8);
     await seenTo();
     expect(refused.status).toBe(403);
-    told.push(await refused.text());
+    told.push((await refused.text()).replace(moved.id, "ID"));
     // (And a name that means one repository to them and another to the tenant, by GitHub's numbers.)
     const two = await invite(fresh());
     let asked = 0;
@@ -1119,7 +1127,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await seenTo();
     expect(asked).toBe(2);
     expect(differs.status).toBe(403);
-    told.push(await differs.text());
+    told.push((await differs.text()).replace(two.id, "ID"));
     expect(new Set(told).size).toBe(1);
     // Each of their tokens went back.
     expect(world.givenBack).toHaveLength(6);
@@ -1786,6 +1794,57 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(await registry().chatLinkInvitation(stale.id)).toBeNull();
     // (One that cannot be named to whoever confirms is not made.)
     expect(await registry().inviteChatLink(name(), "link", TENANT, fresh(), PRIVATE, { ...ORIGIN, chat_name: " " }).then(() => "made", () => "not made")).toBe("not made");
+  });
+
+  describe("where the App is not installed over the repository, or its installation is nobody's here yet", () => {
+    const MINE = "solo/mine";
+    const OWNER = 7100;
+    let key: string;
+    beforeEach(async () => {
+      key ??= await (async () => {
+        const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+        const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+        return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+      })();
+      Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+      await registry().linkGithubInstallation("77", TENANT);
+      world.repos.get(PRIVATE)!.installation = "77";
+    });
+    afterEach(() => {
+      delete (env as any).GITHUB_APP_ID;
+      delete (env as any).GITHUB_APP_PRIVATE_KEY;
+    });
+    it("tells whoever is not shown the confirmation where the App is installed and how to come back; and one who then adds the repository to the tenant's installation is shown it", async () => {
+      // The tenant's installation does not cover this one yet: their token of the App does not see it at all.
+      world.repos.set("acme/later", { id: 150, private: true, full_name: "acme/later", members: [] });
+      admin(21, "acme/later");
+      const chat = fresh();
+      const { id } = await invite(chat, "acme/later");
+      const refused = await signIn(id, 21);
+      expect(refused.status).toBe(403);
+      const html = await refused.text();
+      expect(html).toContain('<a href="https://github.com/apps/test-app/installations/new">');
+      expect(html).toContain(`<a href="/v1/github/link/${id}">`);
+      expect(html).not.toContain("later");
+      expect(refused.headers.get("referrer-policy")).toBe("no-referrer");
+      // (Where the App's name cannot be had, the same without the address; and taking a link away is led nowhere.)
+      world.appDown = true;
+      const { installAddress } = await import("../src/connectors/github-app");
+      expect(await installAddress({ ...(env as any), GITHUB_APP_ID: "4243" })).toBeUndefined();
+      world.appDown = false;
+      const linked = fresh();
+      await registry().linkChatRepo(TENANT, linked, PRIVATE, { repo_id: 102, installation: "77", app_id: CHAT_APP, tenant_key: ORG });
+      const away = await signIn((await invite(linked, PRIVATE, "unlink")).id, 21);
+      expect(away.status).toBe(403);
+      expect(await away.text()).not.toContain("<a ");
+      // They add it on GitHub, and open the same address again: now it is theirs to confirm, and nothing was connected by it.
+      world.repos.get("acme/later")!.installation = "77";
+      const shown = await signIn(id, 21);
+      expect(shown.status).toBe(200);
+      const page = await shown.text();
+      expect(await (await post("link/confirm", confirmOf(page))).text()).toContain("已绑定");
+      expect(await links(chat)).toEqual(["acme/later"]);
+    });
   });
 });
 

@@ -86,6 +86,25 @@ export async function covers(env: Env, installation: string, repo: string, repoI
   }
 }
 
+/** Asked of GitHub as the App itself. */
+async function asApp(env: Env, path: string): Promise<Response | undefined> {
+  if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return undefined;
+  return fetch(`${API}${path}`, { headers: { authorization: `Bearer ${await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) });
+}
+
+const installedFrom = new Map<string, string>();
+/** Where on GitHub the App is installed, or given more repositories: by the App's own name there, which GitHub tells it. None where that could not be found out. */
+export async function installAddress(env: Env): Promise<string | undefined> {
+  const known = installedFrom.get(env.GITHUB_APP_ID ?? "");
+  if (known) return known;
+  const found = await asApp(env, "/app").catch(() => undefined);
+  const slug = ((found?.ok ? await found.json().catch(() => null) : null) as { slug?: unknown } | null)?.slug;
+  if (typeof slug !== "string" || !/^[A-Za-z0-9-]{1,100}$/.test(slug)) return undefined;
+  const address = `https://github.com/apps/${slug}/installations/new`;
+  installedFrom.set(env.GITHUB_APP_ID!, address);
+  return address;
+}
+
 /**
  * Whether a credential issued for a tenant is still that tenant's to use. One issued through the
  * App is, while the installation it came from is the tenant's; one that does not say which

@@ -60,7 +60,7 @@ const LATER = "it could not be found out from GitHub just now whether that repos
  * been shown to be able to read it.
  */
 const UNREADABLE =
-  "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which";
+  "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which. (What can be tried for the case that it is not connected here: asking for it in a group chat of the organisation's own puts up a card there, through which an administrator of the repository confirms it on GitHub, and is told what is missing if they cannot)";
 
 /** Whether anyone at all may read a repository with git: asked as a stranger would. "unknown" where GitHub gave no answer about that. */
 async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
