@@ -58,6 +58,27 @@ function bench(state: DurableObjectState) {
 const within = <T>(use: (all: ReturnType<typeof bench>) => T | Promise<T>, scope = "chat:oc_1"): Promise<T> =>
   runInDurableObject(env.BRAIN.getByName(`reminders${++scopes}:${scope}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
 
+describe("which place an address is of", () => {
+  const at = (address: Record<string, string>) => JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_1", ...address } });
+  it("tells two threads of one chat apart, and a thread from the chat's own messages; whichever message of a place is answered, it is that place", () => {
+    // The chat's own messages: one place, whichever is answered.
+    expect(placeOf(at({ message_id: "om_1" }))).toBe(placeOf(at({ message_id: "om_2" })));
+    expect(placeOf(at({ message_id: "om_1" }))).toBe(placeOf(at({})));
+    // A thread: one place, whichever message of it; another thread is another place; neither is the chat's own.
+    const one = placeOf(at({ thread: "1", thread_id: "t1", message_id: "om_3" }));
+    expect(one).toBe(placeOf(at({ thread: "1", thread_id: "t1", message_id: "om_4" })));
+    expect(one).not.toBe(placeOf(at({ thread: "1", thread_id: "t2", message_id: "om_3" })));
+    expect(one).not.toBe(placeOf(at({ message_id: "om_3" })));
+  });
+  it("takes an address from before threads were named in them for no thread's but that very message's: nobody is reminded across threads on the strength of it", () => {
+    const old = (message: string) => placeOf(at({ thread: "1", message_id: message }));
+    expect(old("om_5")).toBe(old("om_5"));
+    expect(old("om_5")).not.toBe(old("om_6"));
+    expect(old("om_5")).not.toBe(placeOf(at({ thread: "1", thread_id: "t1", message_id: "om_5" })));
+    expect(placeOf(at({ thread: "1" }))).toBeUndefined();
+  });
+});
+
 describe("who a message may remind", () => {
   it("is the one who asked, those they named with the chat's own mention, and those who have written to the agent here; nobody else, by any way of naming them", async () => {
     await within(({ message, run, reminders }) => {
