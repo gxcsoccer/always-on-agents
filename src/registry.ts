@@ -512,6 +512,12 @@ export class Registry extends DurableObject<Env> {
     return this.#invitation(id, now);
   }
 
+  /** How an invitation ended, once it has: what was settled, or that its time ran out. Nothing while it is open, or of one that never was. */
+  async chatLinkEnded(id: string, now = Date.now()): Promise<{ kind: "link" | "unlink"; outcome: string | null } | null> {
+    const row = this.ctx.storage.sql.exec<{ kind: "link" | "unlink"; outcome: string | null; settled_at: number | null; until: number }>("SELECT kind, outcome, settled_at, until FROM chat_link_invitations WHERE id = ?", id).toArray()[0];
+    return row && (row.settled_at !== null || row.until <= now) ? { kind: row.kind, outcome: row.settled_at !== null ? row.outcome : null } : null;
+  }
+
   /** The open invitation whose card carries this word on its button; none for any other word. */
   async chatLinkInvitationPressed(press: string, now = Date.now()): Promise<ChatLinkInvitation | null> {
     if (!CHAT_LINK_PRESSED.test(press)) return null;

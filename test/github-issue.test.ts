@@ -1818,7 +1818,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     return { id: made.id, word: (await registry().chatLinkInvitation(made.id))!.press as string };
   };
   const connected = async () => (async (p) => (await authorised(p), p))(someone());
-  const REFUSED = "没能在这里确认。请点卡片上的「用链接确认」，用 GitHub 登录后确认";
+  const REFUSED = "没能在这里确认。请使用卡片上的链接，用 GitHub 登录后确认";
 
   describe("confirmed in the chat, by a press on the card", () => {
 
@@ -1874,6 +1874,10 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const tasks = await rowsOf(hers.stub, "SELECT id, op_id FROM tasks");
       expect(tasks).toEqual([{ id: expect.any(String), op_id: waited.request }]);
       expect(hers.heard().filter((each) => each.includes(`这个群绑定了 GitHub 仓库 ${PRIVATE}`))).toHaveLength(1);
+      // The card is shown as over in words of its own: that the chat is linked, not that anything was authorised.
+      await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("已绑定"), { interval: 5 });
+      expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("授权");
+      expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("press");
       // (The work started here is ended: places for work are the tenant's, and few.)
       const before = model.remaining();
       model.replies([say("")]);

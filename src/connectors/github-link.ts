@@ -41,7 +41,7 @@ import { covers, installAddress, installationOver } from "./github-app";
 import { github, grantName, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
 import { CHAT_LINK_PRESSED, type ChatLinkInvitation } from "../registry";
-import type { Invitation, Pressed, Presser } from "./types";
+import type { Ended, Invitation, Pressed, Presser } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -151,8 +151,21 @@ export async function linkCard(env: Env, id: string): Promise<Invitation | null>
       };
 }
 
+/**
+ * What an invitation's card is shown as once it is over, in words of its own: that the chat was
+ * linked, or the link taken away, or that the invitation ran out or came to nothing. Never the
+ * channel's words for an authorisation, which this is not.
+ */
+export async function linkEnded(env: Env, id: string): Promise<Ended | undefined> {
+  const ended = NAME.test(id) ? await registry(env).chatLinkEnded(id) : null;
+  if (!ended) return undefined;
+  if (ended.outcome === "linked" || ended.outcome === "already") return { title: "已绑定", text: "这个群现在可以使用这个仓库，不需要再操作。", tone: "done" };
+  if (ended.outcome === "unlinked") return { title: "已解除", text: "这个群不再能使用这个仓库，不需要再操作。", tone: "done" };
+  return { title: "这张卡片已失效", text: ended.kind === "link" ? "没有绑定。需要的话，请在群里重新提出。" : "没有解除。需要的话，请在群里重新提出。", tone: "off" };
+}
+
 /** What is said to whoever pressed where the press settles nothing: the same words whatever the reason, and to them alone. */
-const USE_THE_LINK = "没能在这里确认。请点卡片上的「用链接确认」，用 GitHub 登录后确认";
+const USE_THE_LINK = "没能在这里确认。请使用卡片上的链接，用 GitHub 登录后确认";
 
 /**
  * The button on an invitation's card was pressed (see Connector.pressed). The word names the
