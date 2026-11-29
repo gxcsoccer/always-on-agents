@@ -134,8 +134,8 @@ function bench(state: DurableObjectState) {
     stillIs: async (_event, principal) => settings.stillIs?.(principal.id) ?? true,
     writes: (_event, principal, repo) => (settings.writes ? (settings.writesAsked.push([principal.id, repo]), Promise.resolve().then(() => settings.writes!(principal.id, repo))) : undefined),
     // As the outbox's own does, as far as the row goes.
-    enqueue: (idem, sessionId, runId, text, ask) => {
-      const target = store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
+    enqueue: (idem, sessionId, runId, text, ask, _review, bound) => {
+      const target = bound?.target ?? store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
       if (!target) throw new Error("there is nowhere to send a message in this conversation");
       store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at, ask) VALUES (?, ?, ?, ?, 0, 0, ?)", idem, runId, target, text, ask ? JSON.stringify(ask) : null);
       return { ok: true };
@@ -162,6 +162,8 @@ function bench(state: DurableObjectState) {
       over.pending ? JSON.stringify(over.pending) : null,
       over.answering ? JSON.stringify(over.answering) : null,
     );
+    // (Asked for where this conversation is answered: its questions are put there.)
+    store.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) VALUES (?, ?)", id, TARGET);
     store.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES (?, 9e15, ?, 'watch', 0)", `watch_${id}`, SESSION_KEY);
   };
   const kept = (id: string) => store.rows<Record<string, any>>("SELECT * FROM tasks WHERE id = ?", id)[0];

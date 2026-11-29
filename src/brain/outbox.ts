@@ -111,8 +111,10 @@ export class Outbox implements Wakes {
    * conversation's, and nobody is reminded there.
    */
   whereTo(sessionId: string, bound?: { continuation?: Pick<Continuation, "target">; target?: string; run?: string | null }): { target: string | undefined; own: boolean } {
-    const of = bound?.run ? this.#s.rows<{ target: string }>("SELECT target FROM run_place WHERE run_id = ?", bound.run)[0]?.target : undefined;
-    const own = bound?.continuation?.target ?? bound?.target ?? of ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
+    const of = bound?.run ? this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", bound.run)[0] : undefined;
+    // (A run of something that has no place: said nowhere, and not where the conversation, or the scope, was last answered instead.)
+    if (of && of.target === null && !bound?.target) return { target: bound?.continuation?.target ?? undefined, own: bound?.continuation?.target !== undefined };
+    const own = bound?.continuation?.target ?? bound?.target ?? of?.target ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
     return { target: own ?? this.#s.meta("default_target") ?? undefined, own: own !== undefined };
   }
 

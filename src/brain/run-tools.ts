@@ -502,7 +502,8 @@ export class RunTools {
         const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
         sql.exec("INSERT OR IGNORE INTO timers (id, due_at, every_s, session_key, note, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, due, repeat, session.session_key, note, kept, Date.now());
         // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
-        sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?, target FROM run_place WHERE run_id = ?", id, run.id);
+        // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
+        sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
         // A replayed call set nothing new: it is told when the timer it set fires next, or, if
         // that timer has fired for the last time or been cancelled since, that it will not.
         const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];

@@ -164,16 +164,22 @@ export class Runner {
     return ordinary ? `person:${event.source}:${principal.id}` : `event:${event.id}`;
   }
 
-  /** Where the thing an event is about was asked for, for an event that does not say where to answer it: of work, where the work was asked for; of a timer, where it was set (or, of one that watches over work, where that work was asked for). */
-  #placeOf(event: InboxRow): string | undefined {
+  /**
+   * The place of a run that takes up what work or a timer brought (events that do not say where to answer them): of
+   * work, where the work was asked for; of a timer, where it was set (or, of one that watches over work, where that
+   * work was asked for). `null` where no such place is kept: what the run sends is then sent nowhere, rather than to
+   * whoever spoke last. `undefined` (no place of its own, answered as before places were kept) for a timer set
+   * before they were, and for anything that is not work's or a timer's.
+   */
+  #placeOf(event: InboxRow): string | null | undefined {
     if (event.source !== "worker" && event.source !== "timer") return undefined;
     const id = (JSON.parse(event.principal) as Principal).id;
-    if (event.source === "worker") return this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", id)[0]?.target;
+    const ofTask = (task: string) => this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", task)[0]?.target ?? null;
+    if (event.source === "worker") return ofTask(id);
     const watched = event.data ? (JSON.parse(event.data) as { task_id?: unknown }).task_id : undefined;
-    return (
-      this.#s.rows<{ target: string }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target ??
-      (typeof watched === "string" ? this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", watched)[0]?.target : undefined)
-    );
+    if (typeof watched === "string") return ofTask(watched);
+    const kept = this.#s.rows<{ target: string | null; before: number }>("SELECT target, before FROM timer_where WHERE timer_id = ?", id)[0];
+    return kept?.before ? undefined : (kept?.target ?? null);
   }
 
   /** Starts a run over exactly these messages, those of them still pending. Anything that arrived since waits for the next. */
@@ -223,7 +229,8 @@ export class Runner {
       // timer set before places were kept, an event of automation with nowhere to answer) has none, and what it
       // sends goes as it did before.
       const place = target ?? this.#placeOf(first);
-      if (place) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, place);
+      if (place !== undefined) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, place);
+      if (place === null) this.#s.log("run_has_no_place", { run: runId, source: first.source, kind: first.kind });
       // A reply to one of the agent's own delivered messages points at those words (see #transcript); it does not hold them.
       // Likewise an earlier message of the person's own that one of these leads back to: named, not copied.
       const replied: number[] = [];

@@ -431,7 +431,8 @@ export class Tasks implements Wakes {
         // Where it was asked for: the place of the run that hands it over (for one made again for a request that
         // waited, that is where the request came from). What comes of it is said there, wherever the conversation
         // has gone by then: its end, its questions, a word that it is overdue.
-        this.#s.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) SELECT ?, target FROM run_place WHERE run_id = ?", id, run.id);
+        // (Of a run that has no place of its own kept, where its messages go: where its conversation is answered. Of one that has none at all, none.)
+        this.#s.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) SELECT ?1, place FROM (SELECT COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END) AS place) WHERE place IS NOT NULL", id, run.id, run.session_id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.
@@ -1491,9 +1492,11 @@ export class Tasks implements Wakes {
               ? { resource: String(body.resource ?? ""), refs: Array.isArray(body.refs) ? (body.refs as ApprovalQuestion["refs"]) : [], standing_offered: !truncated && this.#s.scope().kind === "user" && standingEligible(Array.isArray(body.refs) ? (body.refs as RefUpdate[]) : []) }
               : {}),
           };
-          // (Asked where the work was asked for; of work that has no such place kept, where the conversation is answered, as before.)
+          // (Asked where the work was asked for. Of work that has no such place kept, it is asked nowhere, rather than of
+          // whoever spoke last: noted, and the work is left to run out of its time.)
           const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
-          this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, where ? { target: where } : undefined);
+          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
+          else this.#s.log("task_question_has_no_place", { task: taskId });
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
           if (guard) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);

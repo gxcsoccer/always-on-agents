@@ -697,10 +697,78 @@ describe("tasks and approvals", () => {
       const sent = await sentTo(stub);
       expect(sent.filter(([kind]) => kind === "msg")).toEqual([["msg", "A"], ["msg", "A"]]);
       // (A timer set before places were kept has none: what it says goes where the conversation was last answered, as it did.)
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_old', 1, 'chat', 'an old one', 1)"));
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_old', 1, 'chat', 'an old one', 1); INSERT INTO timer_where (timer_id, target, before) VALUES ('tmr_old', NULL, 1)"));
       model.replies([call("send_message", { text: "from an old timer" })], [say("")]);
       await wake(stub);
       expect((await sentTo(stub)).at(-1)).toEqual(["msg", "B"]);
+      // (One with no place and not from before, however it came to be so: it says what it has to say nowhere, not to whoever spoke last.)
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_lost', 1, 'chat', 'a lost one', 1)"));
+      model.replies([call("send_message", { text: "from a timer with no place" })], [say("")]);
+      await wake(stub);
+      expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
+      expect(await sentTo(stub)).toHaveLength(3);
+    });
+
+    it.each([true, false])("gives work under way as places begin to be kept the place it was asked for at where that is still on record, and otherwise none: never whoever spoke last (on record: %s)", async (kept) => {
+      const { stub } = brain("chat");
+      model.replies([call("dispatch_task", { title: "first job", brief: "report", repository: null })], [say("")]);
+      await stub.ingest(message("@agent start work", { user: "ann", session_key: "chat", reply_to: at("A") }));
+      await wake(stub);
+      const id: string = (await stub.inspect()).tasks[0].id;
+      model.replies([say("")]);
+      await stub.ingest(message("@agent something else", { user: "bob", session_key: "chat", reply_to: at("B") }));
+      await wake(stub);
+      // As a database from before this step: none of the three tables, and the step run for it.
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+        const sql = state.storage.sql;
+        sql.exec("DROP TABLE task_where; DROP TABLE run_place; DROP TABLE timer_where");
+        if (!kept) sql.exec("UPDATE inbox SET reply_to = NULL WHERE text = '@agent start work'");
+        sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_old', 9999999999999, 'chat', 'an old one', 1)");
+        const step = MIGRATIONS.findIndex((each) => each.includes("CREATE TABLE IF NOT EXISTS run_place"));
+        sql.exec("UPDATE meta SET value = ? WHERE key = 'schema_version'", String(step));
+        migrate(state.storage);
+      });
+      // Its question, and its end.
+      await stub.taskEvent(id, 1, "needs_input", ask);
+      model.replies([say("")]);
+      await wake(stub);
+      await stub.taskEvent(id, 2, "result", { text: "Done." });
+      model.replies([call("send_message", { text: "the old work's result" })], [say("")]);
+      await wake(stub);
+      const sent = await sentTo(stub);
+      expect(sent).toEqual(kept ? [["ask", "A"], ["msg", "A"]] : []);
+      if (!kept) expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
+      // (The timer there was before is marked so, and speaks as it did; one set now by a run that has no place is not thereby one from before.)
+      expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT timer_id, target, before FROM timer_where WHERE timer_id = 'tmr_old'").toArray())).toEqual([{ timer_id: "tmr_old", target: null, before: 1 }]);
+    });
+
+    it.each([true, false])("gives a run that had already taken up work's report, and was put off, its place too as places begin to be kept (on record: %s)", async (kept) => {
+      const { stub } = brain("chat");
+      model.replies([call("dispatch_task", { title: "upgrade job", brief: "finish it", repository: null })], [say("")]);
+      await stub.ingest(message("@agent start the job", { user: "ann", session_key: "chat", reply_to: at("A") }));
+      await wake(stub);
+      const id: string = (await stub.inspect()).tasks[0].id;
+      model.replies([say("")]);
+      await stub.ingest(message("@agent something else", { user: "bob", session_key: "chat", reply_to: at("B") }));
+      await wake(stub);
+      // The work ends; the run that takes its report up is put off (nothing left to spend today); then the step runs.
+      const day = `tokens:${new Date().toISOString().slice(0, 10)}`;
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '999999999')", day));
+      await stub.taskEvent(id, 1, "result", { text: "job finished" });
+      await wake(stub);
+      expect((await stub.inspect()).active_run).toBeTruthy();
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+        const sql = state.storage.sql;
+        sql.exec("DROP TABLE task_where; DROP TABLE run_place; DROP TABLE timer_where");
+        if (!kept) sql.exec("UPDATE inbox SET reply_to = NULL WHERE text = '@agent start the job'");
+        sql.exec("UPDATE meta SET value = ? WHERE key = 'schema_version'", String(MIGRATIONS.findIndex((each) => each.includes("CREATE TABLE IF NOT EXISTS run_place"))));
+        migrate(state.storage);
+        sql.exec("DELETE FROM meta WHERE key = ?", day);
+        sql.exec("UPDATE runs SET retry_at = 0 WHERE status = 'running'");
+      });
+      model.replies([call("send_message", { text: "result after the step" })], [say("")]);
+      await wake(stub);
+      expect((await sentTo(stub)).filter(([kind]) => kind === "msg")).toEqual(kept ? [["msg", "A"]] : []);
     });
 
     it("says what changed for the whole chat to the chat itself, once, and only to the chat this is", async () => {

@@ -411,9 +411,45 @@ export const MIGRATIONS: string[] = [
   // Where things are said that come later than what was asked. A run has one place, fixed as it
   // begins: everything it sends goes there. A piece of work and a timer keep the place of the run
   // that made them, and what comes of them is said there, wherever the conversation has gone since.
-  `CREATE TABLE IF NOT EXISTS run_place (run_id TEXT PRIMARY KEY, target TEXT NOT NULL);
+  //
+  // A run that has a row here with no target has no place: what it would send is sent nowhere,
+  // and not somewhere else instead. A run with no row at all is one that says where to answer
+  // nothing and is of no work or timer (automation with nowhere to answer): as before places were kept.
+  // A timer marked `before` was set before places were kept: it speaks where its conversation
+  // was last answered, as it did, until it is set anew.
+  //
+  // What there is as this step runs is given its place from what is still kept of how it was asked
+  // for. Work (ended or not: what it brought may still be waiting, or be in a run that was put off):
+  // from the request it was made again for, or from the events taken up by the run, of the work's
+  // own conversation, whose call handed it over. A run under way: from the request it carries on,
+  // the events it took up, or the work whose report (or overdue word) it took up; one that took up
+  // such a report of work with no place is marked as having none. Work of which nothing is kept
+  // gets none: its end is then said nowhere, rather than to whoever spoke last.
+  `CREATE TABLE IF NOT EXISTS run_place (run_id TEXT PRIMARY KEY, target TEXT);
    CREATE TABLE IF NOT EXISTS task_where (task_id TEXT PRIMARY KEY, target TEXT NOT NULL);
-   CREATE TABLE IF NOT EXISTS timer_where (timer_id TEXT PRIMARY KEY, target TEXT NOT NULL);`,
+   CREATE TABLE IF NOT EXISTS timer_where (timer_id TEXT PRIMARY KEY, target TEXT, before INTEGER NOT NULL DEFAULT 0);
+   INSERT OR IGNORE INTO task_where (task_id, target)
+     SELECT id, place FROM (
+       SELECT t.id AS id, COALESCE(
+         (SELECT c.target FROM continuations c WHERE c.id = t.op_id AND c.target IS NOT NULL),
+         (SELECT i.reply_to FROM inbox i WHERE i.reply_to IS NOT NULL AND i.session_key = t.session_key AND i.run_id = (
+            SELECT it.run_id FROM items it JOIN sessions s ON s.id = it.session_id
+            WHERE s.session_key = t.session_key AND it.run_id IS NOT NULL AND json_valid(it.item) AND json_extract(it.item, '$.type') = 'function_call' AND json_extract(it.item, '$.call_id') = t.op_id LIMIT 1)
+          ORDER BY i.id DESC LIMIT 1)) AS place
+       FROM tasks t) WHERE place IS NOT NULL;
+   INSERT OR IGNORE INTO run_place (run_id, target)
+     SELECT id, place FROM (
+       SELECT r.id AS id, COALESCE(
+         (SELECT c.target FROM continuations c WHERE c.run_id = r.id AND c.status = 'resuming' AND c.target IS NOT NULL LIMIT 1),
+         (SELECT i.reply_to FROM inbox i WHERE i.run_id = r.id AND i.reply_to IS NOT NULL ORDER BY i.id DESC LIMIT 1),
+         (SELECT w.target FROM task_where w WHERE w.task_id = (
+            SELECT CASE i.source WHEN 'worker' THEN json_extract(i.principal, '$.id') ELSE json_extract(i.data, '$.task_id') END
+            FROM inbox i WHERE i.run_id = r.id AND i.source IN ('worker', 'timer') ORDER BY i.id LIMIT 1))) AS place
+       FROM runs r WHERE r.status = 'running') WHERE place IS NOT NULL;
+   INSERT OR IGNORE INTO run_place (run_id, target)
+     SELECT r.id, NULL FROM runs r WHERE r.status = 'running' AND EXISTS (
+       SELECT 1 FROM inbox i WHERE i.run_id = r.id AND (i.source = 'worker' OR (i.source = 'timer' AND json_extract(i.data, '$.task_id') IS NOT NULL)));
+   INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers;`,
 ];
 
 export function migrate(storage: DurableObjectStorage): void {
