@@ -30,6 +30,8 @@ import { READ_HISTORY, TOOLS, type ToolCall, describeTool, executeTool, workTool
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
 const MAX_RUN_ENTRIES = 5;
+/** How many more entries giving a run up whole is tried for, where that fails, before the run is ended by the least that ends it. */
+const ABANDON_WHOLE_TRIES = 3;
 const RUN_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 300_000];
 /** The model sees at most this many transcript items; older ones are dropped from the front. */
 const MAX_TRANSCRIPT_ITEMS = 80;
@@ -839,7 +841,62 @@ export class Runner {
     this.#s.sql.exec("UPDATE runs SET retry_at = ?, error = ? WHERE id = ?", Date.now() + delay, this.sawOutside(runId) ? ERROR_WITHHELD : message.slice(0, 1_000), runId);
   }
 
+  /**
+   * Gives a run up: it has failed too often, or in a way that trying again does not mend. Done
+   * whole where it can be (see `#abandonWhole`). Where that itself fails, the run is left as it was
+   * and given up when it is next entered: what failed may have been of the moment. But not for
+   * ever. Giving a run up whole reads the run's record, and what made the run fail may be
+   * something in that record that cannot be read: after a few more entries the run is ended all
+   * the same, by `#abandonBare`. A run that cannot be given up is entered again without end, and
+   * whoever asked hears nothing.
+   */
   #abandon(runId: string, reason: string): void {
+    try {
+      this.#abandonWhole(runId, reason);
+    } catch (err) {
+      const entries = this.#s.rows<{ entries: number }>("SELECT entries FROM runs WHERE id = ?", runId)[0]?.entries ?? 0;
+      this.#s.log("run_not_abandoned_whole", { run: runId, entries, error: String(err).slice(0, 300) });
+      if (entries <= MAX_RUN_ENTRIES + ABANDON_WHOLE_TRIES) throw err;
+      this.#abandonBare(runId, reason);
+    }
+  }
+
+  /**
+   * The least that ends a run, each thing by itself and none depending on another: what it took up
+   * is dead, it is failed, it is no longer the active run, a request it carried on is ended, and
+   * the person is told the fixed line. Nothing of the run's record is read. What cannot be done
+   * of this is noted and left; the first three are one step.
+   */
+  #abandonBare(runId: string, reason: string): void {
+    const run = this.#s.rows<RunRow>("SELECT * FROM runs WHERE id = ?", runId)[0];
+    if (!run || run.status !== "running") return;
+    const now = Date.now();
+    this.#s.transaction(() => {
+      this.#s.sql.exec("UPDATE inbox SET status = 'dead' WHERE run_id = ? AND status = 'claimed'", runId);
+      // (Why is not kept in its own words: what failed may quote what was read.)
+      this.#s.sql.exec("UPDATE runs SET status = 'failed', ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", now, reason.slice(0, 1_000), runId);
+      if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
+    });
+    if (this.#shown?.run === runId) this.#shown = undefined;
+    const also = (what: string, step: () => void) => {
+      try {
+        step();
+      } catch (err) {
+        this.#s.log("run_abandoned_without", { run: runId, what, error: String(err).slice(0, 300) });
+      }
+    };
+    // What it wrote is taken out of the record (never what people wrote): whatever it had read is not shown again,
+    // and no call of it is left open for a later run to find and carry out.
+    also("its record set aside", () => this.#s.sql.exec("DELETE FROM items WHERE run_id = ? AND is_user = 0", runId));
+    also("its request ended", () => {
+      const carried = this.#b.requests.continuationOf(runId);
+      if (carried && carried.status === "resuming") this.#b.requests.endRequest(carried.id, "failed", "the run that carried it on was abandoned");
+    });
+    also("the person told", () => this.#b.outbox.notify(`abandoned:${runId}`, run.session_id, runId, this.#b.outbox.notice("failed", run.session_id)));
+    this.#s.log("run_abandoned", { run: runId, reason: reason.slice(0, 300), bare: true });
+  }
+
+  #abandonWhole(runId: string, reason: string): void {
     const run = this.#s.rows<RunRow>("SELECT * FROM runs WHERE id = ?", runId)[0];
     if (!run) return;
     // Looked at before the run's record is cleared.

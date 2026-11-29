@@ -329,6 +329,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.#listed();
+    let failed = false;
     try {
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
@@ -347,7 +348,15 @@ export class BrainAgent extends DurableObject<Env> {
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());
+    } catch (err) {
+      // A wake-up that fails is not left to be tried again at once and for ever: how many have failed in a row is
+      // kept, and the next is put off by more each time (see `#rearm`). What failed is noted without its words,
+      // which can quote what was being handled. (A run that keeps failing is given up by its own count: see Runner.)
+      failed = true;
+      this.#store.setMeta("wake_failures", String(Number(this.#store.meta("wake_failures") ?? 0) + 1));
+      this.#store.log("wake_failed", { failures: Number(this.#store.meta("wake_failures")), kind: err instanceof Error ? err.name : typeof err });
     } finally {
+      if (!failed && this.#store.meta("wake_failures") !== undefined) this.#store.sql.exec("DELETE FROM meta WHERE key = 'wake_failures'");
       await this.#rearm();
     }
   }
@@ -374,7 +383,10 @@ export class BrainAgent extends DurableObject<Env> {
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
     if (candidates.length === 0) return;
-    await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + 50));
+    // After wake-ups that failed, not sooner than a time that doubles with each, up to a minute.
+    const failures = Number(this.#store.meta("wake_failures") ?? 0);
+    const soonest = failures > 0 ? Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6)) : 50;
+    await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + soonest));
   }
 
   /**
@@ -738,6 +750,9 @@ export class BrainAgent extends DurableObject<Env> {
         unverified_messages: count("outbox", "status = 'unverified'"),
         lost_tasks: count("tasks", "status = 'lost'"),
         abandoned_runs: count("runs", "status = 'failed'"),
+        // Wake-ups that failed one after another, and runs entered again and again that have not taken a step: something is stuck.
+        failing_wakes: Number(this.#store.meta("wake_failures") ?? 0),
+        runs_without_a_step: count("runs", "status = 'running' AND steps = 0 AND entries > 3"),
       },
       audit: this.#store.rows("SELECT at, actor, action, detail FROM audit ORDER BY id DESC LIMIT 20"),
       waits: this.#requests.waits(),

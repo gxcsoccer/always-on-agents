@@ -2299,6 +2299,54 @@ describe("records and limits", () => {
     expect(await stub.quotesOpenQuestion(`deny ${code}`, "pr:8")).toBe(false);
   });
 
+  it("gives up a run whose own record cannot be read, after a few tries: the person is told once, the wake-ups stop, and the next thing asked is answered", async () => {
+    const { stub } = brain();
+    const sql = (query: string) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query).toArray());
+    model.replies([say("")]);
+    await stub.ingest(message("hello"));
+    await wake(stub);
+    const calls = modelCalls.length;
+    // What every run of this conversation reads first cannot be read (as where a database was left in a shape the code does not know).
+    await sql("UPDATE items SET item = '{not what an item is'");
+    await stub.ingest(message("17 * 23?"));
+    // Each wake-up fails; none is left to throw at whoever woke it, and each puts the next off by more.
+    const waits: number[] = [];
+    for (let i = 0; i < 16 && (await stub.inspect()).active_run !== null || i === 0; i++) {
+      const before = Date.now();
+      await wake(stub);
+      const state = await stub.inspect();
+      if (state.active_run) waits.push(state.alarm_at - before);
+    }
+    expect(modelCalls).toHaveLength(calls);
+    // Put off by more each time, never by the second it used to be for ever.
+    expect(waits.length).toBeGreaterThanOrEqual(3);
+    expect(waits.every((each, index) => index === 0 || each >= waits[index - 1])).toBe(true);
+    expect(waits.at(-1)).toBeGreaterThan(8_000);
+    const stuck = await stub.inspect();
+    // Given up: failed, what it took up dead, nothing active, and the fixed line queued for them, once.
+    expect(stuck.active_run).toBeNull();
+    expect(stuck.runs[0]).toMatchObject({ status: "failed", steps: 0, error: "the run kept failing and was abandoned" });
+    expect(stuck.runs[0].entries).toBeLessThanOrEqual(10);
+    expect(stuck.inbox).toMatchObject({ claimed: 0, dead: 1, pending: 0, done: 1 });
+    expect(stuck.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
+    expect(stuck.health).toMatchObject({ abandoned_runs: 1, runs_without_a_step: 0 });
+    // Nothing wakes it for that run any more: woken again, nothing is entered and nothing more is said.
+    await wake(stub);
+    await wake(stub);
+    const after = await stub.inspect();
+    expect(after.runs).toHaveLength(2);
+    expect(after.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
+    expect(after.health.failing_wakes).toBe(0);
+    // Once the record can be read again, the next thing asked is answered as ever.
+    await sql("DELETE FROM items WHERE item = '{not what an item is'");
+    model.replies([call("send_message", { text: "391" })], [say("")]);
+    await stub.ingest(message("17 * 23, again?"));
+    await wake(stub);
+    const mended = await stub.inspect();
+    expect(mended.active_run).toBeNull();
+    expect(mended.outbox.find((each: any) => each.text === "391")).toMatchObject({ status: "sent" });
+  });
+
   it("reports the figures an operator would watch", async () => {
     const { stub } = brain();
     await stub.ingest(message("waiting"));
