@@ -17,12 +17,12 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
-import { chatFactsFor } from "./feishu-api";
+import { chatFactsFor, personInChat } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert } from "./github";
 import { githubTokenFor, lentUnder } from "./github-app";
-import type { ConnectorTool, Ended, Holds, Invitation, Pressed, Presser, ToolContext, Waiting } from "./types";
+import { type ConnectorTool, DeliveryDeferred, type Ended, type Holds, type Invitation, type Pressed, type Presser, type ToolContext, type Waiting } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -634,12 +634,29 @@ export class GithubGrant extends DurableObject<Env> {
    * title and the whole of the body as they will be sent, and the two choices. Null once there is
    * nothing left to decide.
    */
-  async confirmCard(id: string): Promise<Invitation | null> {
+  async confirmCard(id: string): Promise<Invitation | null | "later"> {
     const found = await this.#confirming("id", id);
     const stored = await this.#load();
     if (!found || !stored) return null;
     const { op } = found;
     if (op.stage !== "asked" || op.confirm.state !== "shown" || Date.now() >= op.confirm.expires_at || stored.generation !== op.generation) return null;
+    // Asked for where several people talk: what it shows may have been made of what only those there could see. It is
+    // shown only to someone who is still there, asked each time it is to be sent (a sending tried again, or sent to them
+    // directly instead, is asked about again). Not there: it is over, and nothing is done. Not known just now: not shown
+    // yet, and tried again later.
+    if (op.confirm.where === "chat") {
+      const chat = op.brain?.split(":").slice(2).join(":");
+      const there = chat ? await personInChat(this.env, stored.who.chat_app_id, chat, stored.who.open_id) : "unknown";
+      // (Not shown yet: said as that, so that it is tried again, and not taken for something that may have arrived. Said,
+      // not thrown: what is thrown here reaches whoever asked as an error of no particular kind.)
+      if (there === "unknown") return "later";
+      const now = (await this.#confirming("id", id))?.op ?? op;
+      if (!there) {
+        await this.ctx.storage.put(found.key, { ...now, stage: "failed", why: "left", confirm: { ...now.confirm!, state: "expired", decided_at: Date.now() } } satisfies Op);
+        if (op.brain) await this.#confirmReported(stored.who, op.brain, `${id}:left`).catch(() => undefined);
+        return null;
+      }
+    }
     const comment = op.kind === "comment";
     return {
       title: comment ? "确认在 GitHub 上发表评论" : "确认在 GitHub 上建 issue",
@@ -1151,6 +1168,7 @@ const why = (kind: Kind, reason: string): string | undefined =>
     withdrawn: `the person took this back, or what it waited as has ended; ${NONE[kind]}`,
     cancelled: "the person pressed cancel on the confirmation card; nothing was created",
     unconfirmed: "the confirmation card ran out before the person confirmed on it; nothing was created. They can ask again",
+    left: `the person is no longer in the chat this was asked in, so it was not put before them; ${NONE[kind]}`,
     audience: `the repository was made public after the person confirmed, so more people would see this than they were shown; ${NONE[kind]}. Call this again to put it before them as it is now`,
     superseded: "another issue was asked for in this conversation before this one was sent, and took its place; nothing was created of this one",
     no_comment: "GitHub did not let the person comment there (the conversation may be locked, or they may not be allowed to); nothing was posted",
@@ -1546,7 +1564,12 @@ export async function grantOffers(env: Env, event: InboundEvent): Promise<string
 
 export async function grantInvitation(env: Env, interaction: string): Promise<Invitation | null | undefined> {
   const confirms = CONFIRMS.exec(interaction);
-  if (confirms) return env.GITHUB_GRANTS.getByName(confirms[1]).confirmCard(confirms[2]);
+  if (confirms) {
+    const card = await env.GITHUB_GRANTS.getByName(confirms[1]).confirmCard(confirms[2]);
+    // Nothing is sent now, and it is certain that nothing was: tried again later.
+    if (card === "later") throw new DeliveryDeferred("whether the person is still in the chat could not be found out just now", Date.now() + 15_000);
+    return card;
+  }
   const found = /^github\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/.exec(interaction);
   return found ? env.GITHUB_GRANTS.getByName(found[1]).card(found[1], found[2]) : undefined;
 }

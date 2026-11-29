@@ -71,6 +71,12 @@ const world = {
   confirming: true,
   /** Which confirmation cards have been pressed already, by their confirm word. */
   pressed: new Set<string>(),
+  /** Who has left which chat, as "chat:open_id". */
+  gone: new Set<string>(),
+  /** Whether the chat service lists a chat's members one to a page. */
+  membersPaged: false,
+  /** Whether the chat service cannot say who is in a chat just now. */
+  membersDown: false,
   /** Through which app, and of which organisation, each person is: as the chat service would say when they press. */
   people: new Map<string, { app: FeishuApp; org: string }>(),
   /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
@@ -124,6 +130,9 @@ function installWorld() {
   world.confirming = true;
   world.pressed.clear();
   world.people.clear();
+  world.gone.clear();
+  world.membersDown = false;
+  world.membersPaged = false;
   world.left.clear();
   world.strangers.clear();
   world.repos.clear();
@@ -172,6 +181,18 @@ function installWorld() {
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: String(body.app_id).startsWith("cli_says_") ? `t-${body.app_id}` : "t-app", expire: 7200 });
+      // Who is in a chat: everyone the test has not had leave it, on as many pages as the test says.
+      const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
+      if (members) {
+        if (world.membersDown) return Response.json({ code: 99991400, msg: "busy" }, { status: 500 });
+        const everyone = [...world.people.keys()].filter((each) => !world.gone.has(`${members[1]}:${each}`));
+        // (One member to a page where the test says so: the one looked for is then found further on.)
+        const at = Number(url.searchParams.get("page_token") || 0);
+        const size = world.membersPaged ? 1 : everyone.length + 1;
+        const page = everyone.slice(at, at + size);
+        const more = at + size < everyone.length;
+        return Response.json({ code: 0, data: { items: page.map((each) => ({ member_id: each })), has_more: more, page_token: more ? String(at + size) : "" } });
+      }
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: bearer.startsWith("t-cli_says_") ? bearer.includes("outside") : world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
@@ -5119,6 +5140,60 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(await grant.post("call-public")).toMatchObject({ stage: "failed", why: "audience" });
       expect(world.writes.filter((each) => each.body.title === "换号" || each.body.title === "公开了")).toEqual([]);
     });
+  });
+
+  it("is not shown to her at all if she has left the chat she asked in by the time it would be: nothing is done; and not before that can be told", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const here = ann.at("oc_left");
+    // She asks; before the card reaches her, she leaves the chat.
+    world.gone.add(`oc_left:${ann.openId}`);
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    await after(here.stub);
+    expect(only("oc_left", ann)).toEqual([]);
+    expect(ann.directly("interactive")).toEqual([]);
+    expect(created()).toEqual([]);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why])).toEqual([["failed", "left"]]);
+    // Where it cannot be told whether she is still there, it is not shown yet; once it can, it is (she is).
+    const there = ann.at("oc_there");
+    world.membersDown = true;
+    model.replies([proposes(REPO, "第二个", BODY)], [say("")]);
+    await there.says("给 gxcsoccer 的 always-on-agents 提个 issue：第二个");
+    await after(there.stub);
+    expect(only("oc_there", ann)).toEqual([]);
+    world.membersDown = false;
+    await vi.waitFor(async () => {
+      await rowsOf(there.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await after(there.stub);
+      expect(only("oc_there", ann)).toHaveLength(1);
+    }, { interval: 20, timeout: 3000 });
+    expect(created()).toEqual([]);
+  });
+
+  it("finds her further down the list of who is there, and asks again each time the card is to be sent: not shown once she has left before a second try", async () => {
+    // (Others come first on the list, one to a page.)
+    someone();
+    someone();
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.membersPaged = true;
+    const here = ann.at("oc_paged");
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    await after(here.stub);
+    expect(only("oc_paged", ann)).toHaveLength(1);
+    // A second card: its first sending is refused outright by the chat service; she leaves before it is tried again.
+    world.cardsRefused = true;
+    const elsewhere = ann.at("oc_retry");
+    model.replies([proposes(REPO, "第三个", BODY)], [say("")]);
+    await elsewhere.says("给 gxcsoccer 的 always-on-agents 提个 issue：第三个");
+    await after(elsewhere.stub);
+    world.cardsRefused = false;
+    world.gone.add(`oc_retry:${ann.openId}`);
+    await rowsOf(elsewhere.stub, "UPDATE outbox SET next_at = 0, status = 'pending' WHERE idem LIKE 'invite:%' AND status IN ('pending', 'dead')");
+    await after(elsewhere.stub);
+    expect(only("oc_retry", ann)).toEqual([]);
+    expect(ann.directly("interactive")).toEqual([]);
+    expect(created()).toEqual([]);
   });
 
   it("shows a long draft whole or not at all", async () => {

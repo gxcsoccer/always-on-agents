@@ -111,3 +111,27 @@ export async function chatFactsFor(env: Env, appId: string, chatId: string, name
   await forgetTenantAccessToken(env, appId, token);
   return chatFacts(await tenantAccessToken(env, appId), chatId, undefined, named);
 }
+
+/**
+ * Whether a person (by open_id) is in a chat now, as Feishu lists the chat's members to the app.
+ * "unknown" where that could not be found out (Feishu did not answer whole, or the list is longer
+ * than is looked through): never taken for either answer.
+ */
+export async function personInChat(env: Env, appId: string, chatId: string, openId: string): Promise<boolean | "unknown"> {
+  try {
+    const token = await tenantAccessToken(env, appId);
+    let page = "";
+    for (let pages = 0; pages < 50; pages++) {
+      const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` } });
+      const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+      if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+      if (body.data.items.some((each) => each.member_id === openId)) return true;
+      if (body.data.has_more !== true) return false;
+      if (typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
+      page = body.data.page_token;
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
