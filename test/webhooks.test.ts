@@ -311,6 +311,63 @@ describe("the Feishu webhook endpoint", () => {
     expect(await deferred[0]).toBe("filed");
   });
 
+  it("takes a choice pressed on another connector's card as a signed action of its own: who pressed is Feishu's word, the card's is one opaque word, and it is nobody's message", async () => {
+    const { t, appId } = await app();
+    const word = "w".repeat(43);
+    const chosen = (value: unknown, more: { org?: string; presser?: string; headerApp?: string } = {}) => ({
+      schema: "2.0",
+      header: { event_id: `choice-${Math.random()}`, event_type: "card.action.trigger", app_id: more.headerApp ?? appId, tenant_key: "org" },
+      event: { operator: { open_id: more.presser ?? "ou_frank", tenant_key: more.org ?? "org" }, action: { value }, context: { open_chat_id: "oc_dm" } },
+    });
+    const toast = async (response: Response) => ((await response.json()) as any).toast;
+    // Not signed: refused like anything else, before anything is looked at.
+    expect((await deliver(appId, chosen({ aoa: "press", press: word }), { sign: false })).status).toBe(401);
+    // Signed, and the word is nobody's: nothing is done, and it says no more than that.
+    expect(await toast(await deliver(appId, chosen({ aoa: "press", press: word })))).toEqual({ type: "error", content: "这张卡片已经失效，或者不是发给你的" });
+    // Signed, and not a press as a card of ours carries it: with a route beside the word, a word that is not one, a presser of another organisation than the callback's, another app's.
+    for (const bad of [chosen({ aoa: "press", press: word, to: "chat" }), chosen({ aoa: "press", press: word, chat_id: "oc_group" }), chosen({ aoa: "press", press: "short" }), chosen({ aoa: "press", press: `${word}.${word}` }), chosen({ aoa: "press", press: word }, { org: "org_other" }), chosen({ aoa: "press", press: word }, { presser: "not an id!" })]) {
+      expect(await toast(await deliver(appId, bad))).toEqual({ type: "error", content: "这个操作无法处理" });
+    }
+    expect((await deliver(appId, chosen({ aoa: "press", press: word }, { headerApp: "cli_other" }))).status).toBe(401);
+    // Whatever it was, it reached no conversation: not the presser's own, not the chat it was pressed in.
+    for (const scope of [`${t}:user:ou_frank`, `${t}:chat:oc_dm`]) expect((await brainFor(scope).inspect()).recent_events).toEqual([]);
+    // What the connector that owns the word says is what the presser is told, with who pressed as Feishu said it; where it was pressed is not passed on at all.
+    const seen: unknown[] = [];
+    const github = (await import("../src/connectors")).connector("github")!;
+    const before = github.pressed;
+    github.pressed = async (_env, source, by, press) => (seen.push({ source, by, press }), { ok: true, say: "已确认" });
+    try {
+      expect(await toast(await deliver(appId, chosen({ aoa: "press", press: word })))).toEqual({ type: "info", content: "已确认" });
+    } finally {
+      github.pressed = before;
+    }
+    expect(seen).toEqual([{ source: "feishu", by: { tenant: t, origin: { app_id: appId, tenant_key: "org" }, person: "ou_frank" }, press: word }]);
+  });
+
+  it("shows what is to be decided on whole, with choices that carry one word each, or does not send the card", async () => {
+    const { t, appId } = await app();
+    const scope = { tenant: t, kind: "user" as const, id: "ou_frank" };
+    const to = { connector: "feishu", address: { app_id: appId, open_id: "ou_frank" } };
+    const sent: any[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({ code: 0, data: { message_id: "om_card" } });
+    });
+    const long = "正文很长。".repeat(900);
+    const invitation = (body: string) => ({ title: "确认", text: "请核对", parts: [{ label: "仓库", text: "acme/site" }, { label: "正文", text: body }], choices: [{ label: "确认创建", press: "a".repeat(43), kind: "go" as const }, { label: "取消", press: "b".repeat(43), kind: "stop" as const }] });
+    await deliverFeishu(env as any, scope, to, { id: 1, idem: "invite:whole", text: "需要你先确认", created_at: 0, interaction: "github.confirm.x", invitation: invitation(long) });
+    const card = JSON.parse(sent[0].content);
+    // Every character of it, well past what a card's other words are cut to.
+    expect(long.length).toBeGreaterThan(1_000);
+    expect(card.elements.map((each: any) => each.text?.content)).toContain(`正文\n${long}`);
+    expect(card.elements.find((each: any) => each.tag === "action").actions.map((each: any) => each.value)).toEqual([{ aoa: "press", press: "a".repeat(43) }, { aoa: "press", press: "b".repeat(43) }]);
+    // More than a card holds: refused outright (nothing was posted, and nothing shorter is sent in its place).
+    await expect(deliverFeishu(env as any, scope, to, { id: 2, idem: "invite:over", text: "需要你先确认", created_at: 0, interaction: "github.confirm.y", invitation: invitation("长".repeat(12_000)) })).rejects.toBeInstanceOf(DeliveryRejected);
+    expect(sent).toHaveLength(1);
+  });
+
   it("answers Feishu's address check, which is encrypted but not signed", async () => {
     const { appId } = await app();
     const response = await deliver(appId, { type: "url_verification", challenge: "abc" }, { sign: false });

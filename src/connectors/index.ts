@@ -9,7 +9,7 @@ import config from "../agent.config";
 import { TOOLS } from "../brain/tools";
 import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
-import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Quoted, Receipt, Shows, Standing } from "./types";
+import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
 import { DeliveryVoid } from "./types";
 
 export type * from "./types";
@@ -124,9 +124,23 @@ export async function closeInvitation(env: Env, target: Target, receipt: Receipt
   for (const each of serving(target.connector)) {
     const invitation = await each.invitation?.(env, interaction);
     if (invitation) return false;
-    if (invitation === null) return (await channel.closeInvitation(env, target, receipt, interaction, how), true);
+    // (Shown as over in the words of whoever made it, where it has some for how it ended.)
+    if (invitation === null) return (await channel.closeInvitation(env, target, receipt, interaction, how, await each.ended?.(env, interaction).catch(() => undefined)), true);
   }
   return channel.closeInvitation(env, target, receipt, interaction, how);
+}
+
+/**
+ * A choice pressed on an invitation's card (see `Connector.pressed`): put to each connector
+ * plugged into the one the press came through, until one says the word is its own for that
+ * person. Undefined where none does.
+ */
+export async function pressed(env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined> {
+  for (const each of serving(source)) {
+    const answer = await each.pressed?.(env, source, by, press);
+    if (answer) return answer;
+  }
+  return undefined;
 }
 
 /** Shows a delivered approval question as closed, where the connector can. */

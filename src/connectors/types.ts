@@ -88,6 +88,43 @@ export interface Connector {
    * a connector writes there itself is believed.
    */
   offers?(env: Env, event: InboundEvent): Promise<string[]>;
+  /**
+   * For a connector that plugs into another: someone pressed one of the choices an Invitation of
+   * this connector's offered (see `Invitation.choices`), as the chat connector verified it from
+   * its own signed callback. `press` is the opaque word the choice carried and nothing else: it
+   * names no place, no person and no request, and whatever it stands for is looked up here, in
+   * what this connector itself keeps for the very person who pressed (`by`, as the chat connector
+   * says who they are; never anything the card carried). Where the press was made says nothing:
+   * a card sent to a person directly is pressed in another chat than the request was made in.
+   * Undefined for a word that is not one of this connector's for that person.
+   */
+  pressed?(env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined>;
+  /**
+   * What to show in place of one of this connector's invitations once it is over, where the
+   * channel can replace it: its own words for how it ended. Undefined where it has none (the
+   * channel's own words for an invitation that is over are shown).
+   */
+  ended?(env: Env, interaction: string): Promise<Ended | undefined>;
+}
+
+/** Who pressed a choice, as the chat connector verified them: of which tenant, through which app and organisation (`origin`, as on their messages), and their id. */
+export interface Presser {
+  tenant: string;
+  origin: Record<string, string>;
+  person: string;
+}
+
+/** What the person who pressed is told at once, where they pressed, in the connector's own fixed words. */
+export interface Pressed {
+  ok: boolean;
+  say: string;
+}
+
+/** How an invitation that is over is shown: fixed words, nothing of what it was for. */
+export interface Ended {
+  title: string;
+  text: string;
+  tone: "done" | "off";
 }
 
 /**
@@ -122,7 +159,20 @@ export type PlaceKind = "chat" | "reply" | "thread" | "private_chat" | "private_
 export interface Invitation {
   title: string;
   text: string;
-  action: { label: string; url: string };
+  /** The one place to go: a link. Absent where the person chooses on the card itself (`choices`). */
+  action?: { label: string; url: string };
+  /**
+   * What exactly is put before the person to decide on, each part under its label: shown whole,
+   * as the plain text it is. A channel that cannot show all of it does not send the card at all
+   * (it throws DeliveryRejected): none of it is ever shortened.
+   */
+  parts?: { label: string; text: string }[];
+  /**
+   * What the person can choose, on the card itself. Each carries one opaque word (`press`), made
+   * afresh and at random by the connector that offers it, which comes back to that connector
+   * through `Connector.pressed` with who pressed. The word is all a choice carries.
+   */
+  choices?: { label: string; press: string; kind: "go" | "stop" }[];
   note?: string;
 }
 
@@ -418,7 +468,8 @@ export interface Channel {
    * next request may be shown the same one): resolves to whether it was shown as over. Best
    * effort; nothing depends on it.
    */
-  closeInvitation?(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean>;
+  /** `ended`: how whoever made it says it ended, where it says (see `Connector.ended`): shown in place of the channel's own words. */
+  closeInvitation?(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over", ended?: Ended): Promise<boolean>;
   /**
    * Required of a system where what was said can be changed afterwards (edited or deleted). Says
    * what a message says now, so that an approval is never acted on unseen. Such a connector gives

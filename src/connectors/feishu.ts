@@ -24,7 +24,14 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
+import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
+
+/**
+ * A choice pressed on a card a plugged-in connector had shown, put to those connectors. Reached
+ * through the list of connectors, which is put together from this module among others: asked for
+ * only when a press arrives.
+ */
+const pressedBy = async (env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined> => (await import("./index")).pressed(env, source, by, press);
 
 export const feishuConnector: Connector = {
   name: "feishu",
@@ -162,6 +169,25 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
+    // A choice on a card another connector had shown: a signed action of its own, handed to that
+    // connector with who pressed. It is not a message, starts no run and reaches no model; and it
+    // is never taken for an answer to an approval question (told apart before anything else, by
+    // what kind of button it says it is, which decides nothing more than which branch this is).
+    if (body.event?.action?.value?.aoa === "press") {
+      const press = pressOf(app, body);
+      if (!press) return { toast: { type: "error", content: "这个操作无法处理" } };
+      const deciding: Promise<{ type: string; content: string }> = pressedBy(env, "feishu", press.by, press.press).then(
+        (answer) => (answer ? { type: answer.ok ? "info" : "warning", content: answer.say } : { type: "error", content: "这张卡片已经失效，或者不是发给你的" }),
+        () => {
+          // Nothing of the error is logged: it can quote what was to be decided on.
+          console.log(JSON.stringify({ feishu_press_not_decided: true, app: app.app_id }));
+          return { type: "error", content: "没能处理你的选择，请再点一次" };
+        },
+      );
+      const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
+      if (toast === "slow") defer?.(deciding);
+      return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次" } : toast };
+    }
     const pressed = normalizeCardAction(app, body);
     if (!pressed) return { toast: { type: "error", content: "这个操作无法处理" } };
     // The press is filed before the person is told it was received: a refusal that was shown as
@@ -844,16 +870,47 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
 /** A card with a title, words, one button that opens a link, and a note: for what another connector asks to have shown. */
 function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
-  return {
+  // What is put before the person to decide on is shown whole or not at all: never cut.
+  const whole = (content: string) => ({ tag: "plain_text", content });
+  // A choice carries its one opaque word and nothing else: no chat, no person, no request. Who
+  // pressed it is Feishu's to say, in its signed callback (see `pressOf`).
+  const choices = (invitation.choices ?? []).map((each) => ({ tag: "button", text: plain(each.label), type: each.kind === "go" ? "primary" : "default", value: { aoa: "press", press: each.press } }));
+  const card = {
     // So that it can be replaced once it is over.
     config: { wide_screen_mode: true, update_multi: true },
     header: { template: "blue", title: plain(invitation.title) },
     elements: [
       { tag: "div", text: plain(invitation.text) },
-      { tag: "action", actions: [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] },
+      ...(invitation.parts ?? []).flatMap((each) => [{ tag: "hr" }, { tag: "div", text: whole(`${each.label}\n${each.text}`) }]),
+      ...(invitation.parts?.length ? [{ tag: "hr" }] : []),
+      ...(invitation.action || choices.length > 0 ? [{ tag: "action", actions: [...(invitation.action ? [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] : []), ...choices] }] : []),
       ...(invitation.note ? [{ tag: "note", elements: [plain(invitation.note)] }] : []),
     ],
   };
+  // Feishu takes a card of up to 30 KB. One whose parts do not fit is not sent: a person is never asked to decide on less than all of it.
+  if (invitation.parts?.length && new TextEncoder().encode(JSON.stringify(card)).length > MAX_CARD_BYTES) throw new DeliveryRejected("what is to be decided on is too long to be shown whole on a card");
+  return card;
+}
+
+/** Feishu's limit for a card, in bytes of its content, with a margin for the rest of the request. */
+export const MAX_CARD_BYTES = 28_000;
+
+/**
+ * A press of a choice on a card another connector had shown (see `Invitation.choices`): who
+ * pressed, as Feishu's callback says (never the card), and the one opaque word the choice carried.
+ * Through this app and no other; of the organisation the callback is of. Where it was pressed
+ * (`context.open_chat_id`) is not read at all: a card sent to a person directly is pressed in
+ * their own chat with the bot, which is not where they asked, and nothing is decided by it.
+ */
+export function pressOf(app: FeishuApp, body: any): { by: Presser; press: string } | undefined {
+  const { operator, action } = body.event ?? {};
+  const value = action?.value;
+  if (!value || typeof value !== "object" || value.aoa !== "press") return undefined;
+  if (body.header?.app_id !== app.app_id || typeof operator?.tenant_key !== "string" || !operator.tenant_key || operator.tenant_key !== body.header?.tenant_key) return undefined;
+  const openId: unknown = operator.open_id;
+  if (typeof openId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(openId)) return undefined;
+  if (typeof value.press !== "string" || !/^[A-Za-z0-9_-]{20,100}$/.test(value.press) || Object.keys(value).some((key) => key !== "aoa" && key !== "press")) return undefined;
+  return { by: { tenant: app.tenant, origin: { app_id: app.app_id, tenant_key: operator.tenant_key }, person: openId }, press: value.press };
 }
 
 /** Feishu's limit for a post, in bytes of the request, with a margin. */
@@ -955,7 +1012,7 @@ export async function unreceivedFeishu(env: Env, _scope: Scope, event: { data?: 
  * nothing of the invitation is kept to repeat. One shown to a single member of a chat cannot be
  * replaced, only taken away, and is.
  */
-export async function closeInvitationFeishu(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean> {
+export async function closeInvitationFeishu(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over", ended?: Ended): Promise<boolean> {
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt.subject)?.[1];
   const appId = target.address.app_id;
   if (!messageId || !appId) return false;
@@ -964,7 +1021,8 @@ export async function closeInvitationFeishu(env: Env, target: Target, receipt: R
   if (await invitationFor(env, interaction)) return false;
   const plain = (content: string) => ({ tag: "plain_text", content });
   // "over" says no more than that: whoever sees it may have had what they asked for meanwhile.
-  const [template, title, text] = how === "used" ? ["green", "已授权", "授权已完成，不需要再操作。"] : ["grey", "授权入口已关闭", "这张卡片不用再点了。"];
+  // (In the words of whoever made it, where it said how it ended: fixed words of its own, and no button.)
+  const [template, title, text] = ended ? [ended.tone === "done" ? "green" : "grey", ended.title.slice(0, 100), ended.text.slice(0, 500)] : how === "used" ? ["green", "已授权", "授权已完成，不需要再操作。"] : ["grey", "授权入口已关闭", "这张卡片不用再点了。"];
   const card = { config: { wide_screen_mode: true, update_multi: true }, header: { template, title: plain(title) }, elements: [{ tag: "div", text: plain(text) }] };
   const token = await tenantAccessToken(env, appId);
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" };

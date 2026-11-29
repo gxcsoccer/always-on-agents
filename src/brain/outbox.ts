@@ -51,6 +51,13 @@ const NOTICES = {
   inviteNotShown: { en: "I need you to authorise this before I can go on, but I could not show you how here. Message me directly with the link.", zh: "需要你先授权，我才能继续，但授权卡片没能在这里发给你。请私聊我，把链接发给我。" },
   inviteUnknownHere: { en: "I need you to authorise this before I can go on. The card for that may not have reached you; if you do not see it, ask me again.", zh: "需要你先授权，我才能继续。授权卡片可能没有发出去，没看到的话请再 @ 我问一次。" },
   inviteUnknown: { en: "I need you to authorise this before I can go on. I cannot tell whether what I sent you in a direct message arrived; please look there first.", zh: "需要你先授权，我才能继续。我无法确认授权卡片是否送达，请先看看和我的私聊。" },
+  // The same lines for a way in that asks the person to confirm something, not to authorise (see `Waiting.on`).
+  confirm: { en: "I need you to confirm this before I go on.", zh: "需要你先确认，我才会继续。" },
+  confirmElsewhere: { en: "I need you to confirm this before I go on. I have sent you a card for that in a direct message.", zh: "需要你先确认，我才会继续。确认卡片已私聊发你。" },
+  confirmNotSent: { en: "I need you to confirm this before I go on, but I could not reach you in a direct message, so nothing was done. Message me directly and ask again.", zh: "需要你先确认，我才会继续，但确认卡片没能私聊发给你，所以什么都没做。请私聊我再说一次。" },
+  confirmNotShown: { en: "I need you to confirm this before I go on, but I could not show you the card for that here, so nothing was done. Message me directly and ask again.", zh: "需要你先确认，我才会继续，但确认卡片没能在这里发给你，所以什么都没做。请私聊我再说一次。" },
+  confirmUnknownHere: { en: "I need you to confirm this before I go on. The card for that may not have reached you; if you do not see it, ask me again.", zh: "需要你先确认，我才会继续。确认卡片可能没有发出去，没看到的话请再 @ 我说一次。" },
+  confirmUnknown: { en: "I need you to confirm this before I go on. I cannot tell whether the card I sent you in a direct message arrived; please look there first.", zh: "需要你先确认，我才会继续。我无法确认确认卡片是否送达，请先看看和我的私聊。" },
   externalChat: { en: "This chat includes people from outside the organisation, so I do not answer about documents here. Message me directly with the link.", zh: "这是外部群，文档内容不在这里回复，请私聊我发链接。" },
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
   tomorrow: { en: "I have reached today's usage limit here and will pick this up tomorrow.", zh: "我今天的用量已经用完，明天接着处理。" },

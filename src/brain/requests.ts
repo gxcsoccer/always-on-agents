@@ -240,7 +240,8 @@ export class Requests implements Wakes {
       if (existing && existing.status !== "resuming") throw new Error("that request has ended");
       if (existing) {
         // Carried on and told to wait once more: the same request, waiting on what it needs now.
-        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, id);
+        // (And what kind of thing it waits on now, for the words it is spoken of in: see `#line`.)
+        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = json_set(events, '$.on', ?) WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, waiting.on, id);
       } else {
         const basis = made ?? this.basis(run.id);
         // Its answer goes back where the person's own message came from, as that message said:
@@ -253,7 +254,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}) }),
+          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -282,7 +283,7 @@ export class Requests implements Wakes {
         return void this.hint(now, `asked:${id}:${waiting.condition}:${existing?.claimed_at ?? 0}`);
       }
       // One message per way in, whoever is waiting on it: two requests can share an invitation.
-      this.#b.enqueueMessage(`invite:${waiting.interaction}`, now.session_id, null, this.#b.notice("invite", now.session_id), undefined, undefined, { interaction: waiting.interaction, target: aside ? JSON.stringify(aside) : now.target });
+      this.#b.enqueueMessage(`invite:${waiting.interaction}`, now.session_id, null, this.#b.notice(this.#line(now, "invite"), now.session_id), undefined, undefined, { interaction: waiting.interaction, target: aside ? JSON.stringify(aside) : now.target });
       // One set aside because nobody waited on it any more is wanted again, and so is one that
       // was given up, now that the person asks afresh: as long as it is certain that it never
       // arrived. One that may have (kept as unverified) is not sent a second time. A time it
@@ -375,13 +376,30 @@ export class Requests implements Wakes {
     try {
       this.#s.transaction(() => {
         this.#s.sql.exec("UPDATE continuations SET direct = 1 WHERE id = ? AND direct = 2", waiting.id);
-        this.#b.enqueueMessage(`invite:${waiting.interaction}:direct`, waiting.session_id, null, this.#b.notice("invite", waiting.session_id), undefined, undefined, { interaction: waiting.interaction, target: JSON.stringify(directly) });
+        this.#b.enqueueMessage(`invite:${waiting.interaction}:direct`, waiting.session_id, null, this.#b.notice(this.#line(waiting, "invite"), waiting.session_id), undefined, undefined, { interaction: waiting.interaction, target: JSON.stringify(directly) });
       });
       return true;
     } catch {
       // Looked at again shortly (see nextWakeAt).
       return false;
     }
+  }
+
+  /**
+   * Which of the system's lines about a way in is said for this request: the one about
+   * authorising, or, where what the request waits on is the person's confirmation of something
+   * (the tool said so, in `Waiting.on`, as it was kept), the one about confirming. Fixed words
+   * either way; nothing of the tool's own is said.
+   */
+  #line(waiting: Continuation, which: "invite" | "invitedElsewhere" | "inviteNotSent" | "inviteNotShown" | "inviteUnknownHere" | "inviteUnknown"): NoticeKey {
+    let on: unknown;
+    try {
+      on = (JSON.parse(waiting.events) as { on?: unknown }).on;
+    } catch {
+      // Not told: spoken of as ever.
+    }
+    if (on !== "confirmation") return which;
+    return ({ invite: "confirm", invitedElsewhere: "confirmElsewhere", inviteNotSent: "confirmNotSent", inviteNotShown: "confirmNotShown", inviteUnknownHere: "confirmUnknownHere", inviteUnknown: "confirmUnknown" } as const)[which];
   }
 
   #tell(waiting: Continuation, how: "reached" | "failed" | "unknown"): void {
@@ -395,7 +413,7 @@ export class Requests implements Wakes {
     try {
       const which = here ? (how === "failed" ? "inviteNotShown" : "inviteUnknownHere") : how === "reached" ? "invitedElsewhere" : how === "failed" ? "inviteNotSent" : "inviteUnknown";
       // Sent to them somewhere else: with the mark that is on it there, so that they can tell which it is.
-      const text = `${this.#b.notice(which, waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
+      const text = `${this.#b.notice(this.#line(waiting, which), waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
       this.#b.enqueueMessage(told(waiting), waiting.session_id, null, text, undefined, undefined, { target: waiting.target });
       // One line per request. While it has certainly not reached anyone, it says how things
       // stand now; once it has gone out, or may have, it is not said again in other words.
