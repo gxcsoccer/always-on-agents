@@ -189,6 +189,7 @@ function installWorld() {
     const user = world.tokens.get(bearer);
     if (!tenant && !user?.good) return Response.json({ message: "Bad credentials" }, { status: 401 });
     if (url.pathname === "/user") return Response.json({ id: user!.account, login: loginOf(user!.account) });
+    if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
     // One issue, and its comments.
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments)?$/.exec(url.pathname);
     if (one) {
@@ -217,9 +218,9 @@ function installWorld() {
     const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
     if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+    if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (Where there is an App, a person's token of it sees nothing that is not public and that the App is not installed over.)
     if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
-    if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
     if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
@@ -1986,7 +1987,20 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect(missing.status).toBe(403);
       const html = await missing.text();
       expect(html).toContain("你登录的是 user7500");
-      expect(html).toContain('<a href="https://github.com/apps/test-app/installations/new/permissions?suggested_target_id=7500">');
+      // (To the settings of the installation their account has, where the repository is added to what is chosen: no address that would choose for them.)
+      expect(html).toContain('<a href="https://github.com/settings/installations/700">');
+      expect(html).not.toContain("suggested_target_id");
+      // (One whose account has no installation yet: the App's own address, and the word to choose only what is meant.)
+      world.repos.set("user7502/none", { id: 471, private: true, full_name: "user7502/none", members: [] });
+      const bare = await (await signIn((await invite(fresh(), "user7502/none")).id, 7502)).text();
+      expect(bare).toContain("你登录的是 user7502");
+      expect(bare).toContain('<a href="https://github.com/apps/test-app/installations/new">');
+      expect(bare).toContain("Only select repositories");
+      // (And trouble in asking is not "does not see it": they are told what everyone is.)
+      world.reposDown = true;
+      const troubled = await (await signIn((await invite(fresh(), "user7502/none")).id, 7502)).text();
+      world.reposDown = false;
+      expect(troubled).not.toContain("你登录的是");
       expect(html).not.toContain("thing");
       expect(missing.headers.get("set-cookie")).toContain(`__Host-li=${id};`);
       // (Anyone else is told what everyone is.)

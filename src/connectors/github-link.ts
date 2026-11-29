@@ -71,9 +71,9 @@ const elsewhere = (install: string | undefined, id: string) =>
  * One thing can be said more plainly, to one person: whoever signed in as the very account the
  * repository is named under, where their token does not see it. Whatever is under their own
  * account is theirs to know of, so they are told that the App does not see it there, and sent
- * straight to where their own account's installation is set.
+ * straight to where their own account's installation is set (if it has one).
  */
-async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_signed_in", account?: { id: number; login: string }): Promise<Response> {
+async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_signed_in", account?: { login: string; settings?: string }): Promise<Response> {
   console.log(JSON.stringify({ chat_link_refused: why }));
   if (invitation?.kind !== "link") return page("无法在这里确认", "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。", 403);
   const install = await installAddress(env).catch(() => undefined);
@@ -84,7 +84,12 @@ async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_si
           "还差一步：让应用看到这个仓库",
           `你登录的是 ${text(account.login)}，也就是这个仓库所在的账号。GitHub 应用现在看不到你账号下的这个仓库：通常是安装时没有选中它（也可能是聊天里把仓库名写错了）。什么都没有发生。`,
           403,
-          `<p>${elsewhere(install ? `${install}/permissions?suggested_target_id=${account.id}` : undefined, invitation.id)}。</p>`,
+          // (Straight to the settings of the installation there is on their account, where there is one: there the
+          // repository is added to what is chosen already. Where there is none, the App's own address, and the word
+          // that only the repositories meant need be chosen: nothing here chooses for them.)
+          account.settings
+            ? `<p>可以<a href="${account.settings}">去 GitHub 上你账号的应用设置里选中这个仓库</a>，保存后会回到这里；没有自动回来的话，<a href="/v1/github/link/${invitation.id}">重新打开这个链接</a>。</p>`
+            : `<p>${elsewhere(install, invitation.id)}。安装时可以选"Only select repositories"，只选中需要的仓库。</p>`,
         )
       : page(
           "无法在这里确认",
@@ -94,6 +99,14 @@ async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_si
         ),
     invitation.id,
   );
+}
+
+/** Where on GitHub the installation on a person's own account is set, as GitHub tells their own token; none where their account has none, or that could not be found out. */
+async function ownSettings(token: string, account: number): Promise<string | undefined> {
+  const listed = await github(token, "/user/installations?per_page=100").catch(() => undefined);
+  const body = (listed?.ok ? await listed.json().catch(() => null) : null) as { installations?: { id?: unknown; account?: { id?: unknown }; html_url?: unknown }[] } | null;
+  const own = body?.installations?.find((each) => each.account?.id === account);
+  return own && typeof own.html_url === "string" && /^https:\/\/github\.com\/settings\/installations\/\d+$/.test(own.html_url) ? own.html_url : undefined;
 }
 
 /** The address an invitation is opened at. */
@@ -146,10 +159,12 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     const facts = await chatFactsFor(env, invitation.app_id, invitation.chat);
     if (chatIs(facts, invitation.tenant_key) !== "internal") return "chat_not_internal";
     const seen = await github(token, `/repos/${invitation.repo}`);
-    // (Trouble in asking is not an answer. What is shown is the same; only what is noted of it differs.)
-    if (!seen.ok && seen.status !== 404 && seen.status !== 401) return "unknown";
+    // (Only GitHub saying there is no such repository for them is that. Trouble in asking, a token it does not take,
+    // an answer that is not whole: not known. A name that has come to mean a repository called otherwise: moved.)
+    if (seen.status === 404) return "repo_unseen";
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
-    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo) return "repo_unseen";
+    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string") return "unknown";
+    if (theirs.full_name.toLowerCase() !== invitation.repo) return "repo_moved";
     if (theirs.permissions?.admin !== true) return "not_admin";
     // Taking a link away is of the very link the invitation was made for, and of the very repository that link was
     // made for, by GitHub's number: then it asks less than making one (the repository may no longer be the tenant's
@@ -269,7 +284,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
     const account = (asked.ok ? await asked.json().catch(() => null) : null) as { id?: unknown; login?: unknown } | null;
     if (!account || typeof account.id !== "number" || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(await notYours(env, came.invitation));
     const judgement = await judged(env, came.invitation, token);
-    if (typeof judgement === "string") return await over(await notYours(env, came.invitation, judgement, { id: account.id, login: account.login }));
+    if (typeof judgement === "string") return await over(await notYours(env, came.invitation, judgement, { login: account.login, ...(judgement === "repo_unseen" && came.invitation.repo.split("/")[0] === account.login.toLowerCase() ? { settings: await ownSettings(token, account.id) } : {}) }));
     const seen = judgement;
     const confirm = random(32);
     if (!(await registry(env).holdChatLinkVisit(visit, await hex(confirm), account.login, seen.repo_id, seen.claims ? seen.installation : undefined))) return await over(gone());
