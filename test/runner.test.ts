@@ -1790,10 +1790,13 @@ describe("the run loop, by itself", () => {
         const id = (await runner.next())!;
         const session = run(id).session_id;
         store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'half', 'call_half', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions WHERE id = ?", session);
+        store.sql.exec("INSERT INTO task_run (task_id, run_id) VALUES ('half', ?)", id);
         // Entered far too often. As it is ended, where to tell the person cannot be found out, and work cannot be put to be asked about.
         store.sql.exec("UPDATE runs SET entries = 20 WHERE id = ?", id);
         (settings as any).noPlaceJustNow = true;
         store.sql.exec("ALTER TABLE unconfirmed RENAME TO unconfirmed_away");
+        // (Nor can it be read, just then, which work waits in line: nothing has to be read as the run ends to know its work later.)
+        store.sql.exec("ALTER TABLE task_queued RENAME TO task_queued_away");
         await runner.execute(id);
         expect(run(id)).toMatchObject({ status: "failed", error: "the run kept failing and was abandoned" });
         expect(store.rows("SELECT 1 FROM outbox WHERE idem = ?", `abandoned:${id}`)).toEqual([]);
@@ -1806,9 +1809,11 @@ describe("the run loop, by itself", () => {
         // Meanwhile another run of the conversation hands work over: that is under way, and is none of the old run's.
         // (In the very moment the old one's was: by the clock they cannot be told apart.)
         store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'newer', 'call_newer', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions WHERE id = ?", session);
+        store.sql.exec("INSERT INTO task_run (task_id, run_id) VALUES ('newer', 'another_run')");
         // Both can be done again: done, once, and nothing more is owed.
         (settings as any).noPlaceJustNow = false;
         store.sql.exec("ALTER TABLE unconfirmed_away RENAME TO unconfirmed");
+        store.sql.exec("ALTER TABLE task_queued_away RENAME TO task_queued");
         runner.owed(Date.now());
         runner.owed(Date.now());
         expect(store.rows("SELECT run_id, text FROM outbox WHERE idem = ?", `abandoned:${id}`)).toEqual([{ run_id: null, text: "notice:failed" }]);

@@ -477,6 +477,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_material WHERE task_id NOT IN (SELECT id FROM tasks)");
       // (A place is kept as long as what it is the place of: not by how old the words asked with are.)
       this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_run WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
       this.#store.sql.exec("DELETE FROM run_place WHERE run_id NOT IN (SELECT id FROM runs)");
       this.#store.sql.exec("DELETE FROM answers_lost WHERE run_id NOT IN (SELECT id FROM runs)");

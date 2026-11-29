@@ -479,6 +479,8 @@ export class Tasks implements Wakes {
         // has gone by then: its end, its questions, a word that it is overdue.
         // (Of a run that has no place of its own kept, where its messages go: where its conversation is answered. Of one that has none at all, none.)
         this.#s.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) SELECT ?1, place FROM (SELECT COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END) AS place) WHERE place IS NOT NULL", id, run.id, run.session_id);
+        // (And which run handed it over: see Runner.owed.)
+        this.#s.sql.exec("INSERT OR IGNORE INTO task_run (task_id, run_id) VALUES (?, ?)", id, run.id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.

@@ -479,6 +479,11 @@ export const MIGRATIONS: string[] = [
   // 49: what step 46 keeps beside what was said, made sure of (see repairAnswers): some databases
   // ran that step in an earlier form. The work is done before this; the step itself is its mark.
   `SELECT 1;`,
+  // 50: which run handed a piece of work over, kept as the work is written: so that a run ended
+  // without its record being read can have the work it left half handed over asked about by whose
+  // it is, whatever else of the conversation is under way (see Runner.owed).
+  `CREATE TABLE IF NOT EXISTS task_run (task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS task_run_by_run ON task_run(run_id);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

@@ -2422,6 +2422,7 @@ describe("records and limits", () => {
       const sql = sqlOf(stub);
       await wake(stub);
       await sql("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'half', 'call_half', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions LIMIT 1");
+      await sql("INSERT INTO task_run (task_id, run_id) SELECT 'half', id FROM runs WHERE status = 'running'");
       await wakeUntilIdle(stub);
       expect(await sql("SELECT status FROM tasks WHERE id = 'half'")).toEqual([{ status: "unconfirmed" }]);
       expect(await sql("SELECT task_id FROM unconfirmed WHERE task_id = 'half'")).toEqual([{ task_id: "half" }]);
