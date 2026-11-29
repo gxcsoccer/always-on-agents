@@ -1151,6 +1151,28 @@ describe("the run loop, by itself", () => {
       });
     });
 
+    it("may still use, once it has read text from outside, a tool that does nothing until the person confirms the very thing; not another that acts, and neither while a call of it waits", async () => {
+      await within(async ({ runner, event, store, settings, outside }) => {
+        settings.connectorTools = [
+          { name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool,
+          { name: "feishu_write", effect: "act", description: "", parameters: {} } as unknown as ConnectorTool,
+          { name: "github_create_issue", effect: "act", confirms: true, description: "", parameters: {} } as unknown as ConnectorTool,
+        ];
+        event("hello");
+        const id = (await runner.next())!;
+        const may = () => ["send_message", "feishu_read_document", "feishu_write", "github_create_issue", "dispatch_task"].map((name) => runner.mayUse(id, name));
+        expect(may()).toEqual([true, true, true, true, true]);
+        // Having read from outside.
+        outside.add("c1");
+        expect(may()).toEqual([true, true, false, true, false]);
+        // A call of it waits: only replying and reading.
+        store.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ?", id);
+        expect(may()).toEqual([true, true, false, false, false]);
+        outside.delete("c1");
+        expect(may()).toEqual([true, true, false, false, false]);
+      });
+    });
+
     it("carries out first the calls that act for the person, whatever order the model gave them in", async () => {
       await within(async ({ go, event, model, of, settings, items }) => {
         settings.connectorTools = [{ name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool];
