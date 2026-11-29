@@ -8,7 +8,7 @@
  */
 import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
 import { type Target, isPrivateSession } from "../events";
-import type { Continuation, Requests } from "./requests";
+import { type Continuation, type Requests, toldOf } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
@@ -221,10 +221,20 @@ export class Outbox implements Wakes {
 
   /** Delivers strictly in order: the oldest undelivered message goes first, even while it is backing off. */
   async flush(): Promise<void> {
+    // Ways in that are still waited on and are backing off: they step aside for this flush, with whatever is said of
+    // them (see below), so that what has nothing to do with them is not held behind them.
+    const aside = new Set<number>();
+    const asideOf = new Set<string>();
     try {
       for (;;) {
-        const row = this.#s.rows<Row>("SELECT * FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1")[0];
+        const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
+        // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
+        const about = typeof row.interaction === "string" ? row.interaction : toldOf(String(row.idem))?.interaction;
+        if (about !== undefined && asideOf.has(about)) {
+          aside.add(Number(row.id));
+          continue;
+        }
         // A closed question leaves the ordered queue at once, whatever back-off it is in, so it
         // never holds up the messages behind it. If no attempt to send it was ever begun, nobody
         // has seen it and it is simply not sent. If one was begun, it may have reached people
@@ -236,8 +246,14 @@ export class Outbox implements Wakes {
         if (row.next_at > Date.now()) {
           // Still backing off. A way in that nobody waits on any more is not waited for, though:
           // it is set aside now, so what follows is not held behind it. One that someone still
-          // waits on keeps its time.
-          if (!row.interaction || (await this.#b.requests.gate(row)) !== "void") return;
+          // waits on keeps its time, and steps aside meanwhile: it is put before one person, and
+          // what else is said here is not theirs alone to wait for.
+          if (!row.interaction) return;
+          if ((await this.#b.requests.gate(row)) !== "void") {
+            aside.add(Number(row.id));
+            asideOf.add(String(row.interaction));
+            continue;
+          }
           this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", row.uncertain ? "unverified" : "void", row.id);
           continue;
         }

@@ -1037,7 +1037,7 @@ function told(waiting: Continuation): string {
 }
 
 /** Which request and way in such a message is about, from its name. */
-function toldOf(idem: string): { interaction: string; request: string } | undefined {
+export function toldOf(idem: string): { interaction: string; request: string } | undefined {
   if (!idem.startsWith("invited:")) return undefined;
   try {
     const [interaction, request] = JSON.parse(idem.slice("invited:".length)) as unknown[];

@@ -267,16 +267,19 @@ describe("the outbox, by itself", () => {
       await within(async ({ outbox, row, set, gates }) => {
         outbox.enqueue("i", SESSION, null, "authorise", undefined, undefined, { interaction: "int:1" });
         outbox.enqueue("after", SESSION, null, "next in line");
-        // Told to come back in ten minutes; while someone still waits on it, that is kept, and what follows waits its turn.
+        // Said of it (that it went, or did not): kept behind it.
+        outbox.enqueue(`invited:${JSON.stringify(["int:1", "r1"])}`, SESSION, null, "it was sent to you");
+        // Told to come back in ten minutes; while someone still waits on it, that is kept, and it steps aside meanwhile:
+        // what has nothing to do with it goes out; what is said of it waits behind it.
         set("i", { started: 1, attempts: 1, next_at: Date.now() + 600_000 });
         await outbox.flush();
         expect(row("i").status).toBe("pending");
-        expect(row("after").status).toBe("pending");
-        // The last one waiting on it has gone: it is set aside now, and the queue moves on.
+        expect(row("after").status).toBe("sent");
+        expect(row(`invited:${JSON.stringify(["int:1", "r1"])}`).status).toBe("pending");
+        // The last one waiting on it has gone: it is set aside for good.
         gates.i = "void";
         await outbox.flush();
         expect(row("i").status).toBe("void");
-        expect(row("after").status).toBe("sent");
       });
     });
 

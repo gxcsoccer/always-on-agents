@@ -5231,6 +5231,12 @@ describe("confirming an issue whose repository the person did not write out whol
         await after(alone.stub);
       }
       expect(alone.cards()).toHaveLength(before);
+      // Meanwhile she asks something else, twice: each is answered at once, not held behind the card.
+      for (const [question, answer] of [["17 * 23?", "391"], ["再问一个：2 + 2？", "4"]]) {
+        model.replies(...done(answer));
+        await alone.says(question);
+        expect(alone.heard().at(-1)).toBe(answer);
+      }
       // (The card she confirmed as she authorised was sent long since; this one is still to go, and has used none of its tries.)
       expect(await rowsOf(alone.stub, "SELECT status, attempts FROM outbox WHERE idem LIKE 'invite:github.confirm.%' AND status != 'sent'")).toEqual([{ status: "pending", attempts: 0 }]);
       world.looked.delete(`${REPO}#8`);
