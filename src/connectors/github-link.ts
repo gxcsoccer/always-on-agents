@@ -167,13 +167,17 @@ export async function linkPressed(env: Env, _source: string, by: Presser, press:
   if (!setUp(env) || !CHAT_LINK_PRESSED.test(press)) return undefined;
   const invitation = await registry(env).chatLinkInvitationPressed(press);
   if (!invitation || !by.person || by.tenant !== invitation.tenant || by.origin.app_id !== invitation.app_id || by.origin.tenant_key !== invitation.tenant_key) return undefined;
+  // One whose repository was not fixed as it was made is never settled by a press: said at once, with nobody asked.
+  if (invitation.repo_id === null) return { ok: false, say: USE_THE_LINK };
   const name = await grantName({ tenant: invitation.tenant, chat_app_id: invitation.app_id, tenant_key: invitation.tenant_key, open_id: by.person });
   const seen = await env.GITHUB_GRANTS.getByName(name)
     .administers(invitation)
     .catch(() => "unknown" as const);
   if (typeof seen === "string") return { ok: false, say: USE_THE_LINK };
   const settled = await registry(env).settleChatLinkPressed(invitation.id, seen);
-  if (!settled) return { ok: false, say: USE_THE_LINK };
+  // Nothing was done. Where that is because it was settled meanwhile (by someone else's press, or in a browser), the
+  // card is one that is over, and its address would lead nowhere either: said as that.
+  if (!settled) return (await registry(env).chatLinkInvitation(invitation.id)) ? { ok: false, say: USE_THE_LINK } : undefined;
   console.log(JSON.stringify({ chat_link: settled.outcome, kind: invitation.kind, pressed: true }));
   if (settled.outcome === "full") return { ok: false, say: "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个" };
   if (settled.outcome === "changed") return { ok: false, say: "这项绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请在群里重新发起" };

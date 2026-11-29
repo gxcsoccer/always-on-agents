@@ -1980,6 +1980,8 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       // One of the three made it; the others found it made, or the invitation over.
       expect([one.type, two.type].filter((each) => each === "info").length + (page.status === 200 ? 1 : 0)).toBeGreaterThanOrEqual(1);
       expect(await rowsOf(registry(), "SELECT outcome FROM chat_link_invitations WHERE id = ?", id)).toEqual([{ outcome: "linked" }]);
+      // (Whoever came second is not sent to an address that is over: told it is done already, or that the card is over.)
+      expect([one, two].map((each) => each.content)).not.toContain(REFUSED);
       // (And the visit that was open is over: its token goes back.)
       await seenTo();
       expect(backOf()).toEqual([14]);
