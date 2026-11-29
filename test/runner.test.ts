@@ -1804,7 +1804,8 @@ describe("the run loop, by itself", () => {
         runner.owed(Date.now());
         expect(runner.owes()).toBe(true);
         // Meanwhile another run of the conversation hands work over: that is under way, and is none of the old run's.
-        store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'newer', 'call_newer', session_key, 'sandbox', 't', 'b', 'dispatching', ?, ? FROM sessions WHERE id = ?", Date.now() + 5_000, Date.now() + 5_000, session);
+        // (In the very moment the old one's was: by the clock they cannot be told apart.)
+        store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'newer', 'call_newer', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions WHERE id = ?", session);
         // Both can be done again: done, once, and nothing more is owed.
         (settings as any).noPlaceJustNow = false;
         store.sql.exec("ALTER TABLE unconfirmed_away RENAME TO unconfirmed");
