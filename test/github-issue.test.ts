@@ -1113,7 +1113,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       told.push((await shown.text()).replace(id, "ID"));
       expect(told.at(-1)).not.toContain(repo);
       // What an administrator could do about it on GitHub, and the way back: said to each alike. (No App here to name.)
-      expect(told.at(-1)).toContain('<a href="/v1/github/link/ID">');
+      expect(told.at(-1)).toContain('<form method="post" action="/v1/github/link/ID/login"><button type="submit">我已保存，继续</button>');
       expect(told.at(-1)).toContain("联系这项服务的管理员");
       expect(told.at(-1)).not.toContain("github.com/apps");
       expect(await links(chat)).toEqual([]);
@@ -1845,8 +1845,8 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const refused = await signIn(id, 21);
       expect(refused.status).toBe(403);
       const html = await refused.text();
-      expect(html).toContain('<a href="https://github.com/apps/test-app/installations/new">');
-      expect(html).toContain(`<a href="/v1/github/link/${id}">`);
+      expect(html).toContain('<a href="https://github.com/apps/test-app/installations/new" target="_blank" rel="noopener noreferrer">');
+      expect(html).toContain(`<form method="post" action="/v1/github/link/${id}/login"><button type="submit">我已保存，继续</button>`);
       expect(html).not.toContain("later");
       expect(refused.headers.get("referrer-policy")).toBe("no-referrer");
       // (Where the App's name cannot be had, the same without the address; and taking a link away is led nowhere.)
@@ -1980,7 +1980,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect(card!.text).toContain("页面上会带他先去装好");
       expect(card!.note).toContain("一并接入");
       const opened = await web(`link/${id}`);
-      expect(await opened.text()).toContain('<a href="https://github.com/apps/test-app/installations/new">');
+      expect(await opened.text()).toContain('<a href="https://github.com/apps/test-app/installations/new" target="_blank" rel="noopener noreferrer">');
       expect(opened.headers.get("set-cookie")).toBe(`__Host-li=${id}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax`);
       // Signed in as that very account: told that the App does not see it under their account, and sent to their own account's settings.
       const missing = await signIn(id, 7500);
@@ -1988,13 +1988,13 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const html = await missing.text();
       expect(html).toContain("你登录的是 user7500");
       // (To the settings of the installation their account has, where the repository is added to what is chosen: no address that would choose for them.)
-      expect(html).toContain('<a href="https://github.com/settings/installations/700">');
+      expect(html).toContain('<a href="https://github.com/settings/installations/700" target="_blank" rel="noopener noreferrer">');
       expect(html).not.toContain("suggested_target_id");
       // (One whose account has no installation yet: the App's own address, and the word to choose only what is meant.)
       world.repos.set("user7502/none", { id: 471, private: true, full_name: "user7502/none", members: [] });
       const bare = await (await signIn((await invite(fresh(), "user7502/none")).id, 7502)).text();
       expect(bare).toContain("你登录的是 user7502");
-      expect(bare).toContain('<a href="https://github.com/apps/test-app/installations/new">');
+      expect(bare).toContain('<a href="https://github.com/apps/test-app/installations/new" target="_blank" rel="noopener noreferrer">');
       expect(bare).toContain("Only select repositories");
       // (And trouble in asking is not "does not see it": they are told what everyone is.)
       world.reposDown = true;
