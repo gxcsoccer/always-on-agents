@@ -13,13 +13,13 @@ import type { Picture, PictureRef } from "../connectors/types";
 import type { Env } from "../env";
 import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
-import { HISTORY_NOT_KEPT, readsHistory, threadBackground } from "./history";
+import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
 import type { Outbox } from "./outbox";
-import type { Reminders } from "./reminders";
+import { type Reminders, placeOf } from "./reminders";
 import { buildInstructions } from "./prompt";
 import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
@@ -103,10 +103,13 @@ export interface RunnerHost {
 export class Runner {
   readonly #s: BrainStore;
   readonly #b: RunnerHost;
+  /** For telling which of the agent's own messages can be named by a ref in what a run is shown. */
+  readonly #history: History;
 
   constructor(store: BrainStore, host: RunnerHost) {
     this.#s = store;
     this.#b = host;
+    this.#history = new History(store, { stillStands: (event) => host.stillStands(event) });
   }
 
   activeRun(): RunRow | undefined {
@@ -238,7 +241,7 @@ export class Runner {
       // And what stands further up the chain of replies: named, never copied, and shown from
       // where it is kept each time the transcript is put together (oldest first, each thing once).
       const chain: Link[] = [];
-      const content = events.map((each) => renderEvent(each) + this.#repliedTo(each, session.id, replied, chain)).join("\n");
+      const content = events.map((each) => renderEvent(each) + this.#refOf(each) + this.#repliedTo(each, session.id, replied, chain)).join("\n");
       this.append(session.id, runId, { role: "user", content, ...(replied.length > 0 ? { _replied: replied } : {}), ...(chain.length > 0 ? { _chain: chain } : {}) } as Item);
       this.#s.setMeta("active_run", runId);
       return runId;
@@ -266,6 +269,43 @@ export class Runner {
       return event.kind === "message" && event.source === first.source && this.#b.isDecider(principal, event.source) && principal.id === who.id && plain(event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {}) && JSON.stringify(originOf(event)) === JSON.stringify(origin);
     };
     return events.every(same) ? { person: who.id, connector: first.source, origin } : undefined;
+  }
+
+  /**
+   * The ref of a message, written under it in the turn it is taken up in: the name it has in this
+   * conversation's record, the same one a reading of history gives it. Each message of a run has
+   * its own, however many the run takes up. Only for the kind of message that can be named that
+   * way at all (a person's own ordinary words, in a conversation whose record can be read back;
+   * where several people talk, one written to the agent there): a ref says which message is
+   * meant, and whether its words may be had is looked at when it is used, as things stand then.
+   */
+  #refOf(event: InboxRow): string {
+    if (event.kind !== "message" || !event.text || !readsHistory(this.#s.scope(), event.session_key)) return "";
+    const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
+    if ((JSON.parse(event.principal) as Principal).kind !== "human" || !plain(data) || (this.#s.scope().kind === "chat" && data.group !== true)) return "";
+    return `\n  (ref m${event.id})`;
+  }
+
+  /**
+   * The refs of the agent's own messages in what a run is shown, by the call that sent each: for
+   * those of earlier runs whose words reached this very conversation and may be given in full now
+   * (by the judgement a reading of history goes by: see History.named). None for a message of the
+   * run under way, which may not have arrived yet: what the model is shown of its own run does
+   * not change under it.
+   */
+  #sentRefs(sessionId: string, rows: { run_id: string | null; is_user: number; item: string }[], runId?: string): Map<string, string> {
+    if (!readsHistory(this.#s.scope(), this.#s.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", sessionId)[0]?.session_key ?? "")) return new Map();
+    const calls = rows.flatMap((row) => {
+      if (row.is_user === 1 || row.run_id === runId || !row.item.includes('"send_message"')) return [];
+      const item = JSON.parse(row.item) as Item;
+      return item.type === "function_call" && item.name === "send_message" ? [String(item.call_id)] : [];
+    });
+    if (calls.length === 0) return new Map();
+    const sent = this.#s.rows<{ idem: string; id: number }>("SELECT idem, id FROM outbox WHERE status = 'sent' AND idem IN (SELECT 'msg:' || value FROM json_each(?))", JSON.stringify(calls));
+    if (sent.length === 0) return new Map();
+    const place = placeOf(this.#s.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target);
+    const named = this.#history.named(sessionId, sent.map((each) => `s${each.id}`), { place, group: this.#s.scope().kind === "chat" });
+    return new Map(sent.flatMap((each) => (named.has(`s${each.id}`) ? [[each.idem.slice("msg:".length), `s${each.id}`] as const] : [])));
   }
 
   /** What would be shown with this message because of what it leads back to, and how much each is: for measuring a run before it starts. */
@@ -1188,6 +1228,8 @@ export class Runner {
     const me = scope.kind === "chat" ? (acting?.person ?? writer?.person) : scope.kind === "user" ? scope.id : undefined;
     const topic = scope.kind === "chat" && runId ? this.#s.rows<InboxRow>("SELECT i.* FROM inbox i JOIN sessions s ON s.session_key = i.session_key WHERE s.id = ? AND i.kind = 'message' AND i.status IN ('claimed', 'done') AND json_type(i.data, '$.thread_origin') = 'object' ORDER BY i.id LIMIT 1", sessionId)[0] : undefined;
     const background = topic && threadBackground(this.#s, topic, (event) => this.#b.stillStands(event));
+    // The refs of the agent's own messages of earlier runs, by the call that sent each: said with what that call was told.
+    const sentRefs = this.#sentRefs(sessionId, rows, runId);
     rows.forEach((row, index) => {
       const item = JSON.parse(row.item) as Record<string, unknown> & { _replied?: number[]; _pointed?: Pointed[]; _chain?: Link[] };
       if (row.is_user === 1) {
@@ -1242,7 +1284,9 @@ export class Runner {
       } else {
         // This also updates the wording of notes persisted before group histories were isolated.
         const kept = scope.kind === "chat" && row.outside === 2 ? { role: "assistant", content: GROUP_OUTSIDE_REMOVED } as Item : shown(item);
-        entries.push({ item: kept, starts: false });
+        // A message of the agent's own that reached this conversation: its ref, with what its call was told.
+        const ref = kept.type === "function_call_output" ? sentRefs.get(String(kept.call_id)) : undefined;
+        entries.push({ item: ref ? withRef(kept, ref) : kept, starts: false });
       }
       if (row.run_id && lastOf.get(row.run_id) === index) for (const words of wordsOf.get(row.run_id) ?? []) entries.push({ item: words, starts: false });
     });
@@ -1395,7 +1439,8 @@ export class Runner {
     // (Nor where its worker is not among them: such a tool is a worker's way in and nothing else.)
     const follows = acting && workers.some((each) => each.start !== undefined);
     const means = follows ? toolsIn(acting, this.#b.toolsOf).flatMap((each) => (each.follows ? Object.entries(each.conditions ?? {}).map(([condition, meaning]) => `- ${each.name}:${condition}: ${meaning}`) : [])).join("\n") : "";
-    const handing = workTools(workers.map((each) => ({ name: each.name, description: each.description, acts_as: each.acts_as, options: each.options, continues: each.tool !== undefined || each.goes_on === true, tells: each.tell !== undefined })), carrying.size > 0 ? REPLACES : undefined, follows ? thenable(acting, this.#b.toolsOf) : [], means);
+    // (Messages can be attached where the conversation's record can be read back, for a worker the Brain starts that takes them.)
+    const handing = workTools(workers.map((each) => ({ name: each.name, description: each.description, acts_as: each.acts_as, options: each.options, continues: each.tool !== undefined || each.goes_on === true, tells: each.tell !== undefined, attaches: each.tool === undefined && each.takes_material === true })), carrying.size > 0 ? REPLACES : undefined, follows ? thenable(acting, this.#b.toolsOf) : [], means, readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)));
     // In a person's own conversation, what stands further back in it can be read: everything there is theirs.
     // (Where several people talk, what one person had read for them is in what was said there: see docs/design/history-on-demand.zh-CN.md.)
     const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...handing];
@@ -1654,6 +1699,16 @@ function originOf(event: InboxRow): Record<string, string> | undefined {
   return Object.fromEntries(entries) as Record<string, string>;
 }
 
+/** What a call that sent a message was told, with the ref the message has in the conversation's record. Left as it is where it was told something else than that it was kept. */
+function withRef(output: Item, ref: string): Item {
+  try {
+    const told = JSON.parse(String(output.output ?? "")) as Record<string, unknown>;
+    return told && typeof told === "object" && !Array.isArray(told) && told.ok === true ? { ...output, output: JSON.stringify({ ...told, ref }) } : output;
+  } catch {
+    return output;
+  }
+}
+
 function danglingCalls(items: Item[]): ToolCall[] {
   const answered = new Set(items.filter((i) => i.type === "function_call_output").map((i) => i.call_id));
   return items.filter((i) => i.type === "function_call" && !answered.has(i.call_id)).map((i) => ({ call_id: i.call_id, name: i.name, arguments: i.arguments ?? "{}" }));
@@ -1694,6 +1749,7 @@ const SHAPE_NOTES: [string, RegExp][] = [
   ["reply_to_own_fetched", /^  \(written as a reply to an earlier message of their own that you were not sent/],
   ["reply_to_other_member", /^  \(written as a reply to a message of another member here/],
   ["in_a_chain", /^  \(that stands in a chain of replies/],
+  ["ref", /^  \(ref m\d+\)$/],
 ];
 
 function renderEvent(event: InboxRow): string {

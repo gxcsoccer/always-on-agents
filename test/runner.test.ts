@@ -201,7 +201,8 @@ describe("the run loop, by itself", () => {
         ]);
         const [turn] = items(id);
         expect(turn.role).toBe("user");
-        expect(turn.content).toMatch(/^\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): hello\n\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): are you there\?$/);
+        // (Each message with its own ref under it: the name it has in this conversation's record.)
+        expect(turn.content).toMatch(/^\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): hello\n  \(ref m1\)\n\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): are you there\?\n  \(ref m2\)$/);
         // The conversation answers where its latest addressed event came from.
         expect(store.rows<{ session_key: string; target: string }>("SELECT session_key, target FROM sessions")).toEqual([{ session_key: PRIVATE, target: TARGET }]);
       });
@@ -1694,7 +1695,7 @@ describe("the run loop, by itself", () => {
         expect(shape.shown).toEqual([
           { role: "user", chars: expect.any(Number), kind: "earlier_own_kept" },
           { role: "user", chars: expect.any(Number), kind: "earlier_own_fetched" },
-          { role: "user", chars: expect.any(Number), kind: "turn", notes: { reply_to_own_quoted: 1, reply_to_own_fetched: 1, in_a_chain: 1 } },
+          { role: "user", chars: expect.any(Number), kind: "turn", notes: { reply_to_own_quoted: 1, reply_to_own_fetched: 1, in_a_chain: 1, ref: 1 } },
         ]);
         // Noted when the model was asked: a later run in the same conversation does not change it.
         b.event("SECRET again", {});

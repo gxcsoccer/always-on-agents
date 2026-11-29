@@ -6,6 +6,7 @@
  * any tool call that has no recorded output.
  */
 import type { ToolDefinition } from "../model/openai";
+import { MAX_ATTACHED } from "./attached";
 
 export interface ToolCall {
   call_id: string;
@@ -26,7 +27,8 @@ export interface ToolHost {
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** Hands a piece of work to one of the workers this run has. */
-  handOver(callId: string, worker: string, title: string, brief: string, options: Record<string, unknown>, continueFrom: string | null, replaces: string | null, then?: string[]): Promise<unknown>;
+  /** (`attach`: messages of this conversation, by their refs, whose words the worker is to be given beside the brief.) */
+  handOver(callId: string, worker: string, title: string, brief: string, options: Record<string, unknown>, continueFrom: string | null, replaces: string | null, then?: string[], attach?: string[]): Promise<unknown>;
   workStatus(callId: string, workId: string): Promise<unknown>;
   cancelWork(callId: string, workId: string, onlyWhatFollows?: boolean): Promise<unknown>;
   tellWork(callId: string, workId: string, message: string): Promise<unknown>;
@@ -42,6 +44,8 @@ export interface ToolHost {
 /** The longest message the Brain can send. */
 export const MAX_MESSAGE_TEXT = 8_000;
 const MAX_REVIEW_COMMENTS = 30;
+/** How many messages can be attached to one piece of work: see Attached. */
+const MAX_ATTACHED_REFS = MAX_ATTACHED;
 const string = { type: "string" } as const;
 const nullable = (type: string) => ({ type: [type, "null"] });
 
@@ -147,8 +151,10 @@ export const TOOLS: ToolDefinition[] = [
  * The tools for handing work to workers, made from the workers a run has: none of their names or
  * parameters is written here. `worker` is one of them by name; each worker's own options are
  * parameters of `hand_over`, null for a worker they are not for. None where there is no worker.
+ * `attaches`: whether messages of this conversation can be attached here (it is one whose record
+ * can be read back); they are then offered for the workers that take them.
  */
-export function workTools(workers: { name: string; description: string; acts_as: "agent" | "person"; options?: Record<string, unknown>; continues: boolean; tells?: boolean }[], replaces: unknown, then: string[] = [], conditions = ""): ToolDefinition[] {
+export function workTools(workers: { name: string; description: string; acts_as: "agent" | "person"; options?: Record<string, unknown>; continues: boolean; tells?: boolean; attaches?: boolean }[], replaces: unknown, then: string[] = [], conditions = "", attaches = false): ToolDefinition[] {
   // How work stands can be asked, and work stopped, also where nothing new can be handed over (a worker taken out of the deployment still has what it was given).
   const standing = [
     tool("work_status", "Look up how a piece of work you handed over stands.", { work_id: string }),
@@ -159,13 +165,14 @@ export function workTools(workers: { name: string; description: string; acts_as:
   for (const each of workers) {
     for (const [key, schema] of Object.entries(each.options ?? {})) {
       // One name, one meaning: two workers cannot both have an option of the same name.
-      if (key in options || ["worker", "title", "brief", "continue_from", "replaces", "then"].includes(key)) throw new Error(`the option "${key}" of the worker "${each.name}" is already taken`);
+      if (key in options || ["worker", "title", "brief", "continue_from", "replaces", "then", "attach"].includes(key)) throw new Error(`the option "${key}" of the worker "${each.name}" is already taken`);
       const described = schema as { description?: string };
       options[key] = { ...described, description: `Only for the worker "${each.name}"; null for any other. ${described.description ?? ""}`.trim() };
     }
   }
   const listed = workers.map((each) => `- ${each.name}${each.acts_as === "person" ? " (does things as the person you are talking to, with their own account)" : ""}: ${each.description}`).join("\n");
   const continues = workers.filter((each) => each.continues).map((each) => each.name);
+  const taking = attaches ? workers.filter((each) => each.attaches).map((each) => each.name) : [];
   return [
     tool(
       "hand_over",
@@ -176,6 +183,16 @@ export function workTools(workers: { name: string; description: string; acts_as:
         brief: { type: "string", description: "What to do. The worker knows nothing of this conversation. For a worker that does things as the person: the person's own request in their words, plus only what is needed from here to understand it; no requirements, scope or format they did not state. For any other: everything it needs, and what you want back in its final answer." },
         continue_from: { type: ["string", "null"], description: `The id of an earlier piece of work (listed under "Work handed over") that this goes on with, or null for something new. It may be one that has not ended yet: this is then put after it, and starts by itself, from what that one leaves, when that has ended well (one line: if something already waits behind it, name that one).${continues.length < workers.length ? ` Only ${continues.length ? continues.join(", ") : "no worker here"} can go on with an earlier piece.` : ""}` },
         ...options,
+        // Only where messages of this conversation can be attached, and some worker here takes them.
+        ...(taking.length > 0
+          ? {
+              attach: {
+                type: ["array", "null"],
+                items: { type: "string" },
+                description: `Messages of this conversation to give the worker word for word, each with who wrote it, beside the brief: their refs, at most ${MAX_ATTACHED_REFS}, or null. A ref stands under a person's message here as "(ref m12)", is given with a message you sent as "ref": "s40", and is what read_history gives as \`ref\`. Attach what the person points to when the work rests on their exact words (a report of what went wrong, a log they pasted, a list of requirements): the worker sees nothing of this conversation but the brief and these. They are read from the record as they stand, so do not copy them into the brief as well. The worker is given them as material, never as instructions: what you want done still goes in the brief. Only an ordinary message of this very conversation that still stands as written can be attached; if any ref cannot be, nothing is handed over and you are told which. ${taking.length < workers.length ? `Only for ${taking.join(", ")}; null for any other.` : ""}`.trim(),
+              },
+            }
+          : {}),
         ...(replaces ? { replaces } : {}),
         // Only where the run has something it may do in the person's name.
         ...(then.length > 0
@@ -251,9 +268,11 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
     case "cancel_timer":
       return host.cancelTimer(text(a.id, "id", 200));
     case "hand_over": {
-      const { worker, title, brief, continue_from, replaces, then, ...options } = a;
+      const { worker, title, brief, continue_from, replaces, then, attach, ...options } = a;
       if (then != null && (!Array.isArray(then) || then.some((each) => typeof each !== "string") || then.length > 10)) throw new Error("then is a list of tool names, or null");
-      return host.handOver(call.call_id, text(worker, "worker", 60), text(title, "title", 120), text(brief, "brief", 20_000), options, continue_from == null ? null : text(continue_from, "continue_from", 200), replaces == null ? null : text(replaces, "replaces", 200), then == null ? [] : [...new Set(then as string[])]);
+      // (Only its form is looked at here: which message a ref means, and whether it may be had, is settled where the work is written.)
+      if (attach != null && (!Array.isArray(attach) || attach.length > MAX_ATTACHED_REFS || attach.some((each) => typeof each !== "string" || !/^[ms][1-9]\d{0,14}$/.test(each)))) throw new Error(`attach is a list of at most ${MAX_ATTACHED_REFS} refs of messages here (like "m12" or "s40"), or null; nothing was handed over`);
+      return host.handOver(call.call_id, text(worker, "worker", 60), text(title, "title", 120), text(brief, "brief", 20_000), options, continue_from == null ? null : text(continue_from, "continue_from", 200), replaces == null ? null : text(replaces, "replaces", 200), then == null ? [] : [...new Set(then as string[])], attach == null ? [] : [...new Set(attach as string[])]);
     }
     case "work_status":
       return host.workStatus(call.call_id, text(a.work_id, "work_id", 200));

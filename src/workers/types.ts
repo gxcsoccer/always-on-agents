@@ -93,6 +93,21 @@ export interface Work {
    * by these where they are given.
    */
   bounds?: { lifetime_ms?: number; model_calls?: number };
+  /**
+   * Set where the work carries messages of the conversation it was asked for in, attached by the
+   * Brain from its own record (see `Worker.takes_material`). `text`: this work's own, word for
+   * word with who wrote each, between fixed words that say what they are; given to the worker's
+   * agent beside the brief, as material and never as instructions, and held only for this start:
+   * the Brain keeps no copy with the work and reads it again for every start, so a worker keeps
+   * none either beyond what its agent's own record of the work comes to hold. Without `text`:
+   * the work has none of its own and goes on from work that had.
+   *
+   * Either way, what the worker keeps of such work (a copy of its files, its agent's record) may
+   * hold those words. Before it brings any of that back (to go on from it, or after losing where
+   * the work ran) it asks the Brain whether they still stand (`materialStands`, by the work's
+   * id), then and not from memory, and brings nothing back unless the answer is yes.
+   */
+  material?: { text?: string };
 }
 
 /**
@@ -151,6 +166,13 @@ export interface Worker {
    * with the hand-over tool; a worker that does not say so is never asked to.
    */
   goes_on?: true;
+  /**
+   * For a worker the Brain starts: it takes messages of the conversation attached to a piece of
+   * work (see `Work.material`), gives them to its agent apart from the brief, and asks before it
+   * brings back anything it kept of such work. Only such a worker is ever handed any; for any
+   * other, what the work needs is said in the brief.
+   */
+  takes_material?: true;
   /**
    * Hands a piece of work under way something more that its person says, to be taken into account
    * from its next step on. `taken`: the worker has it and will bring it before its agent at the

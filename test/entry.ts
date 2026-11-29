@@ -42,7 +42,8 @@ export class FakeTask extends DurableObject {
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
     if (first.lend !== undefined && first.lend?.kind !== "github-chat") return "lent";
-    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000 };
+    // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
+    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
   /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
   async cameUnder(): Promise<{ repo: string; under: string } | undefined> {

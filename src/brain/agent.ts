@@ -441,6 +441,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends_shared WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (What was attached to a task goes with it: work further down its line is then not shown to stand on it, and is not gone on from.)
+      this.#store.sql.exec("DELETE FROM task_material WHERE task_id NOT IN (SELECT id FROM tasks)");
       // (A place is kept as long as what it is the place of: not by how old the words asked with are.)
       this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
@@ -534,6 +536,15 @@ export class BrainAgent extends DurableObject<Env> {
   /** Called by a worker to report: see Tasks.event. */
   async taskEvent(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     return this.#tasks.event(taskId, seq, kind, report);
+  }
+
+  /**
+   * Called by a worker before it brings back anything it kept of a task that was given messages of
+   * the conversation (its own, or those of work it goes on from): whether all of them still stand
+   * as they were attached. See Tasks.materialStands.
+   */
+  async materialStands(taskId: string): Promise<"holds" | "gone"> {
+    return this.#tasks.materialStands(taskId);
   }
 
   /** Whether this text quotes the code of an approval question that is open in this conversation: see Tasks.quotesOpenQuestion. */

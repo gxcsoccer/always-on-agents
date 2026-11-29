@@ -97,6 +97,30 @@ export interface HistoryMessage {
 
 type Found = { kind: "m" | "s"; id: number; at: number; text: string; principal: string | null; data: string | null; target: string | null };
 
+/** One message of a conversation, found by its ref: whole, as it stands on record. */
+export interface Named {
+  ref: string;
+  /** When it was written (a person's) or reached the conversation (the agent's). */
+  at: number;
+  /** Who wrote it, as `read` says; "you" for the agent's own. */
+  by: string;
+  text: string;
+}
+
+/**
+ * A person's own ordinary words: not a button pressed, an answer to a question, a reply taken
+ * only as such, or something brought here from elsewhere. One test for what is read back and for
+ * what is found by its ref.
+ */
+const ORDINARY = `kind = 'message' AND text IS NOT NULL AND text != '' AND json_extract(principal, '$.kind') = 'human'
+             AND json_type(data, '$.card') IS NULL AND json_type(data, '$.question') IS NULL
+             AND json_type(data, '$.reply_only') IS NULL AND json_type(data, '$.routed_from') IS NULL AND json_type(data, '$.about_question') IS NULL`;
+/** An answer of the agent's that is not known here to have been taken back since. */
+const NOT_TAKEN_BACK = "NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = s.receipt_subject AND r.deleted = 1)";
+
+/** The form of a ref: which kind of record, and its number there. Anything else names nothing. */
+const REF = /^([ms])([1-9]\d{0,14})$/;
+
 export class History {
   readonly #s: BrainStore;
   readonly #b: HistoryHost;
@@ -164,6 +188,49 @@ export class History {
     };
   }
 
+  /**
+   * Single messages of a conversation by their refs (as `read` gives them, and as they stand under
+   * what a run is shown): each one whose words may be given in full now, by the judgement `read`
+   * goes by and no other. A person's own ordinary words written in this place that still stand as
+   * they were written; an answer of the agent's delivered to this very place, to everyone there,
+   * whose words are its own to give (not one that rested on what one person's authorisation let it
+   * read, nor one of which that is not on record). Of the last thirty days. Anything else is left
+   * out, whatever the reason: a ref says which message is meant, and nothing about whether it may be had.
+   *
+   * `place`: where the conversation is answered, as placeOf says it; `group`: whether several
+   * people talk there. A person's message that a run under way was started by counts (it stands
+   * before the model already); none that still waits to be taken up does.
+   */
+  named(sessionId: string, refs: string[], where: { place: string | undefined; group: boolean }, now = Date.now()): Map<string, Named> {
+    const numbers = (kind: "m" | "s") => [...new Set(refs.flatMap((ref) => (REF.exec(ref)?.[1] === kind ? [Number(REF.exec(ref)![2])] : [])))];
+    const people = numbers("m");
+    const answers = numbers("s");
+    const since = now - HISTORY_KEPT_MS;
+    const found = [
+      ...(people.length === 0
+        ? []
+        : this.#s.rows<Found>(
+            `SELECT 'm' AS kind, id, received_at AS at, text, principal, data, reply_to AS target FROM inbox
+             WHERE id IN (SELECT value FROM json_each(?2)) AND status IN ('claimed', 'done') AND ${ORDINARY}
+               AND session_key = (SELECT session_key FROM sessions WHERE id = ?1) AND received_at >= ?3`,
+            sessionId,
+            JSON.stringify(people),
+            since,
+          )),
+      ...(answers.length === 0
+        ? []
+        : this.#s.rows<Found>(
+            // (Where several people talk, what is read is already only what went to all of them there: see group_answers.)
+            `SELECT 's' AS kind, s.outbox_id AS id, s.sent_at AS at, s.text, NULL AS principal, NULL AS data, s.target FROM ${this.#s.answers} s
+             WHERE s.outbox_id IN (SELECT value FROM json_each(?2)) AND s.session_id = ?1 AND s.restricted = 0 AND s.text != '' AND s.sent_at >= ?3 AND ${NOT_TAKEN_BACK}`,
+            sessionId,
+            JSON.stringify(answers),
+            since,
+          )),
+    ];
+    return new Map(found.filter((each) => this.#fits(each, where.place, where.group)).map((each) => [`${each.kind}${each.id}`, { ref: `${each.kind}${each.id}`, at: each.at, by: writer(each), text: each.text }]));
+  }
+
   /** Whether a row is something to give: a person's own ordinary words written here that still stand, or the agent's; and by whoever was asked for. */
   #fits(each: Found, here: string | undefined, group: boolean): boolean {
     // Compare the address saved at delivery. Replies can have gone to a fallback address.
@@ -180,15 +247,13 @@ export class History {
     return this.#s.rows<Found>(
       `SELECT * FROM (
          SELECT 'm' AS kind, id, received_at AS at, text, principal, data, reply_to AS target FROM inbox
-           WHERE kind = 'message' AND status = 'done' AND text IS NOT NULL AND text != '' AND session_key = (SELECT session_key FROM sessions WHERE id = ?1)
+           WHERE status = 'done' AND ${ORDINARY} AND session_key = (SELECT session_key FROM sessions WHERE id = ?1)
              AND received_at >= ?2 AND (?3 IS NULL OR received_at <= ?3)
-             AND json_extract(principal, '$.kind') = 'human' AND (?8 IS NULL OR (?8 != 'you' AND
+             AND (?8 IS NULL OR (?8 != 'you' AND
                (json_extract(principal, '$.id') = ?8 OR json_extract(principal, '$.display') = ?8 COLLATE NOCASE OR json_extract(principal, '$.id') IN (SELECT value FROM json_each(?9)))))
-             AND json_type(data, '$.card') IS NULL AND json_type(data, '$.question') IS NULL
-             AND json_type(data, '$.reply_only') IS NULL AND json_type(data, '$.routed_from') IS NULL AND json_type(data, '$.about_question') IS NULL
          UNION ALL
          SELECT 's', s.outbox_id, s.sent_at, s.text, NULL, NULL, s.target FROM ${answers} s WHERE (?8 IS NULL OR ?8 = 'you') ${bodyOnly} AND s.session_id = ?1 AND s.text != '' AND s.sent_at >= ?2 AND (?3 IS NULL OR s.sent_at <= ?3)
-           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = s.receipt_subject AND r.deleted = 1)
+           AND ${NOT_TAKEN_BACK}
        )
        -- (The bounds in time stand in each half as well, where its index can use them; here, the exact place to go on from.)
        WHERE (?3 IS NULL OR at < ?3 OR (at = ?3 AND (kind < ?4 OR (kind = ?4 AND id < ?5)))) AND NOT EXISTS (SELECT 1 FROM json_each(?6) word WHERE instr(lower(text), lower(word.value)) = 0)

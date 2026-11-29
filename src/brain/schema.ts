@@ -453,6 +453,15 @@ export const MIGRATIONS: string[] = [
      SELECT r.id, NULL FROM runs r WHERE r.status = 'running' AND EXISTS (
        SELECT 1 FROM inbox i WHERE i.run_id = r.id AND (i.source = 'worker' OR (i.source = 'timer' AND json_extract(i.data, '$.task_id') IS NOT NULL)));
    INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers;`,
+  // 48: messages of the conversation attached to a task as it was handed over (see Attached). Which
+  // messages (`refs`: each by its ref, with when it was written and how long it was then; never its
+  // words, which are read from the record each time the task is started); every earlier task in the
+  // line it goes on from that was given some (`lineage`: their words are in what those left);
+  // where they were attached from (`bound`: this Brain, the conversation, the place it is
+  // answered at); and whether a worker was ever asked to start the task with them (`sent`: it may
+  // then hold them, whatever was heard back). A row only for a task that has either. Tasks from
+  // before this have none, and are as they were.
+  `CREATE TABLE IF NOT EXISTS task_material (task_id TEXT PRIMARY KEY, refs TEXT NOT NULL, lineage TEXT NOT NULL, bound TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
