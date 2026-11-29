@@ -4405,6 +4405,8 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(ann.directly("interactive")).toEqual([]);
     await vi.waitFor(async () => expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]), { interval: 5 });
     await after(here.stub);
+    // Said in the chat, under what she asked: the card could not be sent to her.
+    expect(world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text)).toEqual([expect.stringContaining("确认卡片没能私聊发给你")]);
     // Asked again once cards can be shown: not "already before her", but a card.
     world.cardsRefused = false;
     model.replies([proposes()], [say("")]);

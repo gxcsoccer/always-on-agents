@@ -124,6 +124,11 @@ export function handedOverTo(record: { tool: string; args: string }): string | u
 /** Notes of ways in that may be before nobody (see `Requests.#mayBeUnshown`): kept under this, each with when it is next looked at. */
 const UNSHOWN = "unshown:";
 const UNSHOWN_AGAIN_MS = 30_000;
+const UNSHOWN_FOR_MS = 60 * 60_000;
+const unshownAt = (value: string): { next: number; until: number } => {
+  const [next, until] = value.split("|").map(Number);
+  return { next: next || 0, until: until || 0 };
+};
 
 export class Requests implements Wakes {
   readonly #s: BrainStore;
@@ -158,7 +163,7 @@ export class Requests implements Wakes {
     // And soon, where going to someone directly is still to be written down (see `deadlines`).
     if (this.#unredirected(now).length > 0) candidates.push(now + 2_000);
     // And where whoever made a way in is still to be told that it is before nobody.
-    for (const noted of this.#s.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", UNSHOWN, `${UNSHOWN}\uffff`)) candidates.push(Math.max(now + 2_000, Number(noted.value)));
+    for (const noted of this.#s.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", UNSHOWN, `${UNSHOWN}\uffff`)) candidates.push(Math.max(now + 2_000, unshownAt(noted.value).next));
     return candidates.length > 0 ? Math.min(...candidates) : null;
   }
 
@@ -408,7 +413,8 @@ export class Requests implements Wakes {
    * until they have been told the note stays and is looked at again (see `deadlines`).
    */
   #mayBeUnshown(interaction: string): Promise<void> {
-    this.#s.setMeta(`${UNSHOWN}${interaction}`, "0");
+    // (Kept as: when it is next looked at, and until when at all. No way in outlasts that, told of or not.)
+    this.#s.setMeta(`${UNSHOWN}${interaction}`, `0|${Date.now() + UNSHOWN_FOR_MS}`);
     return Promise.resolve().then(() => this.#tellUnshown(Date.now()));
   }
 
@@ -429,22 +435,31 @@ export class Requests implements Wakes {
     const noted = this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", UNSHOWN, `${UNSHOWN}\uffff`);
     await Promise.all(
       noted
-        .filter((each) => Number(each.value) <= now)
+        .filter((each) => unshownAt(each.value).next <= now)
         .map((each) => {
           const interaction = each.key.slice(UNSHOWN.length);
           const before = this.#telling.get(interaction);
           if (before) return before;
           const forget = () => void this.#s.sql.exec("DELETE FROM meta WHERE key = ?", each.key);
           if (!this.#beforeNobody(interaction)) return forget();
+          const { until } = unshownAt(each.value);
+          if (Date.now() >= until) return (this.#s.log("way_in_never_told_unshown", {}), forget());
           const telling = this.#b
             .unshown(interaction)
-            .then(forget, (err) => {
-              // Not told: asked again shortly, for as long as it stays so.
-              const next = Date.now() + UNSHOWN_AGAIN_MS;
-              this.#s.sql.exec("UPDATE meta SET value = ? WHERE key = ?", String(next), each.key);
-              this.#s.log("way_in_not_told_unshown", { error: String(err).slice(0, 300) });
-              return this.#b.wakeBy(next).catch(() => undefined);
-            })
+            .then(
+              () => {
+                forget();
+                // Told at a later try than the first: where it is shown, it is shown as over now.
+                this.#close(interaction, Promise.resolve());
+              },
+              (err) => {
+                // Not told: asked again shortly, for as long as it stays so.
+                const next = Date.now() + UNSHOWN_AGAIN_MS;
+                this.#s.sql.exec("UPDATE meta SET value = ? WHERE key = ?", `${next}|${until}`, each.key);
+                this.#s.log("way_in_not_told_unshown", { error: String(err).slice(0, 300) });
+                return this.#b.wakeBy(next).catch(() => undefined);
+              },
+            )
             .finally(() => void this.#telling.delete(interaction));
           this.#telling.set(interaction, telling);
           return telling;
@@ -744,6 +759,12 @@ export class Requests implements Wakes {
     // (Looked at once this step is over, by what is kept then: a step undone ends nothing.)
     const told = this.#mayBeUnshown(interaction);
     this.#b.waitUntil(told);
+    this.#close(interaction, told);
+  }
+
+  /** Looks, after `after`, at each delivered card of a way in that is not yet shown as over, and shows it so unless its maker says it can still be used. */
+  #close(interaction: string, after: Promise<void>): void {
+    const told = after;
     for (const row of this.#s.rows<{ id: number; target: string; receipt: string }>("SELECT id, target, receipt FROM outbox WHERE idem IN (?, ?) AND receipt IS NOT NULL AND closed IS NULL", `invite:${interaction}`, `invite:${interaction}:direct`)) {
       // One look at a time for each card, each after the one before: a later reason to look (it
       // has since been used, say) is not lost to an earlier look that is still out.
@@ -772,7 +793,13 @@ export class Requests implements Wakes {
     if (row.interaction) return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status = 'waiting' AND until > ? LIMIT 1", row.interaction, Date.now()).length > 0 ? "send" : "void";
     // Word of how a way in fared is for a request that still waits on it, and for no other.
     const about = toldOf(String(row.idem));
-    if (about) return this.#s.rows("SELECT 1 FROM continuations WHERE id = ? AND interaction = ? AND status = 'waiting' AND direct IN (1, 2) AND until > ? LIMIT 1", about.request, about.interaction, Date.now()).length > 0 ? "send" : "void";
+    // (And for one whose wait ended because what it waited for was taken away, where every sending of the way in
+    // certainly reached no one: the word then is that it did not arrive, which is why it ended, and is still owed.)
+    if (about) {
+      const of = this.#s.rows<{ status: string; until: number }>("SELECT status, until FROM continuations WHERE id = ? AND interaction = ? AND direct IN (1, 2)", about.request, about.interaction)[0];
+      const arrivedNowhere = () => this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", about.interaction).length === 0;
+      return of && ((of.status === "waiting" && of.until > Date.now()) || (of.status === "void" && arrivedNowhere())) ? "send" : "void";
+    }
     // Written after reading under a condition: not handed over once that is over. Asked last,
     // after everything else that is waited for, so nothing comes between its answer and the send.
     const guarded = async (): Promise<"send" | "void" | "unasked"> => {

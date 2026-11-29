@@ -958,6 +958,47 @@ describe("keeping a request that has to wait", () => {
       });
     });
 
+    it("tells its maker again where telling failed, shows the card as over once told, and gives up when the note has run out", async () => {
+      await asking(async ({ requests, store, host, unshown }) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', receipt = '{}' WHERE idem = 'invite:grant_1.nonce'");
+        const tell = host.unshown;
+        let down = true;
+        host.unshown = async (interaction) => (down ? Promise.reject(new Error("not reachable just now")) : tell(interaction));
+        // (As a connector does: shown as over only once its maker says it can no longer be used.)
+        host.closeInvitation = async () => unshown.length > 0;
+        const note = () => store.rows<{ value: string }>("SELECT value FROM meta WHERE key = 'unshown:grant_1.nonce'")[0]?.value;
+        const closed = () => store.rows<{ closed: string | null }>("SELECT closed FROM outbox WHERE idem = 'invite:grant_1.nonce'")[0].closed;
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
+        // Not told: the note stays, to be looked at again; the card is as it was.
+        expect(unshown).toEqual([]);
+        expect(Number(note()!.split("|")[0])).toBeGreaterThan(Date.now());
+        expect(closed()).toBeNull();
+        expect(requests.nextWakeAt(Date.now())).not.toBeNull();
+        // Before its time, nothing; at its time, told, and the card is shown as over then.
+        requests.deadlines(Date.now());
+        await tick();
+        expect(unshown).toEqual([]);
+        down = false;
+        requests.deadlines(Date.now() + 31_000);
+        await tick();
+        expect(unshown).toEqual(["grant_1.nonce"]);
+        expect(note()).toBeUndefined();
+        expect(closed()).toBe("over");
+      });
+      // One that could never be told is given up once its note has run out: nothing is looked at for ever.
+      await asking(async ({ requests, store, host, unshown }) => {
+        host.unshown = async () => Promise.reject(new Error("never reachable"));
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
+        store.sql.exec("UPDATE meta SET value = '0|1' WHERE key = 'unshown:grant_1.nonce'");
+        requests.deadlines(Date.now());
+        await tick();
+        expect(store.rows("SELECT 1 FROM meta WHERE key = 'unshown:grant_1.nonce'")).toEqual([]);
+        expect(unshown).toEqual([]);
+      });
+    });
+
     it("goes to the person directly instead, once, when it was certainly not shown there; how that goes is said as for any sent directly", async () => {
       await asking(({ requests, store, kept, sent }, invite) => {
         store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce'");
@@ -1049,6 +1090,16 @@ describe("keeping a request that has to wait", () => {
           const line = sent(told("grant_1.nonce", "call_1"));
           expect(line).toMatchObject({ target: TARGET, text: "notice:inviteNotShown" });
           expect(await requests.gate(line as never)).toBe("send");
+          // Its maker, told that it is before nobody, takes away what the request waited for, and the request ends for
+          // that before the word has gone out (it had to be tried again, say): the word is still owed, and goes.
+          requests.endRequest("call_1", "void", "what it waited for was taken away");
+          expect(await requests.gate(line as never)).toBe("send");
+          // Not once the person called it off themselves; and not where some sending of it may have arrived.
+          store.sql.exec("UPDATE continuations SET status = 'cancelled' WHERE id = 'call_1'");
+          expect(await requests.gate(line as never)).toBe("void");
+          store.sql.exec("UPDATE continuations SET status = 'void' WHERE id = 'call_1'");
+          store.sql.exec("UPDATE outbox SET uncertain = 1 WHERE idem = 'invite:grant_1.nonce'");
+          expect(await requests.gate(line as never)).toBe("void");
         },
         ({ settings }) => (settings.noDirect = "1"),
       );
