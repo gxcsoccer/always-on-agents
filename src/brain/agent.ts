@@ -329,7 +329,9 @@ export class BrainAgent extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.#listed();
+    let failed = false;
     try {
+      this.#runner.owed(Date.now());
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
       this.#housekeeping(Date.now());
@@ -347,7 +349,15 @@ export class BrainAgent extends DurableObject<Env> {
       }
       // And any whose removal is due again, also when no run was made.
       await this.#marks.clear(Date.now());
+    } catch (err) {
+      // A wake-up that fails is not left to be tried again at once and for ever: how many have failed in a row is
+      // kept, and the next is put off by more each time (see `#rearm`). What failed is noted without its words,
+      // which can quote what was being handled. (A run that keeps failing is given up by its own count: see Runner.)
+      failed = true;
+      this.#store.setMeta("wake_failures", String(Number(this.#store.meta("wake_failures") ?? 0) + 1));
+      this.#store.log("wake_failed", { failures: Number(this.#store.meta("wake_failures")), kind: err instanceof Error ? err.name : typeof err });
     } finally {
+      if (!failed && this.#store.meta("wake_failures") !== undefined) this.#store.sql.exec("DELETE FROM meta WHERE key = 'wake_failures'");
       await this.#rearm();
     }
   }
@@ -370,11 +380,16 @@ export class BrainAgent extends DurableObject<Env> {
       const at = part.nextWakeAt(now);
       if (at != null) candidates.push(at);
     }
+    // What is still owed for a run that was ended without its record being read is seen to again before long.
+    if (this.#runner.owes()) candidates.push(now + 30_000);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
     if (candidates.length === 0) return;
-    await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + 50));
+    // After wake-ups that failed, not sooner than a time that doubles with each, up to a minute.
+    const failures = Number(this.#store.meta("wake_failures") ?? 0);
+    const soonest = failures > 0 ? Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6)) : 50;
+    await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + soonest));
   }
 
   /**
@@ -425,7 +440,22 @@ export class BrainAgent extends DurableObject<Env> {
       );
       this.#store.sql.exec("UPDATE work SET state = 'unknown' WHERE state = 'open' AND id NOT IN (SELECT id FROM tasks) AND id NOT IN (SELECT id FROM continuations) AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
-      this.#store.sql.exec("DELETE FROM runs WHERE status != 'running' AND ended_at < ?", old);
+      // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
+      for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
+        for (const prefix of ["sources:", "history:", "personal:", "run_owes:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        // What a run ended without its record being read had written stays set aside for as long as any of it is
+        // there: taken out now, and only then is the mark let go (both, or neither).
+        if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
+          try {
+            this.#store.transaction(() => {
+              this.#store.sql.exec("DELETE FROM items WHERE run_id = ? AND (is_user = 0 OR item LIKE '%\"_carried\":true%')", gone.id);
+              this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `set_aside:${gone.id}`);
+            });
+          } catch {
+            this.#store.log("set_aside_kept", { run: gone.id });
+          }
+        }
+      }
       // (By when it last was due, not by when it was set: one set long ago that has only now fired
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
       // And not while a firing of it is still to be taken up, however late it fired.
@@ -447,6 +477,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_material WHERE task_id NOT IN (SELECT id FROM tasks)");
       // (A place is kept as long as what it is the place of: not by how old the words asked with are.)
       this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_run WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
       this.#store.sql.exec("DELETE FROM run_place WHERE run_id NOT IN (SELECT id FROM runs)");
       this.#store.sql.exec("DELETE FROM answers_lost WHERE run_id NOT IN (SELECT id FROM runs)");
@@ -738,6 +769,9 @@ export class BrainAgent extends DurableObject<Env> {
         unverified_messages: count("outbox", "status = 'unverified'"),
         lost_tasks: count("tasks", "status = 'lost'"),
         abandoned_runs: count("runs", "status = 'failed'"),
+        // Wake-ups that failed one after another, and runs entered again and again that have not taken a step: something is stuck.
+        failing_wakes: Number(this.#store.meta("wake_failures") ?? 0),
+        runs_without_a_step: count("runs", "status = 'running' AND steps = 0 AND entries > 3"),
       },
       audit: this.#store.rows("SELECT at, actor, action, detail FROM audit ORDER BY id DESC LIMIT 20"),
       waits: this.#requests.waits(),

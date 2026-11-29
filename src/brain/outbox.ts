@@ -180,6 +180,25 @@ export class Outbox implements Wakes {
     return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
   }
 
+  /**
+   * One of the system's fixed lines and where it would go for a run, worked out from as little as
+   * can be: the place kept for the run, else the conversation's; the language as ever where that
+   * can be told, English where it cannot. Nothing of what the run read, wrote or rests on is
+   * looked at. Nothing where there is nowhere for it to go.
+   */
+  fixedLine(which: NoticeKey, sessionId: string, runId: string): { target: string; text: string } | undefined {
+    const placed = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", runId)[0];
+    const target = placed ? placed.target : this.#s.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
+    if (!target) return undefined;
+    let text: string = NOTICES[which].en;
+    try {
+      text = this.notice(which, sessionId);
+    } catch {
+      // Not to be told: said in English.
+    }
+    return { target, text };
+  }
+
   /** Whether a text is, word for word, the given fixed notice: in whichever language it was written in then. */
   noticeIs(which: NoticeKey, text: unknown): boolean {
     return typeof text === "string" && (Object.values(NOTICES[which]) as string[]).includes(text);

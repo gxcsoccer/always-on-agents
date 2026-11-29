@@ -208,6 +208,8 @@ describe("tasks, by themselves", () => {
         const result = (await tasks.dispatch(RUN, SESSION_KEY, "call_1", "sandbox", "Fix the build", "do it", { repository: "https://github.com/acme/app" })) as { task_id: string; status: string };
         expect(result.status).toBe("running");
         expect(kept(result.task_id)).toMatchObject({ op_id: "call_1", worker: "sandbox", title: "Fix the build", brief: "do it", session_key: SESSION_KEY, requested_by: "alice", status: "running" });
+        // (Which run handed it over is kept with it.)
+        expect(store.rows("SELECT run_id FROM task_run WHERE task_id = ?", result.task_id)).toEqual([{ run_id: RUN.id }]);
         const [watch] = store.rows<Record<string, any>>("SELECT * FROM timers WHERE id = ?", `watch_${result.task_id}`);
         expect(watch).toMatchObject({ session_key: SESSION_KEY, status: "active" });
         expect(JSON.parse(watch.data)).toEqual({ task_id: result.task_id });
