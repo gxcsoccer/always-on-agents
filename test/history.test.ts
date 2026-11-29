@@ -109,6 +109,21 @@ describe("reading further back in a conversation", () => {
     });
   });
 
+  it.each(["punctuation", "emoji", "card", "question", "reply_only", "routed_from", "about_question"])("review: sender aliases are grounded in ordinary messages (%s)", async (kind) => {
+    await runInDurableObject(env.BRAIN.getByName("review:chat:" + kind), (_instance: unknown, state: DurableObjectState) => {
+      const { store, wrote, run, read } = bench(state);
+      const key = "chat";
+      const turn = run(key);
+      const here = JSON.stringify({ connector: "feishu", address: { chat_id: "room" } });
+      store.sql.exec("UPDATE sessions SET target=? WHERE id=?", here, turn.session_id);
+      const symbol = kind === "emoji" || kind === "punctuation";
+      const words = wrote("Release delayed", DAY, { key, principal: { kind: "human", id: ANN }, data: { group: true } });
+      const alias = wrote("Alias", DAY, { key, by: "ou_third", data: { group: true, mentioned: [{ name: symbol ? "@someone" : "@Alias", id: ANN }], ...(symbol ? {} : { [kind]: true }) } });
+      store.sql.exec("UPDATE inbox SET reply_to=? WHERE id IN (?,?)", here, words, alias);
+      expect(read({ from: kind === "emoji" ? "🎉" : kind === "punctuation" ? "???" : "Alias" }, turn).messages).toEqual([]);
+      expect(read({ from: ANN }, turn).messages.map(m => m.text)).toEqual(["Release delayed"]);
+    });
+  });
   it("searches group history by verified mention name and never matches hidden words or a neighbouring topic", async () => {
     await runInDurableObject(env.BRAIN.getByName("history:chat:room"), (_instance: unknown, state: DurableObjectState) => {
       const { store, wrote, answered, run, read, gone } = bench(state);

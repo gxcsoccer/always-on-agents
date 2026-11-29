@@ -120,13 +120,19 @@ export class History {
     // Feishu inbound messages carry an open_id for the writer. A verified mention
     // in this conversation can supply their display name even outside the window.
     const authors = new Set<string>();
-    if (group && here && from && from !== "you") {
+    // (A name with nothing of a name in it, punctuation or a picture, squeezes to the word that stands for someone
+    // whose name could not be shown: that is nobody's name, and names nobody.)
+    const named = from && from !== "you" ? mentionToken(from) : undefined;
+    if (group && here && named && named !== mentionToken("")) {
       const mentions = this.#s.rows<InboxRow & { author_id: string }>(
         `SELECT i.*, json_extract(m.value, '$.id') AS author_id FROM inbox i JOIN json_each(i.data, '$.mentioned') m
          WHERE i.session_key = (SELECT session_key FROM sessions WHERE id = ?) AND i.source = 'feishu'
            AND i.kind = 'message' AND i.status IN ('done', 'claimed') AND json_extract(i.data, '$.group') = 1
            AND json_extract(m.value, '$.name') = ? COLLATE NOCASE AND json_extract(m.value, '$.id') != ''
-           AND i.received_at >= ?`, run.session_id, mentionToken(from), now - HISTORY_KEPT_MS);
+           -- Only what a person wrote as an ordinary message here says who is called what: as the messages read are (see #page).
+           AND json_type(i.data, '$.card') IS NULL AND json_type(i.data, '$.question') IS NULL
+           AND json_type(i.data, '$.reply_only') IS NULL AND json_type(i.data, '$.routed_from') IS NULL AND json_type(i.data, '$.about_question') IS NULL
+           AND i.received_at >= ?`, run.session_id, named, now - HISTORY_KEPT_MS);
       for (const mention of mentions) if (placeOf(mention.reply_to) === here && this.#b.stillStands(mention)) authors.add(mention.author_id);
     }
     let at = cursorOf(ask.before);
