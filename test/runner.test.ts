@@ -1803,6 +1803,8 @@ describe("the run loop, by itself", () => {
         // Still not: still owed, nothing lost.
         runner.owed(Date.now());
         expect(runner.owes()).toBe(true);
+        // Meanwhile another run of the conversation hands work over: that is under way, and is none of the old run's.
+        store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'newer', 'call_newer', session_key, 'sandbox', 't', 'b', 'dispatching', ?, ? FROM sessions WHERE id = ?", Date.now() + 5_000, Date.now() + 5_000, session);
         // Both can be done again: done, once, and nothing more is owed.
         (settings as any).noPlaceJustNow = false;
         store.sql.exec("ALTER TABLE unconfirmed_away RENAME TO unconfirmed");
@@ -1810,6 +1812,7 @@ describe("the run loop, by itself", () => {
         runner.owed(Date.now());
         expect(store.rows("SELECT run_id, text FROM outbox WHERE idem = ?", `abandoned:${id}`)).toEqual([{ run_id: null, text: "notice:failed" }]);
         expect(store.rows("SELECT status FROM tasks WHERE id = 'half'")).toEqual([{ status: "unconfirmed" }]);
+        expect(store.rows("SELECT status FROM tasks WHERE id = 'newer'")).toEqual([{ status: "dispatching" }]);
         expect(store.rows("SELECT task_id FROM unconfirmed")).toEqual([{ task_id: "half" }]);
         expect(runner.owes()).toBe(false);
       });

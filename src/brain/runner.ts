@@ -907,7 +907,7 @@ export class Runner {
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       this.#s.setMeta(`${SET_ASIDE}${runId}`, String(now));
       // (Work it may have left half handed over is owed a look too, until that has been done in one piece below.)
-      this.#s.setMeta(`${RUN_OWES}${runId}`, JSON.stringify({ session: run.session_id, until: now + RUN_OWES_FOR_MS, ...owes, work: true }));
+      this.#s.setMeta(`${RUN_OWES}${runId}`, JSON.stringify({ session: run.session_id, ended: now, until: now + RUN_OWES_FOR_MS, ...owes, work: true }));
       // (Kept under the run's own key, once; sent by the outbox as any message is, tried again as any is. It is not
       // tied to the run: nothing about sending it reads what the run read.)
       if (line) this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", `abandoned:${runId}`, line.target, line.text, now, now);
@@ -938,13 +938,14 @@ export class Runner {
    * What is still owed for runs that were ended without their record being read (see `#endBare`),
    * seen to: the fixed line for the person, where the place to say it could not be found out when
    * the run ended; and work the run had begun to hand over and not heard of, put to be asked about
-   * (its state and its place in that line in one step, or neither). Each is tried again at every
+   * (its state and its place in that line in one step, or neither; only work that was there when
+   * the run ended). Each is tried again at every
    * look until it is done or its time is up; nothing is owed for ever.
    */
   owed(now: number): void {
     for (const { key, value } of this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", RUN_OWES, `${RUN_OWES}\uffff`)) {
       const runId = key.slice(RUN_OWES.length);
-      let owes: { session?: string; until?: number; line?: true; work?: true };
+      let owes: { session?: string; ended?: number; until?: number; line?: true; work?: true };
       try {
         owes = JSON.parse(value) as typeof owes;
       } catch {
@@ -969,7 +970,8 @@ export class Runner {
       if (owes.work) {
         try {
           this.#s.transaction(() => {
-            for (const each of this.#s.rows<{ id: string }>("UPDATE tasks SET status = 'unconfirmed', updated_at = ? WHERE status = 'dispatching' AND id NOT IN (SELECT task_id FROM task_queued) AND session_key = (SELECT session_key FROM sessions WHERE id = ?) RETURNING id", now, session)) {
+            // (Only what was there when the run ended: work handed over in the conversation since is another run's, and is under way.)
+            for (const each of this.#s.rows<{ id: string }>("UPDATE tasks SET status = 'unconfirmed', updated_at = ? WHERE status = 'dispatching' AND created_at <= ? AND id NOT IN (SELECT task_id FROM task_queued) AND session_key = (SELECT session_key FROM sessions WHERE id = ?) RETURNING id", now, Number(owes.ended ?? 0), session)) {
               this.#s.sql.exec("INSERT OR IGNORE INTO unconfirmed (task_id, attempts, next_at) VALUES (?, 0, ?)", each.id, now);
             }
           });

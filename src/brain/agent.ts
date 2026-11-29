@@ -442,7 +442,19 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
-        for (const prefix of ["sources:", "history:", "personal:", "set_aside:", "run_owes:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        for (const prefix of ["sources:", "history:", "personal:", "run_owes:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        // What a run ended without its record being read had written stays set aside for as long as any of it is
+        // there: taken out now, and only then is the mark let go (both, or neither).
+        if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
+          try {
+            this.#store.transaction(() => {
+              this.#store.sql.exec("DELETE FROM items WHERE run_id = ? AND (is_user = 0 OR item LIKE '%\"_carried\":true%')", gone.id);
+              this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `set_aside:${gone.id}`);
+            });
+          } catch {
+            this.#store.log("set_aside_kept", { run: gone.id });
+          }
+        }
       }
       // (By when it last was due, not by when it was set: one set long ago that has only now fired
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
