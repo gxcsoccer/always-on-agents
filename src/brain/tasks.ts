@@ -66,10 +66,10 @@ function within<T>(call: Promise<T>, ms = CONFIRM_CALL_MS): Promise<T> {
 /** Why a task whose worker could never be asked is ended. */
 const NOT_KNOWN = "its worker could not be reached after the start was requested: it is not known whether it began, or what became of it";
 
-/** What is said of a task whose start was not answered, wherever its standing is told. */
-export /** Said of work an answer about which was lost: fixed words, and nothing of the answer or of why beyond that. */
+/** Said of work an answer about which was lost: fixed words, and nothing of the answer or of why beyond that. */
 const ANSWER_LOST_NOTE = "an answer about this work was written and could not be delivered: the message it was a reply to is no longer there. It was sent nowhere else. What the work came to is as given here";
-const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
+/** What is said of a task whose start was not answered, wherever its standing is told. */
+export const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
 
 /** What tasks need from the Brain they are part of, and from the systems outside it. */
 export interface TasksHost {
