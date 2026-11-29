@@ -41,7 +41,7 @@ import { covers, installAddress, installationOver } from "./github-app";
 import { github, grantName, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
 import { CHAT_LINK_PRESSED, type ChatLinkInvitation } from "../registry";
-import type { Invitation, Pressed, Presser } from "./types";
+import type { Ended, Invitation, Pressed, Presser } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -129,30 +129,50 @@ export async function linkCard(env: Env, id: string): Promise<Invitation | null>
   const invitation = NAME.test(id) ? await registry(env).chatLinkInvitation(id) : null;
   const url = linkAddress(env, id);
   if (!invitation || !url) return null;
-  // A card can be handed on: it says which chat and which repository, and what confirming does. And it carries a
-  // button for whoever administers the repository and has connected their GitHub account here (see linkPressed):
-  // on every invitation alike, whatever is or is not known of the repository.
-  const here = invitation.press ? [{ label: "我是管理员，直接确认", press: invitation.press, kind: "go" as const }] : [];
-  const pressing = here.length > 0 ? "管理员如果已经在这里连接过自己的 GitHub 账号，点「我是管理员，直接确认」即可；否则请打开链接，用 GitHub 登录后确认。" : "请管理员打开下面的链接，用 GitHub 登录后确认。";
+  // A card can be handed on: it says which chat and which repository, and what confirming does. One thing to press,
+  // for whoever administers the repository and has connected their GitHub account here (see linkPressed); the
+  // address under it, for everyone else. On every invitation alike, whatever is or is not known of the repository.
+  const here = invitation.press ? [{ label: invitation.kind === "link" ? "确认绑定" : "确认解除", press: invitation.press, kind: "go" as const }] : [];
+  const action = { label: here.length > 0 ? "按钮不能用？用链接确认（可转给仓库管理员）" : "去确认", url };
   return invitation.kind === "link"
     ? {
         title: "需要仓库管理员确认",
-        text: `要让群「${invitation.chat_name}」使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。确认后，这个群现在和以后的成员都可以让我读取这个仓库并在上面发起工作；每一次推送仍然要单独批准。${pressing}管理员不在群里的话，可以把链接转给他。GitHub 应用还没有装到这个仓库的话，页面上会带他先去装好。确认后我会接着处理刚才的请求。`,
-        action: { label: "去确认", url },
+        text: `让群「${invitation.chat_name}」使用 GitHub 仓库 ${invitation.repo}？确认后，群里的成员（包括以后加入的）都可以让我读取这个仓库并在上面发起工作；每一次推送仍然要单独批准。`,
+        action,
         ...(here.length > 0 ? { choices: here } : {}),
-        note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。仓库在个人账号下、而那个账号的应用安装还没有接入本组织时，需要账号本人打开链接确认，确认会把那个安装一并接入。",
+        note: "只有这个仓库的管理员能确认，24 小时内有效。确认后我会接着处理刚才的请求。GitHub 应用还没有装到这个仓库的话，请用链接，页面上会带你先去装好。",
       }
     : {
         title: "解除绑定需要仓库管理员确认",
-        text: `要解除群「${invitation.chat_name}」与 GitHub 仓库 ${invitation.repo} 的绑定，需要这个仓库的管理员确认。解除后，这个群不再能让我读取这个仓库或在上面发起工作。${pressing}`,
-        action: { label: "去确认", url },
+        text: `解除群「${invitation.chat_name}」与 GitHub 仓库 ${invitation.repo} 的绑定？解除后，这个群不再能让我读取这个仓库或在上面发起工作。`,
+        action,
         ...(here.length > 0 ? { choices: here } : {}),
-        note: "链接 24 小时内有效。",
+        note: "只有这个仓库的管理员能确认，24 小时内有效。",
       };
 }
 
+/**
+ * What an invitation's card is shown as once it is over, in words of its own: what this card came
+ * to (the chat was linked by it, or the link taken away by it), or that the invitation ran out or
+ * came to nothing. Said of the card and of then, never of how things stand now: the link may have
+ * been taken away, or made again, since. Where what it came to is no longer kept, or cannot be
+ * read just now, only that the invitation is over. Never the channel's words for an
+ * authorisation, which this is not. (Asked only of a card that can no longer be used.)
+ */
+export async function linkEnded(env: Env, id: string): Promise<Ended | undefined> {
+  if (!NAME.test(id)) return undefined;
+  const over: Ended = { title: "仓库绑定邀请已结束", text: "这张卡片不需要再操作。", tone: "off" };
+  const ended = await registry(env)
+    .chatLinkEnded(id)
+    .catch(() => null);
+  if (!ended) return over;
+  if (ended.outcome === "linked" || ended.outcome === "already") return { title: "已绑定", text: "这次绑定已经确认，这张卡片不需要再操作。", tone: "done" };
+  if (ended.outcome === "unlinked") return { title: "已解除", text: "这次解除已经确认，这张卡片不需要再操作。", tone: "done" };
+  return { title: "这张卡片已失效", text: ended.kind === "link" ? "这张卡片没有完成绑定。需要的话，请在群里重新提出。" : "这张卡片没有完成解除。需要的话，请在群里重新提出。", tone: "off" };
+}
+
 /** What is said to whoever pressed where the press settles nothing: the same words whatever the reason, and to them alone. */
-const USE_THE_LINK = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
+const USE_THE_LINK = "没能在这里确认。请使用卡片上的链接，用 GitHub 登录后确认";
 
 /**
  * The button on an invitation's card was pressed (see Connector.pressed). The word names the
@@ -167,17 +187,19 @@ export async function linkPressed(env: Env, _source: string, by: Presser, press:
   if (!setUp(env) || !CHAT_LINK_PRESSED.test(press)) return undefined;
   const invitation = await registry(env).chatLinkInvitationPressed(press);
   if (!invitation || !by.person || by.tenant !== invitation.tenant || by.origin.app_id !== invitation.app_id || by.origin.tenant_key !== invitation.tenant_key) return undefined;
-  // One whose repository was not fixed as it was made is never settled by a press: said at once, with nobody asked.
-  if (invitation.repo_id === null) return { ok: false, say: USE_THE_LINK };
+  // (One whose repository was not fixed as it was made is never settled by a press. It is looked into all the same,
+  // as any other: what the presser sees, and how soon, says nothing of what is known of the repository.)
   const name = await grantName({ tenant: invitation.tenant, chat_app_id: invitation.app_id, tenant_key: invitation.tenant_key, open_id: by.person });
   const seen = await env.GITHUB_GRANTS.getByName(name)
     .administers(invitation)
     .catch(() => "unknown" as const);
-  if (typeof seen === "string") return { ok: false, say: USE_THE_LINK };
+  // Nothing is done by this press. Where the invitation was settled meanwhile (by someone else's press, or in a
+  // browser), the card is one that is over, and its address would lead nowhere either: said as that, whatever
+  // this press came to.
+  const unsettled = async (): Promise<Pressed | undefined> => ((await registry(env).chatLinkInvitation(invitation.id)) ? { ok: false, say: USE_THE_LINK } : undefined);
+  if (typeof seen === "string") return unsettled();
   const settled = await registry(env).settleChatLinkPressed(invitation.id, seen);
-  // Nothing was done. Where that is because it was settled meanwhile (by someone else's press, or in a browser), the
-  // card is one that is over, and its address would lead nowhere either: said as that.
-  if (!settled) return (await registry(env).chatLinkInvitation(invitation.id)) ? { ok: false, say: USE_THE_LINK } : undefined;
+  if (!settled) return unsettled();
   console.log(JSON.stringify({ chat_link: settled.outcome, kind: invitation.kind, pressed: true }));
   if (settled.outcome === "full") return { ok: false, say: "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个" };
   if (settled.outcome === "changed") return { ok: false, say: "这项绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请在群里重新发起" };
