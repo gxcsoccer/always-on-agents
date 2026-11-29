@@ -44,8 +44,8 @@ export type Prepared =
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
    * asked. Such work need not have one person who asked for it (a timer's run may hand it over).
-   * Left out, it is bound for the one person who asked. Either way nothing may be named to follow
-   * bound work (see `then`): what it is bound to may be gone by the time anything would follow.
+   * Left out, it is bound for the one person who asked. Either way something may be named to
+   * follow it (see `then`); what it says is read, then too, only while what it is bound to stands.
    */
   | { kind: "bound"; record: Record<string, unknown>; shared?: true }
   /**

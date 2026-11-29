@@ -130,6 +130,19 @@ export const taskEnd = (status: string): WorkEnd => ({ succeeded: "done", failed
 /** Said where no task may be had in a place at all: there is none to wait for. */
 const NONE_HERE = "tasks cannot be handed to a worker here at present: the limit set for this place is none. Tell the person so; waiting or trying again will not change it";
 
+/**
+ * What a worker's host counted of the work's reads, with each search named by a number in place
+ * of what was searched for (the host keys them by the query itself): how many, how each fared and
+ * which pages were read is all that is held against, and all that is kept.
+ */
+function countsOnly(reads: Record<string, unknown>): Record<string, unknown> {
+  const search = reads.search;
+  if (!search || typeof search !== "object") return reads;
+  const each = (search as { each?: unknown }).each;
+  if (!each || typeof each !== "object") return reads;
+  return { ...reads, search: { ...(search as object), each: Object.fromEntries(Object.values(each as object).map((group, index) => [`s${index + 1}`, group])) } };
+}
+
 /** Of what a call gave, the options that are this worker's own. */
 const own = (worker: Worker, options: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(options).filter(([key]) => key in (worker.options ?? {})));
 
@@ -371,16 +384,13 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
-        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
 
       if (prepared.kind === "bound") {
-        // Nothing is named to follow work that is bound: what would follow is done later, on the
-        // strength of whatever stands then, and what this work was bound to may be gone by then.
-        if (then && then.tools.length > 0) throw new Error("this work would be done with something lent for it alone, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null); what was to follow can be asked for once it has ended");
+        // (Something may be named to follow work that is bound, as any other: it is done by the run that brings the
+        // work's result, which reads that result only while what the work was bound to still stands.)
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -402,8 +412,6 @@ export class Tasks implements Wakes {
       // that work: lent under it and no other, and what it says is said only while it stands.
       if (prepared.kind === "ordinary" && from !== null) {
         const earlier = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ? AND task_id IN (SELECT task_id FROM task_lends_shared)", from)[0];
-        // (And nothing is named to follow it, as nothing is named to follow any bound work.)
-        if (earlier && then && then.tools.length > 0) throw new Error("this goes on from work that was bound to something of this conversation's, and nothing can be named to follow such work; nothing was started. Hand it over with nothing to follow (then: null)");
         if (earlier) bound = { record: earlier.record, by, shared: true, options: mine };
       }
     }
@@ -1639,7 +1647,11 @@ export class Tasks implements Wakes {
         session_key: task.session_key,
         principal: { kind: "worker", id: taskId, explicit: false },
         text: guard ? `[Task ${taskId}: "${String(task.title)}"] ${GUARDED[kind] ?? "reported something."} What it says is not given here: read it with work_status (or task_status), which says it only while what the work was allowed under still stands.` : renderWorkerEvent(task, kind, body),
-        data: guard ? { task_id: taskId, guarded: true } : { task_id: taskId, ...body },
+        // (Of what is read only under a condition, nothing the worker said is kept with the event. What its host
+        // counted of the work, which repository it was on and when it began are not the worker's words: kept, for
+        // whatever was named to follow the work and is held to what the work is seen to have done. The searches it
+        // made are kept by number, not by what was searched for: see countsOnly.)
+        data: guard ? { task_id: taskId, guarded: true, ...(body.github_reads && typeof body.github_reads === "object" ? { github_reads: countsOnly(body.github_reads as Record<string, unknown>) } : {}), ...(typeof body.repository === "string" ? { repository: body.repository } : {}), ...(typeof body.first_at === "number" ? { first_at: body.first_at } : {}) } : { task_id: taskId, ...body },
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });
