@@ -24,7 +24,7 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
+import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
 
 export const feishuConnector: Connector = {
   name: "feishu",
@@ -87,7 +87,7 @@ export const feishuConnector: Connector = {
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
   // Feishu drops a repeat of the same message within an hour.
-  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
+  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, kindOf: kindOfFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
   tools: [readDocument],
   holds: (env, scope, condition, generation) => authorisationHolds(env, scope, condition, generation),
 };
@@ -709,6 +709,16 @@ export function settledFeishu(scope: Scope, sessionKey: string, target: Target):
     if (plain(openId) && !chatId && openId === scope.id) return { connector: "feishu", address: { app_id: appId, open_id: openId } };
   }
   return undefined;
+}
+
+/** What kind of place an address is (see Channel.kindOf). A person's own chat with the app is addressed as a chat is: which it is, the scope says. */
+export function kindOfFeishu(scope: Scope, target: Target): PlaceKind | undefined {
+  const { chat_id: chatId, open_id: openId, message_id: messageId, thread, visible_to: only } = target.address;
+  if (target.connector !== "feishu") return undefined;
+  if (only) return "private_interaction";
+  if (openId || (chatId && scope.kind === "user")) return "private_chat";
+  if (!chatId) return undefined;
+  return thread === "1" ? "thread" : messageId ? "reply" : "chat";
 }
 
 export async function deliverFeishu(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt | void> {

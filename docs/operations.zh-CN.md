@@ -69,7 +69,7 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 
 | 请求 | 返回 |
 |---|---|
-| `GET /v1/admin/scopes/:scope` | 一个作用域的状态：收件箱计数、最近的事件、run、记忆文件、定时器、任务、发件箱、今日 token、健康数字、最近的审计记录，以及 `waits`（见下文）。发件箱条目里，run 读过外部文本之后写的消息、以及等待过的请求的答复，都不显示正文。run、任务、定时器和发件箱条目各带一个 `place`：它在哪一类位置说话或发往哪一类位置，只有连接器名和地址里各部分的名字（例如 `feishu:app_id,chat_id` 是群本身，带 `message_id` 是回复某条消息，带 `thread` 是话题内），没有任何取值；`nowhere` 表示没有位置、不会发到别处，定时器的 `to be set anew` 表示它设于记录位置之前且位置无法还原，需要取消后重设。作用域名需要做 URL 编码 |
+| `GET /v1/admin/scopes/:scope` | 一个作用域的状态：收件箱计数、最近的事件、run、记忆文件、定时器、任务、发件箱、今日 token、健康数字、最近的审计记录，以及 `waits`（见下文）。发件箱条目里，run 读过外部文本之后写的消息、以及等待过的请求的答复，都不显示正文。run、任务、定时器和发件箱条目各带一个 `place`：它在哪一类位置说话或发往哪一类位置，只有连接器名和它给出的一个类别词（`feishu:chat` 群本身、`feishu:reply` 回复某条消息、`feishu:thread` 话题内、`feishu:private_chat` 私聊、`feishu:private_interaction` 仅某人可见；连接器说不出时是 `unknown`），不含是哪个群、哪条消息、哪个人；`nowhere` 表示没有位置、不会发到别处，定时器的 `to be set anew` 表示它设于记录位置之前且位置无法还原，需要取消后重设。作用域名需要做 URL 编码 |
 | `GET /v1/admin/scopes/:scope/memory?path=...` | 一个记忆文件的内容 |
 | `GET /v1/admin/tasks/:id` | 一个沙箱任务的状态，密钥已隐藏 |
 | `GET /v1/admin/tasks/:id/files/{events,hooks,stderr}` | 该任务某个日志的末尾部分 |

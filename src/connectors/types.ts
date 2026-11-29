@@ -116,6 +116,9 @@ export function markOf(interaction: string): string {
 }
 
 /** Something to put before a person so that they can bring a condition about: what it is, and the one place to go. */
+/** The kinds of place something can be said at: a chat itself, a reply to one message of it, inside a thread of it, a person's own chat, or something shown to one person alone. */
+export type PlaceKind = "chat" | "reply" | "thread" | "private_chat" | "private_interaction";
+
 export interface Invitation {
   title: string;
   text: string;
@@ -481,6 +484,11 @@ export interface Channel {
    * set at was kept: see timers.)
    */
   settled?(scope: Scope, sessionKey: string, target: Target): Target | undefined;
+  /**
+   * What kind of place an address is, for someone looking after the deployment to be shown: one
+   * word, and nothing of which chat, message or person. Undefined where it cannot be told.
+   */
+  kindOf?(scope: Scope, target: Target): PlaceKind | undefined;
   /**
    * The message this one was written in reply to, where the Brain was never sent it (a group
    * sends the agent only what mentions it). Asked once, before the run that takes the message

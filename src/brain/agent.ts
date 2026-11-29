@@ -17,7 +17,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { shows, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -666,6 +666,17 @@ export class BrainAgent extends DurableObject<Env> {
 
   async inspect(): Promise<Record<string, unknown>> {
     const count = (table: string, where = "1") => this.#store.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`)[0].n;
+    // An address, turned into the kind of place it is before anything is shown of it; a word in its place (that there
+    // is none, or how a timer's stands) is left as it is.
+    const scope = this.#store.scope();
+    const placed = <T extends { place?: unknown }>(row: T): T => {
+      if (typeof row.place !== "string" || !row.place.startsWith("{")) return row;
+      try {
+        return { ...row, place: placeKind(scope, JSON.parse(row.place) as Target) };
+      } catch {
+        return { ...row, place: "unknown" };
+      }
+    };
     return {
       scope: this.#store.meta("scope"),
       alarm_at: await this.ctx.storage.getAlarm(),
@@ -682,17 +693,18 @@ export class BrainAgent extends DurableObject<Env> {
       ),
       // The shape of what the model was shown when it was last asked in each of the latest runs, noted then (see Runner.shapeOf): never what anyone said.
       shapes: this.#store.rows<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC LIMIT 3").map((each) => ({ run: each.id, ...(this.#runner.shapeOf(each.id) ?? { noted: false }) })),
-      // Where things were said, by kind and never by which: the connector and the names of the parts of the address
-      // (a chat alone, a message of it, a thread, a person), with none of their values. Of a run, its place ("nowhere"
-      // for one that has none; nothing for one from before places were kept, or of automation with nowhere to answer);
-      // of work and of a timer, where it was asked for or set; of a message, where it went.
-      runs: this.#store.rows(`SELECT id, status, entries, steps, input_tokens, output_tokens, started_at, ended_at, error, (SELECT CASE WHEN p.target IS NULL THEN 'nowhere' ELSE (SELECT json_extract(p.target, '$.connector') || ':' || group_concat(key) FROM (SELECT key FROM json_each(p.target, '$.address') ORDER BY key)) END FROM run_place p WHERE p.run_id = runs.id) AS place FROM runs ORDER BY started_at DESC LIMIT 10`),
+      // Where things were said, by kind and never by which: the connector's name and one word of its own for the kind
+      // of place (a chat, a reply to a message of it, a thread, a person's own chat, something for one person alone).
+      // Of a run, its place ("nowhere" for one that has none; nothing for one from before places were kept, or of
+      // automation with nowhere to answer); of work and of a timer, where it was asked for or set; of a message,
+      // where it went. (See `placed`: the address itself goes no further than that.)
+      runs: this.#store.rows(`SELECT id, status, entries, steps, input_tokens, output_tokens, started_at, ended_at, error, (SELECT COALESCE(p.target, 'nowhere') FROM run_place p WHERE p.run_id = runs.id) AS place FROM runs ORDER BY started_at DESC LIMIT 10`).map(placed),
       sessions: this.#store.rows("SELECT session_key, (SELECT COUNT(*) FROM items WHERE session_id = sessions.id) AS items FROM sessions"),
       memory: this.#store.rows("SELECT path, LENGTH(content) AS size FROM memory ORDER BY path"),
-      timers: this.#store.rows(`SELECT id, due_at, every_s, status, substr(note, 1, 120) AS note, (SELECT CASE WHEN w.before = 1 THEN 'from before' WHEN w.before = 2 THEN 'to be set anew' WHEN w.target IS NULL THEN 'nowhere' ELSE (SELECT json_extract(w.target, '$.connector') || ':' || group_concat(key) FROM (SELECT key FROM json_each(w.target, '$.address') ORDER BY key)) END FROM timer_where w WHERE w.timer_id = timers.id) AS place FROM timers ORDER BY due_at DESC LIMIT 10`),
-      tasks: this.#store.rows(`SELECT id, title, status, requested_by, last_progress, substr(result, 1, 300) AS result, COALESCE((SELECT (SELECT json_extract(w.target, '$.connector') || ':' || group_concat(key) FROM (SELECT key FROM json_each(w.target, '$.address') ORDER BY key)) FROM task_where w WHERE w.task_id = tasks.id), 'nowhere') AS place FROM tasks ORDER BY created_at DESC LIMIT 10`),
+      timers: this.#store.rows(`SELECT id, due_at, every_s, status, substr(note, 1, 120) AS note, (SELECT CASE WHEN w.before = 1 THEN 'from before' WHEN w.before = 2 THEN 'to be set anew' ELSE COALESCE(w.target, 'nowhere') END FROM timer_where w WHERE w.timer_id = timers.id) AS place FROM timers ORDER BY due_at DESC LIMIT 10`).map(placed),
+      tasks: this.#store.rows(`SELECT id, title, status, requested_by, last_progress, substr(result, 1, 300) AS result, COALESCE((SELECT w.target FROM task_where w WHERE w.task_id = tasks.id), 'nowhere') AS place FROM tasks ORDER BY created_at DESC LIMIT 10`).map(placed),
       // What was written after reading outside text is not shown here either, sent or not.
-      outbox: this.#store.rows(`SELECT id, status, attempts, CASE WHEN private = 1 OR continuation IS NOT NULL THEN '' ELSE substr(text, 1, 200) END AS text, error, (SELECT json_extract(outbox.target, '$.connector') || ':' || group_concat(key) FROM (SELECT key FROM json_each(outbox.target, '$.address') ORDER BY key)) AS place, substr(idem, 1, instr(idem || ':', ':') - 1) AS kind FROM outbox ORDER BY id DESC LIMIT 10`),
+      outbox: this.#store.rows(`SELECT id, status, attempts, CASE WHEN private = 1 OR continuation IS NOT NULL THEN '' ELSE substr(text, 1, 200) END AS text, error, target AS place, substr(idem, 1, instr(idem || ':', ':') - 1) AS kind FROM outbox ORDER BY id DESC LIMIT 10`).map(placed),
       // What this scope's tenant may use, as the registry last gave it here (the defaults before it ever did).
       limits: (() => {
         try {

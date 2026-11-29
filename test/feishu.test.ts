@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, settledFeishu, verifySignature } from "../src/connectors/feishu";
+import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, kindOfFeishu, settledFeishu, verifySignature } from "../src/connectors/feishu";
 import { privateSessionKey } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 
@@ -515,5 +515,23 @@ describe("the place of a conversation's own, made out from an address it was onc
 
   it("is none from an address of another connector", () => {
     expect(settledFeishu(chat, "chat", { connector: "console", address: { app_id: "cli_x", chat_id: "oc_room" } })).toBeUndefined();
+  });
+});
+
+describe("what kind of place an address is, for an operator to be shown", () => {
+  const at = (address: Record<string, string>) => ({ connector: "feishu", address: { app_id: "cli_x", ...address } });
+  const chat = { tenant: "t", kind: "chat" as const, id: "oc_room" };
+  const person = { tenant: "t", kind: "user" as const, id: "ou_ann" };
+  it("tells a chat from a person's own chat though both are addressed by a chat's id, and a reply, a thread and what one person alone is shown", () => {
+    // The same parts of an address: which it is, the scope says.
+    expect(kindOfFeishu(chat, at({ chat_id: "oc_room" }))).toBe("chat");
+    expect(kindOfFeishu(person, at({ chat_id: "oc_p2p" }))).toBe("private_chat");
+    expect(kindOfFeishu(person, at({ open_id: "ou_ann" }))).toBe("private_chat");
+    expect(kindOfFeishu(chat, at({ open_id: "ou_ann" }))).toBe("private_chat");
+    expect(kindOfFeishu(chat, at({ chat_id: "oc_room", message_id: "om_1" }))).toBe("reply");
+    expect(kindOfFeishu(chat, at({ chat_id: "oc_room", message_id: "om_1", thread: "1", thread_id: "t1" }))).toBe("thread");
+    expect(kindOfFeishu(chat, at({ chat_id: "oc_room", visible_to: "ou_ann" }))).toBe("private_interaction");
+    expect(kindOfFeishu(chat, at({}))).toBeUndefined();
+    expect(kindOfFeishu(chat, { connector: "console", address: { chat_id: "oc_room" } })).toBeUndefined();
   });
 });

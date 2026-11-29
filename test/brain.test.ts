@@ -678,9 +678,9 @@ describe("tasks and approvals", () => {
       expect(sent).toEqual([["msg", "A"], ["msg", "B"], ["msg", "A"], ["ask", "A"], ["msg", "A"], ["msg", "B"]]);
       // What an operator is shown of all this: where things went by kind, with nothing of which message or what was said.
       const seen = await stub.inspect();
-      expect(seen.outbox.map((each: any) => [each.kind, each.place])).toEqual([["msg", "console:where"], ["msg", "console:where"], ["ask", "console:where"], ["msg", "console:where"], ["msg", "console:where"], ["msg", "console:where"]]);
-      expect(seen.tasks.map((each: any) => each.place)).toEqual(["console:where"]);
-      expect(new Set(seen.runs.map((each: any) => each.place))).toEqual(new Set(["console:where"]));
+      expect(seen.outbox.map((each: any) => [each.kind, each.place])).toEqual([["msg", "console:unknown"], ["msg", "console:unknown"], ["ask", "console:unknown"], ["msg", "console:unknown"], ["msg", "console:unknown"], ["msg", "console:unknown"]]);
+      expect(seen.tasks.map((each: any) => each.place)).toEqual(["console:unknown"]);
+      expect(new Set(seen.runs.map((each: any) => each.place))).toEqual(new Set(["console:unknown"]));
       expect(JSON.stringify([seen.outbox.map((each: any) => each.place), seen.runs, seen.tasks.map((each: any) => each.place)])).not.toMatch(/"A"|"B"|:A|:B/);
     });
 
@@ -760,7 +760,7 @@ describe("tasks and approvals", () => {
       expect(listed.find((each) => each.id === "tmr_lost")?.has_nowhere_to_speak).toMatch(/cancel it and set it again/);
       // (And an operator is shown each one's place by kind: the chat alone, a message in a thread, or that it is to be set anew.)
       const places = Object.fromEntries((await stub.inspect()).timers.map((each: any) => [each.id, each.place]));
-      expect(places).toMatchObject({ tmr_chat: "feishu:app_id,chat_id", tmr_thread: "feishu:app_id,chat_id,message_id,thread,thread_id", tmr_lost: "to be set anew", tmr_other: "to be set anew" });
+      expect(places).toMatchObject({ tmr_chat: "feishu:chat", tmr_thread: "feishu:thread", tmr_lost: "to be set anew", tmr_other: "to be set anew" });
       // Cancelled like any other.
       model.replies([call("cancel_timer", { id: "tmr_lost" })], [say("")]);
       await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_3" });

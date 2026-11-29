@@ -217,6 +217,15 @@ export function settled(scope: Scope, sessionKey: string, target: Target): Targe
   }
 }
 
+/** What kind of place an address is, as its connector says, with its connector's name: for an operator to be shown, and nothing more of it than that. "unknown" where the connector does not say. Never throws. */
+export function placeKind(scope: Scope, target: Target): string {
+  try {
+    return `${target.connector}:${byName.get(target.connector)?.channel?.kindOf?.(scope, target) ?? "unknown"}`;
+  } catch {
+    return "unknown";
+  }
+}
+
 /** The message one was written in reply to, where the connector can fetch it. Never throws; undefined where it does not apply. */
 export async function quoted(env: Env, name: string, scope: Scope, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined> {
   const ask = byName.get(name)?.channel?.quoted;
