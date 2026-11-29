@@ -676,6 +676,12 @@ describe("tasks and approvals", () => {
       const sent = await sentTo(stub);
       expect(sent.filter(([kind]) => kind === "ask")).toEqual([["ask", "A"]]);
       expect(sent).toEqual([["msg", "A"], ["msg", "B"], ["msg", "A"], ["ask", "A"], ["msg", "A"], ["msg", "B"]]);
+      // What an operator is shown of all this: where things went by kind, with nothing of which message or what was said.
+      const seen = await stub.inspect();
+      expect(seen.outbox.map((each: any) => [each.kind, each.place])).toEqual([["msg", "console:where"], ["msg", "console:where"], ["ask", "console:where"], ["msg", "console:where"], ["msg", "console:where"], ["msg", "console:where"]]);
+      expect(seen.tasks.map((each: any) => each.place)).toEqual(["console:where"]);
+      expect(new Set(seen.runs.map((each: any) => each.place))).toEqual(new Set(["console:where"]));
+      expect(JSON.stringify([seen.outbox.map((each: any) => each.place), seen.runs, seen.tasks.map((each: any) => each.place)])).not.toMatch(/"A"|"B"|:A|:B/);
     });
 
     it("has a timer speak where it was set, and work that a timer's run hands over answer there too", async () => {
@@ -752,6 +758,9 @@ describe("tasks and approvals", () => {
       const listed = toolOutputs().at(-1).timers as { id: string; has_nowhere_to_speak?: string }[];
       expect(listed.filter((each) => each.has_nowhere_to_speak).map((each) => each.id).sort()).toEqual(["tmr_lost", "tmr_other"]);
       expect(listed.find((each) => each.id === "tmr_lost")?.has_nowhere_to_speak).toMatch(/cancel it and set it again/);
+      // (And an operator is shown each one's place by kind: the chat alone, a message in a thread, or that it is to be set anew.)
+      const places = Object.fromEntries((await stub.inspect()).timers.map((each: any) => [each.id, each.place]));
+      expect(places).toMatchObject({ tmr_chat: "feishu:app_id,chat_id", tmr_thread: "feishu:app_id,chat_id,message_id,thread,thread_id", tmr_lost: "to be set anew", tmr_other: "to be set anew" });
       // Cancelled like any other.
       model.replies([call("cancel_timer", { id: "tmr_lost" })], [say("")]);
       await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_3" });
