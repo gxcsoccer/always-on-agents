@@ -38,9 +38,10 @@ import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, random } from "./feishu-grant";
 import { covers, installAddress, installationOver } from "./github-app";
-import { github, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
+import { github, grantName, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
-import type { ChatLinkInvitation } from "../registry";
+import { CHAT_LINK_PRESS, type ChatLinkInvitation } from "../registry";
+import type { Invitation, Pressed, Presser } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -124,13 +125,59 @@ export function linkAddress(env: Env, id: string): string | undefined {
 }
 
 /** What is put before a chat for an invitation that is open: where to go, and for whom it is. Nothing once it is not. */
-export async function linkCard(env: Env, id: string): Promise<{ title: string; text: string; action: { label: string; url: string }; note?: string } | null> {
+export async function linkCard(env: Env, id: string): Promise<Invitation | null> {
   const invitation = NAME.test(id) ? await registry(env).chatLinkInvitation(id) : null;
   const url = linkAddress(env, id);
   if (!invitation || !url) return null;
+  // A card can be handed on: it says which chat and which repository, and what confirming does. And it carries a
+  // button for whoever administers the repository and has connected their GitHub account here (see linkPressed):
+  // on every invitation alike, whatever is or is not known of the repository.
+  const here = invitation.press ? [{ label: "我是管理员，直接确认", press: invitation.press, kind: "go" as const }] : [];
+  const pressing = here.length > 0 ? "管理员如果已经在这里连接过自己的 GitHub 账号，点「我是管理员，直接确认」即可；否则请打开链接，用 GitHub 登录后确认。" : "请管理员打开下面的链接，用 GitHub 登录后确认。";
   return invitation.kind === "link"
-    ? { title: "需要仓库管理员确认", text: `要让这个群使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认；管理员不在群里的话，可以把链接转给他。GitHub 应用还没有装到这个仓库的话，页面上会带他先去装好。确认后我会接着处理刚才的请求。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。仓库在个人账号下、而那个账号的应用安装还没有接入本组织时，账号本人确认会把那个安装一并接入。" }
-    : { title: "解除绑定需要仓库管理员确认", text: `要解除这个群与 GitHub 仓库 ${invitation.repo} 的绑定，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。" };
+    ? {
+        title: "需要仓库管理员确认",
+        text: `要让群「${invitation.chat_name}」使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。确认后，这个群现在和以后的成员都可以让我读取这个仓库并在上面发起工作；每一次推送仍然要单独批准。${pressing}管理员不在群里的话，可以把链接转给他。GitHub 应用还没有装到这个仓库的话，页面上会带他先去装好。确认后我会接着处理刚才的请求。`,
+        action: { label: "去确认", url },
+        ...(here.length > 0 ? { choices: here } : {}),
+        note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。仓库在个人账号下、而那个账号的应用安装还没有接入本组织时，需要账号本人打开链接确认，确认会把那个安装一并接入。",
+      }
+    : {
+        title: "解除绑定需要仓库管理员确认",
+        text: `要解除群「${invitation.chat_name}」与 GitHub 仓库 ${invitation.repo} 的绑定，需要这个仓库的管理员确认。解除后，这个群不再能让我读取这个仓库或在上面发起工作。${pressing}`,
+        action: { label: "去确认", url },
+        ...(here.length > 0 ? { choices: here } : {}),
+        note: "链接 24 小时内有效。",
+      };
+}
+
+/** What is said to whoever pressed where the press settles nothing: the same words whatever the reason, and to them alone. */
+const USE_THE_LINK = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
+
+/**
+ * The button on an invitation's card was pressed (see Connector.pressed). The word names the
+ * invitation and nothing else; who pressed is the chat connector's word, and has to be of the
+ * invitation's own tenant, app and organisation. Whether they may confirm is GitHub's to say, to
+ * the authorisation they have given here themselves, asked by the object that keeps it: exactly
+ * what the browser flow asks as it confirms. Then the same settlement. Anyone else is told the
+ * same thing, whatever was wrong, and nothing is said to the chat of who pressed or why not.
+ * Never connects an installation: that takes the page, where the one person is told so first.
+ */
+export async function linkPressed(env: Env, _source: string, by: Presser, press: string): Promise<Pressed | undefined> {
+  if (!setUp(env) || !press.startsWith(CHAT_LINK_PRESS)) return undefined;
+  const invitation = await registry(env).chatLinkInvitationPressed(press);
+  if (!invitation || !by.person || by.tenant !== invitation.tenant || by.origin.app_id !== invitation.app_id || by.origin.tenant_key !== invitation.tenant_key) return undefined;
+  const name = await grantName({ tenant: invitation.tenant, chat_app_id: invitation.app_id, tenant_key: invitation.tenant_key, open_id: by.person });
+  const seen = await env.GITHUB_GRANTS.getByName(name)
+    .administers(invitation)
+    .catch(() => "unknown" as const);
+  if (typeof seen === "string") return { ok: false, say: USE_THE_LINK };
+  const settled = await registry(env).settleChatLinkPressed(invitation.id, seen);
+  if (!settled) return { ok: false, say: USE_THE_LINK };
+  console.log(JSON.stringify({ chat_link: settled.outcome, kind: invitation.kind, pressed: true }));
+  if (settled.outcome === "full") return { ok: false, say: "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个" };
+  if (settled.outcome === "changed") return { ok: false, say: "这项绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请在群里重新发起" };
+  return { ok: true, say: settled.outcome === "unlinked" ? "已解除，这个群不再能使用这个仓库" : settled.outcome === "linked" ? "已绑定，这个群现在可以使用这个仓库" : "已经绑定过了" };
 }
 
 /** A new name for an invitation. */
@@ -161,7 +208,7 @@ async function browserOf(request: Request, visit: string): Promise<string> {
  * GitHub says to their token that they administer the repository; and the repository is the
  * tenant's, the very one (by GitHub's number for it) their token sees. With what was seen.
  */
-async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string; claims?: string } | string> {
+export async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string; claims?: string } | string> {
   try {
     if ((await registry(env).feishuApp(invitation.app_id))?.tenant !== invitation.tenant) return "app_moved";
     const facts = await chatFactsFor(env, invitation.app_id, invitation.chat);

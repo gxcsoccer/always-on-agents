@@ -379,6 +379,27 @@ export class GithubGrant extends DurableObject<Env> {
     return found.permissions?.push === true ? "yes" : "no";
   }
 
+  /**
+   * Whether this person may confirm an invitation to link a chat and a repository (or to take the
+   * link away), by what GitHub says to their own token: asked here, where the token is kept, in
+   * the very way the page asks as it confirms (see `judged`). With what was seen where they may;
+   * otherwise only that they may not, or that it is not known. Never where confirming would also
+   * connect an installation. And only if the authorisation asked with is still the one held once
+   * GitHub has answered.
+   */
+  async administers(invitation: import("../registry").ChatLinkInvitation): Promise<{ repo_id: number; installation?: string; login: string } | "unconnected" | "no" | "unknown"> {
+    const held = await this.#token();
+    if (held === "later") return "unknown";
+    if (!held) return "unconnected";
+    const { judged } = await import("./github-link");
+    const seen = await judged(this.env, invitation, held.token);
+    const now = (await this.#load())?.grant;
+    if (now?.version !== held.version) return "unknown";
+    if (typeof seen === "string") return seen === "unknown" ? "unknown" : "no";
+    if (seen.claims) return "no";
+    return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: now.login };
+  }
+
   /** For the operator: whether there is a grant and for which account. Never a token, nor what was asked. */
   async status(): Promise<{ authorised: boolean; account?: number; login?: string; pending: number; issues: Record<string, number> }> {
     const stored = await this.#load();

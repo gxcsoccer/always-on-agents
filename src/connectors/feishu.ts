@@ -186,7 +186,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       );
       const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
       if (toast === "slow") defer?.(deciding);
-      return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次" } : toast };
+      return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次；卡片上有链接的，也可以改用链接" } : toast };
     }
     const pressed = normalizeCardAction(app, body);
     if (!pressed) return { toast: { type: "error", content: "这个操作无法处理" } };

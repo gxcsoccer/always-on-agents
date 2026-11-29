@@ -230,8 +230,12 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
     internal = false;
   }
   if (!internal || !named.name?.trim()) return refused(NOT_HERE);
+  // Which repository the name means now, by GitHub's number, where it is already one of the tenant's: kept with the
+  // invitation, so that what is confirmed later is that one and not another that has come to bear the name.
+  // (Asked as it is asked again when someone confirms: see `judged`.)
+  const fixed = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
   const invited = await registry(env)
-    .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, { app_id: app.app_id, tenant_key: actor.origin.tenant_key, chat_name: named.name, session_key: about.sessionKey })
+    .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, { app_id: app.app_id, tenant_key: actor.origin.tenant_key, chat_name: named.name, session_key: about.sessionKey, ...(typeof fixed === "object" ? { repo_id: fixed.id } : {}) })
     .catch(() => undefined);
   if (invited === undefined || invited === "not_linked") return refused(LATER);
   if (invited === "busy") return refused(BUSY);
