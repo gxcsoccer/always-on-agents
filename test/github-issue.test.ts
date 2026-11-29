@@ -70,6 +70,8 @@ const world = {
   givenBack: [] as string[],
   /** Chats the bot is not in. */
   left: new Set<string>(),
+  /** Whose account each installation of the App is on. */
+  installed: new Map<string, { id: number; login: string; type: "User" | "Organization" }>(),
   /** Accounts that cannot see the repositories that are not public. */
   strangers: new Set<number>(),
   issued: 0,
@@ -106,6 +108,7 @@ function installWorld() {
   world.left.clear();
   world.strangers.clear();
   world.repos.clear();
+  world.installed.clear();
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
   world.repos.set(PRIVATE, { id: 102, private: true, full_name: "acme/core", members: [] });
   world.repos.set("other/thing", { id: 201, private: false, full_name: "other/thing", members: [] });
@@ -166,8 +169,13 @@ function installWorld() {
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
       return Response.json({ token: `ghs_${installation[1]}`, expires_at: new Date(Date.now() + 3_600_000).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private })) }, { status: 201 });
     }
-    // The App asks, as itself, what it is called.
+    // The App asks, as itself, what it is called and which installation covers a repository.
     if (bearer.split(".").length === 3 && url.pathname === "/app") return world.appDown ? Response.json({ message: "unavailable" }, { status: 503 }) : Response.json({ slug: "test-app" });
+    const over = bearer.split(".").length === 3 ? /^\/repos\/([^/]+\/[^/]+)\/installation$/.exec(url.pathname) : null;
+    if (over) {
+      const covered = world.repos.get(over[1].toLowerCase())?.installation;
+      return covered ? Response.json({ id: Number(covered), account: world.installed.get(covered) ?? { id: 1, login: "acme", type: "Organization" } }) : Response.json({ message: "Not Found" }, { status: 404 });
+    }
     // The app gives one token back: it is no good from then on.
     if (/^\/applications\/test-client-id\/token$/.test(url.pathname) && init?.method === "DELETE") {
       if (world.backDown) return Response.json({ message: "unavailable" }, { status: 503 });
@@ -1814,6 +1822,18 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       delete (env as any).GITHUB_APP_ID;
       delete (env as any).GITHUB_APP_PRIVATE_KEY;
     });
+    let made = 0;
+    /** A person's own account with the App installed on it, connected to no tenant, covering one repository of theirs that is not public. */
+    const personal = (owner = OWNER) => {
+      const installation = String(500 + ++made);
+      const repo = `solo${made}/mine`;
+      world.installed.set(installation, { id: owner, login: `solo${made}`, type: "User" });
+      world.repos.set(repo, { id: 400 + made, private: true, full_name: repo, members: [], installation });
+      admin(owner, repo);
+      return { installation, repo };
+    };
+    const tenantOf = (installation: string) => registry().tenantForGithubInstallation(installation);
+
     it("tells whoever is not shown the confirmation where the App is installed and how to come back; and one who then adds the repository to the tenant's installation is shown it", async () => {
       // The tenant's installation does not cover this one yet: their token of the App does not see it at all.
       world.repos.set("acme/later", { id: 150, private: true, full_name: "acme/later", members: [] });
@@ -1842,8 +1862,98 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       const shown = await signIn(id, 21);
       expect(shown.status).toBe(200);
       const page = await shown.text();
+      expect(page).not.toContain("接入");
       expect(await (await post("link/confirm", confirmOf(page))).text()).toContain("已绑定");
       expect(await links(chat)).toEqual(["acme/later"]);
+    });
+
+    it("connects a person's own installation that is nobody's here when that very person confirms, having been told so; in the step that links, and not before", async () => {
+      const { installation, repo } = personal();
+      const chat = fresh();
+      const { id } = await invite(chat, repo);
+      const shown = await signIn(id, OWNER);
+      expect(shown.status).toBe(200);
+      const html = await shown.text();
+      expect(html).toContain(`你的 GitHub 账号 solo${made} 上安装的这个应用还没有接入任何组织`);
+      expect(html).toContain("确认的同时会把这个安装接入 gh");
+      expect(await tenantOf(installation)).toBeNull();
+      const done = await post("link/confirm", confirmOf(html));
+      expect(await done.text()).toContain("已绑定");
+      expect(await tenantOf(installation)).toBe(TENANT);
+      expect(await registry().chatRepos(TENANT, chat)).toMatchObject([{ repo, repo_id: 400 + made, installation }]);
+      expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: chat }) }, repo, "read")).toBe(true);
+      // (From then on it is as any installation of the tenant's: the next link under it connects nothing, and says nothing of it.)
+      const next = fresh();
+      const again = await (await signIn((await invite(next, repo)).id, OWNER)).text();
+      expect(again).not.toContain("接入");
+      expect(await (await post("link/confirm", confirmOf(again))).text()).toContain("已绑定");
+    });
+
+    it("connects none for anyone else: another who administers the repository, anyone of an organisation's, or one that is another tenant's", async () => {
+      // Another administrator of a repository on someone's own account.
+      const theirs = personal();
+      admin(7200, theirs.repo);
+      // One who administers a repository of an organisation's installation (which covers more than that).
+      world.installed.set("600", { id: 9000, login: "bigorg", type: "Organization" });
+      world.repos.set("bigorg/one", { id: 451, private: true, full_name: "bigorg/one", members: [], installation: "600" });
+      admin(7200, "bigorg/one");
+      // The owner of an installation that is another tenant's.
+      const taken = personal(7300);
+      await registry().createTenant("elsewhere-c", "elsewhere");
+      await registry().linkGithubInstallation(taken.installation, "elsewhere-c");
+      // The owner, of a repository an operator gave to another tenant by name.
+      const named = personal(7400);
+      await registry().linkGithubRepo(named.repo, "elsewhere-c");
+      const told: string[] = [];
+      for (const [repo, account] of [[theirs.repo, 7200], ["bigorg/one", 7200], [taken.repo, 7300], [named.repo, 7400]] as const) {
+        const chat = fresh();
+        const { id } = await invite(chat, repo);
+        const refused = await signIn(id, account);
+        expect(refused.status, repo).toBe(403);
+        told.push((await refused.text()).replace(id, "ID"));
+        expect(await links(chat)).toEqual([]);
+      }
+      expect(new Set(told).size).toBe(1);
+      expect(await tenantOf(theirs.installation)).toBeNull();
+      expect(await tenantOf("600")).toBeNull();
+      expect(await tenantOf(taken.installation)).toBe("elsewhere-c");
+      expect(await tenantOf(named.installation)).toBeNull();
+    });
+
+    it("does at the confirmation only what they were shown: not where the installation became someone's meanwhile, nor where connecting it was never said, nor beside a link that is there already", async () => {
+      // Shown that it would be connected; another tenant's by the time they confirm.
+      const raced = personal();
+      const first = fresh();
+      const one = confirmOf(await (await signIn((await invite(first, raced.repo)).id, OWNER)).text());
+      await registry().createTenant("elsewhere-r", "elsewhere");
+      await registry().linkGithubInstallation(raced.installation, "elsewhere-r");
+      expect((await post("link/confirm", one)).status).toBe(403);
+      expect(await tenantOf(raced.installation)).toBe("elsewhere-r");
+      expect(await links(first)).toEqual([]);
+      // In the very step, too: asked for by one who was not told (the page said only linking), or beside a link made meanwhile.
+      const quiet = personal();
+      const second = fresh();
+      const word = confirmOf(await (await signIn((await invite(second, quiet.repo)).id, OWNER)).text());
+      const settle = async (seen: Record<string, unknown>) => registry().settleChatLink(word.visit, await hex(word.confirm), await hex(cookies.get(word.visit)!.split("=")[1]), { repo_id: 400 + made, login: `user${OWNER}`, ...seen });
+      expect(await settle({ installation: quiet.installation })).toBeNull();
+      expect(await settle({ installation: "999", claim: true })).toBeNull();
+      await registry().linkChatRepo(TENANT, second, quiet.repo, { repo_id: 1 });
+      expect(await settle({ installation: quiet.installation, claim: true })).toBeNull();
+      expect(await tenantOf(quiet.installation)).toBeNull();
+      await registry().unlinkChatRepo(TENANT, second, quiet.repo);
+      // (A chat that is full: nothing is linked, and nothing connected.)
+      for (let i = 0; i < 10; i++) await registry().linkChatRepo(TENANT, second, `acme/fill${i}`, {});
+      expect(await settle({ installation: quiet.installation, claim: true })).toMatchObject({ outcome: "full" });
+      expect(await tenantOf(quiet.installation)).toBeNull();
+      // Shown as the tenant's (only linking); nobody's by the time they confirm: connecting it was never said.
+      const ours = fresh();
+      admin(22);
+      const plain = confirmOf(await (await signIn((await invite(ours)).id, 22)).text());
+      await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => void state.storage.sql.exec("DELETE FROM github_installations WHERE installation_id = '77'"));
+      world.installed.set("77", { id: 22, login: "user22", type: "User" });
+      expect((await post("link/confirm", plain)).status).toBe(403);
+      expect(await tenantOf("77")).toBeNull();
+      expect(await links(ours)).toEqual([]);
     });
   });
 });

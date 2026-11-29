@@ -59,7 +59,7 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 | 请求 | 请求体 | 作用 |
 |---|---|---|
 | `POST /v1/admin/tenants` | `{"id","name"}` | 创建租户并返回一个 API key，只显示一次。对同一个租户再次调用会再签发一个 key，之前的 key 仍然有效。服务端只保存 key 的哈希 |
-| `POST /v1/admin/tenants/:id/github-installations` | `{"installation_id"}` | 声明某次 GitHub App 安装属于这个租户 |
+| `POST /v1/admin/tenants/:id/github-installations` | `{"installation_id"}` | 声明某次 GitHub App 安装属于这个租户（已属于别的租户的会被改过来）。个人账号上的安装不必由运维登记：账号本人在群里的仓库绑定确认页上确认时，会被告知并在同一步接入该群所属的租户，只限还没有归属的安装。组织的安装仍在这里登记。 |
 | `POST /v1/admin/tenants/:id/github-repos` | `{"repo":"owner/name"}` | 为单仓库 webhook 登记一个仓库。返回 `webhook_secret`，只显示一次。对同一个仓库再次调用会立刻更换 secret，用旧 secret 配置的 webhook 在更新之前将不再被接受 |
 | `POST /v1/admin/tenants/:id/identities` | `{"provider","external_id","user_id"}` | 声明某个外部账号（GitHub 用数字 id）是这个租户的用户 |
 | `POST /v1/admin/tenants/:id/feishu-apps` | `{"app_id","app_secret","bot_open_id","transport", ...}` | 登记或更新一个飞书应用。`transport` 取 `long_connection` 或 `webhook`（后者还需要 `encrypt_key`） |

@@ -92,6 +92,20 @@ async function asApp(env: Env, path: string): Promise<Response | undefined> {
   return fetch(`${API}${path}`, { headers: { authorization: `Bearer ${await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) });
 }
 
+/**
+ * Which installation of the App covers a repository, and whose account it is on (by GitHub's
+ * number for the account, and whether it is a person's own), whoever's the installation is here
+ * (or nobody's yet): as GitHub says to the App itself. None where GitHub names none, or gave no
+ * answer.
+ */
+export async function installationOver(env: Env, repo: string): Promise<{ id: string; account: { id: number; login: string; personal: boolean } } | undefined> {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return undefined;
+  const found = await asApp(env, `/repos/${repo}/installation`).catch(() => undefined);
+  const body = (found?.ok ? await found.json().catch(() => null) : null) as { id?: unknown; account?: { id?: unknown; login?: unknown; type?: unknown } } | null;
+  const account = body?.account;
+  return body && typeof body.id === "number" && account && typeof account.id === "number" && typeof account.login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(account.login) ? { id: String(body.id), account: { id: account.id, login: account.login, personal: account.type === "User" } } : undefined;
+}
+
 const installedFrom = new Map<string, string>();
 /** Where on GitHub the App is installed, or given more repositories: by the App's own name there, which GitHub tells it. None where that could not be found out. */
 export async function installAddress(env: Env): Promise<string | undefined> {

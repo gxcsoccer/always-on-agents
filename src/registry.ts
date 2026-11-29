@@ -165,6 +165,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_link_invitations", "session_key TEXT");
     this.#addColumn("chat_link_invitations", "tell_at INTEGER");
     this.#addColumn("chat_link_invitations", "tell_tries INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("chat_link_visits", "claim TEXT");
     // Which binding of an account to a person a note is of: a later note of the same account and person is another one.
     this.#addColumn("github_people", "binding TEXT");
     // And under which giving of the person's authorisation, by their grant's own count of them, it was made.
@@ -551,21 +552,21 @@ export class Registry extends DurableObject<Env> {
     await this.#seeTo(at);
   }
 
-  /** What is kept of a visit between the person being shown what they would confirm and their confirming: the word their page was given (by its digest), and which repository, by GitHub's number, they were shown. (It is good to confirm with only while its token is in keeping: see #held.) */
-  async holdChatLinkVisit(visit: string, confirm: string, account: string, repoId: number, now = Date.now()): Promise<boolean> {
-    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', confirm = ?, account = ?, repo_id = ? WHERE visit = ? AND stage = 'returned' AND created_at > ? RETURNING visit", confirm, account, repoId, visit, now - CHAT_LINK_VISIT_MS).toArray().length > 0;
+  /** What is kept of a visit between the person being shown what they would confirm and their confirming: the word their page was given (by its digest), and which repository, by GitHub's number, they were shown; and the installation they were told confirming would connect to the tenant, if any. (It is good to confirm with only while its token is in keeping: see #held.) */
+  async holdChatLinkVisit(visit: string, confirm: string, account: string, repoId: number, claim?: string, now = Date.now()): Promise<boolean> {
+    return this.ctx.storage.sql.exec("UPDATE chat_link_visits SET stage = 'held', confirm = ?, account = ?, repo_id = ?, claim = ? WHERE visit = ? AND stage = 'returned' AND created_at > ? RETURNING visit", confirm, account, repoId, claim ?? null, visit, now - CHAT_LINK_VISIT_MS).toArray().length > 0;
   }
 
-  #held(visit: string, confirm: string, browser: string, now: number): { invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null {
+  #held(visit: string, confirm: string, browser: string, now: number): { invitation: ChatLinkInvitation; token: string; account: string; repo_id: number; claim: string | null } | null {
     const row = this.ctx.storage.sql
-      .exec<{ invitation: string; token: string; account: string; repo_id: number }>("SELECT v.invitation, kept.token, v.account, v.repo_id FROM chat_link_visits v JOIN chat_link_tokens kept ON kept.visit = v.visit WHERE v.visit = ? AND v.stage = 'held' AND v.confirm = ? AND v.browser = ? AND v.created_at > ? AND kept.give_back_at > ?", visit, confirm, browser, now - CHAT_LINK_VISIT_MS, now)
+      .exec<{ invitation: string; token: string; account: string; repo_id: number; claim: string | null }>("SELECT v.invitation, kept.token, v.account, v.repo_id, v.claim FROM chat_link_visits v JOIN chat_link_tokens kept ON kept.visit = v.visit WHERE v.visit = ? AND v.stage = 'held' AND v.confirm = ? AND v.browser = ? AND v.created_at > ? AND kept.give_back_at > ?", visit, confirm, browser, now - CHAT_LINK_VISIT_MS, now)
       .toArray()[0];
     const invitation = row ? this.#invitation(row.invitation, now) : null;
-    return row && invitation ? { invitation, token: row.token, account: row.account, repo_id: row.repo_id } : null;
+    return row && invitation ? { invitation, token: row.token, account: row.account, repo_id: row.repo_id, claim: row.claim } : null;
   }
 
   /** A visit that is held, to whoever has the word its page was given, in the browser it began in. */
-  async heldChatLinkVisit(visit: string, confirm: string, browser: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; token: string; account: string; repo_id: number } | null> {
+  async heldChatLinkVisit(visit: string, confirm: string, browser: string, now = Date.now()): Promise<{ invitation: ChatLinkInvitation; token: string; account: string; repo_id: number; claim: string | null } | null> {
     return this.#held(visit, confirm, browser, now);
   }
 
@@ -590,15 +591,24 @@ export class Registry extends DurableObject<Env> {
    * invitation settled. A link there is already (made by other means meanwhile) is left as it
    * was. Taking away is of the very link the invitation was made for: another by that name is not
    * touched. Every visit of the invitation is over with it.
+   *
+   * An installation that is nobody's here yet is connected to the tenant in the same step, where
+   * the one confirming was told it would be (`claim`) and this very step makes the link: only ever one
+   * that is nobody's, at this very moment; one that has become another tenant's meanwhile is as
+   * any other that is not this tenant's, and nothing is done.
    */
-  async settleChatLink(visit: string, confirm: string, browser: string, seen: { repo_id: number; installation?: string; login: string }, now = Date.now()): Promise<{ outcome: "linked" | "already" | "full" | "unlinked" | "changed"; invitation: ChatLinkInvitation; version?: string } | null> {
+  async settleChatLink(visit: string, confirm: string, browser: string, seen: { repo_id: number; installation?: string; claim?: true; login: string }, now = Date.now()): Promise<{ outcome: "linked" | "already" | "full" | "unlinked" | "changed"; invitation: ChatLinkInvitation; version?: string; claimed?: true } | null> {
     const sql = this.ctx.storage.sql;
     const settled = this.ctx.storage.transactionSync(() => {
       const held = this.#held(visit, confirm, browser, now);
       if (!held) return null;
       const { invitation } = held;
       if (sql.exec<{ tenant: string }>("SELECT tenant FROM feishu_apps WHERE app_id = ?", invitation.app_id).toArray()[0]?.tenant !== invitation.tenant) return null;
-      if (seen.installation !== undefined && sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", seen.installation).toArray()[0]?.tenant !== invitation.tenant) return null;
+      const owner = seen.installation !== undefined ? sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", seen.installation).toArray()[0]?.tenant : undefined;
+      const claiming = seen.installation !== undefined && owner === undefined && seen.claim === true && invitation.kind === "link" && held.claim === seen.installation;
+      if (seen.installation !== undefined && owner !== invitation.tenant && !claiming) return null;
+      // (Nor is one connected for a repository an operator has meanwhile given, by name, to another tenant.)
+      if (claiming && sql.exec("SELECT 1 FROM github_repos WHERE repo = ? AND tenant != ?", invitation.repo, invitation.tenant).toArray().length > 0) return null;
       const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];
       let outcome: "linked" | "already" | "full" | "unlinked" | "changed";
       let version: string | undefined = there?.version;
@@ -611,13 +621,16 @@ export class Registry extends DurableObject<Env> {
           outcome = "unlinked";
           version = undefined;
         }
-      } else if (there) outcome = "already";
+      } else if (there && claiming) return null; // (A link there already is of something else than what they were shown: nothing is done, and nothing connected.)
+      else if (there) outcome = "already";
       else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", invitation.tenant, invitation.chat).toArray().length >= MAX_CHAT_REPOS) outcome = "full";
       else {
         version = crypto.randomUUID();
         sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", invitation.tenant, invitation.chat, invitation.repo, version, now, `github:${seen.login}`, seen.repo_id, seen.installation ?? null, invitation.app_id, invitation.tenant_key);
         outcome = "linked";
       }
+      const claimed = claiming && outcome === "linked";
+      if (claimed) sql.exec("INSERT INTO github_installations (installation_id, tenant) VALUES (?, ?)", seen.installation, invitation.tenant);
       // (Full: nothing was done, and the invitation stays open for when there is room; only this visit is over.)
       if (outcome === "full") this.#over("visit = ?", visit, now);
       else {
@@ -627,7 +640,7 @@ export class Registry extends DurableObject<Env> {
         sql.exec("UPDATE chat_link_invitations SET settled_at = ?, settled_by = ?, outcome = ?, version = ?, tell_at = ? WHERE id = ?", now, seen.login, outcome, version ?? null, now, invitation.id);
         this.#over("invitation = ?", invitation.id, now);
       }
-      return { outcome, invitation, ...(version ? { version } : {}) };
+      return { outcome, invitation, ...(version ? { version } : {}), ...(claimed ? { claimed: true as const } : {}) };
     });
     await this.#seeTo(now);
     return settled;
