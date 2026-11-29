@@ -376,7 +376,11 @@ describe("the outbox, by itself", () => {
         const at = (address: Record<string, string>) => JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: chat, ...address } });
         const reply = at({ message_id: "om_q" });
         store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s_chat', 'chat', ?, 1, 1)", reply);
-        for (const run of ["r1", "r2", "r3", "r4", "r5"]) store.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, 's_chat', 'done', 1)", run);
+        for (const run of ["r1", "r2", "r3", "r4", "r5", "r6", "r7"]) store.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, 's_chat', 'done', 1)", run);
+        // The message answered: received here, as an ordinary message of the chat's own conversation.
+        const received = (id: string, data: Record<string, unknown>) => store.sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, data, status, received_at) VALUES ('feishu', ?, 'message', 'chat', '{}', 'q', ?, 'done', 1)", id, JSON.stringify(data));
+        received("om_q", { group: true });
+        received("om_card", { group: true, card: true });
         const lost = async (idem: string, run: string, bound: Record<string, unknown>, how: Error = new DeliveryGone("gone")) => {
           outbox.enqueue(idem, "s_chat", run, "the answer", undefined, undefined, bound as never);
           channel[idem] = fails(how);
@@ -390,6 +394,7 @@ describe("the outbox, by itself", () => {
         const told = store.rows<{ idem: string; target: string; text: string; status: string }>("SELECT idem, target, text, status FROM outbox WHERE idem LIKE 'undelivered:%'");
         expect(told).toEqual([{ idem: "undelivered:r1", target: at({}), text: outbox.notice("undelivered", "s_chat"), status: "sent" }]);
         expect(told[0].text).not.toContain("the answer");
+        expect(store.rows("SELECT run_id FROM answers_lost")).toEqual([{ run_id: "r1" }]);
         // Not for: one written after reading under a condition or outside text; a request's answer; one in a thread; one
         // refused for another reason, or that may have arrived; a place that is not this chat.
         outside.add("r2");
@@ -398,8 +403,21 @@ describe("the outbox, by itself", () => {
         await lost("msg:c5", "r3", { target: at({ message_id: "om_t", thread: "1", thread_id: "t1" }) });
         await lost("msg:c6", "r4", { target: reply }, new DeliveryRejected("not allowed"));
         await lost("msg:c7", "r5", { target: JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", message_id: "om_x" } }) });
+        // Nor where the message answered is not one received here as an ordinary message of the chat's (only its address
+        // says it is of this chat), or was a button pressed: that anything was asked was then not plainly the chat's to see.
+        await lost("msg:c8", "r6", { target: at({ message_id: "om_never_received" }) });
+        await lost("msg:c9", "r6", { target: at({ message_id: "om_card" }) });
+        // Nor where an earlier attempt may have arrived: it is not certain that it reached nobody.
+        outbox.enqueue("msg:c10", "s_chat", "r7", "the answer", undefined, undefined, { target: reply } as never);
+        channel["msg:c10"] = fails(new Error("timeout"));
+        await outbox.flush();
+        channel["msg:c10"] = fails(new DeliveryGone("gone"));
+        store.sql.exec("UPDATE outbox SET next_at = 0 WHERE idem = 'msg:c10'");
+        await outbox.flush();
         for (let n = 0; n < 4; n++) await outbox.flush();
         expect(store.rows("SELECT idem FROM outbox WHERE idem LIKE 'undelivered:%'")).toEqual([{ idem: "undelivered:r1" }]);
+        expect(row("msg:c10").status).not.toBe("sent");
+        expect(store.rows("SELECT run_id FROM answers_lost WHERE run_id = 'r7'")).toEqual([]);
         expect(row("msg:c6")).toMatchObject({ status: "pending", attempts: 1 });
       }, "chat");
       // (And not where the scope is a person's: there is no chat to tell.)

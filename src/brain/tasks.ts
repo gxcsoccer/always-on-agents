@@ -67,7 +67,9 @@ function within<T>(call: Promise<T>, ms = CONFIRM_CALL_MS): Promise<T> {
 const NOT_KNOWN = "its worker could not be reached after the start was requested: it is not known whether it began, or what became of it";
 
 /** What is said of a task whose start was not answered, wherever its standing is told. */
-export const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
+export /** Said of work an answer about which was lost: fixed words, and nothing of the answer or of why beyond that. */
+const ANSWER_LOST_NOTE = "an answer about this work was written and could not be delivered: the message it was a reply to is no longer there. It was sent nowhere else. What the work came to is as given here";
+const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
 
 /** What tasks need from the Brain they are part of, and from the systems outside it. */
 export interface TasksHost {
@@ -934,8 +936,12 @@ export class Tasks implements Wakes {
     if (!task || (sessionKey !== undefined && task.session_key !== sessionKey)) throw new Error(`there is no piece of work ${taskId} here`);
     delete task.session_key;
     const after = task.status === "queued" ? this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", taskId)[0]?.from_id : undefined;
+    // An answer that a run wrote on taking up what this work brought, and that certainly reached nobody because the
+    // message it replied to was gone: said so, to whoever may ask how this work stands, with nothing of the answer.
+    const lost = this.#s.rows("SELECT 1 FROM answers_lost l JOIN inbox i ON i.run_id = l.run_id WHERE i.source = 'worker' AND json_extract(i.principal, '$.id') = ? LIMIT 1", taskId).length > 0;
     return {
       ...task,
+      ...(lost ? { answer_not_delivered: ANSWER_LOST_NOTE } : {}),
       ...(task.status === "unconfirmed" ? { note: UNCONFIRMED_NOTE } : {}),
       ...(after ? { queued_after: after, note: queuedNote(after) } : {}),
       pending: task.pending ? JSON.parse(task.pending) : null,

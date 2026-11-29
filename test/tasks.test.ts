@@ -1838,6 +1838,20 @@ describe("tasks, by themselves", () => {
         await expect(tasks.status("nope")).rejects.toThrow("there is no piece of work nope here");
       });
     });
+    it("says, with nothing of the answer, that an answer about a piece of work was written and could not be delivered; to whoever may ask how that work stands, and of that work only", async () => {
+      await within(async ({ tasks, store, task }) => {
+        task("t_lost");
+        task("t_fine");
+        // The run that took up what the work brought, and of which an answer was lost.
+        store.sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, status, received_at, run_id) VALUES ('worker', 't_lost:1', 'worker.result', ?, ?, 'x', 'done', 1, 'r_lost')", SESSION_KEY, JSON.stringify({ kind: "worker", id: "t_lost", explicit: false }));
+        store.sql.exec("INSERT INTO answers_lost (run_id, at) VALUES ('r_lost', 1)");
+        const lost = (await tasks.status("t_lost", SESSION_KEY)) as Record<string, unknown>;
+        expect(lost.answer_not_delivered).toMatch(/could not be delivered: the message it was a reply to is no longer there/);
+        expect((await tasks.status("t_fine", SESSION_KEY)) as Record<string, unknown>).not.toHaveProperty("answer_not_delivered");
+        // (Asked about from another conversation, the work is as if it were not there: nothing is said of it at all.)
+        await expect(tasks.status("t_lost", "another")).rejects.toThrow("there is no piece of work");
+      });
+    });
   });
 
   describe("cancelling", () => {

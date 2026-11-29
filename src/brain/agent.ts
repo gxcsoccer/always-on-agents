@@ -445,6 +445,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
       this.#store.sql.exec("DELETE FROM run_place WHERE run_id NOT IN (SELECT id FROM runs)");
+      this.#store.sql.exec("DELETE FROM answers_lost WHERE run_id NOT IN (SELECT id FROM runs)");
       this.#store.sql.exec("DELETE FROM outbox_reminds WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM outbox_names WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM reminded WHERE at < ?", old);

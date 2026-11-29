@@ -368,7 +368,11 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
-      if (gone) this.#undelivered(row, isPrivate);
+      if (gone) {
+        // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
+        if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());
+        this.#undelivered(row, isPrivate);
+      }
       this.scrub("id = ?", row.id);
       return false;
     }
@@ -378,8 +382,8 @@ export class Outbox implements Wakes {
    * An answer was written, and it is certain that it reached nobody because the message it was a reply to is gone.
    * Its words are sent nowhere else: wherever else they went, others might see them than were to. One thing is said,
    * in fixed words that say nothing of what was asked or answered, to the chat itself, and only where all of this
-   * holds: it was an ordinary answer in a chat's own conversation, as a reply to a message there (so that there
-   * was something asked was plain to the whole chat already); it rested on nothing read under a condition, was
+   * holds: it was an ordinary answer in a chat's own conversation, as a reply to a message that was received
+   * there as an ordinary message of the chat's (so that something was asked was plain to the whole chat already); it rested on nothing read under a condition, was
    * nobody's alone, no question and no way in, and the answer of no request that waited; and the chat is the
    * very one this scope is, as its connector shows. Once for the run it was of, however many of its messages are
    * lost so. Everything else is only noted (see the row's error, and the log).
@@ -391,6 +395,14 @@ export class Outbox implements Wakes {
       const session = this.#s.rows<{ session_id: string; session_key: string }>("SELECT r.session_id, s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", row.run_id ?? "")[0];
       if (!session || scope.kind !== "chat" || restricted || row.guard || row.continuation || row.interaction || row.ask || !String(row.idem).startsWith("msg:")) return;
       if (placeKind(scope, target) !== `${target.connector}:reply`) return;
+      // And the message it replied to is one that was received here as an ordinary message of the chat's own
+      // conversation: that something was asked there was the whole chat's to see. (Not taken from the address alone.)
+      const asked = under(target);
+      const prefix = `${target.connector}:message:`;
+      if (!asked?.startsWith(prefix)) return;
+      const request = this.#s.rows<{ data: string | null }>("SELECT data FROM inbox WHERE source = ? AND source_id = ? AND session_key = ? AND kind = 'message' AND status IN ('done', 'claimed')", target.connector, asked.slice(prefix.length), session.session_key)[0];
+      const data = request ? (JSON.parse(request.data ?? "{}") as Record<string, unknown>) : undefined;
+      if (!data || data.group !== true || ["routed_from", "card", "question", "reply_only", "about_question"].some((key) => data[key] !== undefined)) return;
       const chat = settled(scope, session.session_key, target);
       if (!chat || placeKind(scope, chat) !== `${chat.connector}:chat`) return;
       this.enqueue(`undelivered:${row.run_id}`, session.session_id, null, this.notice("undelivered", session.session_id), undefined, undefined, { target: JSON.stringify(chat) });

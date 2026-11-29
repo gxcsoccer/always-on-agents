@@ -1,3 +1,4 @@
+import { DeliveryRejected } from "../src/connectors";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,6 +38,8 @@ const feishu = {
   failTexts: 0,
   /** How many of the bot's next messages in words Feishu refuses outright: nothing is posted. */
   rejectTexts: 0,
+  /** What Feishu answers the next words with, each once, in order: its own numbers for why it will not take them. */
+  refusals: [] as number[],
   /** Runs while the model is being asked, with what it was asked. What it returns, if anything, is the model's answer. */
   duringModel: undefined as undefined | ((asked: any) => Promise<unknown>),
   /** Tokens for renewing that Feishu has issued: whose, for what, and whether each can still be used. */
@@ -108,6 +111,7 @@ function installFakeFeishu() {
   feishu.failSends = 0;
   feishu.failTexts = 0;
   feishu.rejectTexts = 0;
+  feishu.refusals = [];
   feishu.reactions.length = 0;
   feishu.unreacted.length = 0;
   feishu.failUnreacts = 0;
@@ -183,6 +187,7 @@ function installFakeFeishu() {
       if (body.msg_type === "interactive" && feishu.failSends > 0) return (feishu.failSends--, Response.json({ code: 230001, msg: "busy" }, { status: 500 }));
       if (words && feishu.failTexts > 0) return (feishu.failTexts--, Response.json({ code: 230001, msg: "busy" }, { status: 500 }));
       if (words && feishu.rejectTexts > 0) return (feishu.rejectTexts--, Response.json({ code: 230002, msg: "refused" }, { status: 400 }));
+      if (words && feishu.refusals.length > 0) return Response.json({ code: feishu.refusals.shift(), msg: "refused" }, { status: 400 });
       const lost = words && feishu.loseTexts > 0 && feishu.loseTexts-- > 0;
       const content = JSON.parse(body.content);
       // A post is recorded by its words, as a text would be.
@@ -3950,6 +3955,25 @@ describe("how the bot's words are sent", () => {
   let n = 0;
   const send = (text: string, authored: boolean, target: any = dm) => deliverFeishu(env as any, scope, target, { id: ++n, idem: `msg:words_${n}`, text, authored, encoding: 1 });
   const sentAs = () => feishu.bodies.at(-1)!.body;
+
+  it("says that the place is gone only where Feishu says the message answered was taken back or the thread is not there; any other refusal is a refusal", async () => {
+    const reply = { connector: "feishu", address: { app_id: APP_ID, chat_id: "oc_group", message_id: "om_parent" } };
+    const refused = async (code: number, target: any = reply) => {
+      feishu.refusals = [code];
+      return send("words", true, target).then(
+        () => "sent",
+        (err: unknown) => (err as Error).name,
+      );
+    };
+    expect(await refused(230011)).toBe("DeliveryGone");
+    expect(await refused(230019, thread)).toBe("DeliveryGone");
+    // That it cannot be seen does not say it is gone; nor that the bot is not in the chat.
+    expect(await refused(230050)).toBe("DeliveryRejected");
+    expect(await refused(230002)).toBe("DeliveryRejected");
+    // (One that is gone is a refusal too: it is certain that nothing was posted.)
+    feishu.refusals = [230011];
+    expect(await send("words", true, reply).catch((err: unknown) => err)).toBeInstanceOf(DeliveryRejected);
+  });
 
   it("sends the agent's own words as Markdown, in a private chat and as a reply in a thread", async () => {
     const text = "共有 **3 个章节**：\n\n- 一\n- 二\n\n```\ncode\n```";

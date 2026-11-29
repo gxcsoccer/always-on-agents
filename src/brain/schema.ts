@@ -429,6 +429,8 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS run_place (run_id TEXT PRIMARY KEY, target TEXT);
    CREATE TABLE IF NOT EXISTS task_where (task_id TEXT PRIMARY KEY, target TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS timer_where (timer_id TEXT PRIMARY KEY, target TEXT, before INTEGER NOT NULL DEFAULT 0);
+   -- Runs of which an answer was written and certainly reached nobody, the place it was for being gone: that it was so, and when. Nothing of the answer.
+   CREATE TABLE IF NOT EXISTS answers_lost (run_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
    INSERT OR IGNORE INTO task_where (task_id, target)
      SELECT id, place FROM (
        SELECT t.id AS id, COALESCE(
