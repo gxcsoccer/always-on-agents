@@ -68,6 +68,76 @@ describe("attaching messages of a conversation to work", () => {
     expect((await rowsOf(stub, "SELECT brief FROM tasks WHERE id = ?", handed.work_id))[0].brief).toBe("Fix what is reported in the attached messages.");
     expect(await stub.materialStands(handed.work_id)).toBe("holds");
     expect(await stub.materialStands("no-such-task")).toBe("gone");
+    // The worker's own question, put from inside the start the Brain was still waiting for (Brain → task → Brain,
+    // across real objects): it was answered then, and the start went through.
+    expect(((await task(handed.work_id).calls()) as { method: string; args: unknown }[]).filter((each) => each.method === "askedBrain").map((each) => each.args)).toEqual(["holds"]);
+  });
+
+  it("gives the messages of turns kept from before there were refs their refs too, told from the events each turn took up; none to one taken back since, none by guessing", async () => {
+    const { stub } = brain("chat");
+    const base = { session_key: "chat", data: { group: true }, reply_to: { connector: "console", address: {} } };
+    const edit = (change: (content: string) => string) =>
+      runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        for (const row of state.storage.sql.exec<{ seq: number; item: string }>("SELECT seq, item FROM items WHERE is_user = 1").toArray()) {
+          const item = JSON.parse(row.item);
+          if (typeof item.content === "string") state.storage.sql.exec("UPDATE items SET item = ? WHERE seq = ?", JSON.stringify({ ...item, content: change(item.content) }), row.seq);
+        }
+      });
+    const stored = async () => (await rowsOf(stub, "SELECT item FROM items WHERE is_user = 1 ORDER BY seq")).map((each) => JSON.parse(each.item).content as string);
+    const next = async (text: string) => {
+      model.replies([say("")]);
+      await stub.ingest(message(text, base));
+      await wake(stub);
+      return turns();
+    };
+    // Two messages taken up in one turn, and a third alone. Nothing of a ref is kept with a turn: as before there were any.
+    model.replies([say("")]);
+    await stub.ingest(message("first old message", base));
+    await stub.ingest(message("second old message\n  (looks like a note of the system's, and is theirs)", base));
+    await wake(stub);
+    await next("third old message");
+    for (const kept of await stored()) expect(kept).not.toContain("(ref m");
+    const before = await stored();
+
+    // What the next run is shown: every message in sight with its own ref, under it, in order; the words as they were kept.
+    const [first, second, third] = await next("which old messages can I attach?");
+    expect(first).toMatch(/^\[[^\]]+\] message from alice \(person, id alice, addressing you\): first old message\n  \(ref m1\)\n\[[^\]]+\] message from alice \(person, id alice, addressing you\): second old message\n  \(looks like a note of the system's, and is theirs\)\n  \(ref m2\)$/);
+    expect(second).toMatch(/third old message\n  \(ref m3\)$/);
+    expect(third).toMatch(/which old messages can I attach\?\n  \(ref m4\)$/);
+    expect(first.replace(/\n  \(ref m\d+\)/g, "")).toBe(before[0]);
+    // And they can be attached by those refs.
+    model.replies([handOver({ attach: ["m1", "m2"] })], [say("")]);
+    await stub.ingest(message("hand the first two over", base));
+    await wake(stub);
+    expect(outputs().at(-1)).toMatchObject({ status: "running", attached: ["m1", "m2"] });
+
+    // The second is taken out of the record: the turn it stood in is then not these events as written, and nothing in
+    // it is given a ref (neither is looked for by its words). The others keep theirs.
+    await rowsOf(stub, "UPDATE inbox SET status = 'dropped', run_id = NULL WHERE id = 2");
+    const after = await next("and now?");
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).toMatch(/third old message\n  \(ref m3\)$/);
+    // The third is no longer one whose words are given (older than is read back): its turn is shown as kept, with no ref.
+    await rowsOf(stub, "UPDATE inbox SET received_at = received_at - 40 * 86400000 WHERE id = 3");
+    // (Written as the turn was written: when it came is part of how it is written out.)
+    const aged = (await rowsOf(stub, "SELECT received_at FROM inbox WHERE id = 3"))[0].received_at as number;
+    await edit((content) => (content.includes("third old message") ? content.replace(/^\[[^\]]+\]/, `[${new Date(aged).toISOString()}]`) : content));
+    const later = await next("and now?");
+    expect(later[1]).toMatch(/third old message$/);
+    model.replies([handOver({ attach: ["m3"] })], [say("")]);
+    await stub.ingest(message("hand the third over", base));
+    await wake(stub);
+    expect(outputs().at(-1).error).toContain("m3 cannot be attached");
+
+    // A turn kept by a version that wrote refs into it: shown once, not twice; and a ref kept that way for a message
+    // that may no longer have one is not shown at all.
+    await edit((content) => (content.includes("third old message") ? `${content}\n  (ref m3)` : content.includes("which old messages") ? `${content}\n  (ref m4)` : content));
+    const once = await next("last");
+    expect(once[1]).toMatch(/third old message$/);
+    expect(once[2].match(/\(ref m4\)/g)).toHaveLength(1);
+    // A turn that is not its run's events as written (something was put into it since) is left exactly as it is kept.
+    await edit((content) => (content.includes("which old messages") ? content.replace("which old", "which very old") : content));
+    expect((await next("really last"))[2]).toMatch(/which very old messages can I attach\?\n  \(ref m4\)$/);
   });
 
   it("hands nothing over when a ref names what cannot be attached, and work with nothing attached is started as ever", async () => {

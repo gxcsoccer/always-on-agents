@@ -19,6 +19,13 @@ export class FakeTask extends DurableObject {
   async start(input: unknown) {
     this.#record("start", input);
     this.ctx.storage.kv.put("started", true);
+    // As the real task given messages of the conversation: before anything is run on them it asks its own Brain, by
+    // its own id, whether they still stand. Asked from inside the start the Brain is waiting for, across real objects.
+    const given = input as { id?: string; brain?: string; material?: unknown };
+    if (given?.material !== undefined && given.brain && given.id) {
+      const said = await Promise.race([(this.env as any).BRAIN.getByName(given.brain).materialStands(given.id).catch((err: unknown) => `threw: ${String(err)}`), new Promise((resolve) => setTimeout(() => resolve("not answered in 5s"), 5_000))]);
+      this.#record("askedBrain", said);
+    }
     // A test can have the start take effect and the word of it never get back: by what the work is said to be.
     if (String((input as { prompt?: unknown })?.prompt ?? "").includes("(the start is not answered)")) throw new Error("connection lost");
     return { phase: "running" };

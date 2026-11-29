@@ -201,8 +201,8 @@ describe("the run loop, by itself", () => {
         ]);
         const [turn] = items(id);
         expect(turn.role).toBe("user");
-        // (Each message with its own ref under it: the name it has in this conversation's record.)
-        expect(turn.content).toMatch(/^\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): hello\n  \(ref m1\)\n\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): are you there\?\n  \(ref m2\)$/);
+        // (As it is kept: the refs of its messages are worked out when it is shown, and kept nowhere.)
+        expect(turn.content).toMatch(/^\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): hello\n\[[^\]]+\] message from ou_1 \(person, id ou_1, addressing you\): are you there\?$/);
         // The conversation answers where its latest addressed event came from.
         expect(store.rows<{ session_key: string; target: string }>("SELECT session_key, target FROM sessions")).toEqual([{ session_key: PRIVATE, target: TARGET }]);
       });
