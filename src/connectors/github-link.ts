@@ -40,7 +40,7 @@ import { challengeOf, random } from "./feishu-grant";
 import { covers, installAddress, installationOver } from "./github-app";
 import { github, grantName, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
-import { CHAT_LINK_PRESS, type ChatLinkInvitation } from "../registry";
+import { CHAT_LINK_PRESSED, type ChatLinkInvitation } from "../registry";
 import type { Invitation, Pressed, Presser } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -164,7 +164,7 @@ const USE_THE_LINK = "没能在这里确认。请打开卡片上的链接，用 
  * Never connects an installation: that takes the page, where the one person is told so first.
  */
 export async function linkPressed(env: Env, _source: string, by: Presser, press: string): Promise<Pressed | undefined> {
-  if (!setUp(env) || !press.startsWith(CHAT_LINK_PRESS)) return undefined;
+  if (!setUp(env) || !CHAT_LINK_PRESSED.test(press)) return undefined;
   const invitation = await registry(env).chatLinkInvitationPressed(press);
   if (!invitation || !by.person || by.tenant !== invitation.tenant || by.origin.app_id !== invitation.app_id || by.origin.tenant_key !== invitation.tenant_key) return undefined;
   const name = await grantName({ tenant: invitation.tenant, chat_app_id: invitation.app_id, tenant_key: invitation.tenant_key, open_id: by.person });
@@ -217,6 +217,8 @@ export async function judged(env: Env, invitation: ChatLinkInvitation, token: st
     // (Only GitHub saying there is no such repository for them is that. Trouble in asking, a token it does not take,
     // an answer that is not whole: not known. A name that has come to mean a repository called otherwise: moved.)
     if (seen.status === 404) return "repo_unseen";
+    // (GitHub does not take the token it was asked with: said as that, for whoever keeps the token to act on.)
+    if (seen.status === 401) return "token_refused";
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
     if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string") return "unknown";
     if (theirs.full_name.toLowerCase() !== invitation.repo) return "repo_moved";

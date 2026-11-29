@@ -514,7 +514,7 @@ export class Registry extends DurableObject<Env> {
 
   /** The open invitation whose card carries this word on its button; none for any other word. */
   async chatLinkInvitationPressed(press: string, now = Date.now()): Promise<ChatLinkInvitation | null> {
-    if (!press.startsWith(CHAT_LINK_PRESS)) return null;
+    if (!CHAT_LINK_PRESSED.test(press)) return null;
     const id = this.ctx.storage.sql.exec<{ id: string }>("SELECT id FROM chat_link_invitations WHERE press = ? AND settled_at IS NULL AND until > ?", press, now).toArray()[0]?.id;
     return id ? this.#invitation(id, now) : null;
   }
@@ -983,6 +983,8 @@ export const MAX_CHAT_REPOS = 10;
 
 /** How the word on the button of an invitation's card begins: it names an invitation, and is no person's own. */
 export const CHAT_LINK_PRESS = "link-";
+/** Such a word, whole: nothing else is one (a word made for one person's card may begin the same way, and is not of this length and alphabet). */
+export const CHAT_LINK_PRESSED = /^link-[0-9a-f]{64}$/;
 
 /** One repository a chat may work on, as the link was made: by whom, and what was verified then of the repository and of the chat (nothing, where an operator made it by hand). */
 export type ChatRepoLink = {

@@ -79,7 +79,9 @@ const world = {
   strangers: new Set<number>(),
   issued: 0,
 };
-const loginOf = (account: number) => `user${account}`;
+/** (An account can have been given another name since: by its number it is the same.) */
+const renamed = new Map<number, string>();
+const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 
 
 function installWorld() {
@@ -106,6 +108,7 @@ function installWorld() {
   world.lasts = 28_800;
   world.external.clear();
   world.admins.clear();
+  renamed.clear();
   world.backDown = false;
   world.givenBack = [];
   world.chatsDown = false;
@@ -1793,25 +1796,27 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(await links(byHand)).toEqual([PRIVATE]);
   });
 
+  // (For pressing the button of an invitation's card: see "confirmed in the chat, by a press on the card".)
+  let pressed = 0;
+  /** A press as the chat service reports it: who pressed is its word; what was pressed is the button's own value. */
+  const press = async (word: string, by: { openId: string; org?: string; app?: FeishuApp }) => {
+    const app = by.app ?? APP;
+    const answer: any = await receiveFeishu(env as any, app, {
+      schema: "2.0",
+      header: { event_id: `link-press-${++pressed}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
+      event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value: { aoa: "press", press: word } }, context: { open_chat_id: "oc_anywhere" } },
+    });
+    return answer.toast as { type: string; content: string };
+  };
+  /** An invitation whose repository was fixed by GitHub's number as it was made, and the word on its card's button. */
+  const invited = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link", fixed: number | null | undefined = world.repos.get(repo)?.id) => {
+    const made = (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, { ...ORIGIN, ...(typeof fixed === "number" ? { repo_id: fixed } : {}) })) as { id: string };
+    return { id: made.id, word: (await registry().chatLinkInvitation(made.id))!.press as string };
+  };
+  const connected = async () => (async (p) => (await authorised(p), p))(someone());
+  const REFUSED = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
+
   describe("confirmed in the chat, by a press on the card", () => {
-    let pressed = 0;
-    /** A press as the chat service reports it: who pressed is its word; what was pressed is the button's own value. */
-    const press = async (word: string, by: { openId: string; org?: string; app?: FeishuApp }) => {
-      const app = by.app ?? APP;
-      const answer: any = await receiveFeishu(env as any, app, {
-        schema: "2.0",
-        header: { event_id: `link-press-${++pressed}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
-        event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value: { aoa: "press", press: word } }, context: { open_chat_id: "oc_anywhere" } },
-      });
-      return answer.toast as { type: string; content: string };
-    };
-    /** An invitation whose repository was fixed by GitHub's number as it was made, and the word on its card's button. */
-    const invited = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link", fixed: number | null | undefined = world.repos.get(repo)?.id) => {
-      const made = (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, { ...ORIGIN, ...(typeof fixed === "number" ? { repo_id: fixed } : {}) })) as { id: string };
-      return { id: made.id, word: (await registry().chatLinkInvitation(made.id))!.press as string };
-    };
-    const connected = async () => (async (p) => (await authorised(p), p))(someone());
-    const REFUSED = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
 
     it("links on one press by someone who administers the repository and has connected their account here; the card says which chat, which repository and what it gives, and its button names the invitation only", async () => {
       const ann = await connected();
@@ -1915,6 +1920,36 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       world.external.add(outside);
       expect(await press((await invited(outside)).word, ann)).toEqual({ type: "warning", content: REFUSED });
       expect(await links(outside)).toEqual([]);
+    });
+
+    it("says on whose word it was done by the name their account bears now, not the one it bore when they authorised", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { id, word } = await invited(chat);
+      renamed.set(ann.account, "ann-now");
+      expect((await press(word, ann)).type).toBe("info");
+      expect((await registry().chatRepos(TENANT, chat))[0]).toMatchObject({ linked_by: "github:ann-now" });
+      expect(await rowsOf(registry(), "SELECT settled_by FROM chat_link_invitations WHERE id = ?", id)).toEqual([{ settled_by: "ann-now" }]);
+      // (A card pressed somewhere it was handed on to links the chat it was made for, and no other.)
+      expect(await links("oc_anywhere")).toEqual([]);
+    });
+
+    it("ends an authorisation GitHub no longer takes, where that is what GitHub says to their token; not for anything else that goes wrong", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { word } = await invited(chat);
+      // GitHub cannot be reached, or does not see the repository: theirs stands.
+      world.reposDown = true;
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      world.reposDown = false;
+      expect((await (await ann.grant()).status()).authorised).toBe(true);
+      // GitHub says the token is no good.
+      for (const [token, each] of world.tokens) if (each.account === ann.account) world.tokens.set(token, { ...each, good: false });
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect((await (await ann.grant()).status()).authorised).toBe(false);
+      expect(await links(chat)).toEqual([]);
     });
 
     it("does nothing where their authorisation is taken away while GitHub is asked", async () => {
@@ -2080,6 +2115,27 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       return { installation, repo };
     };
     const tenantOf = (installation: string) => registry().tenantForGithubInstallation(installation);
+
+    it("is never connected by a press on the card, also where the invitation's repository was fixed: the account's owner is told to use the address, and there it is connected as ever", async () => {
+      // (They connected their account here before the App came into it: how that is done is not what this is about.)
+      delete (env as any).GITHUB_APP_ID;
+      delete (env as any).GITHUB_APP_PRIVATE_KEY;
+      const owner = await connected();
+      Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+      const mine = personal(owner.account);
+      const chat = fresh();
+      // (As if it had been one of the tenant's when the invitation was made, and is under nobody's installation now.)
+      const { id, word } = await invited(chat, mine.repo, "link", world.repos.get(mine.repo)!.id);
+      expect(await press(word, owner)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(chat)).toEqual([]);
+      expect(await tenantOf(mine.installation)).toBeNull();
+      // The same invitation, in a browser: shown what else confirming does, and it does it.
+      const shown = await signIn(id, owner.account);
+      expect(shown.status).toBe(200);
+      expect((await post("link/confirm", confirmOf(await shown.text()))).status).toBe(200);
+      expect(await links(chat)).toEqual([mine.repo]);
+      expect(await tenantOf(mine.installation)).toBe(TENANT);
+    });
 
     it("tells whoever is not shown the confirmation where the App is installed and how to come back; and one who then adds the repository to the tenant's installation is shown it", async () => {
       // The tenant's installation does not cover this one yet: their token of the App does not see it at all.

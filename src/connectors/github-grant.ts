@@ -393,11 +393,21 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held) return "unconnected";
     const { judged } = await import("./github-link");
     const seen = await judged(this.env, invitation, held.token);
-    const now = (await this.#load())?.grant;
-    if (now?.version !== held.version) return "unknown";
+    // GitHub no longer takes their token: the authorisation is over, as wherever else that is found out.
+    if (seen === "token_refused") return await this.#refused(held.version), "unconnected";
     if (typeof seen === "string") return seen === "unknown" ? "unknown" : "no";
     if (seen.claims) return "no";
-    return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: now.login };
+    // On whose word it is done is said to the chat: by the name the account bears now, as GitHub says to their own
+    // token, and only if it is the account this authorisation is of (by its number). A name kept from when they
+    // authorised may be another's by now.
+    const asked = await github(held.token, "/user").catch(() => undefined);
+    if (!asked) return "unknown";
+    if (asked.status === 401) return await this.#refused(held.version), "unconnected";
+    const me = asked.ok ? ((await asked.json().catch(() => null)) as { id?: unknown; login?: unknown } | null) : null;
+    if (!me || me.id !== held.account || typeof me.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(me.login)) return "unknown";
+    // As it stands now, once everything has been asked: taken away or replaced meanwhile, what GitHub said is of an authorisation that is no longer the one held.
+    if ((await this.#load())?.grant?.version !== held.version) return "unknown";
+    return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: me.login };
   }
 
   /** For the operator: whether there is a grant and for which account. Never a token, nor what was asked. */

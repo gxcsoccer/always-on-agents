@@ -16,7 +16,7 @@ import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
 import { githubUnlinkChat, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
-import { CHAT_LINK_PRESS } from "../registry";
+import { CHAT_LINK_PRESSED } from "../registry";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantEnded, grantUnshown, grantHolds, grantInvitation, grantName, grantPressed, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -47,7 +47,7 @@ export const githubConnector: Connector = {
   invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   // (The one card of this connector's with choices on it: the confirmation of an issue whose repository the person had not written out whole.)
   // (A word of an invitation's card names the invitation, to whoever presses; any other is one person's own.)
-  pressed: (env, source, by, press) => (press.startsWith(CHAT_LINK_PRESS) ? linkPressed(env, source, by, press) : grantPressed(env, source, by, press)),
+  pressed: (env, source, by, press) => (CHAT_LINK_PRESSED.test(press) ? linkPressed(env, source, by, press) : grantPressed(env, source, by, press)),
   ended: grantEnded,
   unshown: grantUnshown,
   async http(request, env, path) {
