@@ -121,9 +121,9 @@ export class History {
     // in this conversation can supply their display name even outside the window.
     const authors = new Set<string>();
     // (A name with nothing of a name in it, punctuation or a picture, squeezes to the word that stands for someone
-    // whose name could not be shown: that is nobody's name, and names nobody.)
+    // whose name could not be shown: that is nobody's name, and names nobody, however it is capitalised: names are matched without regard to that.)
     const named = from && from !== "you" ? mentionToken(from) : undefined;
-    if (group && here && named && named !== mentionToken("")) {
+    if (group && here && named && named.toLowerCase() !== mentionToken("").toLowerCase()) {
       const mentions = this.#s.rows<InboxRow & { author_id: string }>(
         `SELECT i.*, json_extract(m.value, '$.id') AS author_id FROM inbox i JOIN json_each(i.data, '$.mentioned') m
          WHERE i.session_key = (SELECT session_key FROM sessions WHERE id = ?) AND i.source = 'feishu'

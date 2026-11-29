@@ -1647,6 +1647,48 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await endAll();
   });
 
+  it("says a link once, to the chat itself and under nobody's question, however many waited for it; and each of them goes on where they asked", async () => {
+    const ann = someone();
+    const bob = someone();
+    const room = fresh();
+    const hers = ann.at(room);
+    const his = bob.at(room);
+    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null });
+    model.replies([hand("甲的")], [say("")]);
+    await hers.says(`看下 ${PRIVATE}`);
+    model.replies([hand("乙的")], [say("")]);
+    await his.says(`我也要看 ${PRIVATE}`);
+    // One invitation for the chat and the repository, whoever asked: the second joins what waits for it.
+    const invitations = await rowsOf(registry(), "SELECT id FROM chat_link_invitations WHERE chat = ?", room);
+    expect(invitations).toHaveLength(1);
+    admin(41);
+    expect((await post("link/confirm", confirmOf(await (await signIn(invitations[0].id, 41)).text()))).status).toBe(200);
+    model.replies(...done("甲开始了"), ...done("乙开始了"));
+    await seenTo();
+    await rest(hers.stub);
+    // Told again, as the telling is until it is known to have been heard: still once.
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE chat_link_invitations SET tell_at = 1 WHERE id = ?", invitations[0].id);
+      await state.storage.setAlarm(Date.now());
+    });
+    await seenTo();
+    await rest(hers.stub);
+    const went = (words: string) => world.sent.filter((each) => each.type === "text" && String(each.content.text).includes(words)).map((each) => each.to);
+    // The announcement: one message of the chat's own, a reply to nobody.
+    expect(went("这个群绑定了")).toEqual([room]);
+    // Each of the two is answered as a reply to their own message.
+    expect(went("甲开始了")).toEqual([expect.stringMatching(new RegExp(`^reply:om_.*${ann.openId}_\\d+$`))]);
+    expect(went("乙开始了")).toEqual([expect.stringMatching(new RegExp(`^reply:om_.*${bob.openId}_\\d+$`))]);
+    // (The work started here is ended: places for work are the tenant's, and few.)
+    for (const { id } of await rowsOf(hers.stub, "SELECT id FROM tasks")) {
+      const before = model.remaining();
+      model.replies([say("")]);
+      await hers.stub.taskEvent(id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+      await rest(hers.stub);
+      model.keep(before);
+    }
+  });
+
   it("takes up what waits in the chat however the invitation was settled, and says what was done where it was asked, or not at all", async () => {
     const ann = someone();
     const room = fresh();

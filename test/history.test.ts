@@ -121,6 +121,8 @@ describe("reading further back in a conversation", () => {
       const alias = wrote("Alias", DAY, { key, by: "ou_third", data: { group: true, mentioned: [{ name: symbol ? "@someone" : "@Alias", id: ANN }], ...(symbol ? {} : { [kind]: true }) } });
       store.sql.exec("UPDATE inbox SET reply_to=? WHERE id IN (?,?)", here, words, alias);
       expect(read({ from: kind === "emoji" ? "🎉" : kind === "punctuation" ? "???" : "Alias" }, turn).messages).toEqual([]);
+      // (Nor by the stand-in word itself, however it is capitalised.)
+      if (symbol) for (const stand of ["someone", "Someone", "@SOMEONE"]) expect(read({ from: stand }, turn).messages, stand).toEqual([]);
       expect(read({ from: ANN }, turn).messages.map(m => m.text)).toEqual(["Release delayed"]);
     });
   });
