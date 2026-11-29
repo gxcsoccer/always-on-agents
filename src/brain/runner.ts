@@ -34,6 +34,9 @@ const MAX_RUN_ENTRIES = 5;
 const ABANDON_WHOLE_TRIES = 3;
 /** Under this, by its id: a run that was ended without its record being read, whose own items are given to no later run. */
 const SET_ASIDE = "set_aside:";
+/** Under this, by its id: what is still owed for a run ended that way (see `Runner.owed`), and until when it is tried. */
+const RUN_OWES = "run_owes:";
+const RUN_OWES_FOR_MS = 60 * 60_000;
 const RUN_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 300_000];
 /** The model sees at most this many transcript items; older ones are dropped from the front. */
 const MAX_TRANSCRIPT_ITEMS = 80;
@@ -885,11 +888,15 @@ export class Runner {
     const now = Date.now();
     const stage = (what: string, err: unknown) => this.#s.log("run_ended_bare_without", { run: runId, what, kind: err instanceof Error ? err.name : typeof err });
     // What is said, and where: worked out before the step, from nothing of the run's record.
+    // (Nowhere to say it is one thing: nothing is said. That it could not be found out just now is another: it is
+    // owed, kept with the run's end, and seen to later. See `owed`.)
     let line: { target: string; text: string } | undefined;
+    const owes: { line?: true; work?: true } = {};
     if (as === "failed") {
       try {
         line = this.#b.outbox.fixedLine("failed", run.session_id, runId);
       } catch (err) {
+        owes.line = true;
         stage("where to tell the person", err);
       }
     }
@@ -899,6 +906,8 @@ export class Runner {
       this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", as, now, as === "failed" ? reason.slice(0, 1_000) : null, runId);
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       this.#s.setMeta(`${SET_ASIDE}${runId}`, String(now));
+      // (Work it may have left half handed over is owed a look too, until that has been done in one piece below.)
+      this.#s.setMeta(`${RUN_OWES}${runId}`, JSON.stringify({ session: run.session_id, until: now + RUN_OWES_FOR_MS, ...owes, work: true }));
       // (Kept under the run's own key, once; sent by the outbox as any message is, tried again as any is. It is not
       // tied to the run: nothing about sending it reads what the run read.)
       if (line) this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", `abandoned:${runId}`, line.target, line.text, now, now);
@@ -917,17 +926,66 @@ export class Runner {
       this.#s.sql.exec("DELETE FROM items WHERE run_id = ? AND (is_user = 0 OR item LIKE '%\"_carried\":true%')", runId);
       this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `${SET_ASIDE}${runId}`);
     });
-    // Work it had begun to hand over and has not heard of is asked about (see `#abandonWhole`); not what waits in line.
-    also("its work asked about", () => {
-      for (const each of this.#s.rows<{ id: string }>("UPDATE tasks SET status = 'unconfirmed', updated_at = ? WHERE status = 'dispatching' AND id NOT IN (SELECT task_id FROM task_queued) AND session_key = (SELECT session_key FROM sessions WHERE id = ?) RETURNING id", now, run.session_id)) {
-        this.#s.sql.exec("INSERT OR IGNORE INTO unconfirmed (task_id, attempts, next_at) VALUES (?, 0, ?)", each.id, now);
-      }
-    });
+    also("what it owes seen to", () => this.owed(now));
     also("its request ended", () => {
       const carried = this.#b.requests.continuationOf(runId);
       if (carried && carried.status === "resuming") this.#b.requests.endRequest(carried.id, "failed", "the run that carried it on was abandoned");
     });
     this.#s.log("run_ended_bare", { run: runId, as });
+  }
+
+  /**
+   * What is still owed for runs that were ended without their record being read (see `#endBare`),
+   * seen to: the fixed line for the person, where the place to say it could not be found out when
+   * the run ended; and work the run had begun to hand over and not heard of, put to be asked about
+   * (its state and its place in that line in one step, or neither). Each is tried again at every
+   * look until it is done or its time is up; nothing is owed for ever.
+   */
+  owed(now: number): void {
+    for (const { key, value } of this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", RUN_OWES, `${RUN_OWES}\uffff`)) {
+      const runId = key.slice(RUN_OWES.length);
+      let owes: { session?: string; until?: number; line?: true; work?: true };
+      try {
+        owes = JSON.parse(value) as typeof owes;
+      } catch {
+        owes = {};
+      }
+      const session = owes.session;
+      if (typeof session !== "string" || !(Number(owes.until) > now)) {
+        this.#s.log("run_owed_given_up", { run: runId, line: owes.line === true, work: owes.work === true });
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", key);
+        continue;
+      }
+      const still = (what: string, err: unknown) => this.#s.log("run_still_owes", { run: runId, what, kind: err instanceof Error ? err.name : typeof err });
+      if (owes.line) {
+        try {
+          const line = this.#b.outbox.fixedLine("failed", session, runId);
+          if (line) this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", `abandoned:${runId}`, line.target, line.text, now, now);
+          delete owes.line;
+        } catch (err) {
+          still("the line", err);
+        }
+      }
+      if (owes.work) {
+        try {
+          this.#s.transaction(() => {
+            for (const each of this.#s.rows<{ id: string }>("UPDATE tasks SET status = 'unconfirmed', updated_at = ? WHERE status = 'dispatching' AND id NOT IN (SELECT task_id FROM task_queued) AND session_key = (SELECT session_key FROM sessions WHERE id = ?) RETURNING id", now, session)) {
+              this.#s.sql.exec("INSERT OR IGNORE INTO unconfirmed (task_id, attempts, next_at) VALUES (?, 0, ?)", each.id, now);
+            }
+          });
+          delete owes.work;
+        } catch (err) {
+          still("its work", err);
+        }
+      }
+      if (owes.line || owes.work) this.#s.setMeta(key, JSON.stringify(owes));
+      else this.#s.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    }
+  }
+
+  /** Whether something is still owed for a run ended that way: looked at again before long. */
+  owes(): boolean {
+    return this.#s.rows("SELECT 1 FROM meta WHERE key >= ? AND key < ? LIMIT 1", RUN_OWES, `${RUN_OWES}\uffff`).length > 0;
   }
 
   #abandonWhole(runId: string, reason: string): void {

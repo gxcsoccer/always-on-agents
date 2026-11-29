@@ -130,6 +130,12 @@ function bench(state: DurableObjectState) {
     outbox: {
       notify: (idem: string, sessionId: string, runId: string | null, text: string) => void log.push(["notify", idem, sessionId, runId, text]),
       notice: (which: string) => `notice:${which}`,
+      // As the outbox works it out: the conversation's place and the fixed words; not to be found out where the test says so.
+      fixedLine: (which: string, sessionId: string) => {
+        if (settings.noPlaceJustNow) throw new Error("storage hiccup");
+        const target = store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target;
+        return target ? { target, text: `notice:${which}` } : undefined;
+      },
       scrub: (which: string, value: unknown) => void log.push(["scrub", which, value]),
       // As the outbox picks it: where a carried request came from, else where the conversation is answered, else the scope's last known place.
       whereTo: (sessionId: string, bound?: { continuation?: { target?: string } }) => {
@@ -1775,6 +1781,49 @@ describe("the run loop, by itself", () => {
         expect(run(id).status).toBe("done");
         expect(inbox()[0].status).toBe("done");
         expect(store.meta("active_run")).toBeUndefined();
+      });
+    });
+
+    it("keeps what it owes for a run ended without its record being read until it can be done: the line for the person, and work left half handed over", async () => {
+      await within(async ({ runner, event, store, run, settings }) => {
+        event("hello");
+        const id = (await runner.next())!;
+        const session = run(id).session_id;
+        store.sql.exec("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'half', 'call_half', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions WHERE id = ?", session);
+        // Entered far too often. As it is ended, where to tell the person cannot be found out, and work cannot be put to be asked about.
+        store.sql.exec("UPDATE runs SET entries = 20 WHERE id = ?", id);
+        (settings as any).noPlaceJustNow = true;
+        store.sql.exec("ALTER TABLE unconfirmed RENAME TO unconfirmed_away");
+        await runner.execute(id);
+        expect(run(id)).toMatchObject({ status: "failed", error: "the run kept failing and was abandoned" });
+        expect(store.rows("SELECT 1 FROM outbox WHERE idem = ?", `abandoned:${id}`)).toEqual([]);
+        // Neither half of the hand-over's release happened without the other.
+        expect(store.rows("SELECT status FROM tasks WHERE id = 'half'")).toEqual([{ status: "dispatching" }]);
+        expect(runner.owes()).toBe(true);
+        // Still not: still owed, nothing lost.
+        runner.owed(Date.now());
+        expect(runner.owes()).toBe(true);
+        // Both can be done again: done, once, and nothing more is owed.
+        (settings as any).noPlaceJustNow = false;
+        store.sql.exec("ALTER TABLE unconfirmed_away RENAME TO unconfirmed");
+        runner.owed(Date.now());
+        runner.owed(Date.now());
+        expect(store.rows("SELECT run_id, text FROM outbox WHERE idem = ?", `abandoned:${id}`)).toEqual([{ run_id: null, text: "notice:failed" }]);
+        expect(store.rows("SELECT status FROM tasks WHERE id = 'half'")).toEqual([{ status: "unconfirmed" }]);
+        expect(store.rows("SELECT task_id FROM unconfirmed")).toEqual([{ task_id: "half" }]);
+        expect(runner.owes()).toBe(false);
+      });
+      // What stays owed past its time is given up, and said to be.
+      await within(async ({ runner, event, store, run, settings }) => {
+        event("hello");
+        const id = (await runner.next())!;
+        store.sql.exec("UPDATE runs SET entries = 20 WHERE id = ?", id);
+        (settings as any).noPlaceJustNow = true;
+        await runner.execute(id);
+        expect(run(id).status).toBe("failed");
+        expect(runner.owes()).toBe(true);
+        runner.owed(Date.now() + 61 * 60_000);
+        expect(runner.owes()).toBe(false);
       });
     });
 

@@ -331,6 +331,7 @@ export class BrainAgent extends DurableObject<Env> {
     this.#listed();
     let failed = false;
     try {
+      this.#runner.owed(Date.now());
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
       this.#housekeeping(Date.now());
@@ -379,6 +380,8 @@ export class BrainAgent extends DurableObject<Env> {
       const at = part.nextWakeAt(now);
       if (at != null) candidates.push(at);
     }
+    // What is still owed for a run that was ended without its record being read is seen to again before long.
+    if (this.#runner.owes()) candidates.push(now + 30_000);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
@@ -437,7 +440,10 @@ export class BrainAgent extends DurableObject<Env> {
       );
       this.#store.sql.exec("UPDATE work SET state = 'unknown' WHERE state = 'open' AND id NOT IN (SELECT id FROM tasks) AND id NOT IN (SELECT id FROM continuations) AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
-      this.#store.sql.exec("DELETE FROM runs WHERE status != 'running' AND ended_at < ?", old);
+      // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
+      for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
+        for (const prefix of ["sources:", "history:", "personal:", "set_aside:", "run_owes:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+      }
       // (By when it last was due, not by when it was set: one set long ago that has only now fired
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
       // And not while a firing of it is still to be taken up, however late it fired.

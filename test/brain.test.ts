@@ -2040,6 +2040,10 @@ describe("records and limits", () => {
       sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, status, received_at) VALUES ('t', 'old-done', 'message', 'old', '{}', 'an old secret', 'done', ?)", longAgo);
       sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, status, received_at) VALUES ('t', 'old-pending', 'message', 'old', ?, 'pending', ?)", JSON.stringify({ kind: "human", id: "alice", explicit: true }), longAgo);
       sql.exec("INSERT INTO outbox (idem, target, text, status, next_at, created_at) VALUES ('old', '{}', 'old message', 'sent', 0, ?)", longAgo);
+      // A run that ended long ago, with what was kept beside it by its id: what it read under, what it read back.
+      sql.exec("INSERT INTO runs (id, session_id, status, started_at, ended_at) VALUES ('r_old', 's_old', 'done', ?, ?)", longAgo, longAgo);
+      for (const key of ["sources:r_old", "history:r_old", "personal:r_old", "set_aside:r_old", "run_owes:r_old"]) sql.exec("INSERT INTO meta (key, value) VALUES (?, '[]')", key);
+      sql.exec("INSERT INTO meta (key, value) VALUES ('sources:r_other', '[]')");
       // The index of work, as a version without it could leave it: rows still open for a task that ended long ago, for a
       // request that was answered long ago, and for something that is gone altogether; and one for a task still running.
       const work = (id: string, at: number) => sql.exec("INSERT INTO work (id, worker, session_key, person, state, created_at, updated_at) VALUES (?, 'sandbox', 'old', 'alice', 'open', ?, ?)", id, at, at);
@@ -2067,6 +2071,8 @@ describe("records and limits", () => {
     const state = await stub.inspect();
     const texts = state.recent_events.map((e: any) => e.text);
     expect(state.outbox.find((m: any) => m.text === "old message")).toBeUndefined();
+    // The old run is gone, and with it everything kept beside it by its id; what is kept beside another is not touched.
+    expect(await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT key FROM meta WHERE key LIKE '%:r_old' OR key = 'sources:r_other' ORDER BY key").toArray())).toEqual([{ key: "sources:r_other" }]);
     // Each open row was given the end of what it points at first; then what ended long ago went with it, and nothing open or recent.
     const kept = await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT id, state FROM work WHERE id LIKE 'w_%' ORDER BY id").toArray());
     expect(kept).toEqual([{ id: "w_req_answered", state: "unknown" }, { id: "w_req_off", state: "cancelled" }, { id: "w_running", state: "open" }, { id: "w_task_new", state: "failed" }]);
