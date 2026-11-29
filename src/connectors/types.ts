@@ -473,6 +473,15 @@ export interface Channel {
    */
   under?(target: Target): string | undefined;
   /**
+   * The place of a conversation's own, made out from an address something of that conversation
+   * was once answered at: where a message goes that is the conversation's and under no one
+   * message of it (a chat itself; a thread, by a message that is in it; a person's own chat).
+   * Only where the address is shown to be of that very conversation of that scope; undefined
+   * otherwise, and nothing is then taken for its place. (For what was set before the place it was
+   * set at was kept: see timers.)
+   */
+  settled?(scope: Scope, sessionKey: string, target: Target): Target | undefined;
+  /**
    * The message this one was written in reply to, where the Brain was never sent it (a group
    * sends the agent only what mentions it). Asked once, before the run that takes the message
    * up, with a limit on how long it may take; nothing depends on it. Its words are given only

@@ -14,8 +14,7 @@ import type { Env } from "../env";
 import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, readsHistory, threadBackground } from "./history";
-import { under } from "../connectors";
-import { TIMER_FROM_BEFORE as BEFORE, TIMER_TO_BE_SET_ANEW as TO_BE_SET_ANEW } from "./schema";
+import { placeOfTimer } from "./timers";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
@@ -180,23 +179,8 @@ export class Runner {
     if (event.source === "worker") return ofTask(id);
     const watched = event.data ? (JSON.parse(event.data) as { task_id?: unknown }).task_id : undefined;
     if (typeof watched === "string") return ofTask(watched);
-    const kept = this.#s.rows<{ target: string | null; before: number }>("SELECT target, before FROM timer_where WHERE timer_id = ?", id)[0];
-    if (kept?.before !== BEFORE) return kept?.target ?? null;
-    // One set before places were kept: its place is made out once, as it first fires, and is its place from then on
-    // (it does not follow the conversation about). From where its conversation is answered: a conversation that
-    // is one place whoever writes (a thread, a private chat) is that place; one where each message is answered
-    // under that message (a chat's own) is the chat, under no one message. Where nothing says where the
-    // conversation is answered, it has none: it is kept, and marked as to be set anew (see list_timers).
-    const last = this.#s.rows<{ target: string | null }>("SELECT target FROM sessions WHERE session_key = ?", event.session_key)[0]?.target;
-    let made: string | null = null;
-    try {
-      const target = last ? (JSON.parse(last) as Target) : undefined;
-      if (target) made = JSON.stringify(under(target) === undefined ? target : { ...target, address: Object.fromEntries(Object.entries(target.address).filter(([key]) => key !== "message_id")) });
-    } catch {
-      made = null;
-    }
-    this.#s.sql.exec("UPDATE timer_where SET target = ?, before = ? WHERE timer_id = ?", made, made === null ? TO_BE_SET_ANEW : 0, id);
-    return made;
+    // (Its place as kept; of one from before places were kept that was waiting already as they began to be, made out now: see placeOfTimer.)
+    return placeOfTimer(this.#s, id, event.session_key);
   }
 
   /** Starts a run over exactly these messages, those of them still pending. Anything that arrived since waits for the next. */

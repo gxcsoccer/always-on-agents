@@ -208,6 +208,15 @@ export function under(target: Target): string | undefined {
   }
 }
 
+/** The place of a conversation's own, made out from an address it was once answered at, where its connector can show the address is that conversation's (see Channel.settled). Never throws. */
+export function settled(scope: Scope, sessionKey: string, target: Target): Target | undefined {
+  try {
+    return byName.get(target.connector)?.channel?.settled?.(scope, sessionKey, target);
+  } catch {
+    return undefined;
+  }
+}
+
 /** The message one was written in reply to, where the connector can fetch it. Never throws; undefined where it does not apply. */
 export async function quoted(env: Env, name: string, scope: Scope, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined> {
   const ask = byName.get(name)?.channel?.quoted;

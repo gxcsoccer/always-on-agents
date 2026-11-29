@@ -2,10 +2,37 @@
  * Timers: a due timer becomes an event in the inbox; it never runs the agent directly. One part
  * of the Brain, on the shared store.
  */
+import { settled } from "../connectors";
+import type { Target } from "../events";
+import { TIMER_FROM_BEFORE, TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type BrainStore, type Row, TERMINAL_TASK, type Wakes } from "./store";
 
 /** How many times a repeating timer comes round before it ends by itself. */
 export const REPEATS = 50;
+
+/**
+ * The place a timer speaks at, as it is kept: its target, or null where it has none. One set before
+ * places were kept has its place made out here, once, and kept from then on (it does not follow its
+ * conversation about): from where that conversation was last answered, where the connector of that
+ * address shows it to be that very conversation's (see Channel.settled). Where that cannot be shown
+ * it has none, and is marked as to be set anew: it is kept, with when it is next due, fires
+ * nothing, and is shown so where timers are listed.
+ */
+export function placeOfTimer(store: BrainStore, id: string, sessionKey: string): string | null {
+  const kept = store.rows<{ target: string | null; before: number }>("SELECT target, before FROM timer_where WHERE timer_id = ?", id)[0];
+  if (kept?.before !== TIMER_FROM_BEFORE) return kept?.target ?? null;
+  const last = store.rows<{ target: string | null }>("SELECT target FROM sessions WHERE session_key = ?", sessionKey)[0]?.target;
+  let made: string | null = null;
+  try {
+    const own = last ? settled(store.scope(), sessionKey, JSON.parse(last) as Target) : undefined;
+    made = own ? JSON.stringify(own) : null;
+  } catch {
+    made = null;
+  }
+  store.sql.exec("UPDATE timer_where SET target = ?, before = ? WHERE timer_id = ?", made, made === null ? TIMER_TO_BE_SET_ANEW : 0, id);
+  if (made === null) store.log("timer_to_be_set_anew", { timer: id });
+  return made;
+}
 
 export class Timers implements Wakes {
   readonly #s: BrainStore;
@@ -33,6 +60,13 @@ export class Timers implements Wakes {
       );
       for (const timer of this.#s.rows<Row>("SELECT * FROM timers WHERE status = 'active' AND due_at <= ?", now)) {
         const data = timer.data ? JSON.parse(timer.data) : {};
+        // One of the agent's own (not a watch over work, which speaks where the work was asked for) that was set
+        // before places were kept and whose place cannot be made out: it is not fired, moved on or ended. It stays
+        // as it is, to be seen, cancelled and set again by whoever it is for.
+        if (!data.task_id) {
+          const where = this.#s.rows<{ before: number }>("SELECT before FROM timer_where WHERE timer_id = ?", timer.id)[0]?.before;
+          if (where === TIMER_TO_BE_SET_ANEW || (where === TIMER_FROM_BEFORE && placeOfTimer(this.#s, String(timer.id), String(timer.session_key)) === null)) continue;
+        }
         // A watchdog for a task that already ended has nothing to say.
         const stale = data.task_id && TERMINAL_TASK.has(this.#s.rows<Row>("SELECT status FROM tasks WHERE id = ?", data.task_id)[0]?.status);
         // Until when it repeats: fixed the first time it is found due, as its first round and the
@@ -69,6 +103,6 @@ export class Timers implements Wakes {
   }
 
   nextWakeAt(_now: number): number | null {
-    return this.#s.rows<{ due_at: number | null }>("SELECT MIN(due_at) AS due_at FROM timers WHERE status = 'active'")[0]?.due_at ?? null;
+    return this.#s.rows<{ due_at: number | null }>("SELECT MIN(due_at) AS due_at FROM timers WHERE status = 'active' AND id NOT IN (SELECT timer_id FROM timer_where WHERE before = ?)", TIMER_TO_BE_SET_ANEW)[0]?.due_at ?? null;
   }
 }

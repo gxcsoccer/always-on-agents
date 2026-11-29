@@ -696,17 +696,6 @@ describe("tasks and approvals", () => {
       await wake(stub);
       const sent = await sentTo(stub);
       expect(sent.filter(([kind]) => kind === "msg")).toEqual([["msg", "A"], ["msg", "A"]]);
-      // (A timer set before places were kept has none: what it says goes where the conversation was last answered, as it did.)
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_old', 1, 'chat', 'an old one', 1); INSERT INTO timer_where (timer_id, target, before) VALUES ('tmr_old', NULL, 1)"));
-      model.replies([call("send_message", { text: "from an old timer" })], [say("")]);
-      await wake(stub);
-      expect((await sentTo(stub)).at(-1)).toEqual(["msg", "B"]);
-      // (One with no place and not from before, however it came to be so: it says what it has to say nowhere, not to whoever spoke last.)
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_lost', 1, 'chat', 'a lost one', 1)"));
-      model.replies([call("send_message", { text: "from a timer with no place" })], [say("")]);
-      await wake(stub);
-      expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
-      expect(await sentTo(stub)).toHaveLength(3);
     });
 
     it("makes out the place of a timer set before places were kept once, as it first fires, and keeps to it; one whose place cannot be made out is kept, says nothing, and is shown as to be set anew", async () => {
@@ -738,21 +727,36 @@ describe("tasks and approvals", () => {
       await wake(stub);
       expect(await lastTo()).toEqual(inThread);
       expect(await whereOf("tmr_thread")).toEqual({ address: inThread, before: 0 });
-      // Of a conversation nothing says where to answer: kept, with nowhere to speak, and shown so when timers are listed.
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_lost', 'thread:lost', 1, 1)"));
+      // One whose place cannot be made out is not fired at all: of a conversation nothing says where to answer, and of one
+      // whose last address is another thread's. Each stays as it was (due, not ended), is shown as to be set anew
+      // where timers are listed, and does not keep the scope waking for it.
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_lost', 'thread:lost', 1, 1)");
+        state.storage.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s_other', 'thread:t2', ?, 1, 1)", JSON.stringify({ connector: "feishu", address: inThread }));
+      });
       await old("tmr_lost", "thread:lost");
-      model.replies([call("send_message", { text: "nowhere" })], [say("")]);
+      await old("tmr_other", "thread:t2");
+      const calls = modelCalls.length;
       await wake(stub);
-      expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
+      expect(modelCalls.length).toBe(calls);
       expect(await whereOf("tmr_lost")).toEqual({ address: null, before: 2 });
-      // (Still to fire again, as one that repeats would be.)
-      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE timers SET status = 'active', due_at = ? WHERE id = 'tmr_lost'", Date.now() + 86_400_000));
+      expect(await whereOf("tmr_other")).toEqual({ address: null, before: 2 });
+      expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT id, status, due_at FROM timers WHERE id IN ('tmr_lost', 'tmr_other') ORDER BY id").toArray())).toEqual([
+        { id: "tmr_lost", status: "active", due_at: 1 },
+        { id: "tmr_other", status: "active", due_at: 1 },
+      ]);
+      expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT 1 FROM inbox WHERE source = 'timer' AND json_extract(principal, '$.id') IN ('tmr_lost', 'tmr_other')").toArray())).toEqual([]);
       model.replies([call("list_timers", {})], [say("")]);
       await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_2" });
       await wake(stub);
       const listed = toolOutputs().at(-1).timers as { id: string; has_nowhere_to_speak?: string }[];
+      expect(listed.filter((each) => each.has_nowhere_to_speak).map((each) => each.id).sort()).toEqual(["tmr_lost", "tmr_other"]);
       expect(listed.find((each) => each.id === "tmr_lost")?.has_nowhere_to_speak).toMatch(/cancel it and set it again/);
-      expect(listed.filter((each) => each.has_nowhere_to_speak)).toHaveLength(1);
+      // Cancelled like any other.
+      model.replies([call("cancel_timer", { id: "tmr_lost" })], [say("")]);
+      await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_3" });
+      await wake(stub);
+      expect(toolOutputs().at(-1)).toMatchObject({ ok: true });
     });
 
     it.each([true, false])("gives work under way as places begin to be kept the place it was asked for at where that is still on record, and otherwise none: never whoever spoke last (on record: %s)", async (kept) => {

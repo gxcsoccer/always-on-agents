@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, verifySignature } from "../src/connectors/feishu";
+import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, settledFeishu, verifySignature } from "../src/connectors/feishu";
 import { privateSessionKey } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 
@@ -477,5 +477,43 @@ describe("showing something to one member of a chat", () => {
     expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1", thread: "1" } })).toBeUndefined();
     // Not for another app's chat, nor without knowing whom.
     expect(asideFeishu({ app_id: "cli_other", tenant_key: "t" }, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1" } })).toBeUndefined();
+  });
+});
+
+describe("the place of a conversation's own, made out from an address it was once answered at", () => {
+  const chat = { tenant: "t", kind: "chat" as const, id: "oc_room" };
+  const person = { tenant: "t", kind: "user" as const, id: "ou_ann" };
+  const at = (address: Record<string, string>) => ({ connector: "feishu", address });
+  const own = privateSessionKey("feishu", { app_id: "cli_x", tenant_key: "org" });
+
+  it("is the chat under no message, a thread by a message in it, or a person's own chat: only where the address is that conversation's", () => {
+    // A chat's own conversation: the chat, whichever message it was last answered under.
+    expect(settledFeishu(chat, "chat", at({ app_id: "cli_x", chat_id: "oc_room", message_id: "om_1" }))).toEqual(at({ app_id: "cli_x", chat_id: "oc_room" }));
+    // A thread: by the message, in that thread; one from before threads were named in addresses is the conversation's own thread.
+    expect(settledFeishu(chat, "thread:t1", at({ app_id: "cli_x", chat_id: "oc_room", message_id: "om_2", thread: "1", thread_id: "t1" }))).toEqual(at({ app_id: "cli_x", chat_id: "oc_room", message_id: "om_2", thread: "1", thread_id: "t1" }));
+    expect(settledFeishu(chat, "thread:t1", at({ app_id: "cli_x", chat_id: "oc_room", message_id: "om_2", thread: "1" }))).toEqual(at({ app_id: "cli_x", chat_id: "oc_room", message_id: "om_2", thread: "1", thread_id: "t1" }));
+    // A person's own chat with the app.
+    expect(settledFeishu(person, own, at({ app_id: "cli_x", chat_id: "oc_p2p" }))).toEqual(at({ app_id: "cli_x", chat_id: "oc_p2p" }));
+    expect(settledFeishu(person, own, at({ app_id: "cli_x", open_id: "ou_ann" }))).toEqual(at({ app_id: "cli_x", open_id: "ou_ann" }));
+  });
+
+  it.each([
+    ["another chat's", chat, "chat", { app_id: "cli_x", chat_id: "oc_other", message_id: "om_1" }],
+    ["a thread's, for the chat's own conversation", chat, "chat", { app_id: "cli_x", chat_id: "oc_room", message_id: "om_1", thread: "1", thread_id: "t1" }],
+    ["another thread's", chat, "thread:t2", { app_id: "cli_x", chat_id: "oc_room", message_id: "om_2", thread: "1", thread_id: "t1" }],
+    ["not in a thread, for a thread", chat, "thread:t1", { app_id: "cli_x", chat_id: "oc_room", message_id: "om_2" }],
+    ["a thread with no message to go by", chat, "thread:t1", { app_id: "cli_x", chat_id: "oc_room", thread: "1", thread_id: "t1" }],
+    ["one member's alone", chat, "chat", { app_id: "cli_x", chat_id: "oc_room", visible_to: "ou_ann" }],
+    ["a person's, for a chat", chat, "chat", { app_id: "cli_x", open_id: "ou_ann" }],
+    ["through another app, for a private conversation", person, own, { app_id: "cli_y", chat_id: "oc_p2p" }],
+    ["another person's", person, own, { app_id: "cli_x", open_id: "ou_bob" }],
+    ["a conversation that is not their private one", person, "dm", { app_id: "cli_x", chat_id: "oc_p2p" }],
+    ["one with no app", chat, "chat", { chat_id: "oc_room" }],
+  ] as const)("is none from an address that is %s", (_what, scope, session, address) => {
+    expect(settledFeishu(scope, session, at(address as Record<string, string>))).toBeUndefined();
+  });
+
+  it("is none from an address of another connector", () => {
+    expect(settledFeishu(chat, "chat", { connector: "console", address: { app_id: "cli_x", chat_id: "oc_room" } })).toBeUndefined();
   });
 });

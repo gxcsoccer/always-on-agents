@@ -87,7 +87,7 @@ export const feishuConnector: Connector = {
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
   // Feishu drops a repeat of the same message within an hour.
-  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
+  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
   tools: [readDocument],
   holds: (env, scope, condition, generation) => authorisationHolds(env, scope, condition, generation),
 };
@@ -682,6 +682,33 @@ export function asideFeishu(origin: Record<string, string>, person: string, from
 export function underFeishu(target: Target): string | undefined {
   const { message_id: messageId, thread, visible_to: only, open_id: openId } = target.address;
   return target.connector === "feishu" && messageId && /^[A-Za-z0-9_-]{1,100}$/.test(messageId) && thread !== "1" && !only && !openId ? `feishu:message:${messageId}` : undefined;
+}
+
+/**
+ * The place of a conversation's own, from an address it was once answered at (see Channel.settled).
+ * A chat's own conversation: the chat, under no message, where the address is of the very chat the
+ * scope is. A thread's: the message the address names, in the thread, where the address is of that
+ * chat, says it is in a thread, and does not say another thread than the conversation's (an address
+ * from before threads were named in them says none: it was taken from a message of that conversation,
+ * which is what puts a message in it). A person's own chat with the app: that chat, where the scope
+ * is a person's and the conversation is their private one through that very app.
+ */
+export function settledFeishu(scope: Scope, sessionKey: string, target: Target): Target | undefined {
+  const { app_id: appId, chat_id: chatId, open_id: openId, message_id: messageId, thread, thread_id: threadId, visible_to: only } = target.address;
+  const plain = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value);
+  if (target.connector !== "feishu" || !plain(appId) || only) return undefined;
+  if (scope.kind === "chat") {
+    if (chatId !== scope.id || openId) return undefined;
+    if (sessionKey === "chat") return thread === "1" ? undefined : { connector: "feishu", address: { app_id: appId, chat_id: chatId } };
+    const of = /^thread:([A-Za-z0-9_-]{1,100})$/.exec(sessionKey)?.[1];
+    if (!of || thread !== "1" || !plain(messageId) || (threadId !== undefined && threadId !== of)) return undefined;
+    return { connector: "feishu", address: { app_id: appId, chat_id: chatId, message_id: messageId, thread: "1", thread_id: of } };
+  }
+  if (scope.kind === "user" && sessionKey.startsWith("private:feishu:") && sessionKey.includes(JSON.stringify(["app_id", appId])) && thread !== "1") {
+    if (plain(chatId) && !openId) return { connector: "feishu", address: { app_id: appId, chat_id: chatId } };
+    if (plain(openId) && !chatId && openId === scope.id) return { connector: "feishu", address: { app_id: appId, open_id: openId } };
+  }
+  return undefined;
 }
 
 export async function deliverFeishu(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt | void> {
