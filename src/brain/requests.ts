@@ -685,6 +685,11 @@ export class Requests implements Wakes {
   }
 
   /** Whether the person was ever told that what this request asked for is under way: it was handed over, whatever it waits on now. */
+  /** Whether a request waits on this way in, or is being carried on from it. */
+  waitsOn(interaction: string): boolean {
+    return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status IN ('waiting', 'resuming', 'answering') LIMIT 1", interaction).length > 0;
+  }
+
   promised(id: string): boolean {
     return this.#s.rows("SELECT 1 FROM outbox WHERE idem >= ? AND idem < ? LIMIT 1", `underway:${id}:`, `underway:${id};`).length > 0;
   }

@@ -403,7 +403,7 @@ export class GithubGrant extends DurableObject<Env> {
    * another repository, the same thing asked again with its repository named whole: none of them
    * is ever sent on a confirmation given to, or still open for, an earlier one.
    */
-  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | "same"> {
+  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | { same: string }> {
     const stored = (await this.#load()) ?? { who, generation: 1, pending: [] };
     if (!same(stored.who, who)) throw new Error("this record belongs to someone else");
     const before = await this.op(call);
@@ -413,7 +413,9 @@ export class GithubGrant extends DurableObject<Env> {
     if (place && what.kind === undefined) {
       // (Also one they have confirmed that is not sent yet, as it waits for them to authorise: what they ask for now is what they want.)
       const open = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session);
-      if (place.confirm && open.some(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body)) return "same";
+      // (Which confirmation that is, is said with it: whoever asks knows whether anything of theirs waits on it.)
+      const shown = place.confirm && open.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
+      if (shown) return { same: shown[1].confirm!.id };
       for (const [key, each] of open) {
         const over: Op = { ...each, stage: "failed", why: "superseded", confirm: { ...each.confirm!, state: "superseded", decided_at: now } };
         void this.ctx.storage.put(key, over);
@@ -1376,9 +1378,17 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     return { error: `the person has not written that repository out whole themselves, so the issue has to be shown to them to confirm first, and this one is too long to be shown whole on a card; ${none}. Make the body shorter and call this again; or, if they write the repository out themselves (as owner/name), it needs no card` };
   }
   const place = { session: context.sessionKey ?? "", where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
-  const op = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name, raw: String(args.body ?? "").trim() } } : {}) } : undefined));
+  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name, raw: String(args.body ?? "").trim() } } : {}) } : undefined);
+  let op = kept ?? (await begin());
+  // Exactly this is kept as before the person on a card. That is so only while a request here waits on that card:
+  // one kept there whose wait was never kept here (the answer to keeping it was lost, say) is before nobody. It is
+  // over, and this is put before them afresh.
+  if (typeof op === "object" && "same" in op && context.waits && !context.waits(`github.confirm.${name}.${op.same}`)) {
+    await grant.confirmUnshown(op.same);
+    op = await begin();
+  }
   if (op === "full") return { error: `too many issues and comments were asked for and are still being kept track of for this person; ${none}. Try again later` };
-  if (op === "same") return { error: "exactly this issue is already before the person on a confirmation card, and only their pressing confirm on it has it created; nothing was created and no new card was sent. Nothing they write in the chat confirms it: tell them to press 「确认创建」 (or 「取消」) on that card" };
+  if ("same" in op) return { error: "exactly this issue is already before the person on a confirmation card, and only their pressing confirm on it has it created; nothing was created and no new card was sent. Nothing they write in the chat confirms it: tell them to press 「确认创建」 (or 「取消」) on that card" };
   if (op.generation !== standing.generation) return changed(kind);
   // Put before the person to confirm, and not confirmed (yet): nothing is sent. While it is
   // before them the request waits on that, as it would on their authorisation: the card goes to

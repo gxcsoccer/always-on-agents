@@ -4106,6 +4106,21 @@ describe("confirming an issue whose repository the person did not write out whol
     expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:2,outputs:"waiting"});
     expect(created()).toEqual([]);
   });
+  it("a lost reply from draft creation still lets the person ask again",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at(); const prior=here.cards().length;
+    await runInDurableObject(await ann.grant(),async(inst:any)=>{
+      const proto=Object.getPrototypeOf(inst); const original=proto.begin;
+      proto.begin=async function(...args:any[]){proto.begin=original;await original.apply(this,args);throw new Error("reply lost after the draft was saved");};
+    });
+    model.replies([proposes()],[say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(here.cards()).toHaveLength(prior);
+    expect(Object.values(await ops(ann)).filter(each=>each.confirm?.state==="shown")).toHaveLength(1);
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
+  });
   it("shows them, alone, the exact repository, title and whole body when the name and the owner came in separate messages, and creates it once when they press confirm: never on a word in the chat", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();

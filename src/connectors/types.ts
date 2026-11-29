@@ -416,6 +416,13 @@ export interface ToolContext {
    */
   relied?(from: "said" | "recent", index: number): void;
   /**
+   * Whether a request of this conversation's Brain waits, now, on one of this connector's ways in
+   * (a `Waiting.interaction` it returned before), or is being carried on from it. For a tool that
+   * keeps something of its own about a way in: what it keeps is before the person only while this
+   * is so.
+   */
+  waits?(interaction: string): boolean;
+  /**
    * To be called by a tool that has read something, before it returns: the call that would read
    * the same thing again, in the tool's own canonical form, and a name for the very thing that
    * was read as the outside system resolved it (a link can come to point elsewhere). Kept by the
