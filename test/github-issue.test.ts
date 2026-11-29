@@ -54,6 +54,7 @@ const world = {
   listingDown: false,
   /** GitHub does not answer when asked about a repository. */
   reposDown: false,
+  userDown: false,
   /** GitHub gives no answer to a renewal. */
   renewalsDown: false,
   duringWrite: undefined as undefined | (() => unknown),
@@ -99,6 +100,7 @@ function installWorld() {
   world.dropAnswers = 0;
   world.listingDown = false;
   world.reposDown = false;
+  world.userDown = false;
   world.gitDown = false;
   world.appDown = false;
   world.renewalsDown = false;
@@ -206,6 +208,7 @@ function installWorld() {
     const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_");
     const user = world.tokens.get(bearer);
     if (!tenant && !user?.good) return Response.json({ message: "Bad credentials" }, { status: 401 });
+    if (url.pathname === "/user" && world.userDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (url.pathname === "/user") return Response.json({ id: user!.account, login: loginOf(user!.account) });
     if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
     // One issue, and its comments.
@@ -2129,6 +2132,28 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect(await press(word, owner)).toEqual({ type: "warning", content: REFUSED });
       expect(await links(chat)).toEqual([]);
       expect(await tenantOf(mine.installation)).toBeNull();
+      // Where GitHub cannot say just then whose account theirs is, the authorisation stands; where it says their token
+      // is no good (as it is asked that, the repository having been seen with it a moment before), it is ended.
+      world.userDown = true;
+      expect(await press(word, owner)).toEqual({ type: "warning", content: REFUSED });
+      world.userDown = false;
+      expect((await (await owner.grant()).status()).authorised).toBe(true);
+      const lapsing = await (async () => {
+        delete (env as any).GITHUB_APP_ID;
+        delete (env as any).GITHUB_APP_PRIVATE_KEY;
+        const other = await connected();
+        Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+        return other;
+      })();
+      const theirs = personal(lapsing.account);
+      const second = await invited(fresh(), theirs.repo, "link", world.repos.get(theirs.repo)!.id);
+      world.duringRepo = async () => {
+        world.duringRepo = undefined;
+        for (const [token, each] of world.tokens) if (each.account === lapsing.account) world.tokens.set(token, { ...each, good: false });
+      };
+      expect(await press(second.word, lapsing)).toEqual({ type: "warning", content: REFUSED });
+      expect((await (await lapsing.grant()).status()).authorised).toBe(false);
+      expect(await tenantOf(theirs.installation)).toBeNull();
       // The same invitation, in a browser: shown what else confirming does, and it does it.
       const shown = await signIn(id, owner.account);
       expect(shown.status).toBe(200);

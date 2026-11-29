@@ -249,6 +249,7 @@ export async function judged(env: Env, invitation: ChatLinkInvitation, token: st
     if ((await registry(env).tenantForGithubInstallation(over.id)) !== null) return "elsewhere";
     if (!over.account.personal) return "organisation_not_connected";
     const asked = await github(token, "/user");
+    if (asked.status === 401) return "token_refused";
     const me = (asked.ok ? await asked.json().catch(() => null) : null) as { id?: unknown } | null;
     if (!me || typeof me.id !== "number") return "unknown";
     if (me.id !== over.account.id) return "not_the_owner";
