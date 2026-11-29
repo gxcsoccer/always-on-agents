@@ -6,7 +6,7 @@
  * hearing so (unverified). The Brain builds this part on its own database; what it needs from the
  * rest of the Brain it is handed (OutboxHost).
  */
-import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, under } from "../connectors";
+import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
 import { type Target, isPrivateSession } from "../events";
 import type { Continuation, Requests } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
@@ -33,6 +33,7 @@ const NOTICES = {
   withheld: { en: "I stopped before finishing: the authorisation for what I was reading has ended. Please ask again.", zh: "我在完成之前停下了：读取所依据的授权已经结束。请再问一次。" },
   retired: { en: "I stopped before finishing: this rested on an earlier answer of mine that is no longer kept. Please ask again.", zh: "我在完成之前停下了：这件事依据的是我之前的一份答复，那份答复已经不再保存。请再问一次。" },
   notSent: { en: "I did not send what I had written for you: the authorisation for what I had read has ended, or too much time had passed. Please ask again.", zh: "我写好的内容没有发给你：读取所依据的授权已经结束，或者已经过了太久。请再问一次。" },
+  undelivered: { en: "An answer could not be delivered. If it is still needed, please ask again where it was asked.", zh: "有一条答复未能送达；如仍需要，请在原会话重新询问。" },
   notAnswered: { en: "I could not finish what you asked for earlier. Please ask again.", zh: "你之前让我做的事我没能完成，请再问一次。" },
   limit: { en: "I have reached today's usage limit here and could not finish what you asked for earlier. Please ask again tomorrow.", zh: "我今天的用量已经用完，没能完成你之前让我做的事。请明天再问一次。" },
   which: { en: "More than one of your requests could be meant. Which one?", zh: "你指的可能不止一件事，是哪一件？" },
@@ -352,7 +353,9 @@ export class Outbox implements Wakes {
       // unanswered, after a few quick tries.
       // Where the outside system never drops a repeat, an attempt that may have arrived is the last.
       const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
-      const dead = tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || (Boolean(row.interaction) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
+      // (Where the place is gone, trying again cannot help: given up at once.)
+      const gone = err instanceof DeliveryGone && !uncertain;
+      const dead = gone || tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || (Boolean(row.interaction) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
       const nextAt = Math.max(Date.now() + (OUTBOX_RETRY_DELAYS_MS[attempts - 1] ?? 0), notBefore);
       // An error can quote what was being sent. For a message from a run that read outside text, only the fact is kept.
       const isPrivate = this.#s.rows<{ private: number }>("SELECT private FROM outbox WHERE id = ?", row.id)[0]?.private === 1;
@@ -365,8 +368,34 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
+      if (gone) this.#undelivered(row, isPrivate);
       this.scrub("id = ?", row.id);
       return false;
+    }
+  }
+
+  /**
+   * An answer was written, and it is certain that it reached nobody because the message it was a reply to is gone.
+   * Its words are sent nowhere else: wherever else they went, others might see them than were to. One thing is said,
+   * in fixed words that say nothing of what was asked or answered, to the chat itself, and only where all of this
+   * holds: it was an ordinary answer in a chat's own conversation, as a reply to a message there (so that there
+   * was something asked was plain to the whole chat already); it rested on nothing read under a condition, was
+   * nobody's alone, no question and no way in, and the answer of no request that waited; and the chat is the
+   * very one this scope is, as its connector shows. Once for the run it was of, however many of its messages are
+   * lost so. Everything else is only noted (see the row's error, and the log).
+   */
+  #undelivered(row: Row, restricted: boolean): void {
+    try {
+      const scope = this.#s.scope();
+      const target = JSON.parse(String(row.target)) as Target;
+      const session = this.#s.rows<{ session_id: string; session_key: string }>("SELECT r.session_id, s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", row.run_id ?? "")[0];
+      if (!session || scope.kind !== "chat" || restricted || row.guard || row.continuation || row.interaction || row.ask || !String(row.idem).startsWith("msg:")) return;
+      if (placeKind(scope, target) !== `${target.connector}:reply`) return;
+      const chat = settled(scope, session.session_key, target);
+      if (!chat || placeKind(scope, chat) !== `${chat.connector}:chat`) return;
+      this.enqueue(`undelivered:${row.run_id}`, session.session_id, null, this.notice("undelivered", session.session_id), undefined, undefined, { target: JSON.stringify(chat) });
+    } catch {
+      // (Nowhere to say it, or it cannot be told where: then it is not said.)
     }
   }
 

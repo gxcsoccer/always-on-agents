@@ -2,7 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
-import { DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt } from "../src/connectors";
+import { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt } from "../src/connectors";
 import type { Target } from "../src/events";
 import { Outbox, type OutboxHost } from "../src/brain/outbox";
 import type { Continuation } from "../src/brain/requests";
@@ -367,6 +367,49 @@ describe("the outbox, by itself", () => {
         await outbox.flush();
         expect(sent()).toEqual(["m1", "m1", "m1", "m2"]);
         expect(row("m1").status).toBe("sent");
+      });
+    });
+
+    it("says one fixed line to the chat itself when the message an ordinary answer replied to is gone, sends the answer nowhere else, and says nothing for anything that was not plain to the whole chat", async () => {
+      await within(async ({ outbox, row, channel, store, outside }) => {
+        const chat = store.scope().id;
+        const at = (address: Record<string, string>) => JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: chat, ...address } });
+        const reply = at({ message_id: "om_q" });
+        store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s_chat', 'chat', ?, 1, 1)", reply);
+        for (const run of ["r1", "r2", "r3", "r4", "r5"]) store.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, 's_chat', 'done', 1)", run);
+        const lost = async (idem: string, run: string, bound: Record<string, unknown>, how: Error = new DeliveryGone("gone")) => {
+          outbox.enqueue(idem, "s_chat", run, "the answer", undefined, undefined, bound as never);
+          channel[idem] = fails(how);
+          await outbox.flush();
+        };
+        // An ordinary answer, as a reply to a message of the chat's own conversation: given up at once, and the chat is told once.
+        await lost("msg:c1", "r1", { target: reply });
+        await lost("msg:c2", "r1", { target: reply });
+        expect(row("msg:c1")).toMatchObject({ status: "dead", attempts: 1 });
+        await outbox.flush();
+        const told = store.rows<{ idem: string; target: string; text: string; status: string }>("SELECT idem, target, text, status FROM outbox WHERE idem LIKE 'undelivered:%'");
+        expect(told).toEqual([{ idem: "undelivered:r1", target: at({}), text: outbox.notice("undelivered", "s_chat"), status: "sent" }]);
+        expect(told[0].text).not.toContain("the answer");
+        // Not for: one written after reading under a condition or outside text; a request's answer; one in a thread; one
+        // refused for another reason, or that may have arrived; a place that is not this chat.
+        outside.add("r2");
+        await lost("msg:c3", "r2", { target: reply });
+        await lost("msg:c4", "r3", { target: reply, continuation: { id: "req", target: reply } });
+        await lost("msg:c5", "r3", { target: at({ message_id: "om_t", thread: "1", thread_id: "t1" }) });
+        await lost("msg:c6", "r4", { target: reply }, new DeliveryRejected("not allowed"));
+        await lost("msg:c7", "r5", { target: JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", message_id: "om_x" } }) });
+        for (let n = 0; n < 4; n++) await outbox.flush();
+        expect(store.rows("SELECT idem FROM outbox WHERE idem LIKE 'undelivered:%'")).toEqual([{ idem: "undelivered:r1" }]);
+        expect(row("msg:c6")).toMatchObject({ status: "pending", attempts: 1 });
+      }, "chat");
+      // (And not where the scope is a person's: there is no chat to tell.)
+      await within(async ({ outbox, channel, store }) => {
+        const target = JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_p2p", message_id: "om_q" } });
+        store.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES ('r1', ?, 'done', 1)", SESSION);
+        outbox.enqueue("msg:p1", SESSION, "r1", "the answer", undefined, undefined, { target });
+        channel["msg:p1"] = fails(new DeliveryGone("gone"));
+        await outbox.flush();
+        expect(store.rows("SELECT idem FROM outbox WHERE idem LIKE 'undelivered:%'")).toEqual([]);
       });
     });
 

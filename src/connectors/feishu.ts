@@ -24,7 +24,7 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
+import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
 
 export const feishuConnector: Connector = {
   name: "feishu",
@@ -823,6 +823,9 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
     await forgetTenantAccessToken(env, appId, token);
     throw new DeliveryDeferred(said, Date.now());
   }
+  // The message this was a reply to has been taken back (230011), or its thread is not there (230019): the place is gone.
+  // (That a message cannot be seen, 230050, does not say it is gone.)
+  if (response.status < 500 && (result.code === 230011 || result.code === 230019)) throw new DeliveryGone(said);
   // Feishu answered and said no: nothing was posted. A failure on its side leaves that open.
   if (response.status < 500 && typeof result.code === "number" && result.code !== 0) throw new DeliveryRejected(said);
   if (!response.ok || result.code !== 0) throw new Error(said);

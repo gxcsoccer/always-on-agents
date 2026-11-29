@@ -540,6 +540,19 @@ export class DeliveryRejected extends Error {
 }
 
 /**
+ * Thrown by `deliver` when the outside system refused the message because the place it was for is
+ * no longer there: the message it answers was taken back, or its thread does not exist. Nothing was
+ * posted, and trying again cannot help. (Not for a place that merely cannot be seen: that does not
+ * say it is gone.)
+ */
+export class DeliveryGone extends DeliveryRejected {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeliveryGone";
+  }
+}
+
+/**
  * Thrown by `deliver` when there is no longer anything to send (what the message was to show
  * can no longer be used). Nothing was posted, and it is not tried again.
  */
