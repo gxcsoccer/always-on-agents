@@ -4291,6 +4291,109 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why, each.confirm.state])).toEqual([["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"]]);
   });
 
+  it("ends the earlier card the moment another issue is asked for there, also where that other one comes to nothing: a repository that is not connected, a draft too long to show, a title that will not do", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    const n = created().length;
+    const pending = async () => {
+      model.replies([proposes()], [say("")]);
+      await alone.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
+      expect(toolOutputs()).toEqual(waited());
+      return alone.cards().at(-1);
+    };
+    // She corrects the repository to one that is not there, or not the tenant's: the new one fails as ever, and the old card creates nothing.
+    for (const [elsewhere, said] of [["acme/absent-repo", "not one this organisation has connected"], ["other/thing", "not one this organisation has connected"], ["not a repository", "name the repository as owner/name"]] as const) {
+      const old = await pending();
+      model.replies([proposes(elsewhere, TITLE, "改用新的仓库")], ...done("那个仓库用不了"));
+      await alone.says(`改一下，刚才的 issue 改到 ${elsewhere}`);
+      expect(toolOutputs()[0].error).toContain(said);
+      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+      await after(alone.stub);
+      expect(created()).toHaveLength(n);
+    }
+    // The body changed to one too long to be shown whole; and the title to one that will not do.
+    for (const [title, body, said] of [[TITLE, "长".repeat(20_000), "too long to be shown whole"], ["", BODY, "give the issue a title"], [TITLE, "长".repeat(30_001), "the body is too long"]] as const) {
+      const old = await pending();
+      model.replies([proposes(REPO, title, body)], ...done("不行"));
+      await alone.says("内容改一下");
+      expect(toolOutputs()[0].error).toContain(said);
+      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+      await after(alone.stub);
+      expect(created()).toHaveLength(n);
+    }
+    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
+    expect(await rowsOf(alone.stub, "SELECT 1 FROM continuations WHERE tool = 'github_create_issue' AND status IN ('waiting', 'resuming', 'answering')")).toEqual([]);
+  });
+
+  it("ends one she had confirmed that still waited for her to authorise, when she asks for another meanwhile", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(await press(alone.cards()[0], "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    // Confirmed, and waiting on her authorisation. She turns to a repository that is not connected.
+    expect(alone.cards()).toHaveLength(2);
+    model.replies([proposes("other/thing")], ...done("那个仓库用不了"));
+    await alone.says("算了，改到 other/thing");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    // She authorises through the card she was shown before: nothing is created of what she turned from.
+    model.replies(...done("没有创建"));
+    expect((await consent(linkOn(alone.cards()[1]), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(world.writes).toEqual([]);
+    expect(Object.values(await ops(ann)).map((each) => [each.stage, each.why, each.confirm?.state])).toEqual([["failed", "superseded", "superseded"]]);
+  });
+
+  it("is left standing by what is not another issue asked for there by her: other talk, another member, another conversation, the same thing asked again, one already sent", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const bob = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = alone.cards().at(-1);
+    const n = world.writes.length;
+    // Talk of something else, with nothing asked for.
+    model.replies(...done("今天周日"));
+    await alone.says("今天星期几？");
+    // Another member asks for another issue, in his own chat and in a chat they share.
+    for (const where of [bob.at(), bob.at("oc_both")]) {
+      model.replies([proposes("acme/absent-repo", "他的", "他的正文")], ...done("不行"));
+      await where.says("给 acme 的 absent-repo 提个 issue：他的");
+    }
+    // She asks for another one herself, in another conversation: a chat several share.
+    const there = ann.at("oc_both");
+    model.replies([proposes("acme/absent-repo", "别处的", "别处的正文")], ...done("不行"));
+    await there.says("给 acme 的 absent-repo 提个 issue：别处的");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    // Nor by the same conversation's name in another Brain, or another conversation of the same Brain (a topic of the chat, say).
+    const [kept] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm?.state === "shown");
+    const grant = await ann.grant();
+    const other = { repo: "acme/absent-repo", title: "x", raw: "y" };
+    expect(await grant.retire(ann.who, "call-elsewhere", "gh:chat:oc_both", kept[1].confirm.session, other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-topic", kept[1].brain, "thread:omt_other", other)).toBe(0);
+    // Nor by the same repository, title and body asked for again; nor is the call itself another.
+    expect(await grant.retire(ann.who, "call-again", kept[1].brain, kept[1].confirm.session, { repo: REPO, title: TITLE, raw: BODY })).toBe(0);
+    expect(await grant.retire(ann.who, kept[0].slice("op:".length), kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect(world.writes).toHaveLength(n);
+    // Her card still stands: pressed, it creates what it showed, once.
+    model.replies(...done("建好了"));
+    expect(await press(card, "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body).toMatchObject({ title: TITLE });
+    // Sent, it is what it is: another issue asked for afterwards changes nothing of it.
+    expect(await grant.retire(ann.who, "call-after", kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect((await ops(ann))[kept[0]]).toMatchObject({ stage: "posted", confirm: { state: "approved" } });
+    // And in the very conversation, another draft does end one still open.
+    model.replies([proposes(REPO, "第二个")], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 再提一个：第二个");
+    expect(await grant.retire(ann.who, "call-here", kept[1].brain, kept[1].confirm.session, other)).toBe(1);
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+  });
+
   it("asks GitHub again as it sends: not where the name has come to mean another repository, or she can no longer see it; and never one that was not confirmed, whoever asks", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();

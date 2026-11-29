@@ -116,6 +116,8 @@ export interface Confirm {
   /** The conversation within the Brain it was asked in, and whether several people share it. */
   session: string;
   where: "private" | "chat";
+  /** The body as the call that asked for it gave it, before anything was made of it: by this the same call made again is told from another draft (see `retire`). */
+  raw?: string;
 }
 /** How long a confirmation card can be pressed. */
 const CONFIRM_TTL_MS = 15 * 60_000;
@@ -401,7 +403,7 @@ export class GithubGrant extends DurableObject<Env> {
    * another repository, the same thing asked again with its repository named whole: none of them
    * is ever sent on a confirmation given to, or still open for, an earlier one.
    */
-  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string } }): Promise<Op | "full" | "same"> {
+  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | "same"> {
     const stored = (await this.#load()) ?? { who, generation: 1, pending: [] };
     if (!same(stored.who, who)) throw new Error("this record belongs to someone else");
     const before = await this.op(call);
@@ -428,11 +430,42 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
-    const confirm: Confirm | undefined = place?.confirm && what.kind === undefined ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where } : undefined;
+    const confirm: Confirm | undefined = place?.confirm && what.kind === undefined ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}) } : undefined;
     const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, ...(confirm ? { confirm } : {}) };
     void this.ctx.storage.put("grant", stored);
     void this.ctx.storage.put(`op:${call}`, op);
     return op;
+  }
+
+  /**
+   * The person asks, in a conversation, for an issue that is another than one still before them
+   * to confirm there (or confirmed and not yet sent): that earlier one is over, from this moment.
+   * Asked before anything is found out about the new one, so that it holds however the new one
+   * fares: a repository that is not the tenant's or not there, a draft too long to show, a title
+   * that will not do, a wait on something outside. What they pressed, or may yet press, was for
+   * what they have since turned from, and is never sent on.
+   *
+   * Only theirs (this object is one person's), only what was asked in that same conversation, and
+   * only where what is asked now is another thing: the same repository, title and body asked
+   * again leaves it as it is. One being sent, or sent, is not touched. Says how many it ended.
+   */
+  async retire(who: Who, call: string, brain: string, session: string, draft: { repo: string; title: string; raw: string }): Promise<number> {
+    const stored = await this.#load();
+    if (!stored || !same(stored.who, who)) return 0;
+    const now = Date.now();
+    const open = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].filter(
+      ([key, each]) =>
+        key !== `op:${call}` &&
+        each.kind === undefined &&
+        each.stage === "asked" &&
+        (each.confirm?.state === "shown" || each.confirm?.state === "approved") &&
+        each.brain === brain &&
+        each.confirm.session === session &&
+        !(each.repo === draft.repo && each.title === draft.title && (each.confirm.raw ?? each.body) === draft.raw),
+    );
+    for (const [key, each] of open) void this.ctx.storage.put(key, { ...each, stage: "failed", why: "superseded", confirm: { ...each.confirm!, state: "superseded", decided_at: now } } satisfies Op);
+    if (open.length > 0) this.ctx.waitUntil(this.#confirmReported(stored.who, brain, `superseded:${call}`).catch(() => undefined));
+    return open.length;
   }
 
   /** The issue a confirmation is of, by one of the three words made for it; nothing for any other word. */
@@ -1199,6 +1232,11 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   let fresh: (Pick<Op, "title" | "body"> & Pick<Op, "kind" | "number">) | undefined;
   let proposed = false;
   if (!kept) {
+    // A new issue asked for here: whatever other one is still before the person to confirm in
+    // this conversation (or confirmed and not sent) is over now, before anything about this one
+    // is looked into. So it is over also where this one comes to nothing: named wrongly, too
+    // long, in a repository that is not connected, or kept waiting on something else.
+    if (kind === "issue") await grant.retire(who, context.callId, scopeName(scope), context.sessionKey ?? "", { repo, title: String(args.title ?? "").trim(), raw: String(args.body ?? "").trim() });
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
     const title = kind === "issue" ? String(args.title ?? "").trim() : "";
     const written = String(args.body ?? "").trim();
@@ -1323,7 +1361,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     return { error: `the person has not written that repository out whole themselves, so the issue has to be shown to them to confirm first, and this one is too long to be shown whole on a card; ${none}. Make the body shorter and call this again; or, if they write the repository out themselves (as owner/name), it needs no card` };
   }
   const place = { session: context.sessionKey ?? "", where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
-  const op = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name } } : {}) } : undefined));
+  const op = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name, raw: String(args.body ?? "").trim() } } : {}) } : undefined));
   if (op === "full") return { error: `too many issues and comments were asked for and are still being kept track of for this person; ${none}. Try again later` };
   if (op === "same") return { error: "exactly this issue is already before the person on a confirmation card, and only their pressing confirm on it has it created; nothing was created and no new card was sent. Nothing they write in the chat confirms it: tell them to press 「确认创建」 (or 「取消」) on that card" };
   if (op.generation !== standing.generation) return changed(kind);
