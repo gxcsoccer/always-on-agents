@@ -373,7 +373,8 @@ export class Outbox implements Wakes {
       // Whether this attempt can have reached anyone. Only the outside system saying no, or
       // saying not yet, settles that it did not.
       const uncertain = Boolean(row.uncertain) || !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred);
-      const attempts = row.attempts + 1;
+      // (A sending only put off, for something about it to be found out, is not a try that failed: not counted.)
+      const attempts = err instanceof DeliveryDeferred && err.uncounted ? row.attempts : row.attempts + 1;
       // The outside system may have said not to try again before a certain time. That time is
       // kept exactly: the message is not sent sooner. One too far off to wait for, in a queue
       // that delivers in order, ends here as undeliverable instead, and is not sent again.

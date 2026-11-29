@@ -275,7 +275,7 @@ function installWorld() {
       const issue = world.issues.find((each) => each.repo === name && each.number === number);
       if (!where || !issue || (!tenant && where.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
       if (!one[3] && world.looked.has(`${name}#${number}`)) return new Response(null, { status: world.looked.get(`${name}#${number}`)!, headers: { location: "https://api.github.com/repositories/1/issues/1" } });
-      if (!one[3]) return Response.json({ number, title: issue.title, html_url: issue.html_url, locked: world.locked.has(`${name}#${number}`) });
+      if (!one[3]) return Response.json({ number, title: issue.title, html_url: issue.html_url, locked: world.locked.has(`${name}#${number}`), ...((issue as { pull?: boolean }).pull ? { pull_request: { url: issue.html_url } } : {}) });
       if ((init?.method ?? "GET") === "GET") {
         if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
         const page = Number(url.searchParams.get("page") ?? 1);
@@ -457,7 +457,10 @@ async function begunConfirmed(grant: any, who: unknown, call: string, what: Reco
   if (typeof op !== "object" || !op.confirm) return op;
   await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
     const kept = await state.storage.get<any>(`op:${call}`);
-    if (kept?.confirm?.state === "shown") await state.storage.put(`op:${call}`, { ...kept, confirm: { ...kept.confirm, state: "approved", decided_at: Date.now() } });
+    const grant = (await state.storage.get<any>("grant"))?.grant;
+    // (As a card of today's shows it: as whom, and to whom.)
+    const preview = { account: grant?.account, login: grant?.login, private: kept?.private === true };
+    if (kept?.confirm?.state === "shown") await state.storage.put(`op:${call}`, { ...kept, confirm: { ...kept.confirm, state: "approved", decided_at: Date.now(), account: grant?.account, login: grant?.login, preview } });
   });
   return grant.op(call);
 }
@@ -5189,6 +5192,106 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(only("oc_retry", ann)).toEqual([]);
     expect(ann.directly("interactive")).toEqual([]);
     expect(created()).toEqual([]);
+  });
+
+  describe("what the card shows, as her own token sees it", () => {
+    it("says who can see it, whom it would notify (not a name in code), and that it is on a pull request, with its title and link", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const alone = ann.at();
+      // A repository that is public.
+      model.replies([opens(REPO, TITLE, "请 @octo 看一下。`@not-this-one` 和\n```\n@nor-this\n```")], [say("")]);
+      await alone.says(`在 ${REPO} 提个 issue：${TITLE}`);
+      const open = alone.cards().at(-1);
+      expect(part(open, "谁能看到")).toBe("任何人（仓库是公开的）");
+      expect(part(open, "操作")).toContain(`@${loginOf(ann.account)}`);
+      // (Only a name she wrote herself notifies anyone; one in code never does.)
+      expect(part(open, "会通知") ?? "").not.toContain("not-this-one");
+      expect(part(open, "会通知") ?? "").not.toContain("nor-this");
+      // One that is not public, and a comment on a pull request there.
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      world.issues.push({ repo: PRIVATE, number: 5, title: "一个 PR", html_url: `https://github.com/${PRIVATE}/pull/5`, body: "", user: { id: 1 }, pull: true } as any);
+      model.replies([call("github_comment", { repo: PRIVATE, number: 5, body: "看过了。" })], [say("")]);
+      await alone.says(`去 ${PRIVATE}#5 评论：看过了`);
+      const pull = alone.cards().at(-1);
+      expect(part(pull, "谁能看到")).toBe("能看到这个仓库的人（仓库不公开）");
+      expect(part(pull, "评论在")).toBe(`Pull request #5《一个 PR》  https://github.com/${PRIVATE}/pull/5`);
+    });
+
+    it("is not shown while what it is on cannot be found out, without that counting against it; and shown once it can", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const alone = ann.at();
+      world.issues.push({ repo: REPO, number: 8, title: "第八个", html_url: `https://github.com/${REPO}/issues/8`, body: "", user: { id: 1 } } as any);
+      world.looked.set(`${REPO}#8`, 503);
+      const before = alone.cards().length;
+      model.replies([call("github_comment", { repo: REPO, number: 8, body: "八。" })], [say("")]);
+      await alone.says(`去 ${REPO}#8 评论：八`);
+      // Put off several times over, and still not given up.
+      for (let i = 0; i < 5; i++) {
+        await rowsOf(alone.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+        await after(alone.stub);
+      }
+      expect(alone.cards()).toHaveLength(before);
+      // (The card she confirmed as she authorised was sent long since; this one is still to go, and has used none of its tries.)
+      expect(await rowsOf(alone.stub, "SELECT status, attempts FROM outbox WHERE idem LIKE 'invite:github.confirm.%' AND status != 'sent'")).toEqual([{ status: "pending", attempts: 0 }]);
+      world.looked.delete(`${REPO}#8`);
+      await rowsOf(alone.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await after(alone.stub);
+      expect(alone.cards()).toHaveLength(before + 1);
+      expect(part(alone.cards().at(-1), "评论在")).toContain("《第八个》");
+    });
+
+    it("is one preview for one card: sent again once what it would show has changed, it is over and is asked for anew", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const alone = ann.at();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      model.replies([opens(PRIVATE, TITLE, BODY)], [say("")], [say("")]);
+      await alone.says(`在 ${PRIVATE} 提个 issue：${TITLE}`);
+      expect(part(alone.cards().at(-1), "谁能看到")).toBe("能看到这个仓库的人（仓库不公开）");
+      // Its sending is to be made again (whether the first arrived could not be told), and the repository is public by then.
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: false });
+      const cards = alone.cards().length;
+      await rowsOf(alone.stub, "UPDATE outbox SET status = 'pending', next_at = 0 WHERE idem LIKE 'invite:github.confirm.%'");
+      await after(alone.stub);
+      expect(alone.cards()).toHaveLength(cards);
+      expect(Object.values(await ops(ann)).filter((each) => each.title === TITLE).map((each) => [each.stage, each.why])).toEqual([["failed", "changed_since_shown"]]);
+      expect(JSON.stringify(toolOutputs())).toContain("changed after it was put before the person");
+    });
+
+    it("asks again, on a card of today's, what was confirmed on a card from before (which said nothing of as whom or to whom)", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const grant = await ann.grant();
+      // Confirmed on an old card, and waiting since.
+      await grant.begin(ann.who, "call-old-card", { repo: REPO, repo_id: 136, private: false, title: "旧卡确认的", body: "" }, "b", undefined, { session: "s", where: "private", confirm: { name: REPO } });
+      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+        const op = await state.storage.get<any>("op:call-old-card");
+        const { account: _a, login: _l, ...old } = op.confirm;
+        await state.storage.put("op:call-old-card", { ...op, confirm: { ...old, state: "approved", decided_at: Date.now() } });
+      });
+      const before = (await grant.op("call-old-card")).confirm.id;
+      const again = await grant.confirmKept("call-old-card", { session: "s", where: "private", name: REPO });
+      expect(again.confirm).toMatchObject({ state: "shown" });
+      expect(again.confirm.id).not.toBe(before);
+      expect(await grant.post("call-old-card")).toBeUndefined();
+      expect(world.writes.filter((each) => each.body.title === "旧卡确认的")).toEqual([]);
+    });
+
+    it("leaves what waits for her to authorise as it is when she asks for exactly the same again", async () => {
+      const ann = someone();
+      const alone = ann.at();
+      model.replies([proposes()], [say("")]);
+      await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+      model.replies([proposes()], ...done("还在等你授权"));
+      await alone.says("再提一次，同样的");
+      expect(toolOutputs()[0].error).toContain("already waits for the person to authorise");
+      expect(Object.values(await ops(ann)).map((each) => each.stage)).toEqual(["asked"]);
+      // Authorised: the one it was is put before her, its time to be confirmed starting only now.
+      expect((await consent(linkOn(alone.cards()[0]), ann.account)).status).toBe(200);
+      await alone.settle();
+      const card = alone.cards().at(-1);
+      expect(String(card.header.title.content)).toContain("确认在 GitHub 上建 issue");
+      const op = Object.values(await ops(ann))[0];
+      expect(op.confirm.expires_at - Date.now()).toBeGreaterThan(14 * 60_000);
+    });
   });
 
   it("shows a long draft whole or not at all", async () => {

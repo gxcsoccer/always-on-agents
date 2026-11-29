@@ -117,16 +117,21 @@ export async function chatFactsFor(env: Env, appId: string, chatId: string, name
  * "unknown" where that could not be found out (Feishu did not answer whole, or the list is longer
  * than is looked through): never taken for either answer.
  */
-export async function personInChat(env: Env, appId: string, chatId: string, openId: string): Promise<boolean | "unknown"> {
+export async function personInChat(env: Env, appId: string, chatId: string, openId: string, again = true): Promise<boolean | "unknown"> {
+  const LAPSED = 99991663;
   try {
     const token = await tenantAccessToken(env, appId);
     let page = "";
     for (let pages = 0; pages < 50; pages++) {
-      const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` } });
+      const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
       const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+      // A token Feishu says has lapsed before its time: forgotten, and asked once more with a fresh one.
+      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), personInChat(env, appId, chatId, openId, false));
       if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
       if (body.data.items.some((each) => each.member_id === openId)) return true;
-      if (body.data.has_more !== true) return false;
+      // (Only a list said to be whole is whole: one that does not say is not known.)
+      if (body.data.has_more === false) return false;
+      if (body.data.has_more !== true) return "unknown";
       if (typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
       page = body.data.page_token;
     }

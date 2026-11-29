@@ -605,6 +605,8 @@ export class DeliveryDeferred extends Error {
     message: string,
     /** In ms since the epoch. */
     readonly notBefore: number,
+    /** Not a try that failed, only one put off (something about it could not be found out yet): not counted against the tries a message has. */
+    readonly uncounted = false,
   ) {
     super(message);
     this.name = "DeliveryDeferred";
