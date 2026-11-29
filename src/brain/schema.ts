@@ -506,12 +506,14 @@ function repairAnswers(sql: SqlStorage): void {
   for (const [column, type] of [["restricted", "INTEGER"], ["target", "TEXT"], ["in_reply_to", "TEXT"]] as const) if (!has.has(column)) sql.exec(`ALTER TABLE said ADD COLUMN ${column} ${type}`);
   const shown = new Set((sql.exec("SELECT name FROM pragma_table_info('group_answers')").toArray() as { name: string }[]).map((each) => each.name));
   const marked = sql.exec("SELECT 1 FROM meta WHERE key = 'legacy_delivery_through'").toArray().length > 0;
-  if (!shown.has("restricted") || !marked) {
+  const earlier = !shown.has("restricted") || !marked;
+  if (earlier) {
     sql.exec("UPDATE said SET restricted = NULL WHERE restricted IS NOT NULL");
     sql.exec("INSERT OR REPLACE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox");
   }
-  if (!has.has("target")) sql.exec("UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent') WHERE target IS NULL");
-  if (!has.has("in_reply_to"))
+  // (Filled wherever it is empty in a database that is not whole, whichever of its columns were there: an earlier form may have made one and not filled it.)
+  if (earlier || !has.has("target")) sql.exec("UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent') WHERE target IS NULL");
+  if (earlier || !has.has("target") || !has.has("in_reply_to"))
     sql.exec(
       `UPDATE said SET in_reply_to = 'feishu:message:' || json_extract(target, '$.address.message_id')
         WHERE in_reply_to IS NULL AND json_extract(target, '$.connector') = 'feishu' AND json_type(target, '$.address.message_id') = 'text'

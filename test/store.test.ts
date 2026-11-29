@@ -18,7 +18,7 @@ function within<T>(use: (store: BrainStore, state: DurableObjectState) => T | Pr
 afterEach(() => vi.restoreAllMocks());
 
 describe("the steps a Brain's database is brought up to date by", () => {
-  it.each(["without the columns", "with a view made without one of them", "as it should be"])("make sure of what is kept beside what was said, in a database that ran that step in an earlier form: %s", async (how) => {
+  it.each(["without the columns", "with a view made without one of them", "with the mark of earlier deliveries missing", "as it should be"])("make sure of what is kept beside what was said, in a database that ran that step in an earlier form: %s", async (how) => {
     await within((store, state) => {
       const target = JSON.stringify({ connector: "feishu", address: { chat_id: "room", message_id: "om_root" } });
       store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s', 'chat', ?, 1, 1)", target);
@@ -29,7 +29,9 @@ describe("the steps a Brain's database is brought up to date by", () => {
       } else {
         store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at, target, in_reply_to, restricted) VALUES (1, 's', 'old words', 1, ?, 'feishu:message:om_root', 0)", target);
         // (As the earlier form left it: the three columns, the view made without one of them, and no mark of what came before.)
-        if (how !== "as it should be") store.sql.exec("DROP VIEW group_answers; CREATE VIEW group_answers AS SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.text FROM said a; DELETE FROM meta WHERE key = 'legacy_delivery_through'");
+        if (how === "with a view made without one of them") store.sql.exec("DROP VIEW group_answers; CREATE VIEW group_answers AS SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.text FROM said a");
+        // (Either sign alone is enough. And a column that was made and never filled is filled.)
+        if (how === "with the mark of earlier deliveries missing") store.sql.exec("DELETE FROM meta WHERE key = 'legacy_delivery_through'; UPDATE said SET target = NULL, in_reply_to = NULL");
       }
       // The view read as the code reads it fails on such a database, before the step.
       const read = () => store.rows<{ restricted: number | null; text: string }>("SELECT s.restricted, s.text, s.target, s.in_reply_to FROM group_answers s WHERE s.session_id = 's'");
