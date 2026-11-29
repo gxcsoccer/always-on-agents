@@ -312,6 +312,23 @@ describe("the outbox, by itself", () => {
         });
       });
 
+      it("steps aside the moment it is put off, so that one flush (an alarm, with nobody writing) sends what does not concern it", async () => {
+        await within(async ({ outbox, row, channel }) => {
+          const told = `invited:${JSON.stringify(["int:1", "r1"])}`;
+          outbox.enqueue("i", SESSION, null, "confirm", undefined, undefined, { interaction: "int:1", target: ONCE });
+          outbox.enqueue(told, SESSION, null, "it was sent to you");
+          outbox.enqueue("notice", SESSION, null, "an announcement");
+          const later = Date.now() + 60_000;
+          channel.i = fails(new DeliveryDeferred("not yet", later, true));
+          await outbox.flush();
+          expect(row("i")).toMatchObject({ status: "pending", attempts: 0 });
+          expect(row("notice").status).toBe("sent");
+          expect(row(told).status).toBe("pending");
+          // Woken next for the card, not at once for what waits behind it.
+          expect(outbox.nextWakeAt(Date.now())).toBe(later);
+        });
+      });
+
       it("is tried again when it was told to come back later, and is given up as not sent when it is refused", async () => {
         await within(async ({ outbox, row, set, channel, delivered, shown }) => {
           outbox.enqueue("i", SESSION, null, "authorise", undefined, undefined, { interaction: "int:1", target: ONCE });
@@ -800,6 +817,20 @@ describe("the outbox, by itself", () => {
         set("m1", { next_at: 9_000 });
         set("m2", { next_at: 1_000 });
         expect(outbox.nextWakeAt(0)).toBe(9_000);
+      });
+    });
+
+    it("goes by what can go out: a way in counts by its own time, and what is said of it waits with it", async () => {
+      await within(({ outbox, set }) => {
+        outbox.enqueue("i", SESSION, null, "confirm", undefined, undefined, { interaction: "int:1" });
+        outbox.enqueue(`invited:${JSON.stringify(["int:1", "r1"])}`, SESSION, null, "told");
+        outbox.enqueue("m1", SESSION, null, "one");
+        outbox.enqueue("m2", SESSION, null, "two");
+        set("i", { next_at: 9_000 });
+        set(`invited:${JSON.stringify(["int:1", "r1"])}`, { next_at: 0 });
+        set("m1", { next_at: 4_000 });
+        set("m2", { next_at: 1_000 });
+        expect(outbox.nextWakeAt(0)).toBe(4_000);
       });
     });
 

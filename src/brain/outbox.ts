@@ -102,8 +102,16 @@ export class Outbox implements Wakes {
   /** When the queue's oldest message is due, or a closed question is next looked for. */
   nextWakeAt(_now: number): number | null {
     const candidates: number[] = [];
-    const outbox = this.#s.rows<{ next_at: number }>("SELECT next_at FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1")[0]?.next_at;
-    if (outbox != null) candidates.push(outbox);
+    // As flush goes through the queue: a way in steps aside (its own time counts, and what is said of it waits with it);
+    // the first other message holds everything after it.
+    const aside = new Set<string>();
+    for (const row of this.#s.rows<{ next_at: number; interaction: string | null; idem: string }>("SELECT next_at, interaction, idem FROM outbox WHERE status = 'pending' ORDER BY id")) {
+      const about = row.interaction ?? toldOf(String(row.idem))?.interaction;
+      if (about != null && aside.has(about)) continue;
+      candidates.push(row.next_at);
+      if (row.interaction == null) break;
+      aside.add(row.interaction);
+    }
     const reconciling = this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM outbox WHERE status = 'reconciling'")[0]?.next_at;
     if (reconciling != null) candidates.push(reconciling);
     return candidates.length > 0 ? Math.min(...candidates) : null;
@@ -297,7 +305,12 @@ export class Outbox implements Wakes {
         if (await this.#attempt(row, "pending")) continue;
         // Not delivered. One that is still to be tried holds the queue; one that has left it
         // (nothing to send, or given up) does not keep the messages behind it waiting.
-        if (this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "pending") return;
+        if (this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "pending") {
+          // (A way in put off just now steps aside, as one already backing off does.)
+          if (!row.interaction) return;
+          aside.add(Number(row.id));
+          asideOf.add(String(row.interaction));
+        }
       }
     } finally {
       // However a message ended (sent, void, given up, unverified), what tied it to something
