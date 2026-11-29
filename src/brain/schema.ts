@@ -422,7 +422,7 @@ export const MIGRATIONS: string[] = [
   // What there is as this step runs is given its place from what is still kept of how it was asked
   // for. Work (ended or not: what it brought may still be waiting, or be in a run that was put off):
   // from the request it was made again for, or from the events taken up by the run, of the work's
-  // own conversation, whose call handed it over. A run under way: from the request it carries on,
+  // own conversation, that is shown to have handed it over (see below). A run under way: from the request it carries on,
   // the events it took up, or the work whose report (or overdue word) it took up; one that took up
   // such a report of work with no place is marked as having none. Work of which nothing is kept
   // gets none: its end is then said nowhere, rather than to whoever spoke last.
@@ -432,14 +432,28 @@ export const MIGRATIONS: string[] = [
    -- Runs of which an answer was written and certainly reached nobody, the place it was for being gone: that it was so, and when. Nothing of the answer.
    CREATE TABLE IF NOT EXISTS answers_lost (run_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
    INSERT OR IGNORE INTO task_where (task_id, target)
-     SELECT id, place FROM (
-       SELECT t.id AS id, COALESCE(
-         (SELECT c.target FROM continuations c WHERE c.id = t.op_id AND c.target IS NOT NULL),
-         (SELECT i.reply_to FROM inbox i WHERE i.reply_to IS NOT NULL AND i.session_key = t.session_key AND i.run_id = (
-            SELECT it.run_id FROM items it JOIN sessions s ON s.id = it.session_id
-            WHERE s.session_key = t.session_key AND it.run_id IS NOT NULL AND json_valid(it.item) AND json_extract(it.item, '$.type') = 'function_call' AND json_extract(it.item, '$.call_id') = t.op_id LIMIT 1)
-          ORDER BY i.id DESC LIMIT 1)) AS place
-       FROM tasks t) WHERE place IS NOT NULL;
+     SELECT t.id, c.target FROM tasks t JOIN continuations c ON c.id = t.op_id WHERE c.target IS NOT NULL;
+   -- Otherwise from the runs that are shown to have made it: a call of the tool that hands work over, answered,
+   -- in the work's own conversation, with this very piece of work. (Not by the call's id alone: ids of calls come
+   -- round again, and an older call of another tool may bear the same one.) Each such run's place is where the
+   -- latest of the events it took up says to answer. Only where every such run has one, and it is one and the same.
+   INSERT OR IGNORE INTO task_where (task_id, target)
+     SELECT task_id, MIN(place) FROM (
+       SELECT made.task_id AS task_id, (SELECT i.reply_to FROM inbox i WHERE i.run_id = made.run_id AND i.session_key = made.session_key AND i.reply_to IS NOT NULL ORDER BY i.id DESC LIMIT 1) AS place
+       FROM (
+         SELECT DISTINCT t.id AS task_id, t.session_key AS session_key, answered.run_id AS run_id
+         FROM tasks t
+         JOIN sessions s ON s.session_key = t.session_key
+         JOIN items answered ON answered.session_id = s.id AND answered.run_id IS NOT NULL AND json_valid(answered.item)
+           AND json_extract(answered.item, '$.type') = 'function_call_output'
+           AND json_valid(json_extract(answered.item, '$.output'))
+           AND COALESCE(json_extract(json_extract(answered.item, '$.output'), '$.work_id'), json_extract(json_extract(answered.item, '$.output'), '$.task_id')) = t.id
+         JOIN items called ON called.session_id = s.id AND called.run_id = answered.run_id AND json_valid(called.item)
+           AND json_extract(called.item, '$.type') = 'function_call'
+           AND json_extract(called.item, '$.call_id') = json_extract(answered.item, '$.call_id')
+           AND json_extract(called.item, '$.name') IN ('hand_over', 'dispatch_task')
+       ) made
+     ) GROUP BY task_id HAVING COUNT(*) = COUNT(place) AND COUNT(DISTINCT place) = 1;
    INSERT OR IGNORE INTO run_place (run_id, target)
      SELECT id, place FROM (
        SELECT r.id AS id, COALESCE(

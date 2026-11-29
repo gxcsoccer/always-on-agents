@@ -830,6 +830,34 @@ describe("tasks and approvals", () => {
       expect((await sentTo(stub)).filter(([kind]) => kind === "msg")).toEqual(kept ? [["msg", "A"]] : []);
     });
 
+    it("does not take an older call of another tool that bore the same id for the call that handed work over, as places begin to be kept", async () => {
+      const { stub } = brain("chat");
+      const shared = "call_reused_from_another_run";
+      // An unrelated call, long ago, under an id that comes round again.
+      model.replies([call("send_message", { text: "before" }, shared)], [say("")]);
+      await stub.ingest(message("@agent something of mine", { user: "ann", session_key: "chat", reply_to: at("unrelated") }));
+      await wake(stub);
+      for (let n = 0; n < 91; n++) {
+        model.replies([say("")]);
+        await stub.ingest(message(`neutral ${n}`, { user: "ann", session_key: "chat", reply_to: at("neutral") }));
+        await wake(stub);
+      }
+      model.replies([call("dispatch_task", { title: "task", brief: "work", repository: null }, shared)], [say("")]);
+      await stub.ingest(message("@agent start this job", { user: "bob", session_key: "chat", reply_to: at("actual-origin") }));
+      await wake(stub);
+      const id: string = (await stub.inspect()).tasks[0].id;
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+        const sql = state.storage.sql;
+        sql.exec("DROP TABLE task_where; DROP TABLE run_place; DROP TABLE timer_where");
+        sql.exec("UPDATE meta SET value = ? WHERE key = 'schema_version'", String(MIGRATIONS.findIndex((each) => each.includes("CREATE TABLE IF NOT EXISTS run_place"))));
+        migrate(state.storage);
+      });
+      await stub.taskEvent(id, 1, "result", { text: "done" });
+      model.replies([call("send_message", { text: "completed job" })], [say("")]);
+      await wake(stub);
+      expect((await sentTo(stub)).at(-1)).toEqual(["msg", "actual-origin"]);
+    }, 60_000);
+
     it("says what changed for the whole chat to the chat itself, once, and only to the chat this is", async () => {
       const { stub, name } = brain("chat");
       const chat = name.split(":").slice(2).join(":");
