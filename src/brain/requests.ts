@@ -979,19 +979,31 @@ export class Requests implements Wakes {
   }
 
   /**
-   * Whether everything this run is noted to have read from outside is the words of one piece of
-   * work, read under its condition (see RunTools' reading of a task): shown of each thing noted,
-   * and of at least one. Anything noted otherwise (a connector's read, one noted before it was
-   * kept which work a read was of, something that cannot be told) and it is not so.
+   * The reads from outside noted for this run, where every one of them is a piece of work's own
+   * words read under its condition (see RunTools' reading of a task): which work, and under which
+   * call. Undefined where nothing is noted, or anything noted is something else (a connector's
+   * read, one noted before it was kept which work a read was of) or cannot be told.
    */
-  readOnlyWork(runId: string, task: string): boolean {
+  workReads(runId: string): { work: string; call?: string }[] | undefined {
     let noted: unknown;
     try {
       noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]");
     } catch {
-      return false;
+      return undefined;
     }
-    return Array.isArray(noted) && noted.length > 0 && noted.every((each) => each !== null && typeof each === "object" && (each as { work?: unknown }).work === task && (each as { tool?: unknown }).tool === undefined);
+    if (!Array.isArray(noted) || noted.length === 0) return undefined;
+    const reads: { work: string; call?: string }[] = [];
+    for (const each of noted) {
+      if (each === null || typeof each !== "object" || typeof (each as { work?: unknown }).work !== "string" || (each as { tool?: unknown }).tool !== undefined) return undefined;
+      const call = (each as { call?: unknown }).call;
+      reads.push({ work: (each as { work: string }).work, ...(typeof call === "string" ? { call } : {}) });
+    }
+    return reads;
+  }
+
+  /** Whether everything this run is noted to have read from outside is that one piece of work's own words (see `workReads`). */
+  readOnlyWork(runId: string, task: string): boolean {
+    return this.workReads(runId)?.every((each) => each.work === task) ?? false;
   }
 
   /** What this run's reads were made under. */

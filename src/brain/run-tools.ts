@@ -198,7 +198,7 @@ export class RunTools {
       this.#b.outside.add(callId);
       // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
       // (And which work it was the words of: a run that follows that very work may still do what was named to follow it.)
-      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0, work: taskId } as never);
+      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0, work: taskId, call: callId } as never);
       return told;
     };
 

@@ -124,7 +124,17 @@ function bench(state: DurableObjectState) {
       told: () => true,
       resume: async (event: InboxRow) => (log.push(["resume", event.source_id]), undefined),
       // As the requests part has it: what the run noted it read, each thing once.
-      readOnlyWork: (runId: string, task: string) => ((noted) => noted.length > 0 && noted.every((each) => each.work === task && each.tool === undefined))(JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { work?: string; tool?: string }[]),
+      // As the Requests part does it (a list that cannot be read is no list).
+      workReads: (runId: string) => {
+        let noted: { work?: string; tool?: string; call?: string }[];
+        try {
+          noted = JSON.parse(store.meta(`sources:${runId}`) ?? "[]");
+        } catch {
+          return undefined;
+        }
+        if (!Array.isArray(noted) || noted.length === 0 || !noted.every((each) => typeof each.work === "string" && each.tool === undefined)) return undefined;
+        return noted.map((each) => ({ work: each.work!, ...(each.call ? { call: each.call } : {}) }));
+      },
       readsOf: (runId: string) => [...new Map((JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { connector: string; tool: string; args: string; identity: string }[]).map((each) => [each.identity, { connector: each.connector, tool: each.tool, args: each.args, identity: each.identity }])).values()],
     } as unknown as RunnerHost["requests"],
     reminders: { claim: (_run: unknown, asked: string[], target: unknown) => (log.push(["claim", asked, target]), []) } as never,
@@ -1149,6 +1159,47 @@ describe("the run loop, by itself", () => {
         expect(["send_message", "feishu_read_document", "feishu_write", "dispatch_task", "memory_write"].map((name) => runner.mayUse(id, name))).toEqual([true, true, false, false, false]);
         store.sql.exec("UPDATE runs SET closed = 'settled' WHERE id = ?", id);
         expect(["send_message", "feishu_read_document", "dispatch_task"].map((name) => runner.mayUse(id, name))).toEqual([false, false, false]);
+      });
+    });
+
+    it("may still act for the person once it has read only what work here found, shown so of every read; anything else read, and it may only reply and read", async () => {
+      await within(async ({ runner, event, store, settings, run, outside }) => {
+        settings.connectorTools = [{ name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool, { name: "feishu_write", effect: "write", description: "", parameters: {} } as unknown as ConnectorTool];
+        event("hello");
+        const id = (await runner.next())!;
+        const session = run(id).session_id;
+        const guard = { connector: "github", condition: "c", generation: 0 };
+        const noted = (...sources: unknown[]) => store.setMeta(`sources:${id}`, JSON.stringify(sources));
+        const brought = (call: string) => runner.append(session, id, { type: "function_call_output", call_id: call, output: "x" }, true);
+        const may = () => ["send_message", "feishu_read_document", "feishu_write", "dispatch_task"].map((name) => runner.mayUse(id, name));
+        // One piece of work's words, read under its condition, under the very call that brought them in: it may write as the person.
+        noted({ ...guard, work: "t1", call: "c1" });
+        brought("c1");
+        expect(may()).toEqual([true, true, true, false]);
+        // Two pieces of work's: still.
+        noted({ ...guard, work: "t1", call: "c1" }, { ...guard, work: "t2", call: "c2" });
+        brought("c2");
+        expect(may()).toEqual([true, true, true, false]);
+        // A call that brought in something from outside that is no work's read: only reply and read.
+        brought("c3");
+        expect(may()).toEqual([true, true, false, false]);
+        store.sql.exec("DELETE FROM items WHERE run_id = ? AND item LIKE '%c3%'", id);
+        expect(may()).toEqual([true, true, true, false]);
+        // So too while such a call is still under way, before its words are kept.
+        outside.add("c4");
+        expect(may()).toEqual([true, true, false, false]);
+        outside.delete("c4");
+        // A connector's read beside them; one noted before it was kept which call it was under; nothing that can be read: only reply and read.
+        noted({ ...guard, work: "t1", call: "c1" }, { connector: "feishu", tool: "feishu_read_document", args: "{}", identity: "docx:a" });
+        expect(may()).toEqual([true, true, false, false]);
+        noted({ ...guard, work: "t1" }, { ...guard, work: "t2", call: "c2" });
+        expect(may()).toEqual([true, true, false, false]);
+        store.setMeta(`sources:${id}`, "{not a list");
+        expect(may()).toEqual([true, true, false, false]);
+        // And never where a call of it has to wait.
+        noted({ ...guard, work: "t1", call: "c1" }, { ...guard, work: "t2", call: "c2" });
+        store.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ?", id);
+        expect(may()).toEqual([true, true, false, false]);
       });
     });
 

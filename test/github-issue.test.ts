@@ -4766,6 +4766,37 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(created()).toHaveLength(1);
   });
 
+  it("is asked of her, in a chat set up for a repository, after she has the result of earlier work there read back and asks for an issue made of it: the card shows what the work found", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
+    const room = "oc_again";
+    await registry().linkChatRepo(TENANT, room, REPO, { repo_id: 136, app_id: CHAT_APP, tenant_key: ORG });
+    const here = ann.at(room);
+    // Earlier: work on the repository, handed over with nothing to follow, has ended.
+    model.replies([call("hand_over", { worker: "sandbox", title: "看仓库", brief: "看看这个仓库现在的状况。", continue_from: null, repository: `https://github.com/${REPO}`, then: null })], [say("")]);
+    await here.says("看看 always-on-agents 现在怎么样");
+    const id = toolOutputs()[0].work_id as string;
+    const FOUND = "可达性检查尚未完成，编号 R-5521。";
+    model.replies([call("work_status", { work_id: id })], ...done("看完了"));
+    await here.stub.taskEvent(id, 1, "result", { text: FOUND });
+    await rest(here.stub);
+    // Now she asks for an issue planning what comes next. The run reads that work's result back, and drafts from it.
+    model.replies([call("work_status", { work_id: id })], [proposes(REPO, "Roadmap", `背景：${FOUND}`)], [say("")]);
+    await here.says("给 always-on-agents 提一个 issue，规划下这个 repo 接下来的计划");
+    const offered = (request: any) => (request.tools ?? []).map((each: any) => each.name);
+    // Having read only that work's words, the tool to open an issue is still hers to use here.
+    expect(offered(modelCalls.at(-2))).toContain("github_create_issue");
+    expect(toolOutputs(modelCalls.at(-1)).at(-1)).toMatchObject({ waiting: true });
+    const card = only(room, ann).at(-1);
+    expect(part(card, "正文")).toBe(`背景：${FOUND}`);
+    expect(created()).toEqual([]);
+    model.replies(...done("建好了"));
+    expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.body).toContain("R-5521");
+  });
+
   it("never sends on a confirmation of something else: a draft put right, another repository, or the same asked again with the repository written out", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();

@@ -100,7 +100,7 @@ export interface RunnerHost {
   quoted(connector: string, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
   /** Pictures people sent, fetched through the connector they came by: null for each that cannot be had. Never throws. */
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
-  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "readOnlyWork" | "record" | "indexed" | "promised" | "told">;
+  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "workReads" | "record" | "indexed" | "promised" | "told">;
   readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names" | "fixedLine">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
@@ -1631,8 +1631,10 @@ export class Runner {
 
   /**
    * Whether a tool may be used in this run now. Before the run has read outside text: any tool it
-   * has. After: the reply to the person, a connector's tools that only read, and, in a run that
-   * follows a piece of work and has read only that work's words, what was named to follow it. That is a list of
+   * has. After: the reply to the person and a connector's tools that only read; and, where every
+   * read from outside is shown to be what work of this conversation found (see `#onlyWorkRead`),
+   * what was named to follow that very work, in a run that follows it, or the tools of the person
+   * the run acts for. That is a list of
    * what is allowed, not of what is forbidden, so a tool added later is refused until it is put on
    * it.
    */
@@ -1649,12 +1651,41 @@ export class Runner {
     // result, and whose every noted read from outside is shown to be that work's own words, may still use those tools.
     // (Not one that also read something else, or something that cannot be told to be that; nor one held because a call
     // of it has to wait.)
-    if (closed !== "waited") {
-      const after = this.following(runId);
-      if (after?.tools.includes(name) && this.#b.requests.readOnlyWork(runId, after.task)) return true;
-    }
     const acting = this.actingFor(runId);
+    const works = closed !== "waited" ? this.#onlyWorkRead(runId) : undefined;
+    if (works) {
+      const after = this.following(runId);
+      if (after?.tools.includes(name) && works.every((each) => each === after.task)) return true;
+      // And a run that acts for a person, whose only reads from outside were what work of this conversation found, may
+      // still do in their name what they ask for here. What such work found is not kept from what is written in a
+      // person's name (the user's decision): what is done for them is still theirs to ask for, and to see first where
+      // the tool puts it before them.
+      if (acting !== undefined && toolsIn(acting, this.#b.toolsOf).some((each) => each.name === name)) return true;
+    }
     return acting !== undefined && toolsIn(acting, this.#b.toolsOf).some((each) => each.name === name && each.effect === "read");
+  }
+
+  /**
+   * The pieces of work whose words were this run's only reads from outside, shown so of each one:
+   * every read noted for it is a piece of work's, read under its condition, and every call of the
+   * run that brought outside text is one of those reads. Undefined otherwise: something else was
+   * read, or something cannot be told to be that.
+   */
+  #onlyWorkRead(runId: string): string[] | undefined {
+    const reads = this.#b.requests.workReads(runId);
+    if (!reads) return undefined;
+    const calls = new Set(reads.flatMap((each) => (each.call ? [each.call] : [])));
+    for (const call of this.#b.outside) if (!calls.has(call)) return undefined;
+    for (const row of this.#s.rows<{ item: string }>("SELECT item FROM items WHERE run_id = ? AND outside = 1", runId)) {
+      let item: { type?: unknown; call_id?: unknown };
+      try {
+        item = JSON.parse(row.item) as typeof item;
+      } catch {
+        return undefined;
+      }
+      if (item.type !== "function_call_output" || typeof item.call_id !== "string" || !calls.has(item.call_id)) return undefined;
+    }
+    return [...new Set(reads.map((each) => each.work))];
   }
 
   /**
