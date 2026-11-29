@@ -54,6 +54,7 @@ function bench(state: DurableObjectState) {
       return { ok: true };
     },
     notice: (which) => `notice:${which}`,
+    noticeIs: (which, text) => text === `notice:${which}`,
     // The person's own chat with the bot, as the connector would address it from a verified origin.
     direct: (connector, origin, person) => (settings.noDirect ? undefined : { connector, address: { app_id: origin.app_id, open_id: person } }),
     // In the conversation the request was made in, for that person's eyes only, where the connector can.
@@ -1128,6 +1129,76 @@ describe("keeping a request that has to wait", () => {
         expect(sent(idem)).toBeUndefined();
         expect(sent(line.idem).status).toBe("pending");
         expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+
+    it.each(["reached", "unknown"] as const)("a retry supersedes a failed notice with %s", async how => {
+      await asking(async ({requests,store,sent},invite)=>{
+        const interaction=invite().interaction;
+        const idem=invite().idem;
+        const update=(status:string,uncertain:number)=>store.sql.exec("UPDATE outbox SET status=?,uncertain=? WHERE idem=?",status,uncertain,idem);
+        update("dead",0); requests.shown(invite() as never,"failed");
+        expect(sent(told(interaction,"call_1")).text).toBe("notice:inviteNotSent");
+        update("pending",0); update(how==="reached"?"sent":"unverified",how==="unknown"?1:0);
+        requests.shown(invite() as never,how);
+        const line=sent(told(interaction,"call_1"));
+        expect(line.text).toMatch(how==="reached"?/invitedElsewhere/:/inviteUnknown/);
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        store.sql.exec("DELETE FROM outbox WHERE idem=? AND status IN ('sent','unverified')",idem);
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+    it("the genuine failure notice survives pruning and is suppressed if the requester cancels",async()=>{
+      await asking(async ({requests,store,sent},invite)=>{
+        const interaction=invite().interaction, idem=invite().idem;
+        store.sql.exec("UPDATE outbox SET status='dead',uncertain=0 WHERE idem=?",idem);
+        requests.shown(invite() as never,"failed");
+        const line=sent(told(interaction,"call_1"));
+        expect(line.text).toBe("notice:inviteNotSent");
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        store.sql.exec("DELETE FROM outbox WHERE idem=? AND status='dead'",idem);
+        expect(await requests.gate(line as never)).toBe("send");
+        store.sql.exec("UPDATE continuations SET status='cancelled' WHERE id='call_1'");
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+    it("after a retried withdrawal one card gets exactly one successful close",async()=>{
+      await asking(async ({requests,store,host})=>{
+        const pending:Promise<unknown>[]=[];
+        host.waitUntil=p=>void pending.push(p);
+        const drain=async()=>{while(pending.length) await Promise.all(pending.splice(0));};
+        let attempts=0,closed=0;
+        host.unshown=async()=>{if(++attempts===1) throw Error("unavailable");};
+        host.closeInvitation=async()=>{if(attempts===1) return false; closed++;return true;};
+        store.sql.exec("UPDATE outbox SET status='sent',receipt='{}' WHERE idem='invite:grant_1.nonce'");
+        requests.endRequest("call_1","cancelled","cancelled");
+        await drain();
+        expect(closed).toBe(0);
+        await Promise.all([requests.owed(),requests.owed()]);
+        await drain();
+        requests.deadlines(Date.now()+60000);await drain();
+        expect({attempts,closed}).toEqual({attempts:2,closed:1});
+      });
+    });
+    it.each([["authorisation","中文","English"],["confirmation","English","中文"]])("a queued %s failure survives a language switch", async (on,first,last)=>{
+      await asking(async ({requests,store,host,message,sent}, invite)=>{
+        const {Outbox}=await import("../src/brain/outbox");
+        const renderer=new Outbox(store,{} as never);
+        host.notice=(key,session)=>renderer.notice(key,session);
+        host.noticeIs=(key,text)=>renderer.noticeIs(key,text);
+        message(first);
+        const idem=invite().idem,interaction=invite().interaction;
+        store.sql.exec("UPDATE continuations SET events=json_set(events,'$.on',?) WHERE id='call_1'",on);
+        store.sql.exec("UPDATE outbox SET status='dead', uncertain=0, started=1,attempts=1 WHERE idem=?",idem);
+        requests.shown(invite() as never,"failed");
+        const notice=sent(told(interaction,"call_1"));
+        const key=on==="confirmation"?"confirmNotSent":"inviteNotSent";
+        expect(notice.text).toBe(renderer.notice(key,SESSION));
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        expect(await requests.gate(notice as never)).toBe("send");
+        message(last);
+        expect(renderer.notice(key,SESSION)).not.toBe(notice.text);
+        expect(await requests.gate(notice as never)).toBe("send");
       },({settings})=>{settings.noAside="1";});
     });
 

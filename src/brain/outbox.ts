@@ -180,6 +180,11 @@ export class Outbox implements Wakes {
     return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
   }
 
+  /** Whether a text is, word for word, the given fixed notice: in whichever language it was written in then. */
+  noticeIs(which: NoticeKey, text: unknown): boolean {
+    return typeof text === "string" && (Object.values(NOTICES[which]) as string[]).includes(text);
+  }
+
   /** Whether this names one of the system's fixed lines. */
   isNotice(name: unknown): name is NoticeKey {
     return typeof name === "string" && Object.hasOwn(NOTICES, name);

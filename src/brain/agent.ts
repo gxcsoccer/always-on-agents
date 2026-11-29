@@ -202,6 +202,7 @@ export class BrainAgent extends DurableObject<Env> {
       actingOn: (events, kept) => this.#runner.actingOn(events, kept),
       enqueueMessage: (...args) => this.#outbox.enqueue(...args),
       notice: (which, sessionId) => this.#outbox.notice(which, sessionId),
+      noticeIs: (which, text) => this.#outbox.noticeIs(which, text),
       direct,
       aside,
       handsTo: (connector, tool) => toolsOf(connector).find((each) => each.name === tool)?.hands_to,

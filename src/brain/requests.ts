@@ -90,6 +90,8 @@ export interface RequestsHost {
   actingOn(events: InboxRow[], kept?: number[]): Acting | undefined;
   enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
   notice(which: NoticeKey, sessionId: string): string;
+  /** Whether a text is that fixed notice, in any of the languages it is said in. */
+  noticeIs(which: NoticeKey, text: unknown): boolean;
   /** Where a person is reached directly through a connector, from a verified origin; undefined where they cannot be. */
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
   /** An address in the conversation `from` points into at which only this person sees what is sent, if the connector has one. */
@@ -795,12 +797,13 @@ export class Requests implements Wakes {
     const about = toldOf(String(row.idem));
     // (And one more: the word that the way in did not arrive, for a request whose wait ended because what it waited
     // for was taken away. That is why it ended, and the word is still owed. Told by the line itself, which is one of
-    // the system's two fixed lines for that and nothing else: not by what is, or is no longer, kept of the sendings.)
+    // the system's fixed lines for that and nothing else, in whichever language it was written in when it was kept:
+    // not by what is, or is no longer, kept of the sendings, nor by what language the conversation is in by now.)
     if (about) {
       const of = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND interaction = ? AND direct IN (1, 2)", about.request, about.interaction)[0];
       if (!of) return "void";
       if (of.status === "waiting" && of.until > Date.now()) return "send";
-      const didNotArrive = () => (["inviteNotSent", "inviteNotShown"] as const).some((which) => row.text === this.#b.notice(this.#line(of, which), of.session_id));
+      const didNotArrive = () => (["inviteNotSent", "inviteNotShown", "confirmNotSent", "confirmNotShown"] as const).some((which) => this.#b.noticeIs(which, row.text));
       const mayHaveArrived = () => this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", about.interaction).length > 0;
       return of.status === "void" && didNotArrive() && !mayHaveArrived() ? "send" : "void";
     }
