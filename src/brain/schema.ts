@@ -415,8 +415,9 @@ export const MIGRATIONS: string[] = [
   // A run that has a row here with no target has no place: what it would send is sent nowhere,
   // and not somewhere else instead. A run with no row at all is one that says where to answer
   // nothing and is of no work or timer (automation with nowhere to answer): as before places were kept.
-  // A timer marked `before` was set before places were kept: it speaks where its conversation
-  // was last answered, as it did, until it is set anew.
+  // A timer marked `before` (1) was set before places were kept: its place is made out once, as
+  // it first fires, from where its conversation is answered, and kept; where none can be made
+  // out it is marked (2) as to be set anew, and says nothing anywhere.
   //
   // What there is as this step runs is given its place from what is still kept of how it was asked
   // for. Work (ended or not: what it brought may still be waiting, or be in a run that was put off):
@@ -451,6 +452,10 @@ export const MIGRATIONS: string[] = [
        SELECT 1 FROM inbox i WHERE i.run_id = r.id AND (i.source = 'worker' OR (i.source = 'timer' AND json_extract(i.data, '$.task_id') IS NOT NULL)));
    INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers;`,
 ];
+
+/** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
+export const TIMER_FROM_BEFORE = 1;
+export const TIMER_TO_BE_SET_ANEW = 2;
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

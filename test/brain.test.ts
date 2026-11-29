@@ -709,6 +709,52 @@ describe("tasks and approvals", () => {
       expect(await sentTo(stub)).toHaveLength(3);
     });
 
+    it("makes out the place of a timer set before places were kept once, as it first fires, and keeps to it; one whose place cannot be made out is kept, says nothing, and is shown as to be set anew", async () => {
+      const { stub, name } = brain("chat");
+      const chat = name.split(":").slice(2).join(":");
+      const said = (session: string, address: Record<string, string>) => stub.ingest(message("@agent hello", { user: "ann", session_key: session, reply_to: { connector: "feishu", address } }));
+      const old = (id: string, session: string) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES (?, 1, ?, 'an old one', 1)", id, session);
+        state.storage.sql.exec("INSERT INTO timer_where (timer_id, target, before) VALUES (?, NULL, 1)", id);
+      });
+      const whereOf = (id: string) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT target, before FROM timer_where WHERE timer_id = ?", id).toArray().map((row: any) => ({ address: row.target === null ? null : JSON.parse(row.target).address, before: row.before }))[0]);
+      const lastTo = () => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => JSON.parse(String(state.storage.sql.exec("SELECT target FROM outbox ORDER BY id DESC LIMIT 1").one().target)).address);
+      // The chat's own conversation is answered under whichever message was last written: the timer's place is the chat, under none.
+      model.replies([say("")]);
+      await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_1" });
+      await wake(stub);
+      await old("tmr_chat", "chat");
+      model.replies([call("send_message", { text: "to the chat" })], [say("")]);
+      await wake(stub);
+      expect(await lastTo()).toEqual({ app_id: "cli_x", chat_id: chat });
+      expect(await whereOf("tmr_chat")).toEqual({ address: { app_id: "cli_x", chat_id: chat }, before: 0 });
+      // A thread is one place whoever writes in it: the timer's place is in it.
+      const inThread = { app_id: "cli_x", chat_id: chat, message_id: "om_t", thread: "1", thread_id: "t1" };
+      model.replies([say("")]);
+      await said("thread:t1", inThread);
+      await wake(stub);
+      await old("tmr_thread", "thread:t1");
+      model.replies([call("send_message", { text: "in the thread" })], [say("")]);
+      await wake(stub);
+      expect(await lastTo()).toEqual(inThread);
+      expect(await whereOf("tmr_thread")).toEqual({ address: inThread, before: 0 });
+      // Of a conversation nothing says where to answer: kept, with nowhere to speak, and shown so when timers are listed.
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_lost', 'thread:lost', 1, 1)"));
+      await old("tmr_lost", "thread:lost");
+      model.replies([call("send_message", { text: "nowhere" })], [say("")]);
+      await wake(stub);
+      expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
+      expect(await whereOf("tmr_lost")).toEqual({ address: null, before: 2 });
+      // (Still to fire again, as one that repeats would be.)
+      await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE timers SET status = 'active', due_at = ? WHERE id = 'tmr_lost'", Date.now() + 86_400_000));
+      model.replies([call("list_timers", {})], [say("")]);
+      await said("chat", { app_id: "cli_x", chat_id: chat, message_id: "om_2" });
+      await wake(stub);
+      const listed = toolOutputs().at(-1).timers as { id: string; has_nowhere_to_speak?: string }[];
+      expect(listed.find((each) => each.id === "tmr_lost")?.has_nowhere_to_speak).toMatch(/cancel it and set it again/);
+      expect(listed.filter((each) => each.has_nowhere_to_speak)).toHaveLength(1);
+    });
+
     it.each([true, false])("gives work under way as places begin to be kept the place it was asked for at where that is still on record, and otherwise none: never whoever spoke last (on record: %s)", async (kept) => {
       const { stub } = brain("chat");
       model.replies([call("dispatch_task", { title: "first job", brief: "report", repository: null })], [say("")]);

@@ -5,6 +5,7 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
+import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -512,11 +513,13 @@ export class RunTools {
       },
       listTimers: () => ({
         // The agent's own timers: not a task's watchdog, which is the system's and is told by the task it names.
-        timers: this.#s.rows<Row>("SELECT id, due_at, every_s, note FROM timers WHERE status = 'active' AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY due_at").map((t) => ({
+        timers: this.#s.rows<Row>("SELECT id, due_at, every_s, note, (SELECT before FROM timer_where WHERE timer_id = timers.id) AS before FROM timers WHERE status = 'active' AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL) ORDER BY due_at").map((t) => ({
           id: t.id,
           fires_at: new Date(t.due_at).toISOString(),
           repeat_every_seconds: t.every_s,
           note: t.note,
+          // (One set before it was kept where timers are set, of which that could not be made out since: it fires, and has nowhere to say anything.)
+          ...(t.before === TIMER_TO_BE_SET_ANEW ? { has_nowhere_to_speak: "it was set before the place a timer speaks at was kept, and that place could not be made out: cancel it and set it again where it should speak" } : {}),
         })),
       }),
       cancelTimer: (id) => {
