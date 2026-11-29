@@ -379,6 +379,36 @@ export class GithubGrant extends DurableObject<Env> {
     return found.permissions?.push === true ? "yes" : "no";
   }
 
+  /**
+   * Whether this person may confirm an invitation to link a chat and a repository (or to take the
+   * link away), by what GitHub says to their own token: asked here, where the token is kept, in
+   * the very way the page asks as it confirms (see `judged`). With what was seen where they may;
+   * otherwise only that they may not, or that it is not known. Never where confirming would also
+   * connect an installation. And only if the authorisation asked with is still the one held once
+   * GitHub has answered.
+   */
+  async administers(invitation: import("../registry").ChatLinkInvitation): Promise<{ repo_id: number; installation?: string; login: string } | "unconnected" | "no" | "unknown"> {
+    const held = await this.#token();
+    if (held === "later") return "unknown";
+    if (!held) return "unconnected";
+    const { judged } = await import("./github-link");
+    // (Both asked at once: the press is answered within a short time, and neither waits on the other.)
+    const [seen, asked] = await Promise.all([judged(this.env, invitation, held.token), github(held.token, "/user").catch(() => undefined)]);
+    // GitHub no longer takes their token: the authorisation is over, as wherever else that is found out.
+    if (seen === "token_refused" || asked?.status === 401) return await this.#refused(held.version), "unconnected";
+    if (typeof seen === "string") return seen === "unknown" ? "unknown" : "no";
+    if (seen.claims) return "no";
+    // On whose word it is done is said to the chat: by the name the account bears now, as GitHub says to their own
+    // token, and only if it is the account this authorisation is of (by its number). A name kept from when they
+    // authorised may be another's by now.
+    if (!asked) return "unknown";
+    const me = asked.ok ? ((await asked.json().catch(() => null)) as { id?: unknown; login?: unknown } | null) : null;
+    if (!me || me.id !== held.account || typeof me.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(me.login)) return "unknown";
+    // As it stands now, once everything has been asked: taken away or replaced meanwhile, what GitHub said is of an authorisation that is no longer the one held.
+    if ((await this.#load())?.grant?.version !== held.version) return "unknown";
+    return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: me.login };
+  }
+
   /** For the operator: whether there is a grant and for which account. Never a token, nor what was asked. */
   async status(): Promise<{ authorised: boolean; account?: number; login?: string; pending: number; issues: Record<string, number> }> {
     const stored = await this.#load();

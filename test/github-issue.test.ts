@@ -54,6 +54,7 @@ const world = {
   listingDown: false,
   /** GitHub does not answer when asked about a repository. */
   reposDown: false,
+  userDown: false,
   /** GitHub gives no answer to a renewal. */
   renewalsDown: false,
   duringWrite: undefined as undefined | (() => unknown),
@@ -79,7 +80,9 @@ const world = {
   strangers: new Set<number>(),
   issued: 0,
 };
-const loginOf = (account: number) => `user${account}`;
+/** (An account can have been given another name since: by its number it is the same.) */
+const renamed = new Map<number, string>();
+const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 
 
 function installWorld() {
@@ -97,6 +100,7 @@ function installWorld() {
   world.dropAnswers = 0;
   world.listingDown = false;
   world.reposDown = false;
+  world.userDown = false;
   world.gitDown = false;
   world.appDown = false;
   world.renewalsDown = false;
@@ -106,6 +110,7 @@ function installWorld() {
   world.lasts = 28_800;
   world.external.clear();
   world.admins.clear();
+  renamed.clear();
   world.backDown = false;
   world.givenBack = [];
   world.chatsDown = false;
@@ -203,6 +208,7 @@ function installWorld() {
     const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_");
     const user = world.tokens.get(bearer);
     if (!tenant && !user?.good) return Response.json({ message: "Bad credentials" }, { status: 401 });
+    if (url.pathname === "/user" && world.userDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (url.pathname === "/user") return Response.json({ id: user!.account, login: loginOf(user!.account) });
     if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
     // One issue, and its comments.
@@ -1634,8 +1640,9 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await other.says("看下 acme/ghost 的构建");
     expect(toolOutputs()[0]).toMatchObject({ waiting: true });
     expect(other.cards()).toHaveLength(1);
-    // (But for the address, and the few characters that stand for it in the title.)
-    const shape = (card: unknown) => JSON.stringify(card).replace(/link\/[A-Za-z0-9_-]+/, "").replace(/ · [A-Z0-9]{4}"/, '"');
+    // (But for the address, the few characters that stand for it in the title, and the word of its button: there on both.)
+    const shape = (card: unknown) => JSON.stringify(card).replace(/link\/[A-Za-z0-9_-]+/, "").replace(/ · [A-Z0-9]{4}"/, '"').replace(/"press":"link-[0-9a-f]{64}"/, '"press":""');
+    expect(JSON.stringify(other.cards()[0])).toMatch(/"press":"link-[0-9a-f]{64}"/);
     expect(shape(other.cards()[0]).replaceAll("acme/ghost", PRIVATE)).toBe(shape(hers.cards()[0]));
     await endAll();
     // Work bound to nothing whose task says its files came under a right that cannot be told (one from before such
@@ -1792,6 +1799,219 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect(await links(byHand)).toEqual([PRIVATE]);
   });
 
+  // (For pressing the button of an invitation's card: see "confirmed in the chat, by a press on the card".)
+  let pressed = 0;
+  /** A press as the chat service reports it: who pressed is its word; what was pressed is the button's own value. */
+  const press = async (word: string, by: { openId: string; org?: string; app?: FeishuApp }) => {
+    const app = by.app ?? APP;
+    const answer: any = await receiveFeishu(env as any, app, {
+      schema: "2.0",
+      header: { event_id: `link-press-${++pressed}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
+      event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value: { aoa: "press", press: word } }, context: { open_chat_id: "oc_anywhere" } },
+    });
+    return answer.toast as { type: string; content: string };
+  };
+  /** An invitation whose repository was fixed by GitHub's number as it was made, and the word on its card's button. */
+  const invited = async (chat: string, repo = PRIVATE, kind: "link" | "unlink" = "link", fixed: number | null | undefined = world.repos.get(repo)?.id) => {
+    const made = (await registry().inviteChatLink(name(), kind, TENANT, chat, repo, { ...ORIGIN, ...(typeof fixed === "number" ? { repo_id: fixed } : {}) })) as { id: string };
+    return { id: made.id, word: (await registry().chatLinkInvitation(made.id))!.press as string };
+  };
+  const connected = async () => (async (p) => (await authorised(p), p))(someone());
+  const REFUSED = "没能在这里确认。请打开卡片上的链接，用 GitHub 登录后确认";
+
+  describe("confirmed in the chat, by a press on the card", () => {
+
+    it("links on one press by someone who administers the repository and has connected their account here; the card says which chat, which repository and what it gives, and its button names the invitation only", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { id, word } = await invited(chat);
+      expect(word).toMatch(/^link-[0-9a-f]{64}$/);
+      const card = (await (await import("../src/connectors/github-link")).linkCard(env as any, id))!;
+      expect(card.text).toContain("群「后端 <b>组</b>」");
+      expect(card.text).toContain(`GitHub 仓库 ${PRIVATE}`);
+      expect(card.text).toContain("现在和以后的成员");
+      expect(card.text).toContain("每一次推送仍然要单独批准");
+      expect(card.choices).toEqual([{ label: "我是管理员，直接确认", press: word, kind: "go" }]);
+      expect(card.action!.url).toContain(`/v1/github/link/${id}`);
+      expect(await links(chat)).toEqual([]);
+      expect(await press(word, ann)).toEqual({ type: "info", content: "已绑定，这个群现在可以使用这个仓库" });
+      expect(await links(chat)).toEqual([PRIVATE]);
+      expect((await registry().chatRepos(TENANT, chat))[0]).toMatchObject({ repo_id: 102, linked_by: `github:user${ann.account}` });
+      // Settled: the invitation is over, for the button and for the address; pressed again, by anyone, it is a card that is over.
+      expect(await registry().chatLinkInvitation(id)).toBeNull();
+      expect((await press(word, ann)).type).toBe("error");
+      expect(await links(chat)).toEqual([PRIVATE]);
+      // Nothing of theirs was given back to GitHub: the authorisation they gave here is theirs to keep.
+      await seenTo();
+      expect(backOf()).toEqual([]);
+    });
+
+    it("is pressed by the one who asked, in the chat where they asked: the chat is told once and the work starts by itself, with nothing opened in a browser", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const room = fresh();
+      const hers = ann.at(room);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+      const waited = toolOutputs()[0];
+      expect(waited).toMatchObject({ waiting: true });
+      const card = hers.cards()[0];
+      const id = linkOn(card).pathname.split("/").pop()!;
+      // The repository was fixed by GitHub's number as the card was made.
+      expect(await registry().chatLinkInvitation(id)).toMatchObject({ repo: PRIVATE, repo_id: 102, chat_name: "team" });
+      const buttons = card.elements.find((each: any) => each.tag === "action").actions;
+      expect(buttons.map((each: any) => each.text.content)).toEqual(["去确认", "我是管理员，直接确认"]);
+      const word = buttons[1].value.press;
+      expect(buttons[1].value).toEqual({ aoa: "press", press: expect.stringMatching(/^link-[0-9a-f]{64}$/) });
+      expect(await press(word, ann)).toEqual({ type: "info", content: "已绑定，这个群现在可以使用这个仓库" });
+      model.replies(...done("开始看了"));
+      await seenTo();
+      await rest(hers.stub);
+      const tasks = await rowsOf(hers.stub, "SELECT id, op_id FROM tasks");
+      expect(tasks).toEqual([{ id: expect.any(String), op_id: waited.request }]);
+      expect(hers.heard().filter((each) => each.includes(`这个群绑定了 GitHub 仓库 ${PRIVATE}`))).toHaveLength(1);
+      // (The work started here is ended: places for work are the tenant's, and few.)
+      const before = model.remaining();
+      model.replies([say("")]);
+      await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+      await rest(hers.stub);
+      model.keep(before);
+    });
+
+    it("says the same to everyone who may not, to them alone, and links nothing: not an administrator, no account connected, an authorisation that has ended; and one who may still can afterwards", async () => {
+      const chat = fresh();
+      const { word } = await invited(chat);
+      const member = await connected();
+      expect(await press(word, member)).toEqual({ type: "warning", content: REFUSED });
+      const nobody = someone();
+      expect(await press(word, nobody)).toEqual({ type: "warning", content: REFUSED });
+      const gone = await connected();
+      admin(gone.account);
+      await (await gone.grant()).drop(gone.account);
+      expect(await press(word, gone)).toEqual({ type: "warning", content: REFUSED });
+      // Of another organisation, or through another app: the word is nothing of theirs.
+      const ann = await connected();
+      admin(ann.account);
+      expect((await press(word, { ...ann, org: "org_other" })).type).toBe("error");
+      expect(await links(chat)).toEqual([]);
+      // None of that used the invitation up.
+      expect((await press(word, ann)).type).toBe("info");
+      expect(await links(chat)).toEqual([PRIVATE]);
+    });
+
+    it("takes a press only for the very repository the invitation was made for, by GitHub's number: not one made anew under the name, not where no number was fixed, not in a chat that has taken in outsiders", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      // No number fixed as it was made (the repository was not yet one of the tenant's): the page it is.
+      const unfixed = fresh();
+      expect(await press((await invited(unfixed, PRIVATE, "link", null)).word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(unfixed)).toEqual([]);
+      // Another repository has come to bear the name since.
+      const renamed = fresh();
+      const { word } = await invited(renamed);
+      const was = world.repos.get(PRIVATE)!;
+      world.repos.set(PRIVATE, { ...was, id: 998 });
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(renamed)).toEqual([]);
+      world.repos.set(PRIVATE, was);
+      // (That used nothing up: it is the one it was made for again, and is linked.)
+      expect((await press(word, ann)).type).toBe("info");
+      expect(await links(renamed)).toEqual([PRIVATE]);
+      // A chat that has taken in people from outside.
+      const outside = fresh();
+      world.external.add(outside);
+      expect(await press((await invited(outside)).word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(outside)).toEqual([]);
+    });
+
+    it("says on whose word it was done by the name their account bears now, not the one it bore when they authorised", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { id, word } = await invited(chat);
+      renamed.set(ann.account, "ann-now");
+      expect((await press(word, ann)).type).toBe("info");
+      expect((await registry().chatRepos(TENANT, chat))[0]).toMatchObject({ linked_by: "github:ann-now" });
+      expect(await rowsOf(registry(), "SELECT settled_by FROM chat_link_invitations WHERE id = ?", id)).toEqual([{ settled_by: "ann-now" }]);
+      // (A card pressed somewhere it was handed on to links the chat it was made for, and no other.)
+      expect(await links("oc_anywhere")).toEqual([]);
+    });
+
+    it("ends an authorisation GitHub no longer takes, where that is what GitHub says to their token; not for anything else that goes wrong", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { word } = await invited(chat);
+      // GitHub cannot be reached, or does not see the repository: theirs stands.
+      world.reposDown = true;
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      world.reposDown = false;
+      expect((await (await ann.grant()).status()).authorised).toBe(true);
+      // GitHub says the token is no good.
+      for (const [token, each] of world.tokens) if (each.account === ann.account) world.tokens.set(token, { ...each, good: false });
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect((await (await ann.grant()).status()).authorised).toBe(false);
+      expect(await links(chat)).toEqual([]);
+    });
+
+    it("does nothing where their authorisation is taken away while GitHub is asked", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      const { word } = await invited(chat);
+      world.duringRepo = async () => {
+        world.duringRepo = undefined;
+        await (await ann.grant()).drop(ann.account);
+      };
+      expect(await press(word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(chat)).toEqual([]);
+    });
+
+    it("is one link however it is confirmed at once: two presses, or a press and the page", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      admin(14);
+      const chat = fresh();
+      const { id, word } = await invited(chat);
+      const html = await (await signIn(id, 14)).text();
+      const [one, two, page] = await Promise.all([press(word, ann), press(word, ann), post("link/confirm", confirmOf(html))]);
+      expect(await links(chat)).toEqual([PRIVATE]);
+      // One of the three made it; the others found it made, or the invitation over.
+      expect([one.type, two.type].filter((each) => each === "info").length + (page.status === 200 ? 1 : 0)).toBeGreaterThanOrEqual(1);
+      expect(await rowsOf(registry(), "SELECT outcome FROM chat_link_invitations WHERE id = ?", id)).toEqual([{ outcome: "linked" }]);
+      // (Whoever came second is not sent to an address that is over: told it is done already, or that the card is over.)
+      expect([one, two].map((each) => each.content)).not.toContain(REFUSED);
+      // (And the visit that was open is over: its token goes back.)
+      await seenTo();
+      expect(backOf()).toEqual([14]);
+    });
+
+    it("takes a link away on a press the same way, and only the very link: not one taken away and made again since", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      const chat = fresh();
+      await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102 });
+      const first = await invited(chat, PRIVATE, "unlink");
+      expect(await press(first.word, ann)).toEqual({ type: "info", content: "已解除，这个群不再能使用这个仓库" });
+      expect(await links(chat)).toEqual([]);
+      // An old card for taking it away, pressed after the link was taken away and made again: that card is over.
+      const again = fresh();
+      await registry().linkChatRepo(TENANT, again, PRIVATE, { repo_id: 102 });
+      const old = await invited(again, PRIVATE, "unlink");
+      await registry().unlinkChatRepo(TENANT, again, PRIVATE);
+      await registry().linkChatRepo(TENANT, again, PRIVATE, { repo_id: 102 });
+      const answered = await press(old.word, ann);
+      expect(answered.type).not.toBe("info");
+      expect(await links(again)).toEqual([PRIVATE]);
+      // One the operator made by hand has no number: it is not taken away by a press.
+      const byHand = fresh();
+      await registry().linkChatRepo(TENANT, byHand, PRIVATE);
+      expect(await press((await invited(byHand, PRIVATE, "unlink")).word, ann)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(byHand)).toEqual([PRIVATE]);
+    });
+  });
+
   it("takes a link away the same way, and only the very link the invitation was made for", async () => {
     admin(14);
     const chat = fresh();
@@ -1900,6 +2120,49 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       return { installation, repo };
     };
     const tenantOf = (installation: string) => registry().tenantForGithubInstallation(installation);
+
+    it("is never connected by a press on the card, also where the invitation's repository was fixed: the account's owner is told to use the address, and there it is connected as ever", async () => {
+      // (They connected their account here before the App came into it: how that is done is not what this is about.)
+      delete (env as any).GITHUB_APP_ID;
+      delete (env as any).GITHUB_APP_PRIVATE_KEY;
+      const owner = await connected();
+      Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+      const mine = personal(owner.account);
+      const chat = fresh();
+      // (As if it had been one of the tenant's when the invitation was made, and is under nobody's installation now.)
+      const { id, word } = await invited(chat, mine.repo, "link", world.repos.get(mine.repo)!.id);
+      expect(await press(word, owner)).toEqual({ type: "warning", content: REFUSED });
+      expect(await links(chat)).toEqual([]);
+      expect(await tenantOf(mine.installation)).toBeNull();
+      // Where GitHub cannot say just then whose account theirs is, the authorisation stands; where it says their token
+      // is no good (as it is asked that, the repository having been seen with it a moment before), it is ended.
+      world.userDown = true;
+      expect(await press(word, owner)).toEqual({ type: "warning", content: REFUSED });
+      world.userDown = false;
+      expect((await (await owner.grant()).status()).authorised).toBe(true);
+      const lapsing = await (async () => {
+        delete (env as any).GITHUB_APP_ID;
+        delete (env as any).GITHUB_APP_PRIVATE_KEY;
+        const other = await connected();
+        Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+        return other;
+      })();
+      const theirs = personal(lapsing.account);
+      const second = await invited(fresh(), theirs.repo, "link", world.repos.get(theirs.repo)!.id);
+      world.duringRepo = async () => {
+        world.duringRepo = undefined;
+        for (const [token, each] of world.tokens) if (each.account === lapsing.account) world.tokens.set(token, { ...each, good: false });
+      };
+      expect(await press(second.word, lapsing)).toEqual({ type: "warning", content: REFUSED });
+      expect((await (await lapsing.grant()).status()).authorised).toBe(false);
+      expect(await tenantOf(theirs.installation)).toBeNull();
+      // The same invitation, in a browser: shown what else confirming does, and it does it.
+      const shown = await signIn(id, owner.account);
+      expect(shown.status).toBe(200);
+      expect((await post("link/confirm", confirmOf(await shown.text()))).status).toBe(200);
+      expect(await links(chat)).toEqual([mine.repo]);
+      expect(await tenantOf(mine.installation)).toBe(TENANT);
+    });
 
     it("tells whoever is not shown the confirmation where the App is installed and how to come back; and one who then adds the repository to the tenant's installation is shown it", async () => {
       // The tenant's installation does not cover this one yet: their token of the App does not see it at all.

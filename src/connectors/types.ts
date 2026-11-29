@@ -97,6 +97,13 @@ export interface Connector {
    * says who they are; never anything the card carried). Where the press was made says nothing:
    * a card sent to a person directly is pressed in another chat than the request was made in.
    * Undefined for a word that is not one of this connector's for that person.
+   *
+   * A word is of one of two kinds, and a connector tells them apart by their form before anything
+   * else. One made for a single person's card is that person's alone: pressed by anyone else it is
+   * nobody's. One on a card shown to many names only what the card is about (an invitation, say):
+   * anyone may press it, it gives nobody anything by itself, and what the press does is decided
+   * from what this connector keeps for, and is told by its own authority about, the very person
+   * who pressed.
    */
   pressed?(env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined>;
   /**
@@ -169,7 +176,7 @@ export type PlaceKind = "chat" | "reply" | "thread" | "private_chat" | "private_
 export interface Invitation {
   title: string;
   text: string;
-  /** The one place to go: a link. Absent where the person chooses on the card itself (`choices`). */
+  /** The one place to go: a link. Absent where the person chooses on the card itself (`choices`); a card may carry both, as two ways to the same end. */
   action?: { label: string; url: string };
   /**
    * What exactly is put before the person to decide on, each part under its label: shown whole,
