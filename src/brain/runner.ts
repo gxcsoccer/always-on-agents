@@ -32,6 +32,8 @@ import { READ_HISTORY, TOOLS, type ToolCall, describeTool, executeTool, workTool
 const MAX_RUN_ENTRIES = 5;
 /** How many more entries giving a run up whole is tried for, where that fails, before the run is ended by the least that ends it. */
 const ABANDON_WHOLE_TRIES = 3;
+/** Under this, by its id: a run that was ended without its record being read, whose own items are given to no later run. */
+const SET_ASIDE = "set_aside:";
 const RUN_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 300_000];
 /** The model sees at most this many transcript items; older ones are dropped from the front. */
 const MAX_TRANSCRIPT_ITEMS = 80;
@@ -96,7 +98,7 @@ export interface RunnerHost {
   /** Pictures people sent, fetched through the connector they came by: null for each that cannot be had. Never throws. */
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
   readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "record" | "indexed" | "promised" | "told">;
-  readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names">;
+  readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names" | "fixedLine">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
   readonly tools: Pick<RunTools, "for">;
@@ -547,6 +549,10 @@ export class Runner {
   async execute(runId: string): Promise<void> {
     const entered = this.#s.rows<RunRow>("UPDATE runs SET entries = entries + 1, retry_at = NULL WHERE id = ? RETURNING *", runId)[0];
     if (!entered) return;
+    // Entered far more often than a run is ever tried: whatever keeps it from ending (something of its record that
+    // cannot be read, say, which everything below reads first) is not gone into again. It is ended by the least that
+    // ends a run. Before anything else, so that nothing can stand in the way of it.
+    if (entered.status === "running" && entered.entries > MAX_RUN_ENTRIES + ABANDON_WHOLE_TRIES) return this.#endBare(runId, entered.closed === "settled" ? "done" : "failed", "the run kept failing and was abandoned");
     // Taken up and then put off before anything was done (the day's allowance was used up, say):
     // what it took up is looked at again as things are now. Where its connector no longer wants
     // any of it, or a later word about the same thing has superseded it meanwhile, all of it is
@@ -855,45 +861,73 @@ export class Runner {
       this.#abandonWhole(runId, reason);
     } catch (err) {
       const entries = this.#s.rows<{ entries: number }>("SELECT entries FROM runs WHERE id = ?", runId)[0]?.entries ?? 0;
-      this.#s.log("run_not_abandoned_whole", { run: runId, entries, error: String(err).slice(0, 300) });
+      this.#s.log("run_not_abandoned_whole", { run: runId, entries, kind: err instanceof Error ? err.name : typeof err });
       if (entries <= MAX_RUN_ENTRIES + ABANDON_WHOLE_TRIES) throw err;
-      this.#abandonBare(runId, reason);
+      this.#endBare(runId, "failed", reason);
     }
   }
 
   /**
-   * The least that ends a run, each thing by itself and none depending on another: what it took up
-   * is dead, it is failed, it is no longer the active run, a request it carried on is ended, and
-   * the person is told the fixed line. Nothing of the run's record is read. What cannot be done
-   * of this is noted and left; the first three are one step.
+   * The least that ends a run, with nothing of the run's record read. In one step: what it took up
+   * is settled (dead, or done where a tool had ended the matter), the run is ended as that and is
+   * no longer the active one, what it wrote is set aside so that no later run is given it (see
+   * `#transcript`), and, where it failed, the fixed line for the person is kept to be sent, where
+   * the run was to speak. Then, each by itself and noted where it cannot be done: what it wrote
+   * is taken out of the record, work it left half handed over is put to be asked about, and a
+   * request it carried on is ended.
+   *
+   * `as`: "done" for a run a tool had ended the matter of (it did what it did; nothing says
+   * otherwise, and the person is not told it failed), "failed" for any other.
    */
-  #abandonBare(runId: string, reason: string): void {
+  #endBare(runId: string, as: "done" | "failed", reason: string): void {
     const run = this.#s.rows<RunRow>("SELECT * FROM runs WHERE id = ?", runId)[0];
     if (!run || run.status !== "running") return;
     const now = Date.now();
+    const stage = (what: string, err: unknown) => this.#s.log("run_ended_bare_without", { run: runId, what, kind: err instanceof Error ? err.name : typeof err });
+    // What is said, and where: worked out before the step, from nothing of the run's record.
+    let line: { target: string; text: string } | undefined;
+    if (as === "failed") {
+      try {
+        line = this.#b.outbox.fixedLine("failed", run.session_id, runId);
+      } catch (err) {
+        stage("where to tell the person", err);
+      }
+    }
     this.#s.transaction(() => {
-      this.#s.sql.exec("UPDATE inbox SET status = 'dead' WHERE run_id = ? AND status = 'claimed'", runId);
-      // (Why is not kept in its own words: what failed may quote what was read.)
-      this.#s.sql.exec("UPDATE runs SET status = 'failed', ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", now, reason.slice(0, 1_000), runId);
+      this.#s.sql.exec("UPDATE inbox SET status = ? WHERE run_id = ? AND status = 'claimed'", as === "done" ? "done" : "dead", runId);
+      // (Why is the system's own word for it: never what was thrown, which may quote what was read.)
+      this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", as, now, as === "failed" ? reason.slice(0, 1_000) : null, runId);
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
+      this.#s.setMeta(`${SET_ASIDE}${runId}`, String(now));
+      // (Kept under the run's own key, once; sent by the outbox as any message is, tried again as any is. It is not
+      // tied to the run: nothing about sending it reads what the run read.)
+      if (line) this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", `abandoned:${runId}`, line.target, line.text, now, now);
     });
     if (this.#shown?.run === runId) this.#shown = undefined;
     const also = (what: string, step: () => void) => {
       try {
         step();
       } catch (err) {
-        this.#s.log("run_abandoned_without", { run: runId, what, error: String(err).slice(0, 300) });
+        stage(what, err);
       }
     };
-    // What it wrote is taken out of the record (never what people wrote): whatever it had read is not shown again,
-    // and no call of it is left open for a later run to find and carry out.
-    also("its record set aside", () => this.#s.sql.exec("DELETE FROM items WHERE run_id = ? AND is_user = 0", runId));
+    // What it wrote, and what the system wrote into the record for it, is taken out (never what people wrote). Until it
+    // is, it is set aside all the same.
+    also("its record taken out", () => {
+      this.#s.sql.exec("DELETE FROM items WHERE run_id = ? AND (is_user = 0 OR item LIKE '%\"_carried\":true%')", runId);
+      this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `${SET_ASIDE}${runId}`);
+    });
+    // Work it had begun to hand over and has not heard of is asked about (see `#abandonWhole`); not what waits in line.
+    also("its work asked about", () => {
+      for (const each of this.#s.rows<{ id: string }>("UPDATE tasks SET status = 'unconfirmed', updated_at = ? WHERE status = 'dispatching' AND id NOT IN (SELECT task_id FROM task_queued) AND session_key = (SELECT session_key FROM sessions WHERE id = ?) RETURNING id", now, run.session_id)) {
+        this.#s.sql.exec("INSERT OR IGNORE INTO unconfirmed (task_id, attempts, next_at) VALUES (?, 0, ?)", each.id, now);
+      }
+    });
     also("its request ended", () => {
       const carried = this.#b.requests.continuationOf(runId);
       if (carried && carried.status === "resuming") this.#b.requests.endRequest(carried.id, "failed", "the run that carried it on was abandoned");
     });
-    also("the person told", () => this.#b.outbox.notify(`abandoned:${runId}`, run.session_id, runId, this.#b.outbox.notice("failed", run.session_id)));
-    this.#s.log("run_abandoned", { run: runId, reason: reason.slice(0, 300), bare: true });
+    this.#s.log("run_ended_bare", { run: runId, as });
   }
 
   #abandonWhole(runId: string, reason: string): void {
@@ -1246,7 +1280,14 @@ export class Runner {
     const floor = this.#s.rows<{ seq: number | null }>("SELECT MIN(seq) AS seq FROM (SELECT seq FROM items WHERE session_id = ? ORDER BY seq DESC LIMIT ?)", sessionId, MAX_TRANSCRIPT_ITEMS * 4)[0]?.seq;
     if (floor == null) return [];
     const from = lastUser != null ? Math.min(lastUser, floor) : floor;
-    const rows = this.#s.rows<{ run_id: string | null; is_user: number; item: string; outside: number }>("SELECT run_id, is_user, item, outside FROM items WHERE session_id = ? AND seq >= ? ORDER BY seq", sessionId, from);
+    // (Not what a run that was ended without its record being read had written: set aside until it is taken out.)
+    const rows = this.#s.rows<{ run_id: string | null; is_user: number; item: string; outside: number }>(
+      `SELECT run_id, is_user, item, outside FROM items WHERE session_id = ? AND seq >= ?
+         AND NOT (run_id IS NOT NULL AND (is_user = 0 OR item LIKE '%"_carried":true%') AND EXISTS (SELECT 1 FROM meta WHERE key = '${SET_ASIDE}' || items.run_id))
+       ORDER BY seq`,
+      sessionId,
+      from,
+    );
     // Each scrubbed turn's delivered words go after the last of its kept items. One query for all of them.
     const wordsOf = new Map<string, Item[]>();
     const answers = this.#s.answers;

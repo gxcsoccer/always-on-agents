@@ -2299,52 +2299,123 @@ describe("records and limits", () => {
     expect(await stub.quotesOpenQuestion(`deny ${code}`, "pr:8")).toBe(false);
   });
 
-  it("gives up a run whose own record cannot be read, after a few tries: the person is told once, the wake-ups stop, and the next thing asked is answered", async () => {
-    const { stub } = brain();
-    const sql = (query: string) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query).toArray());
-    model.replies([say("")]);
-    await stub.ingest(message("hello"));
-    await wake(stub);
-    const calls = modelCalls.length;
-    // What every run of this conversation reads first cannot be read (as where a database was left in a shape the code does not know).
-    await sql("UPDATE items SET item = '{not what an item is'");
-    await stub.ingest(message("17 * 23?"));
-    // Each wake-up fails; none is left to throw at whoever woke it, and each puts the next off by more.
-    const waits: number[] = [];
-    for (let i = 0; i < 16 && (await stub.inspect()).active_run !== null || i === 0; i++) {
-      const before = Date.now();
+  describe("a run that cannot be carried on or given up in the ordinary way", () => {
+    const sqlOf = (stub: any) => (query: string, ...args: unknown[]) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as any[])).toArray());
+    /** Wakes it until no run is active, a bounded number of times. How many wake-ups failed in a row, and how far off the next was put, each time. */
+    const wakeUntilIdle = async (stub: any) => {
+      const seen: { failures: number; wait: number }[] = [];
+      for (let i = 0; i < 20; i++) {
+        const before = Date.now();
+        await wake(stub);
+        const state = await stub.inspect();
+        if (!state.active_run) break;
+        seen.push({ failures: state.health.failing_wakes, wait: state.alarm_at - before });
+      }
+      return seen;
+    };
+    /** A conversation with one exchange behind it, and then a message whose run finds the record unreadable. */
+    const broken = async () => {
+      const { stub } = brain();
+      model.replies([say("")]);
+      await stub.ingest(message("hello"));
       await wake(stub);
+      await sqlOf(stub)("UPDATE items SET item = '{not what an item is'");
+      await stub.ingest(message("17 * 23?"));
+      return stub;
+    };
+
+    it("is ended after a few tries: the person is told once, each wake-up that failed puts the next off by more, nothing wakes for it again, and the next thing asked is answered once the record is mended", async () => {
+      const stub = await broken();
+      const calls = modelCalls.length;
+      const seen = await wakeUntilIdle(stub);
+      expect(modelCalls).toHaveLength(calls);
+      // Each failure is counted, and the next wake-up is no sooner than a time that doubles with them (up to a minute).
+      expect(seen.length).toBeGreaterThanOrEqual(3);
+      expect(seen.map((each) => each.failures)).toEqual(seen.map((_each, index) => index + 1));
+      for (const each of seen) expect(each.wait).toBeGreaterThanOrEqual(Math.min(60_000, 1_000 * 2 ** Math.min(each.failures, 6)) - 5);
+      const stuck = await stub.inspect();
+      // Given up: failed, what it took up dead, nothing active, and the fixed line for them, once.
+      expect(stuck.active_run).toBeNull();
+      expect(stuck.runs[0]).toMatchObject({ status: "failed", steps: 0, error: "the run kept failing and was abandoned" });
+      expect(stuck.runs[0].entries).toBeLessThanOrEqual(9);
+      expect(stuck.inbox).toMatchObject({ claimed: 0, dead: 1, pending: 0, done: 1 });
+      expect(stuck.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
+      expect(stuck.health).toMatchObject({ abandoned_runs: 1, runs_without_a_step: 0 });
+      // Nothing wakes it for that run any more: woken again, nothing is entered and nothing more is said.
+      await wake(stub);
+      await wake(stub);
+      const after = await stub.inspect();
+      expect(after.runs).toHaveLength(2);
+      expect(after.outbox.filter((each: any) => each.kind === "abandoned")).toMatchObject([{ status: "sent" }]);
+      expect(after.health.failing_wakes).toBe(0);
+      // Once the record can be read again, the next thing asked is answered as ever.
+      await sqlOf(stub)("DELETE FROM items WHERE item = '{not what an item is'");
+      model.replies([call("send_message", { text: "391" })], [say("")]);
+      await stub.ingest(message("17 * 23, again?"));
+      await wake(stub);
+      const mended = await stub.inspect();
+      expect(mended.active_run).toBeNull();
+      expect(mended.outbox.find((each: any) => each.text === "391")).toMatchObject({ status: "sent" });
+    });
+
+    it("is ended all the same where what fails comes before anything else of the run is looked at: what it is noted to have read back cannot be cleared", async () => {
+      const stub = await broken();
+      const sql = sqlOf(stub);
+      await wake(stub);
+      // (Noted as having read the record back: clearing that reads its items, first thing at every entry.)
+      const run = ((await sql("SELECT id FROM runs WHERE status = 'running'")) as { id: string }[])[0].id;
+      await sql("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", `history:${run}`);
+      await wakeUntilIdle(stub);
       const state = await stub.inspect();
-      if (state.active_run) waits.push(state.alarm_at - before);
-    }
-    expect(modelCalls).toHaveLength(calls);
-    // Put off by more each time, never by the second it used to be for ever.
-    expect(waits.length).toBeGreaterThanOrEqual(3);
-    expect(waits.every((each, index) => index === 0 || each >= waits[index - 1])).toBe(true);
-    expect(waits.at(-1)).toBeGreaterThan(8_000);
-    const stuck = await stub.inspect();
-    // Given up: failed, what it took up dead, nothing active, and the fixed line queued for them, once.
-    expect(stuck.active_run).toBeNull();
-    expect(stuck.runs[0]).toMatchObject({ status: "failed", steps: 0, error: "the run kept failing and was abandoned" });
-    expect(stuck.runs[0].entries).toBeLessThanOrEqual(10);
-    expect(stuck.inbox).toMatchObject({ claimed: 0, dead: 1, pending: 0, done: 1 });
-    expect(stuck.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
-    expect(stuck.health).toMatchObject({ abandoned_runs: 1, runs_without_a_step: 0 });
-    // Nothing wakes it for that run any more: woken again, nothing is entered and nothing more is said.
-    await wake(stub);
-    await wake(stub);
-    const after = await stub.inspect();
-    expect(after.runs).toHaveLength(2);
-    expect(after.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
-    expect(after.health.failing_wakes).toBe(0);
-    // Once the record can be read again, the next thing asked is answered as ever.
-    await sql("DELETE FROM items WHERE item = '{not what an item is'");
-    model.replies([call("send_message", { text: "391" })], [say("")]);
-    await stub.ingest(message("17 * 23, again?"));
-    await wake(stub);
-    const mended = await stub.inspect();
-    expect(mended.active_run).toBeNull();
-    expect(mended.outbox.find((each: any) => each.text === "391")).toMatchObject({ status: "sent" });
+      expect(state.active_run).toBeNull();
+      expect(state.runs[0]).toMatchObject({ status: "failed" });
+      expect(state.outbox.filter((each: any) => each.kind === "abandoned")).toHaveLength(1);
+    });
+
+    it("is ended as done, with nothing said of failing, where a tool had ended the matter before the record became unreadable", async () => {
+      const stub = await broken();
+      const sql = sqlOf(stub);
+      await wake(stub);
+      await sql("UPDATE runs SET closed = 'settled' WHERE status = 'running'");
+      await wakeUntilIdle(stub);
+      const state = await stub.inspect();
+      expect(state.active_run).toBeNull();
+      expect(state.runs[0]).toMatchObject({ status: "done", error: null });
+      expect(state.inbox).toMatchObject({ claimed: 0, dead: 0 });
+      expect(state.outbox.filter((each: any) => each.kind === "abandoned")).toEqual([]);
+    });
+
+    it("tells the person although what the run is noted to have read cannot be read either, and what it wrote is given to no later run", async () => {
+      const stub = await broken();
+      const sql = sqlOf(stub);
+      await wake(stub);
+      const run = ((await sql("SELECT id FROM runs WHERE status = 'running'")) as { id: string }[])[0].id;
+      await sql("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '{not a list')", `sources:${run}`);
+      // (Something the run itself wrote before it failed, and something the system wrote into the record for it.)
+      await sql("INSERT INTO items (session_id, seq, run_id, is_user, item, outside) SELECT session_id, 9001, id, 0, ?, 0 FROM runs WHERE id = ?", JSON.stringify({ type: "function_call", call_id: "left_open", name: "memory_list", arguments: "{}" }), run);
+      await wakeUntilIdle(stub);
+      const state = await stub.inspect();
+      expect(state.runs[0]).toMatchObject({ status: "failed" });
+      await wake(stub);
+      expect((await stub.inspect()).outbox.filter((each: any) => each.kind === "abandoned")).toMatchObject([{ status: "sent" }]);
+      // Mended, the next run is given nothing of it: not the call it left open (which would be carried out), only what people wrote.
+      await sql("DELETE FROM items WHERE item = '{not what an item is'");
+      model.replies([say("")]);
+      await stub.ingest(message("still there?"));
+      await wake(stub);
+      expect(JSON.stringify(modelCalls.at(-1).input)).not.toContain("left_open");
+      expect(JSON.stringify(modelCalls.at(-1).input)).toContain("still there?");
+    });
+
+    it("has work it had begun to hand over, and has not heard of, asked about rather than left to hold a place for ever", async () => {
+      const stub = await broken();
+      const sql = sqlOf(stub);
+      await wake(stub);
+      await sql("INSERT INTO tasks (id, op_id, session_key, worker, title, brief, status, created_at, updated_at) SELECT 'half', 'call_half', session_key, 'sandbox', 't', 'b', 'dispatching', 1, 1 FROM sessions LIMIT 1");
+      await wakeUntilIdle(stub);
+      expect(await sql("SELECT status FROM tasks WHERE id = 'half'")).toEqual([{ status: "unconfirmed" }]);
+      expect(await sql("SELECT task_id FROM unconfirmed WHERE task_id = 'half'")).toEqual([{ task_id: "half" }]);
+    });
   });
 
   it("reports the figures an operator would watch", async () => {
