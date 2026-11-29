@@ -1302,11 +1302,11 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     };
     // Which repository is the person's to say, not the model's: named whole in their own words (owner/name, or its address on GitHub).
     const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-    // Not named whole by them. For an issue asked for in their own messages, the repository the
-    // call names is then a proposal: it is put before them, with what would be sent, and nothing
-    // is created unless they confirm that very thing (see Confirm). For anything else (a comment,
-    // what follows a piece of work) it stays theirs to name.
-    proposed = named < 0 && kind === "issue" && !context.after && context.said.length > 0;
+    // Not named whole by them. For an issue they asked for in their own messages (at once, or to
+    // follow a piece of work), the repository the call names is then a proposal: it is put before
+    // them, with what would be sent, and nothing is created unless they confirm that very thing
+    // (see Confirm). For a comment it stays theirs to name.
+    proposed = named < 0 && kind === "issue" && context.said.length > 0;
     if (named < 0 && !proposed) return { error: `the person has not named that repository themselves; ${none}. Ask them which repository they mean (as owner/name)` };
     if (context.after) {
       // After a piece of work: in the repository that work was given to look into, and no other

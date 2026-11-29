@@ -752,12 +752,12 @@ describe("tasks, by themselves", () => {
         await tasks.event(orphan.task_id, 1, "result", { text: "found late" });
         expect(statusOf(orphan.task_id).status).toBe("failed");
         expect(statusOf(orphan.task_id).result).not.toContain("found late");
-        // And nothing may be named to follow work that is bound: nothing is written or started.
+        // Work that is bound may have something named to follow it, as any other: it is written and started.
         settings.others = [careful];
         const startedBefore = started.length;
-        await expect(tasks.dispatch(RUN, SESSION_KEY, "call_then", "careful", "t", "b", { where: "acme/app" }, null, { tools: ["some_tool"], events: { said: [], recent: [] } }, actor)).rejects.toThrow("nothing can be named to follow such work");
-        expect(store.rows("SELECT 1 FROM tasks WHERE op_id = 'call_then'")).toEqual([]);
-        expect(started).toHaveLength(startedBefore);
+        await tasks.dispatch(RUN, SESSION_KEY, "call_then", "careful", "t", "b", { where: "acme/app" }, null, { tools: ["some_tool"], events: { said: [], recent: [] } }, actor);
+        expect(store.rows("SELECT 1 FROM tasks WHERE op_id = 'call_then'")).toHaveLength(1);
+        expect(started).toHaveLength(startedBefore + 1);
       });
     });
 

@@ -124,6 +124,7 @@ function bench(state: DurableObjectState) {
       told: () => true,
       resume: async (event: InboxRow) => (log.push(["resume", event.source_id]), undefined),
       // As the requests part has it: what the run noted it read, each thing once.
+      readOnlyWork: (runId: string, task: string) => ((noted) => noted.length > 0 && noted.every((each) => each.work === task && each.tool === undefined))(JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { work?: string; tool?: string }[]),
       readsOf: (runId: string) => [...new Map((JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { connector: string; tool: string; args: string; identity: string }[]).map((each) => [each.identity, { connector: each.connector, tool: each.tool, args: each.args, identity: each.identity }])).values()],
     } as unknown as RunnerHost["requests"],
     reminders: { claim: (_run: unknown, asked: string[], target: unknown) => (log.push(["claim", asked, target]), []) } as never,
