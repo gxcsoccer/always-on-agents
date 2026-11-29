@@ -476,11 +476,43 @@ export const MIGRATIONS: string[] = [
   // then hold them, whatever was heard back). A row only for a task that has either. Tasks from
   // before this have none, and are as they were.
   `CREATE TABLE IF NOT EXISTS task_material (task_id TEXT PRIMARY KEY, refs TEXT NOT NULL, lineage TEXT NOT NULL, bound TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);`,
+  // 49: what step 46 keeps beside what was said, made sure of (see repairAnswers): some databases
+  // ran that step in an earlier form. The work is done before this; the step itself is its mark.
+  `SELECT 1;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
 export const TIMER_FROM_BEFORE = 1;
 export const TIMER_TO_BE_SET_ANEW = 2;
+
+/**
+ * The step that began keeping, beside what was said, whether it may be given again, where it went
+ * and what it answered (the one that makes `group_answers`), as a database may have run it in an
+ * earlier form: with some of those columns, or with the view made without them. Whatever is
+ * missing is added and filled as that step fills it, and the view is made again as it is now.
+ * Nothing is changed where everything is there. Run once, as a step of its own.
+ */
+function repairAnswers(sql: SqlStorage): void {
+  const step = MIGRATIONS.find((each) => each.includes("CREATE VIEW group_answers AS"))!;
+  const view = step.slice(step.lastIndexOf("CREATE VIEW group_answers AS"));
+  const has = new Set((sql.exec("SELECT name FROM pragma_table_info('said')").toArray() as { name: string }[]).map((each) => each.name));
+  for (const [column, type] of [["restricted", "INTEGER"], ["target", "TEXT"], ["in_reply_to", "TEXT"]] as const) if (!has.has(column)) sql.exec(`ALTER TABLE said ADD COLUMN ${column} ${type}`);
+  sql.exec("INSERT OR IGNORE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox");
+  if (!has.has("target")) sql.exec("UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent') WHERE target IS NULL");
+  if (!has.has("in_reply_to"))
+    sql.exec(
+      `UPDATE said SET in_reply_to = 'feishu:message:' || json_extract(target, '$.address.message_id')
+        WHERE in_reply_to IS NULL AND json_extract(target, '$.connector') = 'feishu' AND json_type(target, '$.address.message_id') = 'text'
+          AND json_extract(target, '$.address.thread') IS NOT '1' AND json_extract(target, '$.address.open_id') IS NULL
+          AND json_extract(target, '$.address.visible_to') IS NULL`,
+    );
+  sql.exec("CREATE INDEX IF NOT EXISTS said_parent ON said(session_id, in_reply_to, outbox_id)");
+  sql.exec("DROP VIEW IF EXISTS group_answers");
+  sql.exec(view);
+}
+
+/** Steps that are more than their SQL: what is done, in the same step, before it. */
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;
@@ -491,6 +523,7 @@ export function migrate(storage: DurableObjectStorage): void {
     if (version >= MIGRATIONS.length) return;
     // A step and its version bump commit together, so a half-applied step is never recorded as done.
     storage.transactionSync(() => {
+      BEFORE[version]?.(sql);
       sql.exec(MIGRATIONS[version]);
       sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(version + 1));
     });
