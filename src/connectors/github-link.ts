@@ -51,6 +51,8 @@ export const LINK_STATE = /^l\.([A-Za-z0-9_-]{40,50})$/;
 const registry = (env: Env) => env.REGISTRY.getByName("global");
 const text = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+/** Where a form of these pages may lead: here, and (signing in) on to GitHub. */
+const TO_GITHUB = "'self' https://github.com";
 const gone = () => page("这个链接无法使用", "链接可能已经过期或已经处理完。需要的话，请回到群里重新发起。", 400);
 /** The cookie that says which invitation this browser was last at: so that it can be brought back to it from GitHub, where the App was installed or given a repository. It says nothing else, and is good for nothing but coming back. */
 const LAST = "__Host-li";
@@ -59,8 +61,12 @@ const remembering = (shown: Response, id: string): Response => {
   return shown;
 };
 /** What is said of the App not being installed over the repository, to anyone: where to install it or add the repository, and how to come back. */
+/** A way out to GitHub that leaves this page where it is: in a tab of its own. (GitHub brings the browser back only where the App is set up for that; this page does not count on it.) */
+const out = (to: string, words: string) => `<a href="${to}" target="_blank" rel="noopener noreferrer">${words}</a>`;
+/** Going on from a page that sent them to GitHub: the same as choosing to sign in at the invitation's address. */
+const onward = (id: string) => `<form method="post" action="/v1/github/link/${id}/login"><button type="submit">我已保存，继续</button></form>`;
 const elsewhere = (install: string | undefined, id: string) =>
-  `${install ? `可以<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>` : "可以先在 GitHub 上把应用装到这个仓库"}，保存后会回到这里；没有自动回来的话，<a href="/v1/github/link/${id}">重新打开这个链接</a>`;
+  `${install ? `可以${out(install, "去 GitHub 安装，或把这个仓库加进去")}（在新标签页打开）` : "可以先在 GitHub 上把应用装到这个仓库"}，保存后回到这一页，点下面的按钮继续`;
 
 /**
  * One answer for everyone who is not shown the confirmation, whatever the reason. Of an invitation
@@ -88,14 +94,16 @@ async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_si
           // repository is added to what is chosen already. Where there is none, the App's own address, and the word
           // that only the repositories meant need be chosen: nothing here chooses for them.)
           account.settings
-            ? `<p>可以<a href="${account.settings}">去 GitHub 上你账号的应用设置里选中这个仓库</a>，保存后会回到这里；没有自动回来的话，<a href="/v1/github/link/${invitation.id}">重新打开这个链接</a>。</p>`
-            : `<p>${elsewhere(install, invitation.id)}。安装时可以选"Only select repositories"，只选中需要的仓库。</p>`,
+            ? `<p>可以${out(account.settings, "去 GitHub 上你账号的应用设置里选中这个仓库")}（在新标签页打开），保存后回到这一页，点下面的按钮继续。</p>${onward(invitation.id)}`
+            : `<p>${elsewhere(install, invitation.id)}。安装时可以选"Only select repositories"，只选中需要的仓库。</p>${onward(invitation.id)}`,
+          TO_GITHUB,
         )
       : page(
           "无法在这里确认",
           "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。",
           403,
-          `<p>如果你是这个仓库的管理员，可能是 GitHub 应用还没有装到这个仓库上，或者安装时没有选中它。${elsewhere(install, invitation.id)}。如果仓库已经选中仍然无法确认，请联系这项服务的管理员，核对这个安装是否已经接入你所在的组织。</p>`,
+          `<p>如果你是这个仓库的管理员，可能是 GitHub 应用还没有装到这个仓库上，或者安装时没有选中它。${elsewhere(install, invitation.id)}。如果仓库已经选中仍然无法确认，请联系这项服务的管理员，核对这个安装是否已经接入你所在的组织。</p>${onward(invitation.id)}`,
+          TO_GITHUB,
         ),
     invitation.id,
   );
@@ -213,7 +221,7 @@ export async function linkOpened(env: Env, id: string): Promise<Response> {
       "仓库与群的绑定",
       "有人在聊天里请求让一个群使用一个 GitHub 仓库，需要这个仓库的管理员确认。请先用 GitHub 登录：登录只用来核对你是不是这个仓库的管理员，不会保留你的授权，也不会把你的账号和任何人关联。GitHub 的授权页会列出这个应用的全部权限，那不是这次要给出的东西；核对完成后具体内容会显示给你，由你决定是否确认。",
       200,
-      `<form method="post" action="/v1/github/link/${id}/login"><button type="submit">用 GitHub 登录</button></form>${install ? `<p>GitHub 应用还没有装到这个仓库上的话，可以先<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>，保存后会回到这里。</p>` : ""}`,
+      `<form method="post" action="/v1/github/link/${id}/login"><button type="submit">用 GitHub 登录</button></form>${install ? `<p>GitHub 应用还没有装到这个仓库上的话，可以先${out(install, "去 GitHub 安装，或把这个仓库加进去")}（在新标签页打开），保存后回到这一页登录。</p>` : ""}`,
       "'self' https://github.com",
     ),
     id,

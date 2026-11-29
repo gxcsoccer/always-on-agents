@@ -1762,6 +1762,20 @@ describe("the run loop, by itself", () => {
         await runner.execute(id);
         expect(of("draft")).toEqual([["req_1", id, "notice:notAnswered"]]);
       });
+      // One that said nothing because it handed work on has not failed: they are told the work is under way. (Work
+      // that was there before the run began, or that did not start, is not that.)
+      for (const [status, at, said] of [["running", "now", "notice:underWay"], ["running", "before", "notice:notAnswered"], ["failed", "now", "notice:notAnswered"]] as const) {
+        await within(async ({ runner, event, store, settings, of }) => {
+          event("hello");
+          const id = (await runner.next())!;
+          settings.carried = { id: "req_1", status: "resuming" };
+          const run = store.rows<{ session_id: string; started_at: number }>("SELECT session_id, started_at FROM runs WHERE id = ?", id)[0];
+          const key = store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", run.session_id)[0].session_key;
+          store.sql.exec("INSERT INTO tasks (id, op_id, worker, title, brief, session_key, requested_by, status, created_at, updated_at) VALUES ('t1', 'op1', 'sandbox', 't', 'b', ?, 'p', ?, ?, 1)", key, status, at === "now" ? run.started_at : run.started_at - 1);
+          await runner.execute(id);
+          expect(of("draft"), `${status} ${at}`).toEqual([["req_1", id, said]]);
+        });
+      }
       await within(async ({ runner, event, store, settings }) => {
         event("hello");
         const id = (await runner.next())!;
