@@ -774,35 +774,6 @@ describe("when requests next need the Brain awake", () => {
 
 });
 
-describe("what a run is noted to have read from outside", () => {
-  it("is one piece of work's own words only where every thing noted is shown to be that, and there is something noted", async () => {
-    await within(({ requests, store }) => {
-      const noted = (...sources: unknown[]) => store.setMeta("sources:r1", JSON.stringify(sources));
-      const guard = { connector: "github", condition: "c", generation: 0 };
-      // Nothing noted: nothing is shown.
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      noted({ ...guard, work: "t1" });
-      expect(requests.readOnlyWork("r1", "t1")).toBe(true);
-      noted({ ...guard, work: "t1" }, { ...guard, work: "t1" });
-      expect(requests.readOnlyWork("r1", "t1")).toBe(true);
-      // Another piece of work's; one noted before it was kept which work a read was of; a connector's read; beside one that is known.
-      noted({ ...guard, work: "t2" });
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      noted({ ...guard, work: "t1" }, guard);
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      noted({ ...guard, work: "t1" }, { connector: "feishu", tool: "feishu_read_document", args: "{}", identity: "docx:abc" });
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      noted({ ...guard, work: "t1", tool: "feishu_read_document" });
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      // What cannot be read as a list of them.
-      store.setMeta("sources:r1", "{not a list");
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-      store.setMeta("sources:r1", JSON.stringify({ work: "t1" }));
-      expect(requests.readOnlyWork("r1", "t1")).toBe(false);
-    });
-  });
-});
-
 describe("keeping a request that has to wait", () => {
   const waiting = { on: "authorisation", subject: "grant_1", condition: "cond_1", generation: 1, until: Date.now() + 600_000, interaction: "grant_1.nonce", request: { document: "docx:abc" } };
 

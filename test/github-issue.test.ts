@@ -67,6 +67,12 @@ const world = {
   /** The chat service gives no answer about chats. */
   chatsDown: false,
   cardsRefused: false,
+  /** Whether the people of a test confirm whatever is put before them to be done in their name (most tests are about something else). */
+  confirming: true,
+  /** Which confirmation cards have been pressed already, by their confirm word. */
+  pressed: new Set<string>(),
+  /** Through which app, and of which organisation, each person is: as the chat service would say when they press. */
+  people: new Map<string, { app: FeishuApp; org: string }>(),
   /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
   admins: new Set<string>(),
   /** GitHub does not take tokens back just now. */
@@ -115,6 +121,9 @@ function installWorld() {
   world.givenBack = [];
   world.chatsDown = false;
   world.cardsRefused = false;
+  world.confirming = true;
+  world.pressed.clear();
+  world.people.clear();
   world.left.clear();
   world.strangers.clear();
   world.repos.clear();
@@ -132,7 +141,33 @@ function installWorld() {
   };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    if (url.host === "model.test") return modelFetch(input, init);
+    if (url.host === "model.test") {
+      // A call of the model's own to do something in the person's name, answered that it waits for them to confirm
+      // it (not a call the system made again to carry a request on): where the world confirms for them, the model
+      // says nothing more of it, as it would, and the card is pressed once the Brain is at rest (see rest).
+      const asked = JSON.parse(String(init?.body ?? "{}")) as { input?: any[] };
+      const items = asked.input ?? [];
+      const last = items.at(-1);
+      const made = last?.type === "function_call_output" ? items.find((each) => each.type === "function_call" && each.call_id === last.call_id) : undefined;
+      // (By the turn this call answers: the latest one of the system's or a person's. Earlier turns of the conversation say nothing of it.)
+      const turn = [...items].reverse().find((each) => each.role === "user");
+      const carried = typeof turn?.content === "string" && turn.content.includes("can now be carried on");
+      let waits = false;
+      try {
+        waits = JSON.parse(last?.output ?? "{}").waiting === true;
+      } catch {
+        waits = false;
+      }
+      // (Where the test has scripted what the model does next in that very run, that is what it does: a reply that says
+      // nothing, as for any wait, or another call of a tool. A reply meant for after it is done is not that.)
+      const next = model.next();
+      const scripted = Array.isArray(next) && next.every((each: any) => each.type === "message" ? each.content?.[0]?.text === "" : each.type === "function_call" && each.name !== "send_message");
+      if (world.confirming && waits && !carried && (made?.name === "github_create_issue" || made?.name === "github_comment") && !scripted) {
+        modelCalls.push(asked);
+        return Response.json({ status: "completed", output: [say("")], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } });
+      }
+      return modelFetch(input, init);
+    }
     const bearer = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "").replace(/^Bearer /, "");
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -277,7 +312,14 @@ async function rest(stub: any) {
     });
   for (let i = 0; i < 300; i++) {
     await wake(stub);
-    if (!(await busy())) return;
+    if (!(await busy())) {
+      // At rest. Where the people confirm whatever is put before them, a card not yet pressed is pressed now, and
+      // what that sets going is let happen too.
+      const card = world.confirming ? unpressed() : undefined;
+      if (!card) return;
+      await pressOn(card.content, "confirm", { openId: card.by, ...world.people.get(card.by) });
+      continue;
+    }
     await sleep(10);
   }
   throw new Error("the Brain did not come to rest");
@@ -286,6 +328,7 @@ async function rest(stub: any) {
 /** A person of a tenant, with a GitHub account of their own. */
 function someone(tenant = TENANT, app = APP, org = ORG) {
   const openId = `ou_g${++people}`;
+  world.people.set(openId, { app, org });
   const account = people;
   const who = { tenant, chat_app_id: app.app_id, tenant_key: org, open_id: openId };
   const grant = async () => (env as any).GITHUB_GRANTS.getByName(await grantName(who)) as any;
@@ -325,11 +368,12 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     const to = chatId ?? `oc_${openId}`;
     const mine = (each: { to: string }) => each.to === to || each.to.startsWith(`reply:om_${chatId ? `${chatId}_` : `${openId}_`}`);
     const heard = () => world.sent.filter((each) => mine(each) && each.type === "text").map((each) => String(each.content.text));
-    const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive").map((each) => each.content);
+    // (Where the world confirms for people, the cards it pressed for them are not among what a test looks at.)
+    const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive" && !confirmedForThem(each)).map((each) => each.content);
     return { stub, says, replies, settle, later, heard, cards };
   };
   /** What they were sent directly, outside any chat they asked in. */
-  const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
+  const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type && !confirmedForThem(each)).map((each) => each.content);
   return { openId, account, who, grant, stored, at, directly };
 }
 
@@ -371,10 +415,83 @@ async function signed(event: string, payload: unknown, secret = "test-webhook-se
   return (exports as any).default.fetch(new Request("https://agent.test/v1/github/webhook", { method: "POST", headers: { "x-github-event": event, "x-hub-signature-256": `sha256=${mac}`, "content-type": "application/json" }, body: raw }));
 }
 /** Asks for an issue alone with the agent, authorises when invited, and is left with it created. */
+let presses = 0;
+/** A press of one of a card's choices, as the chat service reports it: who pressed is its word; what was pressed is the button's own value. */
+async function pressOn(card: any, which: "confirm" | "cancel", by: { openId: string; org?: string; app?: FeishuApp }): Promise<{ type: string; content: string }> {
+  const app = by.app ?? APP;
+  const value = card.elements.find((each: any) => each.tag === "action").actions[which === "confirm" ? 0 : 1].value;
+  const answer: any = await receiveFeishu(env as any, app, {
+    schema: "2.0",
+    header: { event_id: `pressed-${++presses}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
+    event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value }, context: { open_chat_id: `oc_${by.openId}` } },
+  });
+  return answer.toast;
+}
+/**
+ * Keeps an issue or comment to be done under a call, put before the person and confirmed by them,
+ * as the tool and the card would: for tests of how it is sent once it may be.
+ */
+async function begunConfirmed(grant: any, who: unknown, call: string, what: Record<string, unknown>, brain = "b"): Promise<any> {
+  const op = await grant.begin(who, call, what, brain, undefined, { session: "s", where: "private", confirm: { name: String(what.repo) } });
+  if (typeof op !== "object" || !op.confirm) return op;
+  await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+    const kept = await state.storage.get<any>(`op:${call}`);
+    if (kept?.confirm?.state === "shown") await state.storage.put(`op:${call}`, { ...kept, confirm: { ...kept.confirm, state: "approved", decided_at: Date.now() } });
+  });
+  return grant.op(call);
+}
+/** Runs `step` with nobody pressing the cards it puts before them; those cards are left as they are afterwards too. */
+async function unconfirmed<T>(step: () => Promise<T>): Promise<T> {
+  const was = world.confirming;
+  world.confirming = false;
+  try {
+    return await step();
+  } finally {
+    for (const each of world.sent) {
+      const word = each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上") ? each.content.elements.find((one: any) => one.tag === "action")?.actions?.[0]?.value?.press : undefined;
+      if (typeof word === "string") world.pressed.add(word);
+    }
+    world.confirming = was;
+  }
+}
+/** Whether a message sent is a confirmation card the world pressed for whoever it was put before. */
+function confirmedForThem(each: { type: string; content: any }): boolean {
+  return world.confirming && each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上");
+}
+/** A confirmation card put before someone that nobody has pressed yet, with whose it is. */
+function unpressed(): { content: any; by: string } | undefined {
+  for (const each of world.sent) {
+    if (each.type !== "interactive" || !String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上")) continue;
+    const word = each.content.elements.find((one: any) => one.tag === "action")?.actions?.[0]?.value?.press;
+    if (typeof word !== "string" || world.pressed.has(word)) continue;
+    world.pressed.add(word);
+    const by = each.to.startsWith("only:") ? each.to.split(":")[2] : each.to.startsWith("oc_") ? each.to.slice(3) : each.to.startsWith("reply:om_ou_") ? `ou_${each.to.slice("reply:om_ou_".length).split("_")[0]}` : each.to;
+    return { content: each.content, by };
+  }
+  return undefined;
+}
+/** The card last put before a person to confirm something to be done in their name: where they asked (for them alone), or sent to them directly. */
+function confirmationFor(person: { openId: string }): any {
+  const theirs = (to: string) => to === person.openId || to === `oc_${person.openId}` || to.startsWith(`reply:om_${person.openId}_`) || (to.startsWith("only:") && to.endsWith(`:${person.openId}`));
+  return world.sent.filter((each) => each.type === "interactive" && theirs(each.to) && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上")).at(-1)?.content;
+}
+/** They press confirm on that card; then what it set going happens. The model's replies, for the run that carries the request on, are given first. */
+async function confirms(person: { openId: string }, here: { stub: any }, ...replies: Parameters<typeof model.replies>): Promise<void> {
+  const card = confirmationFor(person);
+  if (!card) throw new Error("no confirmation card was put before them");
+  model.replies(...replies);
+  await pressOn(card, "confirm", person);
+  await rest(here.stub);
+}
+
 async function authorised(person: ReturnType<typeof someone>, repo = PUBLIC) {
   const alone = person.at();
+  // (However a test has the world confirm: authorising is what this is about, and the card for it is pressed.)
+  const was = world.confirming;
+  world.confirming = true;
   model.replies([opens(repo)], [say("")]);
   await alone.says(`在 ${repo} 提个 issue：重连后消息重复`);
+  world.confirming = was;
   model.replies(...done("建好了"));
   expect((await consent(linkOn(alone.cards().at(-1)), person.account)).status).toBe(200);
   await alone.settle();
@@ -438,10 +555,10 @@ describe("opening an issue on GitHub as the person who asked", () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
     // The model names a repository she did not: nothing is created on its word. It is put before
-    // her to confirm instead (see "confirming an issue whose repository the person did not write out whole").
+    // her to confirm (see "confirming an issue whose repository the person did not write out whole"), as anything is.
     const before = world.writes.length;
     model.replies([opens(PRIVATE)], [say("")]);
-    await alone.says("提个 issue：重连后消息重复");
+    await unconfirmed(() => alone.says("提个 issue：重连后消息重复"));
     expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.any(String) }]);
     expect(world.writes).toHaveLength(before);
     // Nor is a name that only contains it, or is contained in it, hers for that repository: and it is none the tenant has connected.
@@ -561,23 +678,30 @@ describe("opening an issue on GitHub as the person who asked", () => {
   it("sends one creation for one call, however many times it is asked at once or again", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const grant = await ann.grant();
-    const op = await grant.begin(ann.who, "call-twice", { repo: PUBLIC, repo_id: 101, private: false, title: "并发", body: "" }, "b");
+    const op = await begunConfirmed(grant, ann.who, "call-twice", { repo: PUBLIC, repo_id: 101, private: false, title: "并发", body: "" });
     expect(op.stage).toBe("asked");
     const both = await Promise.all([grant.post("call-twice"), grant.post("call-twice")]);
     expect(both.map((each: any) => each.stage)).toEqual(["posted", "posted"]);
     expect((await grant.post("call-twice")).issue).toEqual(both[0].issue);
     expect(world.writes.filter((each) => each.body.title === "并发")).toHaveLength(1);
     // Asked for again under the same call with other words: it is the one kept.
-    expect((await grant.begin(ann.who, "call-twice", { repo: PRIVATE, repo_id: 102, private: true, title: "别的", body: "" }, "b")).title).toBe("并发");
+    expect((await begunConfirmed(grant, ann.who, "call-twice", { repo: PRIVATE, repo_id: 102, private: true, title: "别的", body: "" })).title).toBe("并发");
     // One the person cannot see themselves is not written to, whatever the tenant can.
     world.strangers.add(ann.account);
-    await grant.begin(ann.who, "call-blind", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到", body: "" }, "b");
+    await begunConfirmed(grant, ann.who, "call-blind", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到", body: "" });
     expect(await grant.post("call-blind")).toMatchObject({ stage: "failed", why: "no_access" });
     world.strangers.clear();
     // A name that has come to mean another repository is not written to.
-    await grant.begin(ann.who, "call-moved", { repo: PUBLIC, repo_id: 999, private: false, title: "换了", body: "" }, "b");
+    await begunConfirmed(grant, ann.who, "call-moved", { repo: PUBLIC, repo_id: 999, private: false, title: "换了", body: "" });
     expect(await grant.post("call-moved")).toMatchObject({ stage: "failed", why: "moved" });
     expect(world.writes.filter((each) => each.body.title === "换了")).toEqual([]);
+    // Nothing is sent that was not confirmed, whoever asks: not one put before her and still undecided, and not one
+    // kept from before every one was put before the person (with no confirmation at all), which is over.
+    await grant.begin(ann.who, "call-undecided", { repo: PUBLIC, repo_id: 101, private: false, title: "没确认", body: "" }, "b", undefined, { session: "s", where: "private", confirm: { name: PUBLIC } });
+    expect(await grant.post("call-undecided")).toBeUndefined();
+    await grant.begin(ann.who, "call-before", { repo: PUBLIC, repo_id: 101, private: false, title: "以前的", body: "" }, "b");
+    expect(await grant.post("call-before")).toMatchObject({ stage: "failed", why: "unconfirmed" });
+    expect(world.writes.filter((each) => each.body.title === "没确认" || each.body.title === "以前的")).toEqual([]);
   });
 
   it("renews a token that has run out once, however many ask at once, and asks the person again when it cannot", async () => {
@@ -745,7 +869,7 @@ describe("whose GitHub account it is", () => {
   it("finds an issue it could not confirm, when asked about that call again, and never sends it again", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const grant = await ann.grant();
-    await grant.begin(ann.who, "call-lost", { repo: PUBLIC, repo_id: 101, private: false, title: "找回", body: "正文" }, "b");
+    await begunConfirmed(grant, ann.who, "call-lost", { repo: PUBLIC, repo_id: 101, private: false, title: "找回", body: "正文" });
     world.dropAnswers = 1;
     world.listingDown = true;
     expect(await grant.post("call-lost")).toMatchObject({ stage: "lost" });
@@ -766,7 +890,10 @@ describe("whose GitHub account it is", () => {
   it("says of an issue that is there that it is there, and of one that may be that it is not known, when the same call is made again and a check cannot be made", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
+    // (Each confirmed by her already, as it was put before her: what this is about is the call made again.)
+    const grant = await ann.grant();
     const again = async (id: string, title: string) => {
+      await begunConfirmed(grant, ann.who, id, { repo: PUBLIC, repo_id: 101, private: false, title, body: "" });
       model.replies([call("github_create_issue", { repo: PUBLIC, title, body: "" }, id)], ...done("好"));
       await alone.says(`在 ${PUBLIC} 提个 issue：${title}`);
       return toolOutputs()[0];
@@ -2624,13 +2751,13 @@ describe("commenting on GitHub as the person who asked", () => {
     expect(await refused(comments(PUBLIC, 17))).toContain("is not the issue or pull request the person pointed at");
     expect(await refused(call("github_comment", { repo: PUBLIC, number: 7, body: "  " }))).toContain("has to say something");
     expect(await refused(call("github_comment", { repo: PUBLIC, number: "7a", body: "x" }))).toContain("by its number");
-    // One that is not there: said so, once her own token has looked.
-    model.replies([comments(PUBLIC, 99)], [say("")]);
+    // One that is not there: said so, once her own token has looked (as it is sent, once she has confirmed it).
+    model.replies([comments(PUBLIC, 99)], [say("")], [say("")]);
     await alone.says(`在 ${PUBLIC}#99 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("no issue or pull request of that number");
     // One nobody may comment on.
     world.locked.add(`${PUBLIC}#7`);
-    model.replies([comments(PUBLIC, 7)], [say("")]);
+    model.replies([comments(PUBLIC, 7)], [say("")], [say("")]);
     await alone.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("did not let the person comment there");
     expect(toolOutputs()[0].error).toContain("nothing was posted");
@@ -2638,7 +2765,7 @@ describe("commenting on GitHub as the person who asked", () => {
     // Moved to somewhere else: not this one to comment on. There, and not hers to see: said as that, not as GitHub being out of reach.
     for (const [status, said] of [[302, "no issue or pull request of that number"], [403, "did not let the person comment there"]] as const) {
       world.looked.set(`${PUBLIC}#7`, status);
-      model.replies([comments(PUBLIC, 7)], [say("")]);
+      model.replies([comments(PUBLIC, 7)], [say("")], [say("")]);
       await alone.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
       expect(toolOutputs()[0].error).toContain(said);
     }
@@ -2896,7 +3023,11 @@ describe("commenting on GitHub as the person who asked", () => {
   it("still finds an issue that was sent under the mark as it used to be written, and sends neither kind again", async () => {
     const ann = someone();
     const alone = await authorised(ann);
+    // (Each confirmed by her already, as it was put before her: what this is about is the call made again.)
+    const grant = await ann.grant();
     const replay = async (asked: any) => {
+      const args = JSON.parse(asked.arguments);
+      await begunConfirmed(grant, ann.who, asked.call_id, asked.name === "github_comment" ? { repo: PUBLIC, repo_id: 101, private: false, title: "", body: args.body, kind: "comment", number: args.number } : { repo: PUBLIC, repo_id: 101, private: false, title: args.title, body: args.body });
       model.replies([asked], ...done("好"));
       await alone.says(`在 ${PUBLIC}#1 评论，或者提个 issue：升级前发的`);
       return toolOutputs()[0];
@@ -2955,6 +3086,12 @@ describe("doing for a person what they asked to have done once some work has bee
   /** The work is handed to the sandbox; `then`: what the request said was to be done in the person's name after it. */
   const looks = (then: string[] | null, title = "查时区相关的 issue") => call("hand_over", { worker: "sandbox", title, brief: "在这个仓库的 issue 里找和提醒时区有关的。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then });
   const BOTH = ["github_create_issue", "github_comment"];
+  /** Every tool output the model was shown from the given call of it on, in order, each once. */
+  const outputsSince = (from: number): any[] => {
+    // (Not what was already shown to it before: each call of the model is shown the conversation so far.)
+    const seen = new Set<string>(modelCalls.slice(0, from).flatMap((each: any) => each.input.filter((item: any) => item.type === "function_call_output").map((item: any) => item.call_id)));
+    return modelCalls.slice(from).flatMap((each: any) => each.input.filter((item: any) => item.type === "function_call_output" && !seen.has(item.call_id) && (seen.add(item.call_id), true)).map((item: any) => JSON.parse(item.output)));
+  };
   /** The person asks; the model hands the work over. The ids of the pieces of work, in the order handed over. */
   const asks = async (here: ReturnType<ReturnType<typeof someone>["at"]>, ...handed: unknown[]) => {
     model.replies(handed as any, [say("")]);
@@ -2992,9 +3129,10 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.commentWrites).toEqual([]);
 
     model.replies([comments(PUBLIC, 7, "我这边也遇到了：提醒按 UTC 算，差了 8 小时。")], ...done("在 #7 下评论了"));
+    const first = modelCalls.length;
     await ends(alone, id, FOUND);
     // The run the result started has the two tools she named and no other of the connector's; nothing more can be named to follow.
-    const run = modelCalls.at(-3)!;
+    const run = modelCalls[first]!;
     expect(offered(run).filter((name) => name.startsWith("github_")).sort()).toEqual(BOTH.slice().sort());
     expect(run.tools.find((each: any) => each.name === "hand_over").parameters.properties.then).toBeUndefined();
     expect(world.commentWrites).toHaveLength(1);
@@ -3095,8 +3233,9 @@ describe("doing for a person what they asked to have done once some work has bee
     await alone.says(`${PRIVATE} 那边也有类似的问题`);
     const [id] = await asks(alone, looks(BOTH));
     model.replies([comments(PRIVATE, 7)], [comments(PUBLIC, 7)], ...done("评论了"));
+    const from = modelCalls.length;
     await ends(alone, id, FOUND);
-    expect(toolOutputs()[0].error).toContain("was not done on that repository (it was done on acme/site)");
+    expect(outputsSince(from)[0].error).toContain("was not done on that repository (it was done on acme/site)");
     expect(world.commentWrites).toEqual([expect.objectContaining({ repo: PUBLIC, number: 7 })]);
   });
 
@@ -3115,9 +3254,10 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(next).toBeDefined();
     expect(await rowsOf(alone.stub, "SELECT repository FROM task_then WHERE task_id = ?", next)).toEqual([{ repository: `https://github.com/${PUBLIC}` }]);
     model.replies([comments(PRIVATE, 7)], [comments(PUBLIC, 7)], ...done("评论了"));
+    const from = modelCalls.length;
     await ends(alone, next, FOUND);
     // Another repository is still refused; the one it was on is commented in.
-    expect(toolOutputs()[0].error).toContain("was not done on that repository");
+    expect(outputsSince(from)[0].error).toContain("was not done on that repository");
     expect(world.commentWrites).toEqual([expect.objectContaining({ repo: PUBLIC, number: 7 })]);
     // Where the worker's host says what it was on, that is what counts.
     const [told] = await asks(alone, looks(BOTH));
@@ -3174,11 +3314,14 @@ describe("doing for a person what they asked to have done once some work has bee
     const before = world.writes.length;
     const [first, second, third] = await asks(alone, looks(BOTH, "查开着的"), looks(BOTH, "查关着的"), looks(BOTH, "查标题里的"));
     expect(third).toBeDefined();
-    // The first brings back #7; something else is tried in the same run, and refused.
-    model.replies([comments(PUBLIC, 7)], [opens(PUBLIC, "再建一个", "多出来的")], ...done("评论了"));
+    // The first brings back #7; the comment is put before her, something else is tried in the same run, and refused.
+    model.replies([comments(PUBLIC, 7)], [opens(PUBLIC, "再建一个", "多出来的")], [say("")], ...done("评论了"));
+    const from = modelCalls.length;
     await ends(alone, first, FOUND);
     expect(world.commentWrites).toHaveLength(1);
-    expect(toolOutputs().at(-1).error).toContain("one thing is done in the person's name");
+    // (Refused as soon as the comment waits for her: a run with something waiting on the person does nothing else.)
+    expect(outputsSince(from).filter((each) => each.error).map((each) => each.error)).toEqual([expect.stringContaining("can only reply to the person")]);
+    expect(world.writes).toHaveLength(before);
     // The other piece of work ends too. Another thing: refused. The same thing again: the one already done, not done twice.
     model.replies([opens(PUBLIC, "再建一个", "多出来的")], ...done("已经评论过了"));
     await ends(alone, second, NONE);
@@ -3205,9 +3348,13 @@ describe("doing for a person what they asked to have done once some work has bee
     reported(PUBLIC, 7, "提醒的时区不对");
     const [id] = await asks(alone, looks(BOTH));
     model.replies([call("github_comment", { repo: "site", number: 7, body: "我这边也遇到了。" })], [comments(PUBLIC, 7)], ...done("评论了"));
+    const from = modelCalls.length;
     await ends(alone, id, FOUND);
-    expect(toolOutputs().map((each) => each.error ?? "ok")).toEqual([expect.stringContaining("owner/name"), "ok"]);
-    expect(JSON.stringify(toolOutputs())).not.toContain("untouched");
+    // Put right, it is put before her, and posted once she confirms.
+    const outs = outputsSince(from);
+    expect(outs[0].error).toContain("owner/name");
+    expect(outs.some((each) => each.posted === true)).toBe(true);
+    expect(JSON.stringify(outs)).not.toContain("untouched");
     expect(world.commentWrites).toHaveLength(1);
   });
 
@@ -3253,7 +3400,7 @@ describe("doing for a person what they asked to have done once some work has bee
     const about = async (text: string) => {
       await asks(alone, looks(BOTH));
       const request = (await rowsOf(alone.stub, "SELECT request FROM task_then ORDER BY rowid DESC LIMIT 1"))[0].request as string;
-      await grant.begin(ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      await begunConfirmed(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
       return { request, call: `then:${request}` };
     };
     // Let go: posted.
@@ -4303,6 +4450,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
 });
 
 describe("confirming an issue whose repository the person did not write out whole", () => {
+  beforeEach(() => void (world.confirming = false));
   const REPO = "gxcsoccer/always-on-agents";
   const TITLE = "不要让人重新输入完整的 owner/name";
   const BODY = "在同一对话里已经说过仓库名和 owner，助手仍然要求逐字发送完整路径。\n\n期望：结合前文直接沿用。";
@@ -4330,8 +4478,9 @@ describe("confirming an issue whose repository the person did not write out whol
   /** Lets what a press set going happen. */
   // (At once: the press has told the Brain by the time it is answered, and the Brain's own alarm for that is run here, not left to go off beside this.)
   const after = (stub: any) => rest(stub);
+  // (Not the issue each person opened as they authorised, before the test began: see authorised.)
   const ops = async (person: ReturnType<typeof someone>): Promise<Record<string, any>> =>
-    runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => Object.fromEntries(await state.storage.list({ prefix: "op:" })));
+    runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => Object.fromEntries([...(await state.storage.list<any>({ prefix: "op:" }))].filter(([, each]) => each.title !== "重连后消息重复")));
   const only = (chat: string, person: ReturnType<typeof someone>) => world.sent.filter((each) => each.to === `only:${chat}:${person.openId}`).map((each) => each.content);
   const created = () => world.writes.filter((each) => each.repo === REPO);
 
@@ -4766,6 +4915,54 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(created()).toHaveLength(1);
   });
 
+  it("is put before her after the run has read back what earlier work found, and the card shows what that work found", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
+    const room = "oc_readback";
+    await registry().linkChatRepo(TENANT, room, REPO, { repo_id: 136, app_id: CHAT_APP, tenant_key: ORG });
+    const here = ann.at(room);
+    // Earlier work on the repository, with nothing named to follow it, has ended.
+    model.replies([call("hand_over", { worker: "sandbox", title: "看仓库", brief: "看看这个仓库现在的状况。", continue_from: null, repository: `https://github.com/${REPO}`, then: null })], [say("")]);
+    await here.says("看看 always-on-agents 现在怎么样");
+    const id = toolOutputs()[0].work_id as string;
+    const FOUND = "可达性检查尚未完成，编号 R-5521。";
+    model.replies([call("work_status", { work_id: id })], ...done("看完了"));
+    await here.stub.taskEvent(id, 1, "result", { text: FOUND });
+    await rest(here.stub);
+    // Now she asks for an issue planning what comes next: the run reads that result back and drafts from it.
+    model.replies([call("work_status", { work_id: id })], [proposes(REPO, "Roadmap", `背景：${FOUND}`)], [say("")]);
+    await here.says("给 always-on-agents 提一个 issue，规划下这个 repo 接下来的计划");
+    // Having read it, the run may still propose the issue: it is put before her, and nothing is done until she presses.
+    expect(toolOutputs(modelCalls.at(-1)).at(-1)).toMatchObject({ waiting: true });
+    const card = only(room, ann).at(-1);
+    expect(part(card, "正文")).toBe(`背景：${FOUND}`);
+    expect(created()).toEqual([]);
+    model.replies(...done("建好了"));
+    expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.body).toContain("R-5521");
+  });
+
+  it("puts a comment before her the same way: where it goes, on which one, and the whole of what it says", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    world.issues.push({ repo: REPO, number: 7, title: "提醒的时区不对", html_url: `https://github.com/${REPO}/issues/7`, body: "", user: { id: 1 } } as any);
+    model.replies([call("github_comment", { repo: REPO, number: 7, body: "我这边也遇到了：差了 8 小时。" })], [say("")]);
+    await alone.says(`去 ${REPO}#7 评论：我这边也遇到了，差了 8 小时`);
+    const card = alone.cards().at(-1);
+    expect(card.header.title.content).toContain("确认在 GitHub 上发表评论");
+    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
+    expect(part(card, "评论在")).toBe(`#7  https://github.com/gxcsoccer/always-on-agents/issues/7`);
+    expect(part(card, "正文")).toBe("我这边也遇到了：差了 8 小时。");
+    expect(buttons(card).map((each: any) => each.text.content)).toEqual(["确认发表", "取消"]);
+    expect(world.commentWrites).toEqual([]);
+    model.replies(...done("评论好了"));
+    await press(card, "confirm", ann);
+    await after(alone.stub);
+    expect(world.commentWrites).toEqual([expect.objectContaining({ repo: REPO, number: 7 })]);
+  });
+
   it("never sends on a confirmation of something else: a draft put right, another repository, or the same asked again with the repository written out", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
@@ -4789,17 +4986,23 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(await press(second, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
     await after(alone.stub);
     expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
-    // She writes the repository out whole: created at once, as ever, with no card; and the third card creates nothing after.
+    // She writes the repository out whole: it is put before her all the same, on a card of its own; the third card
+    // creates nothing after, and the fourth, confirmed, creates it once.
     const cards = alone.cards().length;
-    model.replies([proposes()], ...done("建好了"));
+    model.replies([proposes()], [say("")]);
     await alone.says(`在 ${REPO} 提个 issue：不要让人重新输入完整的 owner/name`);
-    expect(alone.cards()).toHaveLength(cards);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body.body).toContain(BODY);
+    expect(alone.cards()).toHaveLength(cards + 1);
+    expect(created()).toEqual([]);
+    const fourth = alone.cards().at(-1);
     expect(await press(third, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
     await after(alone.stub);
+    model.replies(...done("建好了"));
+    expect(await press(fourth, "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.body).toContain(BODY);
     expect(world.writes.filter((each) => each.body.title === TITLE)).toHaveLength(1);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why, each.confirm.state])).toEqual([["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"]]);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why, each.confirm.state])).toEqual([["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["posted", undefined, "approved"]]);
   });
 
   it("ends the earlier card the moment another issue is asked for there, also where that other one comes to nothing: a repository that is not connected, a draft too long to show, a title that will not do", async () => {
@@ -4942,7 +5145,7 @@ describe("confirming an issue whose repository the person did not write out whol
     const card = alone.cards().at(-1);
     expect(part(card, "正文")).toBe(long);
     expect(new TextEncoder().encode(JSON.stringify(card)).length).toBeLessThan(MAX_CARD_BYTES);
-    // Too long for a card: it is not shown shortened and nothing waits on it. The model is told to shorten it, or that she can write the repository out.
+    // Too long for a card: it is not shown shortened and nothing waits on it. The model is told to shorten it.
     const cards = alone.cards().length;
     const tooLong = "长".repeat(20_000);
     model.replies([proposes(REPO, TITLE, tooLong)], ...done("太长了"));
@@ -4950,10 +5153,10 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(toolOutputs()[0].error).toContain("too long to be shown whole");
     expect(alone.cards()).toHaveLength(cards);
     expect(Object.values(await ops(ann)).filter((each) => each.body === tooLong)).toEqual([]);
-    // Written out by her, the same body needs no card and is created as ever.
-    model.replies([proposes(REPO, TITLE, tooLong)], ...done("建好了"));
+    // Written out by her, it is the same: nothing is done in her name that she has not seen whole.
+    model.replies([proposes(REPO, TITLE, tooLong)], ...done("太长了"));
     await alone.says(`在 ${REPO} 提`);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body.body.startsWith(tooLong)).toBe(true);
+    expect(toolOutputs()[0].error).toContain("too long to be shown whole");
+    expect(created()).toEqual([]);
   });
 });

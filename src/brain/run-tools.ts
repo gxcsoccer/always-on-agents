@@ -184,8 +184,8 @@ export class RunTools {
      * text from outside: only while the condition holds, asked now; from here on the run is one
      * that read such text (the condition is asked about again before each thing the model is
      * given and each message that goes out, and none of it is kept when the run is over). Nothing
-     * may be done on the strength of it but what the person named to follow that very work as
-     * they asked for it (see Runner.mayUse).
+     * may be done on the strength of it but what the person confirms themselves (see
+     * Runner.mayUse).
      */
     const read = async (callId: string, taskId: string): Promise<unknown> => {
       const guard = await this.#b.tasks.guardOf(taskId);
@@ -197,8 +197,7 @@ export class RunTools {
       const told = await this.#b.tasks.status(taskId, session.session_key);
       this.#b.outside.add(callId);
       // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
-      // (And which work it was the words of: a run that follows that very work may still do what was named to follow it.)
-      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0, work: taskId } as never);
+      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
       return told;
     };
 

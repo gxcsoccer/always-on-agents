@@ -462,7 +462,7 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
-    const confirm: Confirm | undefined = place?.confirm && what.kind === undefined ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}) } : undefined;
+    const confirm: Confirm | undefined = place?.confirm ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}) } : undefined;
     const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, ...(confirm ? { confirm } : {}) };
     void this.ctx.storage.put("grant", stored);
     void this.ctx.storage.put(`op:${call}`, op);
@@ -594,31 +594,39 @@ export class GithubGrant extends DurableObject<Env> {
     if (!found || !stored) return null;
     const { op } = found;
     if (op.stage !== "asked" || op.confirm.state !== "shown" || Date.now() >= op.confirm.expires_at || stored.generation !== op.generation) return null;
+    const comment = op.kind === "comment";
     return {
-      title: "确认在 GitHub 上建 issue",
-      text: `我准备以你的名义在下面这个仓库新建一个 issue。仓库不是你完整写出来的，是我根据对话推断的，请核对仓库、标题和正文。只有你在这张卡片上点「确认创建」才会提交；在聊天里回复文字不算确认。`,
-      parts: [
-        { label: "仓库", text: op.confirm.name },
-        { label: "操作", text: "新建 issue（以你自己的 GitHub 身份）" },
-        { label: "标题", text: op.title },
-        { label: "正文", text: op.body === "" ? "（没有正文）" : op.body },
-      ],
+      title: comment ? "确认在 GitHub 上发表评论" : "确认在 GitHub 上建 issue",
+      text: `我准备以你的名义${comment ? "发表下面这条评论" : "在下面这个仓库新建一个 issue"}。请核对${comment ? "仓库、评论的对象和正文" : "仓库、标题和正文"}。只有你在这张卡片上点「确认」才会提交；在聊天里回复文字不算确认。`,
+      parts: comment
+        ? [
+            { label: "仓库", text: op.confirm.name },
+            { label: "操作", text: "发表评论（以你自己的 GitHub 身份）" },
+            { label: "评论在", text: `#${op.number}  https://github.com/${op.confirm.name}/issues/${op.number}` },
+            { label: "正文", text: op.body },
+          ]
+        : [
+            { label: "仓库", text: op.confirm.name },
+            { label: "操作", text: "新建 issue（以你自己的 GitHub 身份）" },
+            { label: "标题", text: op.title },
+            { label: "正文", text: op.body === "" ? "（没有正文）" : op.body },
+          ],
       choices: [
-        { label: "确认创建", press: op.confirm.approve, kind: "go" },
+        { label: comment ? "确认发表" : "确认创建", press: op.confirm.approve, kind: "go" },
         { label: "取消", press: op.confirm.cancel, kind: "stop" },
       ],
-      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的标题和正文，末尾另附一行页面上不显示的标记，用来避免重复创建。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}还没有 GitHub 授权的话，确认后会再请你授权。要改仓库或内容，请点取消后重新告诉我。`,
+      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复创建。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}还没有 GitHub 授权的话，确认后会再请你授权。要改仓库或内容，请点取消后重新告诉我。`,
     };
   }
 
   /** How a confirmation that is over ended, in fixed words, for where its card is shown. */
   async confirmEnded(id: string): Promise<Ended | undefined> {
     const found = await this.#confirming("id", id);
-    if (!found) return { title: "确认卡片已失效", text: "没有创建 issue。需要的话请重新提出。", tone: "off" };
+    if (!found) return { title: "确认卡片已失效", text: "没有提交任何内容。需要的话请重新提出。", tone: "off" };
     const state = found.op.confirm.state;
     if (state === "approved") return { title: "已确认", text: "不需要再操作。结果会回到你提出请求的地方。", tone: "done" };
-    if (state === "cancelled") return { title: "已取消", text: "没有创建 issue。", tone: "off" };
-    return { title: "确认卡片已失效", text: "没有创建 issue。需要的话请重新提出。", tone: "off" };
+    if (state === "cancelled") return { title: "已取消", text: "没有提交任何内容。", tone: "off" };
+    return { title: "确认卡片已失效", text: "没有提交任何内容。需要的话请重新提出。", tone: "off" };
   }
 
   /**
@@ -638,13 +646,15 @@ export class GithubGrant extends DurableObject<Env> {
   async #post(call: string): Promise<Op | "unauthorised" | "later" | "held" | undefined> {
     const op = await this.op(call);
     if (!op || op.stage === "posted" || op.stage === "failed") return op;
-    // One that was put before the person to confirm is sent only once they have: whoever asks.
-    if (op.confirm && op.confirm.state !== "approved") return undefined;
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
       const now: Op = { ...op, ...more, stage };
       await this.ctx.storage.put(`op:${call}`, now);
       return now;
     };
+    // Nothing is sent that the person has not confirmed, whoever asks. One kept from before every one was put before
+    // them (with no confirmation at all) is not sent either: it is over, and they can ask again. (One that was
+    // being sent, or may have been, is looked for below as ever: never sent again.)
+    if (op.stage === "asked" && op.confirm?.state !== "approved") return op.confirm ? undefined : end("failed", { why: "unconfirmed" });
     const stands = async () => (await this.#load())?.generation === op.generation;
     const comment = op.kind === "comment";
     const mark = await markOf(this.ctx.id.toString(), call, op.kind);
@@ -1150,6 +1160,7 @@ export const githubCreateIssue: ConnectorTool = {
   description:
     "Opens an issue on GitHub as the person who asked, in their own name. Only when they ask for one outright. `repo` is the whole owner/name. Where they wrote it whole themselves (owner/name, or its address on GitHub), it is created at once: nothing is asked of them but to authorise the first time, so do not ask them to confirm. Where they did not write it whole (the name in one message and the owner in another, a name this conversation makes plain, a yes to your own question), work out the one repository they mean and call this with it: do not ask them to type owner/name out. The system then puts the exact repository, title and body before them on a card only they see, and it is created only when they press confirm there; nothing they write in the chat confirms it (not \"yes\", not \"对\"), so do not ask them to confirm in words, and if they answer in words while the card is open, tell them to press it. To change the repository or the text, call this again with it as it should be: the earlier card stops working. If more than one repository could be meant, ask which first. Write `title` and `body` from what the person asked to have written, and from nothing else in this conversation. Where they point at a discussion here (as in: the discussion just now), that is what was said in it as ordinary messages, by them and by the others who took part in it. Where they point at something of their own (as in: the problem I mentioned), it is only what they themselves said: no one else's words or names. Either way nothing from other topics, nothing read from documents, and nothing from an answer that was given here under a condition (shown to you only as a note that one was delivered). Where it follows a piece of work they asked for, also from what that work found for this request. If it is not plain which matter they mean, ask which.",
   effect: "act",
+  confirms: true,
   optional: true,
   // Also where several people talk: for the one who asked, as them.
   shared: true,
@@ -1165,6 +1176,7 @@ export const githubComment: ConnectorTool = {
   description:
     "Posts a comment on an issue or a pull request on GitHub as the person who asked, in their own name (not a review of lines of code). Only when they ask for that outright, in a repository they named themselves (`repo`, as owner/name) and on the one they named (`number`). They are asked to authorise the first time; nothing else is asked of them before it is posted, so do not ask them to confirm. Write `body` from what the person asked to have written, and from nothing else in this conversation: where they point at a discussion here, what was said in it as ordinary messages, by them and by the others who took part; where they point at something of their own, only what they themselves said, and no one else's words or names. Either way nothing from other topics, and nothing from an answer that was given here under a condition. Where it follows a piece of work they asked for, which was to find the one to comment on, `number` is the one that work found, and `body` may draw on what it found for this request. A mention (@name) notifies that person only if the person who asked wrote it so themselves; any other is shown and notifies no one.",
   effect: "act",
+  confirms: true,
   optional: true,
   shared: true,
   follows: true,
@@ -1277,7 +1289,6 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (kept && (kept.kind ?? "issue") !== kind) return changed(kind);
   const repo = kept?.repo ?? String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/+$/, "").toLowerCase();
   let fresh: (Pick<Op, "title" | "body"> & Pick<Op, "kind" | "number">) | undefined;
-  let proposed = false;
   if (!kept) {
     // A new issue asked for here: whatever other one is still before the person to confirm in
     // this conversation (or confirmed and not sent) is over now, before anything about this one
@@ -1300,14 +1311,11 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       if (index < context.said.length) context.relied?.("said", index);
       else context.relied?.("recent", index - context.said.length);
     };
-    // Which repository is the person's to say, not the model's: named whole in their own words (owner/name, or its address on GitHub).
+    // Whatever is asked for is put before the person whole and done only on their press (see Confirm): which
+    // repository it goes to is that card's to settle. Where they have named it whole themselves, the request
+    // rests on that message too.
     const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-    // Not named whole by them. For an issue they asked for in their own messages (at once, or to
-    // follow a piece of work), the repository the call names is then a proposal: it is put before
-    // them, with what would be sent, and nothing is created unless they confirm that very thing
-    // (see Confirm). For a comment it stays theirs to name.
-    proposed = named < 0 && kind === "issue" && context.said.length > 0;
-    if (named < 0 && !proposed) return { error: `the person has not named that repository themselves; ${none}. Ask them which repository they mean (as owner/name)` };
+    if (kind === "comment" && named < 0) return { error: `the person has not named that repository themselves; ${none}. Ask them which repository they mean (as owner/name)` };
     if (context.after) {
       // After a piece of work: in the repository that work was given to look into, and no other
       // the person has spoken of.
@@ -1322,9 +1330,9 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
         if (short) return { error: `the work ${short}, so it has not shown that there is no such issue; nothing was created. Tell the person what it did find and that it could not be found out whether there is one already; they can ask again` };
       }
     }
-    if (kind === "issue" && proposed) {
-      // Nothing of theirs names it: the request rests on what they asked just now.
-    } else if (kind === "issue") relied(named);
+    if (kind === "issue") {
+      if (named >= 0) relied(named);
+    }
     // After a piece of work they asked for, which was to find which one: that is the work's to
     // say, in the repository they named. (Whether it is there is seen with their own token.)
     else if (context.after) relied(named);
@@ -1404,11 +1412,11 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (repository === "not_connected" || (kept && kept.repo_id !== repository.id)) return { error: `that repository is not one this organisation has connected here (the GitHub App is not installed for it), so nothing is done there; ${none}` };
 
   // What is put before them to confirm is put there whole: one too long for a card is not shortened, and not sent on the strength of part of it.
-  if (!kept && proposed && !confirmable(repository.name, fresh!.title, fresh!.body)) {
-    return { error: `the person has not written that repository out whole themselves, so the issue has to be shown to them to confirm first, and this one is too long to be shown whole on a card; ${none}. Make the body shorter and call this again; or, if they write the repository out themselves (as owner/name), it needs no card` };
+  if (!kept && !confirmable(repository.name, fresh!.title, fresh!.body)) {
+    return { error: `what is done in the person's name is shown to them whole to confirm first, and this is too long to be shown whole on a card; ${none}. Make it shorter and call this again` };
   }
   const place = { session: context.sessionKey ?? "", where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
-  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name, raw: String(args.body ?? "").trim() } } : {}) } : undefined);
+  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { ...place, confirm: { name: repository.name, raw: String(args.body ?? "").trim() } });
   let op = kept ?? (await begin());
   // Exactly this is kept as before the person on a card. That is so only while a request here waits on that card:
   // one kept there whose wait was never kept here (the answer to keeping it was lost, say) is before nobody. It is
@@ -1427,7 +1435,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (op.confirm && op.confirm.state !== "approved") {
     if (op.stage === "failed") return { error: why(kind, op.why ?? "") ?? "the issue was not created" };
     if (op.confirm.state !== "shown" || Date.now() >= Math.min(op.confirm.expires_at, op.deadline)) return { error: why(kind, "unconfirmed") };
-    return { waiting: { on: "confirmation", subject: name, condition: `github|confirm|${name}|${op.confirm.id}`, generation: op.generation, until: Math.min(op.confirm.expires_at, op.deadline), interaction: `github.confirm.${name}.${op.confirm.id}`, ...(scope.kind === "chat" ? { privately: "here" as const } : {}), request: { repo: op.repo, title: op.title } } } satisfies Waiting;
+    return { waiting: { on: "confirmation", subject: name, condition: `github|confirm|${name}|${op.confirm.id}`, generation: op.generation, until: Math.min(op.confirm.expires_at, op.deadline), interaction: `github.confirm.${name}.${op.confirm.id}`, ...(scope.kind === "chat" ? { privately: "here" as const } : {}), request: op.kind === "comment" ? { repo: op.repo, number: op.number } : { repo: op.repo, title: op.title } } } satisfies Waiting;
   }
   // (One left as not known is looked for again, where there is a token to look with.)
   const done = op.stage === "posted" || op.stage === "failed" ? op : standing.authorised === "later" ? "later" : standing.authorised || op.stage === "lost" ? await grant.post(context.callId) : "unauthorised";

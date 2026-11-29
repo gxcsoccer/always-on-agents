@@ -290,9 +290,17 @@ export interface ConnectorTool {
    * What the tool does to the outside system. "read": it looks and changes nothing. "act": it
    * does something there as the person (starts something, sends something). Once a run has read
    * outside text, reading again is the only thing a connector's tool may still do in it: an
-   * "act" tool can no longer be used, so nothing that was read can have something done.
+   * "act" tool can no longer be used, so nothing that was read can have something done: unless it
+   * `confirms`.
    */
   effect: "read" | "act";
+  /**
+   * Set on an "act" tool whose every effect is first put before the person whole, on a card only
+   * they see, and done only once they press confirm on that very card (the tool itself sees to it,
+   * and refuses anything not so confirmed). Such a tool may be called whatever the run has read:
+   * what the model drafts from it is the person's to accept or not.
+   */
+  confirms?: true;
   /** Offered only where its connector said so for the very messages a run acts on (see `Connector.offers`): not there at all otherwise. */
   optional?: true;
   /**
