@@ -1220,6 +1220,21 @@ describe("the run loop, by itself", () => {
     const shown = (input: Item[]) =>
       input.map((each) => (each.role === "user" ? "user" : each.type === "function_call" ? `call:${each.name}` : each.type === "function_call_output" ? "output" : typeof each.content === "string" ? each.content : JSON.stringify(each.content)));
 
+    it("gives a topic opened on a message that was never answered that message's words, and no answers", async () => {
+      await within(async (b) => {
+        const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
+        b.event("Which build failed?", { source_id: "root", session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN } });
+        await b.go();
+        b.event("Any news?", { session_key: "thread:t9", data: { group: true, origin: ORIGIN, thread_origin: { subject: "feishu:message:root", session: "chat", target: address } }, reply_to: JSON.stringify({ connector: "feishu", address: { ...address.address, thread_id: "t9", thread: "1" } }) });
+        await b.go();
+        const shown = JSON.stringify(b.asked.at(-1)!.input);
+        expect(shown).toContain("Background for this topic");
+        expect(shown).toContain("Which build failed?");
+        // (As it is given: who wrote it, their words, and that nothing was answered to it.)
+        expect(shown.replace(/\\+"/g, '"')).toMatch(/"by":"[^"]+","message":"Which build failed\?","delivered_answers":\[\]/);
+      }, "chat:oc_1");
+    });
+
     it("uses only the main-chat root and its delivered replies as topic background", async () => {
       await within(async (b) => {
         const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
