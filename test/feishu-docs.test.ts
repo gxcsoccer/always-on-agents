@@ -3253,7 +3253,7 @@ describe("reading a document for the one who asked, where several people talk", 
     expect(feishu.reads.map((each) => each.path)).toEqual(["/open-apis/docx/v1/documents/DocGroupOla0000000002/raw_content"]);
   });
 
-  it("shows an answer written for someone else there as what was said, and reads nothing again on its strength for another person", async () => {
+  it("withholds the protected answer and its reading authority from another person", async () => {
     const pia = someone();
     const quin = someone();
     feishu.docs.set("DocGroupPia0000000001", { readers: [pia.openId, quin.openId], text: "Shared by both." });
@@ -3271,7 +3271,7 @@ describe("reading a document for the one who asked, where several people talk", 
     feishu.reads.length = 0;
     model.replies([readCall("DocGroupPia0000000001")], [call("send_message", { text: "请贴链接" })], [say("")]);
     await his.says("第二点展开", answer);
-    expect(JSON.stringify(modelCalls.at(-2)!.input)).toContain("给 Pia 的总结。");
+    expect(JSON.stringify(modelCalls.at(-2)!.input)).not.toContain("给 Pia 的总结。");
     expect(JSON.stringify(modelCalls.at(-2)!.input)).not.toContain("written from");
     expect(toolOutputs()[0].error).toMatch(/does not rest on one document/);
     expect(feishu.reads).toEqual([]);
@@ -3956,7 +3956,7 @@ describe("how the bot's words are sent", () => {
     await send(text, true);
     expect(sentAs()).toMatchObject({ receive_id: "oc_words", msg_type: "post" });
     expect(JSON.parse(sentAs().content)).toEqual({ zh_cn: { content: [[{ tag: "md", text }]] } });
-    await send(text, true, thread);
+    expect(await send(text, true, thread)).toMatchObject({ in_reply_to: "feishu:message:om_parent" });
     expect(feishu.bodies.at(-1)!.path).toBe("/open-apis/im/v1/messages/om_parent/reply");
     expect(sentAs()).toMatchObject({ msg_type: "post", reply_in_thread: true });
   });

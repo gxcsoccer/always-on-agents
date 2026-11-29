@@ -6,7 +6,7 @@
  * hearing so (unverified). The Brain builds this part on its own database; what it needs from the
  * rest of the Brain it is handed (OutboxHost).
  */
-import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow } from "../connectors";
+import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, under } from "../connectors";
 import { type Target, isPrivateSession } from "../events";
 import type { Continuation, Requests } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
@@ -141,7 +141,7 @@ export class Outbox implements Wakes {
     if (mention.length > 0) this.#s.sql.exec("INSERT OR IGNORE INTO outbox_reminds (idem, mention) VALUES (?, ?)", idem, JSON.stringify(mention));
     // (With the names some of them were named by, kept beside it, for a channel that puts its mention where the words name the person.)
     if (mention.length > 0) this.names(idem, mention, bound?.names?.() ?? {});
-    if (runId && this.#b.sawOutside(runId)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
+    if (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
     if (runId) this.#b.requests.stampGuards(runId);
     return { ok: true };
   }
@@ -288,22 +288,24 @@ export class Outbox implements Wakes {
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
-        this.#s.sql.exec("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ?", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status);
-        // What the person was told, in their private conversation, as it reached them: part of
-        // the conversation's history from now on, whatever becomes of this row. Only the agent's
-        // own messages (not questions, notices or reviews), and only the words that went out.
-        const nowSent = this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "sent";
-        if (nowSent && this.#isOwnPrivateMessage(row)) {
+        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
+        // Archive the actual delivery and its audience together, before the outbox can be cleared.
+        if (sent && this.#isConversationMessage(row)) {
+          const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);
+          const restricted = sent.private === 1 || Boolean(sent.guard) || (sent.reads != null && sent.reads !== "[]");
           this.#s.sql.exec(
-            "INSERT OR IGNORE INTO said (outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person) SELECT ?, ?, session_id, ?, ?, ?, ?, ? FROM runs WHERE id = ?",
+            "INSERT OR IGNORE INTO said (outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person, restricted, target, in_reply_to) SELECT ?, ?, session_id, ?, ?, ?, ?, ?, ?, ?, ? FROM runs WHERE id = ?",
             row.id,
             row.run_id,
             row.text,
             sentAt,
             receipt?.subject ?? null,
-            row.reads ?? "[]",
+            sent.reads ?? "[]",
             // Whom it was written for: the person whose request it answers, or the one the run acted for.
             this.#answeredFor(row) ?? this.#b.actedFor(row.run_id) ?? null,
+            known ? Number(restricted) : null,
+            row.target,
+            receipt?.in_reply_to ?? under(JSON.parse(row.target) as Target) ?? null,
             row.run_id,
           );
         }
@@ -367,13 +369,11 @@ export class Outbox implements Wakes {
    * removed; what is needed to know they were sent, and where, stays. While a message is still to
    * be delivered or reconciled it is kept, since it cannot be sent otherwise.
    */
-  /** One of the agent's own messages (written with send_message, or a request's answer), to a person in their private conversation. */
-  #isOwnPrivateMessage(row: Row): boolean {
+  /** A delivered, agent-authored answer in a conversation that keeps them. */
+  #isConversationMessage(row: Row): boolean {
     // Written by the model, under one of the keys its own messages go by; never the system's fixed words.
     const own = row.authored === 1 && typeof row.idem === "string" && (row.idem.startsWith("msg:") || row.idem.startsWith("answer:"));
-    // In a person's private conversation, always. Where several people talk, only what a run
-    // that acted for one of them there said: that is what its record is then cleared down to.
-    return own && !row.ask && !row.review && typeof row.run_id === "string" && (isPrivateSession(this.#b.requests.sessionKeyOf(row.target, row.run_id)) || this.#b.actedFor(row.run_id) !== undefined || this.#answeredFor(row) !== undefined);
+    return own && !row.ask && !row.review && typeof row.run_id === "string" && (this.#s.scope().kind === "chat" || isPrivateSession(this.#b.requests.sessionKeyOf(row.target, row.run_id)) || this.#b.actedFor(row.run_id) !== undefined || this.#answeredFor(row) !== undefined);
   }
 
   /** The person whose kept request this is the answer of, if it is one: by the time it goes out the run that wrote it is no longer carrying the request on. */

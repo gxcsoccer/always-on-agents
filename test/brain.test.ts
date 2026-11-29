@@ -481,6 +481,7 @@ describe("timers and memory", () => {
     const after = await runInDurableObject(stub, async (_instance: unknown, state: DurableObjectState) => {
       const sql = state.storage.sql;
       // Back to version 21, with follow-up work in every state it could be in.
+      sql.exec("DROP VIEW group_answers");
       sql.exec("DROP TABLE said");
       sql.exec("DROP TABLE IF EXISTS work");
       sql.exec("ALTER TABLE outbox DROP COLUMN reads");
@@ -581,6 +582,7 @@ describe("timers and memory", () => {
       sql.exec("DROP INDEX continuations_open");
       sql.exec("DROP TABLE continuations");
       for (const column of ["continuation", "interaction", "first_attempt_at", "uncertain", "unasked", "source", "guard"]) sql.exec(`ALTER TABLE outbox DROP COLUMN ${column}`);
+      sql.exec("DROP VIEW group_answers");
       sql.exec("DROP TABLE said");
       sql.exec("DROP TABLE IF EXISTS work");
       sql.exec("ALTER TABLE outbox DROP COLUMN reads");
@@ -1258,6 +1260,7 @@ describe("tasks and approvals", () => {
       sql.exec("ALTER TABLE outbox DROP COLUMN private");
       sql.exec("DROP TABLE continuations");
       for (const column of ["continuation", "interaction", "first_attempt_at", "uncertain", "unasked", "source", "guard"]) sql.exec(`ALTER TABLE outbox DROP COLUMN ${column}`);
+      sql.exec("DROP VIEW group_answers");
       sql.exec("DROP TABLE said");
       sql.exec("DROP TABLE IF EXISTS work");
       sql.exec("ALTER TABLE outbox DROP COLUMN reads");

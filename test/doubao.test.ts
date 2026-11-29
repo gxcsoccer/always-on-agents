@@ -722,7 +722,7 @@ describe("handing work to Doubao Work", () => {
     expect(given).not.toContain(id);
     expect((modelCalls.at(-2).input as any[]).filter((each) => each.type === "function_call" || each.type === "function_call_output")).toEqual([]);
     expect(given).not.toContain("can now be carried on");
-    expect(given).toContain("A 的结论。");
+    expect(given).not.toContain("A 的结论。");
     expect((modelCalls.at(-2).instructions as string)).not.toContain(`- ${id} [doubao]`);
     expect(JSON.stringify(toolOutputs())).toContain("there is no piece of work");
     expect(world.writes).toHaveLength(before);

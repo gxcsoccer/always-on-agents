@@ -623,6 +623,8 @@ export interface ApprovalQuestion {
 export interface Receipt {
   subject: string;
   holder: string;
+  /** The physical message this delivery replied to, if confirmed by the channel. */
+  in_reply_to?: string;
   /** When it was actually posted, if that was on an earlier attempt than the one that confirmed it. */
   posted_at?: number;
 }

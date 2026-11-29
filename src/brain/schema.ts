@@ -382,6 +382,32 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS approvals_void (event_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL);`,
   // Whether what a task was bound to is the conversation's (see Prepared's "shared"), not lent to the one who asked.
   `CREATE TABLE IF NOT EXISTS task_lends_shared (task_id TEXT PRIMARY KEY);`,
+  // NULL means the old delivery did not record whether it rested on a grant. Keep its
+  // receipt for navigation. Only confirmed, unrestricted group deliveries supply reusable words.
+  `ALTER TABLE said ADD COLUMN restricted INTEGER;
+   ALTER TABLE said ADD COLUMN target TEXT;
+   ALTER TABLE said ADD COLUMN in_reply_to TEXT;
+   INSERT OR REPLACE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox;
+   UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent');
+   UPDATE said SET in_reply_to = 'feishu:message:' || json_extract(target, '$.address.message_id')
+     WHERE json_extract(target, '$.connector') = 'feishu' AND json_type(target, '$.address.message_id') = 'text'
+       AND json_extract(target, '$.address.thread') IS NOT '1' AND json_extract(target, '$.address.open_id') IS NULL
+       AND json_extract(target, '$.address.visible_to') IS NULL;
+   CREATE INDEX said_parent ON said(session_id, in_reply_to, outbox_id);
+   -- Older topic addresses have no thread_id. Keep their receipts in said, but never infer the
+   -- topic from the session's latest target: the delivery may have used a fallback address.
+   CREATE VIEW group_answers AS
+     SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.receipt_subject, a.reads, a.person, a.target, a.in_reply_to, a.restricted,
+       CASE WHEN a.restricted = 0 THEN a.text
+            ELSE '[An answer was delivered here. Read the source again under current access for its contents.]' END AS text
+     FROM said a JOIN sessions s ON s.id = a.session_id
+     WHERE json_extract(a.target, '$.address.visible_to') IS NULL AND json_extract(a.target, '$.address.open_id') IS NULL
+       AND json_extract(a.target, '$.connector') = json_extract(s.target, '$.connector')
+       AND json_type(a.target, '$.address') = 'object' AND json_type(s.target, '$.address') = 'object'
+       AND (SELECT json_group_object(key, value ORDER BY key) FROM json_each(a.target, '$.address') WHERE key != 'message_id')
+         = (SELECT json_group_object(key, value ORDER BY key) FROM json_each(s.target, '$.address') WHERE key != 'message_id')
+       AND (json_extract(a.target, '$.address.thread') IS NOT '1' OR 'thread:' || json_extract(a.target, '$.address.thread_id') = s.session_key)
+       AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = a.receipt_subject AND r.deleted = 1);`,
 ];
 
 export function migrate(storage: DurableObjectStorage): void {

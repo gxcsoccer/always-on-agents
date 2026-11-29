@@ -80,6 +80,7 @@ function bench(state: DurableObjectState) {
     isDecider: (principal) => principal.kind === "human" && principal.explicit && principal.unlinked !== true,
     toolsOf: (connector) => (connector === "feishu" ? settings.connectorTools : []),
     wanted: () => true,
+    stillStands: (row) => row.text !== null,
     workers: () => settings.workers,
     leftToGoOnFrom: () => [],
     guidance: () => "",
@@ -87,8 +88,6 @@ function bench(state: DurableObjectState) {
     workStands: async () => true,
     pictures: async (connector, _event, refs) => (log.push(["pictures", connector, refs.map((each) => each.key)]), refs.map((each) => (settings.pictures ?? {})[each.key] ?? null)),
     quoted: async (connector, event) => (log.push(["quoted", connector, event.data?.replies_to]), typeof settings.quoted === "function" ? settings.quoted(event) : settings.quoted),
-    // As Feishu's does: a reply in a chat is written under the message it names.
-    under: (target) => (target.address.message_id ? `${target.connector}:message:${target.address.message_id}` : undefined),
     registry: () =>
       ({
         recordUsage: async (tenant: string, tokens: number) => (log.push(["recordUsage", tenant, tokens]), { limits: settings.limits?.(log.filter((each) => each[0] === "recordUsage").length), allowed: settings.allowed, used: 0, budget: 0, day: "2026-11-23" }),
@@ -1220,6 +1219,74 @@ describe("the run loop, by itself", () => {
     const shown = (input: Item[]) =>
       input.map((each) => (each.role === "user" ? "user" : each.type === "function_call" ? `call:${each.name}` : each.type === "function_call_output" ? "output" : typeof each.content === "string" ? each.content : JSON.stringify(each.content)));
 
+    it("uses only the main-chat root and its delivered replies as topic background", async () => {
+      await within(async (b) => {
+        const address = { connector: "feishu", address: { chat_id: "oc_1", app_id: "app" } };
+        const original = b.event("Which build failed?", { source_id: "root", session_key: "chat", reply_to: JSON.stringify(address), data: { group: true, origin: ORIGIN } });
+        await b.go();
+        const session = b.store.rows<{id: string}>("SELECT id FROM sessions WHERE session_key = 'chat'")[0].id;
+        const root = "feishu:message:root";
+        const reply = (id: number, text: string, restricted: number, parent: string) =>
+          b.store.sql.exec("INSERT INTO said(outbox_id,run_id,session_id,text,sent_at,receipt_subject,target,in_reply_to,restricted) VALUES (?, 'asynchronous', ?, ?, 1, ?, ?, ?, ?)", id, session, text, `feishu:message:r${id}`, JSON.stringify(address), parent, restricted);
+        reply(1, "Checking the build." + "x".repeat(2400), 0, root);
+        reply(2, "Check finished.", 0, root);
+        b.store.sql.exec("UPDATE said SET run_id = 'initial' WHERE outbox_id = 1");
+        reply(3, "Protected result.", 1, root);
+        reply(4, "Another project.", 0, "feishu:message:other");
+        const topic = (key: string, subject: string) => b.event("Any news?", { session_key: `thread:${key}`, data: { group: true, origin: ORIGIN, thread_origin: { subject, session: "chat", target: address } }, reply_to: JSON.stringify({ connector: address.connector, address: { ...address.address, thread_id: key, thread: "1" } }) });
+        topic("t1", root);
+        await b.go();
+        const input = () => JSON.stringify(b.asked.at(-1)!.input);
+        expect(input()).toContain("Which build failed?");
+        expect(input()).toMatch(/Checking the build.*Check finished.*answer was delivered here/);
+        expect(input()).not.toMatch(/Protected result|Another project/);
+        const topicSession = b.store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = 'thread:t1'")[0].id;
+        for (let n = 0; n < 90; n++) b.runner.append(topicSession, "old-topic", { role: "user", content: `Update ${n}` });
+        topic("t1", root);
+        await b.go();
+        expect(b.asked.at(-1)!.input[0].content).toContain("Which build failed?");
+        expect(input()).toContain("Update 89");
+        expect(input()).not.toContain("Update 0");
+        topic("t2", "feishu:message:r2");
+        await b.go();
+        expect(input()).toContain("Which build failed?");
+        expect(input()).toContain("Check finished.");
+        expect(input()).not.toContain("Checking the build.");
+        b.store.sql.exec("UPDATE inbox SET data = json_set(data, '$.card', 1) WHERE id = ?", original);
+        topic("t2", "feishu:message:r2");
+        await b.go();
+        expect(input()).toContain("Check finished.");
+        expect(input()).not.toContain("Which build failed?");
+        b.store.sql.exec("UPDATE inbox SET text = NULL WHERE id = ?", original);
+        topic("t1", root);
+        await b.go();
+        expect(input()).not.toMatch(/Which build failed|Check finished/);
+        topic("t2", "feishu:message:r2");
+        await b.go();
+        expect(input()).toContain("Check finished.");
+        expect(input()).not.toContain("Which build failed?");
+      }, "chat:oc_1");
+    });
+
+    it("withholds an already delivered answer when its group turn saw personal work without a recorded source", async () => {
+      await within(async (b) => {
+        b.event("progress?", { session_key: "chat", reply_to: TARGET });
+        const id = (await b.runner.next())!;
+        const session = b.run(id).session_id;
+        b.store.setMeta(`personal:${id}`, "1");
+        b.store.sql.exec("INSERT INTO said(outbox_id, run_id, session_id, target, text, sent_at, restricted) VALUES (1, ?, ?, ?, 'private task detail', 1, 0)", id, session, TARGET);
+        b.runner.append(session, id, { role: "assistant", content: "private task detail" });
+        await b.runner.execute(id);
+        expect(b.store.rows("SELECT restricted FROM said WHERE run_id = ?", id)).toEqual([{ restricted: 1 }]);
+        b.store.sql.exec("UPDATE items SET item = ? WHERE run_id = ? AND outside = 2", JSON.stringify({ role: "assistant", content: "old group note which named the source" }), id);
+        b.event("another discussion", { session_key: "chat", reply_to: TARGET });
+        await b.go();
+        const input = JSON.stringify(b.asked.at(-1)!.input);
+        expect(input).not.toMatch(/private task detail|old group note/);
+        expect(input).toContain("delivery notices");
+      }, "chat:oc_1");
+    });
+
     it("puts back what a turn that read outside text actually said to the person, in that turn and in order", async () => {
       await within(async (b) => {
         earlier(b, "r0", "summarise these");
@@ -1371,6 +1438,7 @@ describe("the run loop, by itself", () => {
           delivered(b, "r0", "the summary", { subject: "feishu:message:om_c4", sentAt: Date.UTC(2026, 10, 23, 9) });
           // Sent as a reply under their fetched request, by the address it really went to.
           b.store.sql.exec("INSERT INTO outbox (id, idem, run_id, target, text, status, next_at, created_at, receipt) VALUES ((SELECT MAX(outbox_id) FROM said), 'msg:a', 'r0', ?, '', 'sent', 0, 0, ?)", JSON.stringify({ connector: "feishu", address: { chat_id: "oc_1", message_id: "om_c3" } }), JSON.stringify({ subject: "feishu:message:om_c4", holder: "" }));
+          b.store.sql.exec("UPDATE said SET in_reply_to = 'feishu:message:om_c3' WHERE receipt_subject = 'feishu:message:om_c4'");
           const asked: string[] = [];
           b.settings.quoted = (event: { data?: Record<string, unknown> }) => {
             const subject = String(event.data?.replies_to);
@@ -1435,6 +1503,8 @@ describe("the run loop, by itself", () => {
             b.store.sql.exec("INSERT INTO outbox (id, idem, run_id, target, text, status, next_at, created_at, receipt) VALUES (?, ?, 'r0', ?, '', 'sent', 0, 0, ?)", id, `msg:${id}`, JSON.stringify({ connector: "feishu", address: target }), JSON.stringify({ subject, holder: "" }));
           const saidId = b.store.rows<{ outbox_id: number }>("SELECT outbox_id FROM said ORDER BY outbox_id DESC LIMIT 1")[0].outbox_id;
           sent("feishu:message:om_answer", { chat_id: "oc_1", message_id: "om_ask" }, saidId);
+          b.store.sql.exec("UPDATE said SET in_reply_to = 'feishu:message:om_ask' WHERE outbox_id = ?", saidId);
+          b.store.sql.exec("DELETE FROM outbox WHERE id = ?", saidId);
           const asked: string[] = [];
           b.settings.quoted = (event: { data?: Record<string, unknown> }) => (asked.push(String(event.data?.replies_to)), event.data?.replies_to === UNSEEN ? { text: "第二点呢", replies_to: "feishu:message:om_answer" } : {});
           bare(b);
@@ -2058,7 +2128,7 @@ describe("the run loop, by itself", () => {
         });
       });
 
-      it("shows what a turn that read said in the conversation to any later run there, whoever it acts for or nobody", async () => {
+      it("withholds legacy answers without delivery evidence from the group window and reply chain", async () => {
         await within(async (b) => {
           b.settings.connectorTools = [SHARED];
           b.store.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s0', 'chat', 1, 1)");
@@ -2070,13 +2140,13 @@ describe("the run loop, by itself", () => {
           b.store.sql.exec("UPDATE said SET receipt_subject = 'feishu:message:om_bot'");
           asks(b, "what about it?", { data: { origin: ORIGIN, replies_to: "feishu:message:om_bot" } });
           await b.go();
-          expect(JSON.stringify(b.asked[0].input)).toContain("the doc says three things");
+          expect(JSON.stringify(b.asked[0].input)).not.toContain("the doc says three things");
           // What was said in another conversation is not.
           b.store.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s9', 'elsewhere', 1, 1)");
           b.store.sql.exec("INSERT INTO said (outbox_id, run_id, session_id, text, sent_at, reads) VALUES (2, 'old', 's9', 'said somewhere else', 1, '[]')");
           asks(b, "and now?");
           await b.go();
-          expect(JSON.stringify(b.asked[1].input)).toContain("the doc says three things");
+          expect(JSON.stringify(b.asked[1].input)).not.toContain("the doc says three things");
           expect(JSON.stringify(b.asked[1].input)).not.toContain("said somewhere else");
         }, "chat:oc_1");
       });

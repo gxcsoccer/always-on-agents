@@ -61,10 +61,10 @@ function tool(name: string, description: string, properties: Record<string, unkn
  */
 export const READ_HISTORY: ToolDefinition = tool(
   "read_history",
-  "Read further back in this conversation than you are shown: what the person wrote to you here and what your own messages said, over the last thirty days. Use it when what is asked rests on something said earlier that you do not see above. It gives the latest that fit, oldest first, and `earlier` to go on from where there is more. What tools returned, and messages edited or taken back since, are not in it.",
+  "Read further back in this conversation than you are shown: what people wrote to you here and the answers delivered here, over the last thirty days. Use it when what is asked rests on something said earlier that you do not see above. It gives the latest that fit, oldest first, and `earlier` to go on from where there is more. What tools returned, and messages edited or taken back since, are not in it.",
   {
-    query: { ...nullable("string"), description: "Words the message contains, as written (no other kind of search), or null for everything." },
-    from: { ...nullable("string"), description: 'Only what one writer wrote: a person\'s id, or "you" for your own messages. Null for everyone.' },
+    query: { ...nullable("string"), description: "Space-separated literal words the message must all contain, in any order. Null for everything." },
+    from: { ...nullable("string"), description: 'Only what one writer wrote: a person\'s id or recorded display name, or "you" for your own messages. Null for everyone.' },
     before: { ...nullable("string"), description: "Only what stands before this: a time (2026-11-27T12:00:00Z), or what an earlier call gave as `earlier`. Null for the latest." },
     limit: { ...nullable("integer"), description: "How many at most, up to 30. Null for 30." },
   },

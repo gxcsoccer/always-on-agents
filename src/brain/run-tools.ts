@@ -77,7 +77,7 @@ export class RunTools {
     // Which answer of the agent's each message points at: the message it replies to, or the
     // nearest one further up the chain of replies it stands in, as long as nothing of the
     // person's own in between names a document itself (what they link comes first).
-    const delivered = (subject: unknown): subject is string => typeof subject === "string" && this.#s.rows("SELECT 1 FROM said WHERE session_id = ? AND receipt_subject = ? LIMIT 1", run.session_id, subject).length > 0;
+    const delivered = (subject: unknown): subject is string => typeof subject === "string" && this.#s.rows(`SELECT 1 FROM ${this.#s.answers} WHERE session_id = ? AND receipt_subject = ? LIMIT 1`, run.session_id, subject).length > 0;
     const naming = (source: string, subject: string, person: unknown): boolean => {
       const prefix = `${source}:message:`;
       // Only in this conversation, as everything else that follows the chain.
@@ -99,7 +99,7 @@ export class RunTools {
       })
       .filter((each): each is string => typeof each === "string");
     if (subjects.length === 0) return {};
-    const answers = this.#s.rows<{ reads: string; person: string | null }>("SELECT reads, person FROM said WHERE session_id = ? AND receipt_subject IN (SELECT value FROM json_each(?))", run.session_id, JSON.stringify(subjects));
+    const answers = this.#s.rows<{ reads: string; person: string | null }>(`SELECT reads, person FROM ${this.#s.answers} WHERE session_id = ? AND receipt_subject IN (SELECT value FROM json_each(?))`, run.session_id, JSON.stringify(subjects));
     if (answers.length === 0) return {};
     // Written from nothing read, every one of them: they point at nothing.
     // (And every message replied to has to be such an answer: a reply to anything else as well

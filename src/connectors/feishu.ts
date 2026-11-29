@@ -16,7 +16,7 @@
  * Outbound: replies as the bot, using the app's tenant_access_token. An approval question goes out
  * as a card, and is replaced by a closed card once it is decided or withdrawn.
  */
-import { mentionsOf, emphasised } from "./markdown";
+import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { type FeishuApp, registry } from "../registry";
@@ -321,7 +321,7 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
     const may = typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id) && id.toLowerCase() !== "all" && id !== app.bot_open_id && ((each.mentioned_type === "user" && each.tenant_key === sender.tenant_key) || each.mentioned_type === "bot");
     return may ? id : "";
   };
-  const listed = mentions.filter((each: any) => each?.id?.open_id !== app.bot_open_id).map((each: any) => ({ name: token(each.name), of: each }));
+  const listed = mentions.filter((each: any) => each?.id?.open_id !== app.bot_open_id).map((each: any) => ({ name: mentionToken(each.name), of: each }));
   const mentioned = [...new Map([...shown, ...listed].map((each) => [`${whose(each.of)} ${each.name}`, { id: whose(each.of), name: each.name }])).values()];
 
   // A topic thread is a conversation of its own. An ordinary reply to a message is not: it stays in
@@ -375,20 +375,20 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
         // cannot be told from a reply to it, and an answer has to use the button or the code.
         // When they wrote it, by Feishu's clock: it can reach here later than things that happened after.
         ...(Number.isFinite(Number(message.create_time)) && Number(message.create_time) > 0 ? { written_at: Number(message.create_time) } : {}),
+        ...(group && thread && typeof message.root_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(message.root_id)
+          ? { thread_origin: { session: "chat", subject: `feishu:message:${message.root_id}`, target: { connector: "feishu", address: { app_id: app.app_id, chat_id: message.chat_id } } } }
+          : {}),
         ...(!message.thread_id && typeof (message.parent_id || message.root_id) === "string" ? { replies_to: `feishu:message:${message.parent_id || message.root_id}` } : {}),
         // Said by Feishu to be the message this was written in reply to itself, not only where the exchange began.
         ...(!message.thread_id && typeof message.parent_id === "string" && message.parent_id !== "" ? { replied_directly: true } : {}),
       },
       reply_to: {
         connector: "feishu",
-        address: { app_id: app.app_id, chat_id: message.chat_id, ...(group ? { message_id: message.message_id, ...(thread ? { thread: "1" } : {}) } : {}) },
+        address: { app_id: app.app_id, chat_id: message.chat_id, ...(group ? { message_id: message.message_id, ...(thread ? { thread: "1", thread_id: thread } : {}) } : {}) },
       },
     },
   };
 }
-
-/** A display name squeezed into one token, so no word of it can be read as part of the message. */
-const token = (name: unknown) => `@${String(name ?? "").replace(/[^\p{L}\p{N}_-]/gu, "") || "someone"}`;
 
 /** The text of a message with its mention placeholders replaced, in one pass; the bot's own is dropped. Each name it shows for one is told to `showed`, with whose the list says it is. */
 function named(text: string, mentions: any[], own: (string | null)[], showed?: (name: string, of?: any) => void): string {
@@ -402,7 +402,7 @@ function named(text: string, mentions: any[], own: (string | null)[], showed?: (
       // An event carries the id as { open_id }; a message that was asked for, as the id itself, and a bot's as its app id.
       const id = typeof mention?.id === "string" ? mention.id : mention?.id?.open_id;
       if (typeof id === "string" && own.includes(id)) return " ";
-      const name = mention ? token(mention.name) : "@unknown";
+      const name = mention ? mentionToken(mention.name) : "@unknown";
       showed?.(name, mention);
       return name;
     })
@@ -620,8 +620,8 @@ function flat(post: any, mentions: any[] = [], own: (string | null)[] = [], show
       const id = meant ? idOf(meant) : each.user_id;
       if (typeof id === "string" && own.includes(id)) return " ";
       // (The name it is shown by, and whose the list says it is, are said together to whoever asks.)
-      showed?.(token(meant?.name ?? each.user_name), meant);
-      return `${token(meant?.name ?? each.user_name)} `;
+      showed?.(mentionToken(meant?.name ?? each.user_name), meant);
+      return `${mentionToken(meant?.name ?? each.user_name)} `;
     }
     if (each?.tag === "img" || each?.tag === "media") return each.tag === "img" ? PICTURE : "[a video, which I cannot see yet]";
     return `[${String(each?.tag ?? "?")}]`;
@@ -773,7 +773,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify(body),
       });
-  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; data?: { message_id?: string } };
+  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; data?: { message_id?: string; parent_id?: string } };
   const said = `Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`;
   // Not now, which is not no: too many requests (it may say for how long), or the app's token
   // lapsed before its time (forgotten, so the next attempt asks for a fresh one). Nothing was posted.
@@ -795,7 +795,10 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   // (A card shown to one person was taken all the same: there is no finding it again, and no second one is made for that.)
   if (!result.data?.message_id && !only) throw new Error("Feishu accepted the message without naming it");
   if (!result.data?.message_id) return undefined;
-  return { subject: `feishu:message:${result.data.message_id}`, holder: "" };
+  // The reply endpoint confirms the physical parent even inside a topic. Archiving
+  // that fact does not make a later topic post a direct answer to this message.
+  const parent = !only && messageId && (result.data.parent_id || messageId);
+  return { subject: `feishu:message:${result.data.message_id}`, holder: "", ...(parent ? { in_reply_to: `feishu:message:${parent}` } : {}) };
 }
 
 /** A card with a title, words, one button that opens a link, and a note: for what another connector asks to have shown. */

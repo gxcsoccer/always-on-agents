@@ -183,9 +183,22 @@ describe("turning a Feishu message into an event", () => {
 
   it("keeps a group thread as its own conversation and replies inside it", () => {
     const mention = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" };
-    const result = normalize(app, envelope({ chat_type: "group", thread_id: "omt_9", mentions: [mention] }));
+    const result = normalize(app, envelope({ chat_type: "group", thread_id: "omt_9", root_id: "om_root", parent_id: "om_root", mentions: [mention] }));
     expect(result?.event.session_key).toBe("thread:omt_9");
-    expect(result?.event.reply_to?.address).toMatchObject({ thread: "1" });
+    expect(result?.event.reply_to?.address).toMatchObject({ thread: "1", thread_id: "omt_9" });
+    expect(result?.event.data?.thread_origin).toMatchObject({ subject: "feishu:message:om_root", session: "chat" });
+    expect(result?.event.data?.replies_to).toBeUndefined();
+  });
+
+  it("keeps a topic on a delivered reply distinct from the topic on its parent", () => {
+    const mention = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" };
+    for (const [root, thread] of [["om_original", "omt_first"], ["om_delivered", "omt_second"]]) {
+      const event = normalize(app, envelope({ chat_type: "group", root_id: root, parent_id: root, thread_id: thread, mentions: [mention] }))?.event;
+      expect(event?.session_key).toBe(`thread:${thread}`);
+      expect(event?.data?.thread_origin).toMatchObject({ subject: `feishu:message:${root}` });
+      expect(event?.data?.replied_directly).toBeUndefined();
+      expect(event?.reply_to?.address.thread_id).toBe(thread);
+    }
   });
 
   it("ignores other bots, other event types and malformed ids", () => {

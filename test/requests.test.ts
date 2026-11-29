@@ -399,6 +399,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -427,6 +428,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -487,6 +489,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -504,6 +507,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");

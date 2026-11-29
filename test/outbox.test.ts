@@ -20,8 +20,8 @@ const PLAIN = JSON.stringify({ connector: "plain", address: { to: "x" } });
 const RECEIPT: Receipt = { subject: "feishu:message:om_out", holder: "bot" };
 
 let scopes = 0;
-function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>): Promise<T> {
-  return runInDurableObject(env.BRAIN.getByName(`acme:user:outbox-${++scopes}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
+function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>, kind = "user"): Promise<T> {
+  return runInDurableObject(env.BRAIN.getByName(`acme:${kind}:outbox-${++scopes}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
 }
 
 function bench(state: DurableObjectState) {
@@ -68,7 +68,7 @@ function bench(state: DurableObjectState) {
   const sent = () => delivered.map((each) => each.message.idem);
   const said = (text: string) => void store.sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, status, received_at) VALUES ('feishu', ?, 'message', 'dm', '{}', ?, 'done', 1)", `om_${text}`, text);
   /** What was recorded as said to the person, in order. */
-  const kept = () => store.rows<Record<string, any>>("SELECT * FROM said ORDER BY outbox_id").map(({ sent_at, ...rest }) => ({ ...rest, reads: JSON.parse(rest.reads) }));
+  const kept = () => store.rows<Record<string, any>>("SELECT outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person FROM said ORDER BY outbox_id").map(({ sent_at, ...rest }) => ({ ...rest, reads: JSON.parse(rest.reads) }));
   return { store, host, outbox, delivered, shown, stamped, ended, closed, outside, channel, gates, settings, run, row, set, sent, said, kept };
 }
 
@@ -781,21 +781,44 @@ describe("the outbox, by itself", () => {
       });
     });
 
-    it("keeps them where several people talk only for a run that acted for one of them there", async () => {
-      await within(async ({ outbox, run, settings, kept }) => {
+    it("records ordinary and restricted group deliveries with their actual parent, independently of the outbox", async () => {
+      await within(async ({ outbox, run, settings, kept, store }) => {
         settings.sessionKey = "chat";
+        const target = JSON.stringify({ connector: "feishu", address: { chat_id: "oc_1", message_id: "om_original" } });
+        store.sql.exec("UPDATE sessions SET session_key = 'chat', target = ? WHERE id = ?", target, SESSION);
         run("r1");
         run("r2");
         settings.acted = ["r2"];
+        settings.reads.r2 = [READ_A];
         outbox.enqueue("msg:c1", SESSION, "r1", "an ordinary answer", undefined, undefined, { authored: true });
         outbox.enqueue("msg:c2", SESSION, "r2", "the document says three things", undefined, undefined, { authored: true });
-        // The system's own words are never kept as the agent's.
         outbox.notify("settled:r2", SESSION, null, "a fixed line");
         await outbox.flush();
         await outbox.flush();
         await outbox.flush();
-        expect(kept().map((each) => [each.text, each.person])).toEqual([["the document says three things", "ou_1"]]);
-      });
+        store.sql.exec("DELETE FROM outbox");
+        expect(kept().map((each) => [each.text, each.person])).toEqual([["an ordinary answer", null], ["the document says three things", "ou_1"]]);
+        expect(store.rows("SELECT target, in_reply_to, restricted FROM said ORDER BY outbox_id")).toEqual([
+          { target, in_reply_to: "feishu:message:om_original", restricted: 0 },
+          { target, in_reply_to: "feishu:message:om_original", restricted: 1 },
+        ]);
+        expect(store.rows("SELECT text FROM group_answers ORDER BY outbox_id")).toEqual([{ text: "an ordinary answer" }, { text: expect.stringContaining("answer was delivered") }]);
+      }, "chat");
+    });
+
+    it("archives a group reply marked private during delivery even without a guard or identified source", async () => {
+      await within(async ({ outbox, run, set, store, channel }) => {
+        store.sql.exec("UPDATE sessions SET session_key = 'chat' WHERE id = ?", SESSION);
+        run("r1");
+        outbox.enqueue("msg:private", SESSION, "r1", "personal work", undefined, undefined, { authored: true });
+        channel["msg:private"] = () => {
+          set("msg:private", { private: 1 });
+          return RECEIPT;
+        };
+        await outbox.flush();
+        expect(store.rows("SELECT reads, restricted FROM said")).toEqual([{ reads: "[]", restricted: 1 }]);
+        expect(store.rows("SELECT text FROM group_answers")).toEqual([{ text: expect.stringContaining("An answer was delivered here") }]);
+      }, "chat");
     });
 
     it("keeps there the answer of a request that was carried on for the person who made it, although the run acts for nobody by then", async () => {

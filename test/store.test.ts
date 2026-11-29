@@ -22,14 +22,32 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(45);
+    expect(MIGRATIONS).toHaveLength(46);
     expect(MIGRATIONS[44]).toContain("CREATE TABLE IF NOT EXISTS task_lends_shared ");
     // A database as the version before this one left it: brought up to date, it has the new table.
     await within((store, state) => {
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("DROP TABLE approvals_void");
+      const target = JSON.stringify({ connector: "feishu", address: { chat_id: "room", message_id: "om_root" } });
+      store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s', 'chat', ?, 1, 1)", target);
+      store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at) VALUES (1, 's', 'old words', 1), (2, 's', 'lost destination', 1)");
+      store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (1, 'old', ?, '', 'sent', 1, 1), (3, 'waiting', ?, '', 'pending', 1, 1)", target, target);
+      const legacyTopic = JSON.stringify({ connector: "feishu", address: { chat_id: "room", thread: "1", message_id: "om_topic" } });
+      store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('topic', 'thread:t1', ?, 1, 1)", legacyTopic);
+      store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at) VALUES (4, 'topic', 'old topic words', 1)");
+      store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (4, 'old_topic', ?, '', 'sent', 1, 1)", legacyTopic);
       store.setMeta("schema_version", "43");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("45");
+      expect(store.meta("schema_version")).toBe("46");
+      expect(store.meta("legacy_delivery_through")).toBe("4");
+      store.sql.exec("UPDATE sessions SET target = json_set(target, '$.address.thread_id', 't1') WHERE id = 'topic'");
+      store.sql.exec("DELETE FROM outbox");
+      expect(store.rows("SELECT outbox_id, target, restricted, in_reply_to FROM said ORDER BY outbox_id")).toEqual([
+        { outbox_id: 1, target, restricted: null, in_reply_to: "feishu:message:om_root" },
+        { outbox_id: 2, target: null, restricted: null, in_reply_to: null },
+        { outbox_id: 4, target: legacyTopic, restricted: null, in_reply_to: null },
+      ]);
+      expect(store.rows("SELECT outbox_id, text FROM group_answers")).toEqual([{ outbox_id: 1, text: expect.stringContaining("answer was delivered") }]);
       expect(store.rows("SELECT task_id FROM task_lends_shared")).toEqual([]);
       expect(store.rows("SELECT event_id FROM approvals_void")).toEqual([]);
       expect(store.rows("SELECT key FROM latest_states")).toEqual([]);

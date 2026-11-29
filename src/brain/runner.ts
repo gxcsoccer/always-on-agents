@@ -13,7 +13,7 @@ import type { Picture, PictureRef } from "../connectors/types";
 import type { Env } from "../env";
 import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
-import { HISTORY_NOT_KEPT, readsHistory } from "./history";
+import { HISTORY_NOT_KEPT, readsHistory, threadBackground } from "./history";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
@@ -49,6 +49,7 @@ const PICTURES_RECENT_MS = 10 * 60_000;
 function outsideRemoved(read: string[]): string {
   return `[In this turn you used a tool that read text from outside. What it returned, and what you made of it, are not kept here.${read.length > 0 ? ` Read in this turn: ${read.join(", ")}.` : ""} What you said to the person in this turn, as it reached them, follows this note: answer a follow-up from that, and read the source again (one the person pointed to) only if you need more than you said.]`;
 }
+const GROUP_OUTSIDE_REMOVED = "[This turn used personal or external information. Only delivery notices are available here. Use a permitted source in the current turn if details are needed.]";
 const ERROR_WITHHELD = "failed after reading outside text; the details are not kept";
 const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
 export type Said = { text: string; data: Record<string, unknown> };
@@ -91,8 +92,6 @@ export interface RunnerHost {
   quoted(connector: string, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
   /** Pictures people sent, fetched through the connector they came by: null for each that cannot be had. Never throws. */
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
-  /** The message something sent to this address is written under, where the connector says. */
-  under(target: Target): string | undefined;
   readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "record" | "indexed" | "promised" | "told">;
   readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names">;
   /** Who a message may remind: see Reminders. */
@@ -247,7 +246,7 @@ export class Runner {
     const chain: Link[] = [];
     const note = this.#repliedTo(event, sessionId, replied, chain);
     // In the units the messages themselves are measured in (sizeOf), with room for what is written around each when it is shown.
-    const words = (id: number) => (this.#s.rows<{ text: string }>("SELECT text FROM said WHERE outbox_id = ?", id)[0]?.text.length ?? 0) + SHOWN_AROUND;
+    const words = (id: number) => (this.#s.rows<{ text: string }>(`SELECT text FROM ${this.#s.answers} WHERE outbox_id = ?`, id)[0]?.text.length ?? 0) + SHOWN_AROUND;
     return [
       // What is written into the turn itself about what the message replies to.
       { key: `note:${event.id}`, size: note.length },
@@ -282,7 +281,7 @@ export class Runner {
     if (parent && parent.text !== null && who(parent).kind === "human" && who(event).kind === "human" && who(parent).id === who(event).id) return `\n  (written as a reply to their own earlier message: ${JSON.stringify(parent.text.slice(0, 500))}${parent.text.length > 500 ? linked(addressesIn(parent.text.slice(200))).replace("\n", " ") : ""})`;
     // Words of the agent's that reached the person in this very conversation: pointed at, and
     // shown to the model as the agent's own when the transcript is put together, while they are kept.
-    const words = this.#s.rows<{ outbox_id: number; sent_at: number }>("SELECT outbox_id, sent_at FROM said WHERE receipt_subject = ? AND session_id = ? ORDER BY outbox_id DESC LIMIT 1", subject, sessionId)[0];
+    const words = this.#s.rows<{ outbox_id: number; sent_at: number }>(`SELECT outbox_id, sent_at FROM ${this.#s.answers} WHERE receipt_subject = ? AND session_id = ? ORDER BY outbox_id DESC LIMIT 1`, subject, sessionId)[0];
     if (words) {
       replied.push(words.outbox_id);
       return `\n  (written as a reply to the message you sent at ${new Date(words.sent_at).toISOString()})`;
@@ -324,7 +323,7 @@ export class Runner {
     const found: Link[] = [];
     levels.forEach((level, index) => {
       if (level.cut || typeof level.subject !== "string") return void (level.cut && found.push({ kind: "cut" }));
-      const words = this.#s.rows<{ outbox_id: number }>("SELECT outbox_id FROM said WHERE receipt_subject = ? AND session_id = ? ORDER BY outbox_id DESC LIMIT 1", level.subject, sessionId)[0];
+      const words = this.#s.rows<{ outbox_id: number }>(`SELECT outbox_id FROM ${this.#s.answers} WHERE receipt_subject = ? AND session_id = ? ORDER BY outbox_id DESC LIMIT 1`, level.subject, sessionId)[0];
       if (words) return void found.push({ kind: "said", id: words.outbox_id });
       const parent = this.#parentOf(event, level.subject);
       const who = parent ? (JSON.parse(parent.principal) as Principal) : undefined;
@@ -462,19 +461,9 @@ export class Runner {
       return { ...(typeof above === "string" ? { next: above } : {}), ...(other ? { other: true as const } : {}) };
     }
     // The agent's own answer, delivered in this conversation: known by what it said, whatever
-    // has become of the row it was sent by. What it was sent under comes from the address it was
-    // really sent to, if that row is still there; if not, the chain ends at the answer.
-    const answer = this.#s.rows<{ outbox_id: number }>("SELECT w.outbox_id FROM said w JOIN sessions s ON s.id = w.session_id WHERE w.receipt_subject = ? AND s.session_key = ? ORDER BY w.outbox_id DESC LIMIT 1", subject, event.session_key)[0];
-    if (answer) {
-      const target = this.#s.rows<{ target: string }>("SELECT target FROM outbox WHERE id = ?", answer.outbox_id)[0]?.target;
-      let above: string | undefined;
-      try {
-        above = target ? this.#b.under(JSON.parse(target) as Target) : undefined;
-      } catch {
-        above = undefined;
-      }
-      return { ...(above ? { next: above } : {}) };
-    }
+    // has become of the row it was sent by. A topic has its own background relationship.
+    const answer = this.#s.rows<{ in_reply_to: string | null }>(`SELECT w.in_reply_to FROM ${this.#s.answers} w JOIN sessions s ON s.id = w.session_id WHERE w.receipt_subject = ? AND s.session_key = ? ORDER BY w.outbox_id DESC LIMIT 1`, subject, event.session_key)[0];
+    if (answer) return answer.in_reply_to && !event.session_key.startsWith("thread:") ? { next: answer.in_reply_to } : {};
     // Anything else it sent here (a notice, a card): the chain ends there.
     return this.#s.rows("SELECT 1 FROM outbox WHERE json_extract(receipt, '$.subject') = ? LIMIT 1", subject).length > 0 ? {} : undefined;
   }
@@ -1095,9 +1084,11 @@ export class Runner {
     // What a worker's tool was called with names a piece of work, not something the person pointed to: it is not named in the note.
     const links = linksOf((read as { args: string; connector?: string; tool?: string }[]).filter((each) => !this.#b.toolsOf(String(each.connector ?? "")).some((tool) => tool.name === each.tool && tool.hands_to)));
     // Also as a record (never shown to the model as such): what this turn read, whether or not anything it said reached the person.
-    this.append(run.session_id, run.id, { role: "assistant", content: outsideRemoved(links), ...(read.length > 0 ? { _reads: read } : {}) } as Item);
+    this.append(run.session_id, run.id, { role: "assistant", content: this.#s.scope().kind === "chat" ? GROUP_OUTSIDE_REMOVED : outsideRemoved(links), ...(read.length > 0 ? { _reads: read } : {}) } as Item);
     this.#s.sql.exec("UPDATE items SET outside = 2 WHERE run_id = ? AND is_user = 0", run.id);
     this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE run_id = ?", run.id);
+    // A receipt can already be archived when a later step makes the turn private.
+    if (this.#s.scope().kind === "chat") this.#s.sql.exec("UPDATE said SET restricted = 1 WHERE run_id = ?", run.id);
     this.#b.outbox.scrub("run_id = ?", run.id);
   }
 
@@ -1127,14 +1118,11 @@ export class Runner {
     const rows = this.#s.rows<{ run_id: string | null; is_user: number; item: string; outside: number }>("SELECT run_id, is_user, item, outside FROM items WHERE session_id = ? AND seq >= ? ORDER BY seq", sessionId, from);
     // Each scrubbed turn's delivered words go after the last of its kept items. One query for all of them.
     const wordsOf = new Map<string, Item[]>();
-    // What a cleared turn said in this conversation, as it reached it, is the conversation's: everyone
-    // there saw it, so any later run here is given it, whoever it acts for or nobody (a timer, a
-    // worker's report). It is what was sent to this very conversation and arrived: nothing sent to
-    // one person alone, nothing unsent, nothing from another conversation or topic.
-    // (What an answer was written from, and for whom, stays with runs that act for someone there: below.)
-    const mayShow = this.#s.scope().kind !== "chat" || (runId !== undefined && this.actingFor(runId) !== undefined);
+    const answers = this.#s.answers;
+    // Shared history projects protected and legacy deliveries to a receipt. Source metadata
+    // for a quoted answer stays with the runs entitled to request that source again.
     for (const each of this.#s.rows<{ run_id: string; text: string }>(
-      "SELECT run_id, text FROM said WHERE session_id = ? AND run_id IN (SELECT DISTINCT run_id FROM items WHERE session_id = ? AND seq >= ? AND is_user = 0 AND outside = 2) ORDER BY outbox_id",
+      `SELECT run_id, text FROM ${answers} WHERE session_id = ? AND run_id IN (SELECT DISTINCT run_id FROM items WHERE session_id = ? AND seq >= ? AND is_user = 0 AND outside = 2) ORDER BY outbox_id`,
       sessionId,
       sessionId,
       from,
@@ -1148,7 +1136,7 @@ export class Runner {
       return [...(item._replied ?? []), ...(item._chain ?? []).flatMap((each) => (each.kind === "said" ? [each.id] : []))];
     });
     const quotedOf = new Map(
-      pointed.length === 0 || !mayShow ? [] : this.#s.rows<{ outbox_id: number; text: string; sent_at: number; reads: string; person: string | null }>("SELECT outbox_id, text, sent_at, reads, person FROM said WHERE session_id = ? AND outbox_id IN (SELECT value FROM json_each(?))", sessionId, JSON.stringify(pointed)).map((each) => [each.outbox_id, each] as const),
+      pointed.length === 0 ? [] : this.#s.rows<{ outbox_id: number; text: string; sent_at: number; reads: string; person: string | null }>(`SELECT outbox_id, text, sent_at, reads, person FROM ${answers} WHERE session_id = ? AND outbox_id IN (SELECT value FROM json_each(?))`, sessionId, JSON.stringify(pointed)).map((each) => [each.outbox_id, each] as const),
     );
     const lastOf = new Map<string, number>();
     rows.forEach((each, index) => each.run_id && lastOf.set(each.run_id, index));
@@ -1169,6 +1157,8 @@ export class Runner {
     const writer = scope.kind === "chat" && !acting && leads && runId ? this.#writerOf(runId) : undefined;
     const through = acting ? { connector: acting.connector, origin: acting.origin } : writer;
     const me = scope.kind === "chat" ? (acting?.person ?? writer?.person) : scope.kind === "user" ? scope.id : undefined;
+    const topic = scope.kind === "chat" && runId ? this.#s.rows<InboxRow>("SELECT i.* FROM inbox i JOIN sessions s ON s.session_key = i.session_key WHERE s.id = ? AND i.kind = 'message' AND i.status IN ('claimed', 'done') AND json_type(i.data, '$.thread_origin') = 'object' ORDER BY i.id LIMIT 1", sessionId)[0] : undefined;
+    const background = topic && threadBackground(this.#s, topic, (event) => this.#b.stillStands(event));
     rows.forEach((row, index) => {
       const item = JSON.parse(row.item) as Record<string, unknown> & { _replied?: number[]; _pointed?: Pointed[]; _chain?: Link[] };
       if (row.is_user === 1) {
@@ -1220,7 +1210,11 @@ export class Runner {
           entries.push({ item: { role: "assistant", content: `[The message of yours they are replying to, sent at ${new Date(each.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${each.text}` }, starts: at === 0 && !led });
         });
         entries.push({ item: shown(item), starts: quoted.length === 0 && !led });
-      } else entries.push({ item: shown(item), starts: false });
+      } else {
+        // This also updates the wording of notes persisted before group histories were isolated.
+        const kept = scope.kind === "chat" && row.outside === 2 ? { role: "assistant", content: GROUP_OUTSIDE_REMOVED } as Item : shown(item);
+        entries.push({ item: kept, starts: false });
+      }
       if (row.run_id && lastOf.get(row.run_id) === index) for (const words of wordsOf.get(row.run_id) ?? []) entries.push({ item: words, starts: false });
     });
     let start = Math.max(0, entries.length - MAX_TRANSCRIPT_ITEMS);
@@ -1229,7 +1223,9 @@ export class Runner {
       const last = entries.map((each) => each.starts).lastIndexOf(true);
       start = last >= 0 ? last : Math.max(0, entries.length - MAX_TRANSCRIPT_ITEMS);
     }
-    return entries.slice(start).map((each) => each.item);
+    const window = entries.slice(start).map((each) => each.item);
+    if (background) window.unshift({ role: "user", content: background });
+    return window;
   }
 
   /**
