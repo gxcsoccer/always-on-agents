@@ -1455,7 +1455,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     });
     expect(await seenTo()).toBe(true);
     await rest(hers.stub);
-    expect(hers.heard().filter((each) => each.includes("这个群已绑定"))).toHaveLength(1);
+    expect(hers.heard().filter((each) => each.includes("这个群绑定了"))).toHaveLength(1);
     expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toHaveLength(1);
     // What the work says is taken in only while the link it was handed over under stands. It cannot be found out just
     // now: not taken yet, and it comes again. The link is taken away (and made anew, which is another link): taken as
@@ -1664,7 +1664,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await rest(hers.stub);
     const tasks = await rowsOf(hers.stub, "SELECT id FROM tasks");
     expect(tasks).toHaveLength(1);
-    expect(hers.heard().join("\n")).not.toContain("已绑定 GitHub 仓库");
+    expect(hers.heard().join("\n")).not.toContain("绑定了 GitHub 仓库");
     model.replies([say("")], [say("")]);
     await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
     await rest(hers.stub);
@@ -1675,7 +1675,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect((await post("link/confirm", confirmOf(await (await signIn(elsewhere.id, 33)).text()))).status).toBe(200);
     await seenTo();
     expect(await told()).toEqual({ tell_tries: 1, told: 0 });
-    expect(world.sent.filter((each) => JSON.stringify(each.content).includes("已绑定 GitHub 仓库") && each.to.includes(other))).toEqual([]);
+    expect(world.sent.filter((each) => JSON.stringify(each.content).includes("绑定了 GitHub 仓库") && each.to.includes(other))).toEqual([]);
     // A credential from another installation than the one a link was made under is not handed over under it.
     const numbered = fresh();
     const made = await registry().linkChatRepo(TENANT, numbered, PRIVATE, { repo_id: 102, installation: "77" });
