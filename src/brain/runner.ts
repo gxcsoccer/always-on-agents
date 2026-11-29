@@ -831,7 +831,7 @@ export class Runner {
         if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ? AND status = 'draft'", `answer:${carried.id}`).length === 0) {
           const handed = this.#s.rows<{ status: string; queued: number }>("SELECT status, EXISTS (SELECT 1 FROM task_queued WHERE task_id = tasks.id AND started_at IS NULL) AS queued FROM tasks WHERE op_id = ?", carried.id)[0];
           // (In line: its turn has not come. A row of the line that has been let through is kept a while, and says nothing of how the work stands.)
-          const how = !handed ? "notAnswered" : handed.queued && handed.status === "dispatching" ? "handedQueued" : ["running", "needs_input", "succeeded"].includes(handed.status) ? "underWay" : ["dispatching", "unconfirmed"].includes(handed.status) ? "handedUnconfirmed" : "notAnswered";
+          const how = !handed ? "notAnswered" : handed.queued && ["queued", "dispatching"].includes(handed.status) ? "handedQueued" : ["running", "needs_input", "succeeded"].includes(handed.status) ? "underWay" : ["dispatching", "unconfirmed"].includes(handed.status) ? "handedUnconfirmed" : "notAnswered";
           this.#b.requests.draft(carried, run, this.#b.outbox.notice(how, run.session_id));
         }
         // Whom the answer reminds is settled now that it is let go, and taken for the thing in this same step.

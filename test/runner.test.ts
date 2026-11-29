@@ -1766,6 +1766,7 @@ describe("the run loop, by itself", () => {
       // stands. Which work is its own is told by the request's own name on it: other work of the conversation, begun
       // in the same moment, is not it; its own is, whenever it was begun (a call made again finds the work made before).
       for (const [op, status, queued, at, said] of [
+        ["req_1", "queued", true, 0, "notice:handedQueued"],
         ["req_1", "dispatching", "let through", 0, "notice:handedUnconfirmed"],
         ["req_1", "failed", "let through", 0, "notice:notAnswered"],
         ["req_1", "failed", true, 0, "notice:notAnswered"],
