@@ -3078,9 +3078,13 @@ describe("doing for a person what they asked to have done once some work has bee
     expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
     expect(world.writes).toHaveLength(before);
     // One search, read from its first page to its last, with nothing found: opened, as her.
-    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { a: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区 内部代号": { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
     expect(world.writes).toHaveLength(before + 1);
     expect(world.writes.at(-1)).toMatchObject({ repo: PRIVATE });
+    // (What was searched for is not kept with the event: only that a search was made, and how it fared.)
+    const kept = JSON.stringify(await rowsOf(here.stub, "SELECT data FROM inbox WHERE source = 'worker'"));
+    expect(kept).toContain("github_reads");
+    expect(kept).not.toContain("内部代号");
   });
 
   it("comments in the repository the work was done on, whatever other one the person has spoken of", async () => {

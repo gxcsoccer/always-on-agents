@@ -130,6 +130,19 @@ export const taskEnd = (status: string): WorkEnd => ({ succeeded: "done", failed
 /** Said where no task may be had in a place at all: there is none to wait for. */
 const NONE_HERE = "tasks cannot be handed to a worker here at present: the limit set for this place is none. Tell the person so; waiting or trying again will not change it";
 
+/**
+ * What a worker's host counted of the work's reads, with each search named by a number in place
+ * of what was searched for (the host keys them by the query itself): how many, how each fared and
+ * which pages were read is all that is held against, and all that is kept.
+ */
+function countsOnly(reads: Record<string, unknown>): Record<string, unknown> {
+  const search = reads.search;
+  if (!search || typeof search !== "object") return reads;
+  const each = (search as { each?: unknown }).each;
+  if (!each || typeof each !== "object") return reads;
+  return { ...reads, search: { ...(search as object), each: Object.fromEntries(Object.values(each as object).map((group, index) => [`s${index + 1}`, group])) } };
+}
+
 /** Of what a call gave, the options that are this worker's own. */
 const own = (worker: Worker, options: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(options).filter(([key]) => key in (worker.options ?? {})));
 
@@ -1634,8 +1647,9 @@ export class Tasks implements Wakes {
         text: guard ? `[Task ${taskId}: "${String(task.title)}"] ${GUARDED[kind] ?? "reported something."} What it says is not given here: read it with work_status (or task_status), which says it only while what the work was allowed under still stands.` : renderWorkerEvent(task, kind, body),
         // (Of what is read only under a condition, nothing the worker said is kept with the event. What its host
         // counted of the work, which repository it was on and when it began are not the worker's words: kept, for
-        // whatever was named to follow the work and is held to what the work is seen to have done.)
-        data: guard ? { task_id: taskId, guarded: true, ...(body.github_reads && typeof body.github_reads === "object" ? { github_reads: body.github_reads } : {}), ...(typeof body.repository === "string" ? { repository: body.repository } : {}), ...(typeof body.first_at === "number" ? { first_at: body.first_at } : {}) } : { task_id: taskId, ...body },
+        // whatever was named to follow the work and is held to what the work is seen to have done. The searches it
+        // made are kept by number, not by what was searched for: see countsOnly.)
+        data: guard ? { task_id: taskId, guarded: true, ...(body.github_reads && typeof body.github_reads === "object" ? { github_reads: countsOnly(body.github_reads as Record<string, unknown>) } : {}), ...(typeof body.repository === "string" ? { repository: body.repository } : {}), ...(typeof body.first_at === "number" ? { first_at: body.first_at } : {}) } : { task_id: taskId, ...body },
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });

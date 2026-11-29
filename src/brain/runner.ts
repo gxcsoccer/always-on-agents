@@ -93,7 +93,7 @@ export interface RunnerHost {
   quoted(connector: string, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
   /** Pictures people sent, fetched through the connector they came by: null for each that cannot be had. Never throws. */
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
-  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "worksRead" | "record" | "indexed" | "promised" | "told">;
+  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "readOnlyWork" | "record" | "indexed" | "promised" | "told">;
   readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
@@ -1486,11 +1486,12 @@ export class Runner {
     if (!this.sawOutside(runId) && closed !== "waited") return true;
     if (name === "send_message") return true;
     // What the person named to follow a piece of work is done with what that work found: a run that brings its
-    // result, and has read nothing from outside but that work's own words, may still use those tools. (Not one that
-    // also read something else, nor one held because a call of it has to wait.)
+    // result, and whose every noted read from outside is shown to be that work's own words, may still use those tools.
+    // (Not one that also read something else, or something that cannot be told to be that; nor one held because a call
+    // of it has to wait.)
     if (closed !== "waited") {
       const after = this.following(runId);
-      if (after?.tools.includes(name) && this.#b.requests.readsOf(runId).length === 0 && this.#b.requests.worksRead(runId).every((each) => each === after.task)) return true;
+      if (after?.tools.includes(name) && this.#b.requests.readOnlyWork(runId, after.task)) return true;
     }
     const acting = this.actingFor(runId);
     return acting !== undefined && toolsIn(acting, this.#b.toolsOf).some((each) => each.name === name && each.effect === "read");
