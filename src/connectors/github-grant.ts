@@ -526,6 +526,21 @@ export class GithubGrant extends DurableObject<Env> {
     return { state, first };
   }
 
+  /**
+   * A confirmation is before nobody any more (see Connector.unshown): the request that waited on
+   * it ended otherwise than by it, or its card certainly reached no one. One still undecided is
+   * over from now: a press on it decides nothing, and the same issue asked for again is shown on
+   * a card of its own. One decided already is left as it is.
+   */
+  async confirmUnshown(id: string): Promise<void> {
+    const found = await this.#confirming("id", id);
+    const stored = await this.#load();
+    if (!found || !stored || found.op.stage !== "asked" || found.op.confirm.state !== "shown") return;
+    void this.ctx.storage.put(found.key, { ...found.op, stage: "failed", why: "withdrawn", confirm: { ...found.op.confirm, state: "expired", decided_at: Date.now() } } satisfies Op);
+    // Whatever still waits on it (its card never arrived) is told, and ends now.
+    if (found.op.brain) await this.#confirmReported(stored.who, found.op.brain, `${id}:unshown`).catch(() => undefined);
+  }
+
   /** Whether the person has confirmed, for the request that waits on one confirmation: since when, by this record. Over once it was cancelled, ran out, or gave way to another. */
   async confirmed(generation: number, id: string): Promise<Holds> {
     const found = await this.#confirming("id", id);
@@ -1445,6 +1460,12 @@ export async function grantHolds(env: Env, scope: Scope, condition: string, gene
 }
 
 const CONFIRMS = /^github\.confirm\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/;
+
+/** A confirmation card that is before nobody any more is over (see Connector.unshown); a link to authorise by serves whoever asks next, and stays. */
+export async function grantUnshown(env: Env, interaction: string): Promise<void> {
+  const found = CONFIRMS.exec(interaction);
+  if (found) await env.GITHUB_GRANTS.getByName(found[1]).confirmUnshown(found[2]);
+}
 
 /** How one of this module's invitations that is over ended, where it has words of its own for that: a confirmation card's. */
 export async function grantEnded(env: Env, interaction: string): Promise<Ended | undefined> {

@@ -105,6 +105,16 @@ export interface Connector {
    * channel's own words for an invitation that is over are shown).
    */
   ended?(env: Env, interaction: string): Promise<Ended | undefined>;
+  /**
+   * One of this connector's ways in is before nobody any more: every request that waited on it
+   * has ended without its being used, or it certainly reached no one and is not being sent
+   * anywhere else. Told when that comes about (more than once, possibly). What the connector
+   * makes of it is its own: a way in that serves whichever request asks next stays as it is; one
+   * made for a single request is over, so that nothing pressed on it later is taken for a
+   * decision, and the same thing asked again is shown afresh. Nothing for an interaction that is
+   * not this connector's.
+   */
+  unshown?(env: Env, interaction: string): Promise<void>;
 }
 
 /** Who pressed a choice, as the chat connector verified them: of which tenant, through which app and organisation (`origin`, as on their messages), and their id. */

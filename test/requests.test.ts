@@ -35,6 +35,7 @@ function bench(state: DurableObjectState) {
   const woken: number[] = [];
   const appended: unknown[] = [];
   const settings: Record<string, string> = {};
+  const unshown: string[] = [];
   const host: RequestsHost & { acting: Acting | undefined } = {
     env: settings as unknown as Env,
     outside: new Set<string>(),
@@ -57,6 +58,10 @@ function bench(state: DurableObjectState) {
     aside: (connector, origin, person, from) => (settings.noAside ? undefined : { connector, address: { app_id: origin.app_id, chat_id: from.address.chat_id, visible_to: person } }),
     // Whether the tool hands its work to a worker: by its name here.
     handsTo: (_connector, tool) => (tool.startsWith("hand_") ? "elsewhere" : undefined),
+    closeInvitation: async () => false,
+    // Which ways in their makers were told are before nobody any more.
+    unshown: async (interaction) => void unshown.push(interaction),
+    waitUntil: () => undefined,
   };
   const requests = new Requests(store, host);
   store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES (?, ?, ?, 1, 1)", SESSION, SESSION_KEY, TARGET);
@@ -132,7 +137,7 @@ function bench(state: DurableObjectState) {
   const sent = (idem: string) => store.rows<Record<string, unknown>>("SELECT * FROM outbox WHERE idem = ?", idem)[0];
   const audited = (action: string) => store.rows<{ detail: string }>("SELECT detail FROM audit WHERE action = ? ORDER BY id", action).map((each) => JSON.parse(each.detail) as Record<string, unknown>);
   const hints = () => store.rows<{ source_id: string }>("SELECT source_id FROM inbox WHERE source = 'request' ORDER BY id").map((each) => each.source_id);
-  return { store, host, settings, requests, woken, appended, request, kept, message, sourceId, run, outgoing, sent, audited, hints };
+  return { store, host, settings, requests, woken, appended, request, kept, message, sourceId, run, outgoing, sent, audited, hints, unshown };
 }
 
 describe("requests that wait, by themselves", () => {
@@ -851,6 +856,71 @@ describe("keeping a request that has to wait", () => {
         },
         ({ settings }) => (settings.noAside = "1"),
       );
+    });
+
+    it("says how the next way in went when the same request, carried on, waits again on one sent to them directly", async () => {
+      await asking(({ requests, store, kept, sent }) => {
+        // Shown where they asked, with where they are reached directly kept beside it.
+        expect(JSON.parse(kept("call_1").events).directly).toBeDefined();
+        // Taken up (they confirmed there), and the tool says it has to wait once more: on a way in that goes to them directly.
+        store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
+        const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
+        requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: true });
+        expect(kept("call_1")).toMatchObject({ status: "waiting", direct: 1, interaction: "grant_1.next" });
+        // Nothing is kept of a second place to try: this one is the direct one.
+        expect(JSON.parse(kept("call_1").events).directly).toBeUndefined();
+        expect(sent("invite:grant_1.next").target).toBe(DIRECT);
+        // So how it went is said where they asked: that it was sent to them, with its mark; or that it was not.
+        requests.shown(sent("invite:grant_1.next") as never, "reached");
+        expect(sent(told("grant_1.next", "call_1"))).toMatchObject({ target: TARGET, text: expect.stringMatching(/^notice:invitedElsewhere \([2-9A-Z]{4}\)$/) });
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.next'");
+        requests.shown(sent("invite:grant_1.next") as never, "failed");
+        expect(sent(told("grant_1.next", "call_1"))).toMatchObject({ text: "notice:inviteNotSent" });
+      });
+    });
+
+    it("keeps where they are reached directly when a request carried on waits again on a way in shown where they asked", async () => {
+      await asking(
+        ({ requests, store, kept, settings }) => {
+          expect(kept("call_1").direct).toBe(1);
+          expect(JSON.parse(kept("call_1").events).directly).toBeUndefined();
+          settings.noAside = "";
+          store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
+          const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
+          requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: "here" });
+          expect(kept("call_1")).toMatchObject({ direct: 2 });
+          expect(JSON.parse(kept("call_1").events).directly).toEqual(JSON.parse(DIRECT));
+        },
+        ({ settings }) => (settings.noAside = "1"),
+      );
+    });
+
+    it("tells whoever made the way in once it is before nobody: the request ended without it, or it certainly reached no one and goes nowhere else", async () => {
+      // Called off while it waits: told. Used (the request went on and was done): not.
+      await asking(({ requests, unshown }) => {
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        expect(unshown).toEqual(["grant_1.nonce"]);
+      });
+      await asking(({ requests, store, unshown }) => {
+        store.sql.exec("UPDATE continuations SET status = 'resuming' WHERE id = 'call_1'");
+        requests.endRequest("call_1", "done", "answered");
+        expect(unshown).toEqual([]);
+      });
+      // Certainly not shown where they asked: it goes to them directly, and is still on its way. Not there either: told.
+      await asking(({ requests, store, unshown, sent }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "failed");
+        expect(unshown).toEqual([]);
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce:direct'");
+        requests.shown(sent("invite:grant_1.nonce:direct") as never, "failed");
+        expect(unshown).toEqual(["grant_1.nonce"]);
+      });
+      // One that may have arrived is not said to be before nobody.
+      await asking(({ requests, store, unshown }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'unverified', attempts = 1, started = 1, uncertain = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "unknown");
+        expect(unshown).toEqual([]);
+      });
     });
 
     it("goes to the person directly instead, once, when it was certainly not shown there; how that goes is said as for any sent directly", async () => {

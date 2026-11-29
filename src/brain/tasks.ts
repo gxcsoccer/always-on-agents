@@ -607,7 +607,7 @@ export class Tasks implements Wakes {
     const heard = () => this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0].status !== "dispatching" || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0;
     let started: Started | undefined = await start();
     // Asked once more only if nothing was heard meanwhile, and there is time left to wait.
-    if (!started && !heard() && Date.now() < until) started = await start();
+    if (!started && !withheld && !heard() && Date.now() < until) started = await start();
     // Read again after the wait: the worker may have reported meanwhile, and what it reported is
     // what happened, whatever became of the answer to the call.
     const now = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0];
@@ -1595,10 +1595,14 @@ export class Tasks implements Wakes {
           // whoever spoke last: noted, and the work is left to run out of its time.)
           const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
-          else this.#s.log("task_question_has_no_place", { task: taskId });
+          else {
+            // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
+            this.#s.log("task_question_has_no_place", { task: taskId });
+            ask = undefined;
+          }
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
-          if (guard) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
+          if (guard && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
           ask = undefined;

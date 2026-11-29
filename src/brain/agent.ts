@@ -17,7 +17,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -206,6 +206,7 @@ export class BrainAgent extends DurableObject<Env> {
       aside,
       handsTo: (connector, tool) => toolsOf(connector).find((each) => each.name === tool)?.hands_to,
       closeInvitation: (target, receipt, interaction, how) => closeInvitation(this.env, target, receipt, interaction, how),
+      unshown: (interaction) => unshown(this.env, interaction),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
     });
     this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks];

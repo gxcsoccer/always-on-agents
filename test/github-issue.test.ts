@@ -65,6 +65,7 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  cardsRefused: false,
   /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
   admins: new Set<string>(),
   /** GitHub does not take tokens back just now. */
@@ -108,6 +109,7 @@ function installWorld() {
   world.backDown = false;
   world.givenBack = [];
   world.chatsDown = false;
+  world.cardsRefused = false;
   world.left.clear();
   world.strangers.clear();
   world.repos.clear();
@@ -133,6 +135,8 @@ function installWorld() {
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: bearer.startsWith("t-cli_says_") ? bearer.includes("outside") : world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      // (The chat service refusing to show any card, outright.)
+      if (world.cardsRefused && (url.pathname.endsWith("/ephemeral/v1/send") || body.msg_type === "interactive")) return Response.json({ code: 230099, msg: "refused" }, { status: 400 });
       if (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {
         const content = JSON.parse(body.content);
         const words = body.msg_type === "text" || body.msg_type === "post";
@@ -4253,6 +4257,78 @@ describe("confirming an issue whose repository the person did not write out whol
     // A public repository: its link is said in the chat, as a reply to her message there.
     expect(world.sent.filter((each) => each.type === "text").at(-1)).toMatchObject({ to: expect.stringMatching(new RegExp(`^reply:om_oc_open_${ann.openId}_`)), content: { text: expect.stringContaining("issues/2") } });
     expect(ann.directly("text")).toEqual([]);
+  });
+
+  it("says in the chat that the way to authorise went to her directly, when she confirms there before she has authorised", async () => {
+    const ann = someone();
+    const here = ann.at("oc_open");
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = only("oc_open", ann)[0];
+    expect(await press(card, "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    // Nothing is created yet: the link to authorise by is hers alone, sent to her directly; and the chat, under what she asked, is told that it was.
+    expect(created()).toEqual([]);
+    expect(ann.directly("interactive")).toHaveLength(1);
+    const replies = world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text);
+    expect(replies.filter((each) => /\([2-9A-Z]{4}\)$/.test(each))).toHaveLength(1);
+    // She authorises: created once, said in the chat.
+    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
+    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    await here.settle();
+    expect(created()).toHaveLength(1);
+  });
+
+  it("is over once she calls the request off in the chat: its card is shown as over, a press on it decides nothing, and the same issue asked again is put before her afresh", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    const sofar = alone.cards().length;
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = alone.cards().at(-1);
+    const request = toolOutputs()[0].request;
+    model.replies([call("cancel_request", { request_id: request })], ...done("好，不建了"));
+    await alone.says("算了，先不建");
+    await after(alone.stub);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]);
+    await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("确认卡片已失效"), { interval: 5 });
+    // The old card, pressed after all: no decision, and it is not said to be on its way.
+    const toast = await press(card, "confirm", ann);
+    expect(toast.content).not.toContain("正在提交");
+    await after(alone.stub);
+    expect(created()).toEqual([]);
+    // She asks for the very same again within the card's time: a new card, and confirming on it creates the issue.
+    model.replies([proposes()], [say("")]);
+    await alone.says("还是建吧，owner 是 gxcsoccer，仓库 always-on-agents");
+    expect(toolOutputs()).toEqual(waited());
+    expect(alone.cards()).toHaveLength(sofar + 2);
+    model.replies(...done("建好了"));
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ content: expect.stringContaining("已确认") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("is over where its card certainly reached no one: she is told, and the same issue asked again is put before her afresh", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const here = ann.at("oc_open");
+    world.cardsRefused = true;
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    await after(here.stub);
+    expect(only("oc_open", ann)).toEqual([]);
+    expect(ann.directly("interactive")).toEqual([]);
+    await vi.waitFor(async () => expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]), { interval: 5 });
+    await after(here.stub);
+    // Asked again once cards can be shown: not "already before her", but a card.
+    world.cardsRefused = false;
+    model.replies([proposes()], [say("")]);
+    await here.says("再试一次：给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(toolOutputs()).toEqual(waited());
+    expect(only("oc_open", ann)).toHaveLength(1);
+    model.replies(...done("建好了"));
+    expect(await press(only("oc_open", ann)[0], "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
   });
 
   it("never sends on a confirmation of something else: a draft put right, another repository, or the same asked again with the repository written out", async () => {

@@ -130,6 +130,11 @@ export async function closeInvitation(env: Env, target: Target, receipt: Receipt
   return channel.closeInvitation(env, target, receipt, interaction, how);
 }
 
+/** One of a connector's ways in is before nobody any more (see `Connector.unshown`): each is told, and only its maker makes anything of it. */
+export async function unshown(env: Env, interaction: string): Promise<void> {
+  for (const each of connectors) await each.unshown?.(env, interaction);
+}
+
 /**
  * A choice pressed on an invitation's card (see `Connector.pressed`): put to each connector
  * plugged into the one the press came through, until one says the word is its own for that

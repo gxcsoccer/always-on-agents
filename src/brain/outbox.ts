@@ -400,7 +400,7 @@ export class Outbox implements Wakes {
       const scope = this.#s.scope();
       const target = JSON.parse(String(row.target)) as Target;
       const session = this.#s.rows<{ session_id: string; session_key: string }>("SELECT r.session_id, s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", row.run_id ?? "")[0];
-      if (!session || scope.kind !== "chat" || restricted || row.guard || row.continuation || row.interaction || row.ask || !String(row.idem).startsWith("msg:")) return;
+      if (!session || scope.kind !== "chat" || restricted || row.review || row.guard || row.continuation || row.interaction || row.ask || !String(row.idem).startsWith("msg:")) return;
       if (placeKind(scope, target) !== `${target.connector}:reply`) return;
       // And the message it replied to is one that was received here as an ordinary message of the chat's own
       // conversation: that something was asked there was the whole chat's to see. (Not taken from the address alone.)

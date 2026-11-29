@@ -98,6 +98,8 @@ export interface RequestsHost {
   handsTo(connector: string, tool: string): string | undefined;
   /** Shows a delivered invitation as over where it was shown. Never holds anything up. */
   closeInvitation(target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean>;
+  /** Tells whoever made a way in that it is before nobody any more (see Connector.unshown). */
+  unshown(interaction: string): Promise<void>;
   waitUntil(promise: Promise<unknown>): void;
 }
 
@@ -241,7 +243,11 @@ export class Requests implements Wakes {
       if (existing) {
         // Carried on and told to wait once more: the same request, waiting on what it needs now.
         // (And what kind of thing it waits on now, for the words it is spoken of in: see `#line`.)
-        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = json_set(events, '$.on', ?) WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, waiting.on, id);
+        // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
+        // otherwise than the one before it was.)
+        const { directly: _before, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
+        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), on: waiting.on });
+        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
         // Its answer goes back where the person's own message came from, as that message said:
@@ -352,6 +358,13 @@ export class Requests implements Wakes {
       if (original && waiting.direct === 1 && directly(waiting)) continue;
       this.#tell(waiting, how);
     }
+    // It certainly reached no one, and is on its way to them nowhere else: whoever made it is told, so that
+    // nothing of theirs goes on standing as though it were in front of the person.
+    if (how === "failed" && this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", row.interaction).length === 0) this.#b.waitUntil(this.#unshown(row.interaction));
+  }
+
+  #unshown(interaction: string): Promise<void> {
+    return this.#b.unshown(interaction).catch((err) => this.#s.log("way_in_not_told_unshown", { error: String(err).slice(0, 300) }));
   }
 
   /** Requests still waiting, in time, whose way in was certainly not shown where they asked and has not yet been sent to them directly although it can be. */
@@ -634,10 +647,16 @@ export class Requests implements Wakes {
    * for: a request has been taken up through it, or none has.
    */
   #wayInOver(interaction: string): void {
+    // Nothing waits on it and nothing took it up: whoever made it is told first, so that what it says of the way
+    // in from now on is that. (One that serves whoever asks next stays as it is: that is its maker's to say.)
+    const unused = this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status IN ('waiting', 'resuming', 'answering', 'done') LIMIT 1", interaction).length === 0;
+    const told = unused ? this.#unshown(interaction) : Promise.resolve();
+    if (unused) this.#b.waitUntil(told);
     for (const row of this.#s.rows<{ id: number; target: string; receipt: string }>("SELECT id, target, receipt FROM outbox WHERE idem IN (?, ?) AND receipt IS NOT NULL AND closed IS NULL", `invite:${interaction}`, `invite:${interaction}:direct`)) {
       // One look at a time for each card, each after the one before: a later reason to look (it
       // has since been used, say) is not lost to an earlier look that is still out.
       const look = (this.#closing.get(row.id) ?? Promise.resolve())
+        .then(() => told)
         .then(async () => {
           if (this.#s.rows("SELECT 1 FROM outbox WHERE id = ? AND closed IS NULL", row.id).length === 0) return;
           const how = this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status IN ('resuming', 'answering', 'done') LIMIT 1", interaction).length > 0 ? "used" : "over";

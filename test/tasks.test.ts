@@ -2500,6 +2500,19 @@ describe("tasks, by themselves", () => {
       });
     });
 
+    it("are kept as not asked where the work has no place kept to ask at: nobody is told, and the model is not told that anyone was", async () => {
+      await within(async ({ tasks, task, pendingOf, events, store }) => {
+        task("t1");
+        store.sql.exec("DELETE FROM task_where WHERE task_id = 't1'");
+        await tasks.event("t1", 1, "needs_input", { id: "q1", command: "x" });
+        expect(pendingOf("t1")).toMatchObject({ delivered: false });
+        expect(pendingOf("t1").ask).toBeUndefined();
+        expect(events()[0].text).toContain("The question could not be delivered to anyone here.");
+        expect(events()[0].text).not.toContain("already been asked");
+        expect(store.rows("SELECT 1 FROM outbox")).toEqual([]);
+      });
+    });
+
     it("say so when the question could reach nobody", async () => {
       await within(async ({ tasks, task, pendingOf, events, store }) => {
         task("t1", { session_key: "ci" });

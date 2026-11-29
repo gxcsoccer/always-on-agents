@@ -466,7 +466,7 @@ export const MIGRATIONS: string[] = [
    INSERT OR IGNORE INTO run_place (run_id, target)
      SELECT r.id, NULL FROM runs r WHERE r.status = 'running' AND EXISTS (
        SELECT 1 FROM inbox i WHERE i.run_id = r.id AND (i.source = 'worker' OR (i.source = 'timer' AND json_extract(i.data, '$.task_id') IS NOT NULL)));
-   INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers;`,
+   INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers WHERE data IS NULL OR json_extract(data, '$.task_id') IS NULL;`,
   // 48: messages of the conversation attached to a task as it was handed over (see Attached). Which
   // messages (`refs`: each by its ref, with when it was written and how long it was then; never its
   // words, which are read from the record each time the task is started); every earlier task in the

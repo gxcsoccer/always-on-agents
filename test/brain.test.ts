@@ -783,6 +783,8 @@ describe("tasks and approvals", () => {
         sql.exec("DROP TABLE task_where; DROP TABLE run_place; DROP TABLE timer_where");
         if (!kept) sql.exec("UPDATE inbox SET reply_to = NULL WHERE text = '@agent start work'");
         sql.exec("INSERT INTO timers (id, due_at, session_key, note, created_at) VALUES ('tmr_old', 9999999999999, 'chat', 'an old one', 1)");
+        // (And one that watches over the work: it goes by the work's place, and is not one "from before".)
+        sql.exec("INSERT INTO timers (id, due_at, session_key, note, data, created_at) VALUES ('tmr_watch', 9999999999999, 'chat', 'watch', ?, 1)", JSON.stringify({ task_id: id }));
         const step = MIGRATIONS.findIndex((each) => each.includes("CREATE TABLE IF NOT EXISTS run_place"));
         sql.exec("UPDATE meta SET value = ? WHERE key = 'schema_version'", String(step));
         migrate(state.storage);
@@ -799,6 +801,7 @@ describe("tasks and approvals", () => {
       if (!kept) expect(toolOutputs().at(-1).error).toMatch(/nowhere to send/);
       // (The timer there was before is marked so, and speaks as it did; one set now by a run that has no place is not thereby one from before.)
       expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT timer_id, target, before FROM timer_where WHERE timer_id = 'tmr_old'").toArray())).toEqual([{ timer_id: "tmr_old", target: null, before: 1 }]);
+      expect(await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT timer_id FROM timer_where WHERE timer_id = 'tmr_watch'").toArray())).toEqual([]);
     });
 
     it.each([true, false])("gives a run that had already taken up work's report, and was put off, its place too as places begin to be kept (on record: %s)", async (kept) => {
