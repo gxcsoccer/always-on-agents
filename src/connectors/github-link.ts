@@ -23,6 +23,12 @@
  *   - At the moment of confirming everything is asked again: the invitation, that the chat is
  *     still the organisation's own, that they still administer the same repository, and that the
  *     repository is still one of the tenant's.
+ *   - A repository under an installation of the App that is nobody's here yet, on a person's own
+ *     account: that person (the account itself, by GitHub's number, and no other administrator)
+ *     is told, with the rest, that confirming also connects their installation to the tenant, and
+ *     it does, in the same step. An organisation's installation is not connected this way: that
+ *     someone administers one repository of it does not make the rest of what it covers theirs
+ *     to bring here. One that is another tenant's is never taken.
  *   - Whoever is not shown the confirmation is told, in the same words whatever was wrong, what
  *     an administrator of the repository can do about it on GitHub (the App may not be installed
  *     over it), and how to come back.
@@ -31,7 +37,7 @@ import type { Env } from "../env";
 import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, random } from "./feishu-grant";
-import { installAddress } from "./github-app";
+import { covers, installAddress, installationOver } from "./github-app";
 import { github, hex, page, redirectUri, repositoryOf, setUp } from "./github-grant";
 import { giveBack, openForVisit, sealForVisit } from "./link-token";
 import type { ChatLinkInvitation } from "../registry";
@@ -46,20 +52,61 @@ const registry = (env: Env) => env.REGISTRY.getByName("global");
 const text = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const gone = () => page("这个链接无法使用", "链接可能已经过期或已经处理完。需要的话，请回到群里重新发起。", 400);
+/** The cookie that says which invitation this browser was last at: so that it can be brought back to it from GitHub, where the App was installed or given a repository. It says nothing else, and is good for nothing but coming back. */
+const LAST = "__Host-li";
+const remembering = (shown: Response, id: string): Response => {
+  shown.headers.append("set-cookie", `${LAST}=${id}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax`);
+  return shown;
+};
+/** What is said of the App not being installed over the repository, to anyone: where to install it or add the repository, and how to come back. */
+const elsewhere = (install: string | undefined, id: string) =>
+  `${install ? `可以<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>` : "可以先在 GitHub 上把应用装到这个仓库"}，保存后会回到这里；没有自动回来的话，<a href="/v1/github/link/${id}">重新打开这个链接</a>`;
+
 /**
  * One answer for everyone who is not shown the confirmation, whatever the reason. Of an invitation
  * to link, it goes on to say what can be done where the App is not installed over the repository:
  * said to everyone alike and of no repository, so that nothing is told by it. (A person's token of
  * the App sees nothing the App is not installed over, so that this is the reason cannot be known.)
+ *
+ * One thing can be said more plainly, to one person: whoever signed in as the very account the
+ * repository is named under, where their token does not see it. Whatever is under their own
+ * account is theirs to know of, so they are told that the App does not see it there, and sent
+ * straight to where their own account's installation is set (if it has one).
  */
-async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_signed_in"): Promise<Response> {
+async function notYours(env: Env, invitation?: ChatLinkInvitation, why = "not_signed_in", account?: { login: string; settings?: string }): Promise<Response> {
   console.log(JSON.stringify({ chat_link_refused: why }));
-  const install = invitation?.kind === "link" ? await installAddress(env).catch(() => undefined) : undefined;
-  const more =
-    invitation?.kind === "link"
-      ? `<p>如果你是这个仓库的管理员，可能是 GitHub 应用还没有装到这个仓库上，或者安装时没有选中它。${install ? `可以<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>` : "可以先在 GitHub 上把应用装到这个仓库"}，完成后<a href="/v1/github/link/${invitation.id}">重新打开这个链接</a>。如果仓库已经选中仍然无法确认，请联系这项服务的管理员，核对这个安装是否已经接入你所在的组织。</p>`
-      : "";
-  return page("无法在这里确认", "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。", 403, more);
+  if (invitation?.kind !== "link") return page("无法在这里确认", "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。", 403);
+  const install = await installAddress(env).catch(() => undefined);
+  const own = account !== undefined && why === "repo_unseen" && invitation.repo.split("/")[0] === account.login.toLowerCase();
+  return remembering(
+    own
+      ? page(
+          "还差一步：让应用看到这个仓库",
+          `你登录的是 ${text(account.login)}，也就是这个仓库所在的账号。GitHub 应用现在看不到你账号下的这个仓库：通常是安装时没有选中它（也可能是聊天里把仓库名写错了）。什么都没有发生。`,
+          403,
+          // (Straight to the settings of the installation there is on their account, where there is one: there the
+          // repository is added to what is chosen already. Where there is none, the App's own address, and the word
+          // that only the repositories meant need be chosen: nothing here chooses for them.)
+          account.settings
+            ? `<p>可以<a href="${account.settings}">去 GitHub 上你账号的应用设置里选中这个仓库</a>，保存后会回到这里；没有自动回来的话，<a href="/v1/github/link/${invitation.id}">重新打开这个链接</a>。</p>`
+            : `<p>${elsewhere(install, invitation.id)}。安装时可以选"Only select repositories"，只选中需要的仓库。</p>`,
+        )
+      : page(
+          "无法在这里确认",
+          "你没有权限确认这项绑定，或者这个仓库在这里不可用。什么都没有发生。",
+          403,
+          `<p>如果你是这个仓库的管理员，可能是 GitHub 应用还没有装到这个仓库上，或者安装时没有选中它。${elsewhere(install, invitation.id)}。如果仓库已经选中仍然无法确认，请联系这项服务的管理员，核对这个安装是否已经接入你所在的组织。</p>`,
+        ),
+    invitation.id,
+  );
+}
+
+/** Where on GitHub the installation on a person's own account is set, as GitHub tells their own token; none where their account has none, or that could not be found out. */
+async function ownSettings(token: string, account: number): Promise<string | undefined> {
+  const listed = await github(token, "/user/installations?per_page=100").catch(() => undefined);
+  const body = (listed?.ok ? await listed.json().catch(() => null) : null) as { installations?: { id?: unknown; account?: { id?: unknown }; html_url?: unknown }[] } | null;
+  const own = body?.installations?.find((each) => each.account?.id === account);
+  return own && typeof own.html_url === "string" && /^https:\/\/github\.com\/settings\/installations\/\d+$/.test(own.html_url) ? own.html_url : undefined;
 }
 
 /** The address an invitation is opened at. */
@@ -74,7 +121,7 @@ export async function linkCard(env: Env, id: string): Promise<{ title: string; t
   const url = linkAddress(env, id);
   if (!invitation || !url) return null;
   return invitation.kind === "link"
-    ? { title: "需要仓库管理员确认", text: `要让这个群使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认；管理员不在群里的话，可以把链接转给他。确认后我会接着处理刚才的请求。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。" }
+    ? { title: "需要仓库管理员确认", text: `要让这个群使用 GitHub 仓库 ${invitation.repo}，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认；管理员不在群里的话，可以把链接转给他。GitHub 应用还没有装到这个仓库的话，页面上会带他先去装好。确认后我会接着处理刚才的请求。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。只有这个仓库的管理员能完成确认。仓库在个人账号下、而那个账号的应用安装还没有接入本组织时，账号本人确认会把那个安装一并接入。" }
     : { title: "解除绑定需要仓库管理员确认", text: `要解除这个群与 GitHub 仓库 ${invitation.repo} 的绑定，需要这个仓库的管理员确认。请管理员打开下面的链接，用 GitHub 登录后确认。`, action: { label: "去确认", url }, note: "链接 24 小时内有效。" };
 }
 
@@ -106,16 +153,18 @@ async function browserOf(request: Request, visit: string): Promise<string> {
  * GitHub says to their token that they administer the repository; and the repository is the
  * tenant's, the very one (by GitHub's number for it) their token sees. With what was seen.
  */
-async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string } | string> {
+async function judged(env: Env, invitation: ChatLinkInvitation, token: string): Promise<{ repo_id: number; name: string; installation?: string; claims?: string } | string> {
   try {
     if ((await registry(env).feishuApp(invitation.app_id))?.tenant !== invitation.tenant) return "app_moved";
     const facts = await chatFactsFor(env, invitation.app_id, invitation.chat);
     if (chatIs(facts, invitation.tenant_key) !== "internal") return "chat_not_internal";
     const seen = await github(token, `/repos/${invitation.repo}`);
-    // (Trouble in asking is not an answer. What is shown is the same; only what is noted of it differs.)
-    if (!seen.ok && seen.status !== 404 && seen.status !== 401) return "unknown";
+    // (Only GitHub saying there is no such repository for them is that. Trouble in asking, a token it does not take,
+    // an answer that is not whole: not known. A name that has come to mean a repository called otherwise: moved.)
+    if (seen.status === 404) return "repo_unseen";
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
-    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo) return "repo_unseen";
+    if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string") return "unknown";
+    if (theirs.full_name.toLowerCase() !== invitation.repo) return "repo_moved";
     if (theirs.permissions?.admin !== true) return "not_admin";
     // Taking a link away is of the very link the invitation was made for, and of the very repository that link was
     // made for, by GitHub's number: then it asks less than making one (the repository may no longer be the tenant's
@@ -130,7 +179,25 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     }
     const ours = await repositoryOf(env, invitation.tenant, invitation.repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
     if (typeof ours === "object") return ours.id === theirs.id ? { repo_id: ours.id, name: ours.name, ...(ours.installation ? { installation: ours.installation } : {}) } : "repo_moved";
-    return ours;
+    if (ours !== "not_connected") return "unknown";
+    // Not under any installation of the tenant's. It may be under one that is nobody's here yet. An installation
+    // brings everything it covers, now and later, and where what happens there is sent: so it is its owner's to
+    // connect, and here that is shown only of a person's own account, signed in as that very account (by GitHub's
+    // number). Administering one repository of an organisation's installation does not show it. One that is another
+    // tenant's is not theirs to take; nor a repository an operator gave to another tenant by name.
+    const linked = await registry(env).githubRepo(invitation.repo);
+    if (linked && linked.tenant !== invitation.tenant) return "elsewhere";
+    const over = await installationOver(env, invitation.repo);
+    if (!over) return "not_connected";
+    if ((await registry(env).tenantForGithubInstallation(over.id)) !== null) return "elsewhere";
+    if (!over.account.personal) return "organisation_not_connected";
+    const asked = await github(token, "/user");
+    const me = (asked.ok ? await asked.json().catch(() => null) : null) as { id?: unknown } | null;
+    if (!me || typeof me.id !== "number") return "unknown";
+    if (me.id !== over.account.id) return "not_the_owner";
+    // (And it is that installation which covers the very repository they see, by GitHub's number.)
+    if ((await covers(env, over.id, invitation.repo, theirs.id)) !== true) return "not_connected";
+    return { repo_id: theirs.id, name: theirs.full_name, installation: over.id, claims: over.account.login };
   } catch {
     return "unknown";
   }
@@ -138,14 +205,32 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
 
 /** The address was opened. Nothing of what it is about is said: only that signing in comes next. */
 export async function linkOpened(env: Env, id: string): Promise<Response> {
-  if (!NAME.test(id) || !setUp(env) || !(await registry(env).chatLinkInvitation(id))) return gone();
-  return page(
-    "仓库与群的绑定",
-    "有人在聊天里请求让一个群使用一个 GitHub 仓库，需要这个仓库的管理员确认。请先用 GitHub 登录：登录只用来核对你是不是这个仓库的管理员，不会保留你的授权，也不会把你的账号和任何人关联。GitHub 的授权页会列出这个应用的全部权限，那不是这次要给出的东西；核对完成后具体内容会显示给你，由你决定是否确认。",
-    200,
-    `<form method="post" action="/v1/github/link/${id}/login"><button type="submit">用 GitHub 登录</button></form>`,
-    "'self' https://github.com",
+  const invitation = NAME.test(id) && setUp(env) ? await registry(env).chatLinkInvitation(id) : null;
+  if (!invitation) return gone();
+  const install = invitation.kind === "link" ? await installAddress(env).catch(() => undefined) : undefined;
+  return remembering(
+    page(
+      "仓库与群的绑定",
+      "有人在聊天里请求让一个群使用一个 GitHub 仓库，需要这个仓库的管理员确认。请先用 GitHub 登录：登录只用来核对你是不是这个仓库的管理员，不会保留你的授权，也不会把你的账号和任何人关联。GitHub 的授权页会列出这个应用的全部权限，那不是这次要给出的东西；核对完成后具体内容会显示给你，由你决定是否确认。",
+      200,
+      `<form method="post" action="/v1/github/link/${id}/login"><button type="submit">用 GitHub 登录</button></form>${install ? `<p>GitHub 应用还没有装到这个仓库上的话，可以先<a href="${install}">去 GitHub 安装，或把这个仓库加进去</a>，保存后会回到这里。</p>` : ""}`,
+      "'self' https://github.com",
+    ),
+    id,
   );
+}
+
+/**
+ * Their browser is back from GitHub, where the App was installed or given a repository: it goes
+ * on with the invitation it was last at, straight to signing in (which, for someone GitHub knows
+ * already, shows them nothing). Nothing GitHub sends along is believed or used (it says so itself
+ * of the installation's number): only this browser's own cookie says where to go on, and going on
+ * is no more than opening the address and choosing to sign in would be.
+ */
+export async function linkResumed(request: Request, env: Env): Promise<Response> {
+  const id = new RegExp(`(?:^|;\\s*)${LAST}=([A-Za-z0-9_-]{40,50})(?:;|$)`).exec(request.headers.get("cookie") ?? "")?.[1];
+  if (id && setUp(env) && (await registry(env).chatLinkInvitation(id))) return linkLogin(env, id);
+  return page("GitHub 上的设置已保存", "可以回到聊天里，重新打开那里的链接继续。");
 }
 
 /** They chose to sign in: one visit of the invitation begins, and their browser goes to GitHub. */
@@ -196,13 +281,13 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
       return await over(await notYours(env, came.invitation));
     }
     const asked = await github(token, "/user");
-    const account = (asked.ok ? await asked.json().catch(() => null) : null) as { login?: unknown } | null;
-    if (!account || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(await notYours(env, came.invitation));
+    const account = (asked.ok ? await asked.json().catch(() => null) : null) as { id?: unknown; login?: unknown } | null;
+    if (!account || typeof account.id !== "number" || typeof account.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(account.login)) return await over(await notYours(env, came.invitation));
     const judgement = await judged(env, came.invitation, token);
-    if (typeof judgement === "string") return await over(await notYours(env, came.invitation, judgement));
+    if (typeof judgement === "string") return await over(await notYours(env, came.invitation, judgement, { login: account.login, ...(judgement === "repo_unseen" && came.invitation.repo.split("/")[0] === account.login.toLowerCase() ? { settings: await ownSettings(token, account.id) } : {}) }));
     const seen = judgement;
     const confirm = random(32);
-    if (!(await registry(env).holdChatLinkVisit(visit, await hex(confirm), account.login, seen.repo_id))) return await over(gone());
+    if (!(await registry(env).holdChatLinkVisit(visit, await hex(confirm), account.login, seen.repo_id, seen.claims ? seen.installation : undefined))) return await over(gone());
     const tenant = text((await registry(env).tenantName(came.invitation.tenant)) ?? came.invitation.tenant);
     // (The tenant's and the chat's names are as kept here with the invitation, never from the address, and written as plain text.)
     const chat = `「${text(came.invitation.chat_name)}」`;
@@ -211,7 +296,7 @@ export async function linkCallback(request: Request, env: Env): Promise<Response
     return came.invitation.kind === "link"
       ? page(
           "确认让这个群使用这个仓库",
-          `你（@${account.login}）是 ${repo} 的管理员。确认后，${tenant} 的群${chat}现在和以后的所有成员，都可以让 agent 读取 ${repo} 并在上面发起工作；改动只有经对这个仓库有写权限的人逐次批准才会推送，推送用的是应用的身份，不是你的。之后可以在群里要求解除，或由管理员解除。这次登录只用来核对你是管理员：不保留你的授权，GitHub 设置里留下的这个应用的记录你可以自己撤销。如果你不清楚这个请求的来历（比如链接是别人转给你的），请直接关闭这个页面。`,
+          `你（@${account.login}）是 ${repo} 的管理员。确认后，${tenant} 的群${chat}现在和以后的所有成员，都可以让 agent 读取 ${repo} 并在上面发起工作；改动只有经对这个仓库有写权限的人逐次批准才会推送，推送用的是应用的身份，不是你的。之后可以在群里要求解除，或由管理员解除。${seen.claims ? `你的 GitHub 账号 ${text(seen.claims)} 上安装的这个应用还没有接入任何组织：确认的同时会把这个安装整个接入 ${tenant}。从那以后，它现在和以后覆盖的每个仓库里发生的事会交给 ${tenant} 的 agent 处理：有人在 issue 或 PR 里 @ 它、CI 失败、以及开启时的 PR 自动检查（会带上工作流名、分支和提交）。${tenant} 的群要使用其中别的仓库，仍然需要这样逐个确认。以后解除这个群的绑定不会撤销安装的接入；要撤销，在 GitHub 上卸载这个应用，或联系这项服务的管理员。` : ""}这次登录只用来核对你是管理员：不保留你的授权，GitHub 设置里留下的这个应用的记录你可以自己撤销。如果你不清楚这个请求的来历（比如链接是别人转给你的），请直接关闭这个页面。`,
           200,
           form,
         )
@@ -234,13 +319,14 @@ export async function linkConfirm(request: Request, env: Env): Promise<Response>
   try {
     const seen = await judged(env, held.invitation, await openForVisit(env, visit, held.token));
     // (And the repository is the one they were shown: a name can come to mean another.)
-    if (typeof seen === "string" || seen.repo_id !== held.repo_id) {
+    // (And the installation it would connect, if any, is the one they were told of.)
+    if (typeof seen === "string" || seen.repo_id !== held.repo_id || (seen.claims ? seen.installation : undefined) !== (held.claim ?? undefined)) {
       await ended(env, visit);
       return forgetting(await notYours(env, held.invitation, typeof seen === "string" ? seen : "changed_since_shown"), visit);
     }
-    const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: held.account });
+    const settled = await registry(env).settleChatLink(visit, word, browser, { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), ...(seen.claims ? { claim: true } : {}), login: held.account });
     if (!settled) return (await ended(env, visit), forgetting(gone(), visit));
-    console.log(JSON.stringify({ chat_link: settled.outcome, kind: held.invitation.kind }));
+    console.log(JSON.stringify({ chat_link: settled.outcome, kind: held.invitation.kind, ...(settled.claimed ? { installation_connected: true } : {}) }));
     if (settled.outcome === "changed") return forgetting(page("这项绑定已经变了", "这个群与这个仓库的绑定在这份请求发出之后被解除并重新建立过，这次没有解除。需要的话，请回到群里重新发起。", 409), visit);
     if (settled.outcome === "full") return forgetting(page("这个群的绑定已满", "这个群能绑定的仓库数量已到上限，这次没有绑定。需要的话，请先在群里解除一个。", 409), visit);
     if (settled.outcome === "unlinked") return forgetting(page("已解除", "这个群不再能使用这个仓库。可以关闭这个页面。"), visit);
