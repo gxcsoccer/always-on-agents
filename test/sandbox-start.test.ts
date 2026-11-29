@@ -1021,3 +1021,185 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     expect(starts.at(-1).seed).not.toHaveProperty("under");
   });
 });
+
+/**
+ * Messages of the conversation that the Brain attached to a task (history-on-demand §3.2): given to
+ * the agent once, kept nowhere by the task, and asked about again of the Brain before anything the
+ * task kept (which may hold them) is brought back.
+ */
+describe("a sandbox task that was given messages of the conversation", () => {
+  const WORDS = "保存按钮点了没反应 TypeError: x is undefined";
+  const GIVEN = `[Attached by the system: one message]\n${JSON.stringify({ ref: "m7", by: "Ann (ou_ann)", text: WORDS })}\n[End of the attached messages.]`;
+  /** A fixture whose Brain answers, when asked whether what was attached still stands, as told at that moment; and every command its container was given. */
+  function given(says: { now: "holds" | "gone" | "unknown" | "nonsense" } = { now: "holds" }) {
+    const made = fixture();
+    const asked: string[] = [];
+    const brain = (made.task as any).env.BRAIN.getByName();
+    (made.task as any).env.BRAIN = {
+      getByName: (name: string) => ({
+        ...brain,
+        materialStands: async (id: string) => {
+          asked.push(`${name}:${id}`);
+          if (says.now === "unknown") throw new Error("no answer");
+          return says.now === "nonsense" ? { ok: true } : says.now;
+        },
+      }),
+    };
+    const commands: string[][] = [];
+    made.container.exec = async (argv: string[]) => (commands.push(argv), made.process);
+    const launches = () => commands.filter((each) => each[0] === "/bin/sh").map((each) => each.join(" "));
+    return { made, task: made.task, container: made.container, records: made.records, reported: made.reported, bodies: made.bodies, background: made.background, asked, says, commands, launches };
+  }
+  /** Its container is lost, with a copy of its workspace kept from a minute ago. */
+  const lose = (of: ReturnType<typeof given>) => {
+    const state = of.records.get("state");
+    state.checkpoint = { record: { id: "cp" }, at: Date.now() - 60_000, took_ms: 10 };
+    of.records.set("state", state);
+    of.container.running = false;
+  };
+  const tick = async (of: ReturnType<typeof given>) => {
+    await of.task.alarm();
+    await Promise.all(of.background);
+  };
+
+  it("gives them to its agent after what is asked of it, keeps none of their words, and says of what it leaves that it holds such", async () => {
+    const made = given();
+    expect(await made.task.start({ id: "fixture", prompt: "fix what Ann reported", brain: "t:chat:oc_1", material: { text: GIVEN } })).toMatchObject({ phase: "running" });
+    // Asked of its own Brain, by its own id, before the agent is given anything.
+    expect(made.asked).toEqual(["t:chat:oc_1:fixture"]);
+    const [launch] = made.launches();
+    expect(launch).toContain(`fix what Ann reported\n\n${GIVEN}`);
+    // Written down: that it was given such words. Not the words: not with the task, nor in anything it says of how it stands.
+    expect(made.records.get("state")).toMatchObject({ material: true, prompt: "fix what Ann reported" });
+    expect(JSON.stringify([...made.records.values()])).not.toContain("TypeError");
+    expect(JSON.stringify(await made.task.status())).not.toContain("TypeError");
+    // What it leaves holds them (its agent's own record does): said with it.
+    ended(made.container, { code: "0", events: DONE });
+    await made.task.alarm();
+    expect(await made.task.snapshot()).toMatchObject({ record: { id: "taken-1" }, material: true });
+
+    // One given nothing of the kind says nothing of the kind, and asks nobody.
+    const plain = given();
+    await plain.task.start({ id: "fixture", prompt: "hello", brain: "t:chat:oc_1" });
+    expect(plain.asked).toEqual([]);
+    expect(plain.records.get("state")).not.toHaveProperty("material");
+    ended(plain.container, { code: "0", events: DONE });
+    await plain.task.alarm();
+    expect(await plain.task.snapshot()).not.toHaveProperty("material");
+  });
+
+  it("is not run on them when they no longer stand by the time it is ready, or when that cannot be found out", async () => {
+    for (const [now, error] of [["gone", "no longer stands as it was attached, so nothing was run"], ["unknown", "could not be found out just now"], ["nonsense", "could not be found out just now"]] as const) {
+      const made = given({ now });
+      expect(await made.task.start({ id: "fixture", prompt: "fix it", brain: "t:chat:oc_1", material: { text: GIVEN } }), now).toMatchObject({ phase: "failed", error: expect.stringContaining(error) });
+      expect(made.launches(), now).toEqual([]);
+      expect(made.reported, now).toEqual(["failed"]);
+      expect(JSON.stringify(made.bodies), now).not.toContain("TypeError");
+    }
+    // One that reports to nobody has nobody who could say that they stand.
+    const alone = given();
+    expect(await alone.task.start({ id: "fixture", prompt: "fix it", material: { text: GIVEN } })).toMatchObject({ phase: "failed" });
+    expect(alone.launches()).toEqual([]);
+  });
+
+  it("is brought back after its container is lost only while every one of them still stands: gone, it ends there; not known, it waits", async () => {
+    const made = given();
+    await made.task.start({ id: "fixture", prompt: "fix it", brain: "t:chat:oc_1", material: { text: GIVEN } });
+    lose(made);
+    const before = backups.restored.length;
+    // It cannot be found out just now: neither brought back nor ended, and looked at again.
+    made.says.now = "unknown";
+    await tick(made);
+    expect(await made.task.status()).toMatchObject({ phase: "running", recoveries: 0 });
+    expect(backups.restored).toHaveLength(before);
+    // A message was edited or taken back since: what it kept holds it, and is not brought back. It ends, saying why.
+    made.says.now = "gone";
+    await tick(made);
+    expect(await made.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands as it was attached") });
+    expect(backups.restored).toHaveLength(before);
+    expect(made.reported).toContain("failed");
+    expect(made.launches()).toHaveLength(1);
+
+    // They stand: brought back, and carried on in its own session. It is not given the words a second time.
+    const back = given();
+    await back.task.start({ id: "fixture", prompt: "fix it", brain: "t:chat:oc_1", material: { text: GIVEN } });
+    lose(back);
+    const asked = back.asked.length;
+    await tick(back);
+    expect(await back.task.status()).toMatchObject({ phase: "running", recoveries: 1, material: true });
+    expect(backups.restored.at(-1)).toMatchObject({ id: "cp" });
+    // Asked before its files are brought back, and again before anything is run on them.
+    expect(back.asked.length).toBe(asked + 2);
+    const resumed = back.launches().at(-1)!;
+    expect(resumed).toContain("--continue");
+    expect(resumed).not.toContain("TypeError");
+
+    // Gone while its files were being brought back: nothing is run on them, and it ends there.
+    const midway = given();
+    await midway.task.start({ id: "fixture", prompt: "fix it", brain: "t:chat:oc_1", material: { text: GIVEN } });
+    lose(midway);
+    midway.made.restoring = async () => void (midway.says.now = "gone");
+    await tick(midway);
+    expect(midway.launches()).toHaveLength(1);
+    expect(await midway.task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer stands as it was attached") });
+    // Not to be found out while they were being brought back: nothing is run, it is as it was, and that does not count against it.
+    const unsure = given();
+    await unsure.task.start({ id: "fixture", prompt: "fix it", brain: "t:chat:oc_1", material: { text: GIVEN } });
+    lose(unsure);
+    unsure.made.restoring = async () => void (unsure.says.now = "unknown");
+    await tick(unsure);
+    expect(unsure.launches()).toHaveLength(1);
+    expect(await unsure.task.status()).toMatchObject({ phase: "running" });
+    expect(unsure.records.get("state").recoveries).toBe(0);
+  });
+
+  it("goes on from what an earlier task left that holds such words only while they stand, and what it leaves holds them in its turn, however far down the line", async () => {
+    const seed = { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/scratch", material: true as const };
+    // The Brain says this work carries what the earlier one was given (nothing of its own): they stand, and it goes on.
+    const next = given();
+    expect(await next.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed, material: {} })).toMatchObject({ phase: "running" });
+    expect(backups.restored).toEqual([{ prefix: "tasks/earlier/", id: "kept", dir: "/workspace/job" }]);
+    // Asked as the earlier one's files are about to be brought here, and again before anything is run on them.
+    expect(next.asked).toEqual(["t:chat:oc_1:fixture", "t:chat:oc_1:fixture"]);
+    expect(next.records.get("state")).toMatchObject({ material: true, follows: "earlier" });
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.alarm();
+    // A second generation: what it leaves holds them still, though it was given none itself.
+    expect(await next.task.snapshot()).toMatchObject({ material: true });
+    // (What was left says it holds such words, whatever the start itself says: it is asked about all the same.)
+    const silent = given();
+    await silent.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed });
+    expect(silent.asked).toHaveLength(2);
+    expect(silent.records.get("state")).toMatchObject({ material: true });
+
+    // A message down the line no longer stands: the earlier one's files are not brought here at all.
+    const gone = given({ now: "gone" });
+    const brought = backups.restored.length;
+    expect(await gone.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed, material: {} })).toMatchObject({ phase: "failed", error: expect.stringContaining("nothing was run") });
+    expect(backups.restored).toHaveLength(brought);
+    expect(gone.launches()).toEqual([]);
+    // Gone while they were being brought: nothing is run on them.
+    const late = given();
+    late.made.restoring = async () => void (late.says.now = "gone");
+    expect(await late.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed, material: {} })).toMatchObject({ phase: "failed", error: expect.stringContaining("nothing was run") });
+    expect(late.launches()).toEqual([]);
+
+    // The worker, between the Brain and the task. What an earlier task left says it holds such words: gone on from only
+    // as work the Brain itself says carries them; where the Brain says nothing of the kind, nothing is brought anywhere.
+    const starts: any[] = [];
+    const env = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    const left = { record: { id: "kept" }, cwd: "/workspace/job/scratch", until: Date.now() + 3_600_000 };
+    const work = { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" };
+    expect(await sandboxWorker.start!(env({ ...left, material: true }), work)).toMatchObject({ state: "refused", error: expect.stringContaining("it cannot be shown here that they still stand") });
+    expect(starts).toEqual([]);
+    expect(await sandboxWorker.start!(env({ ...left, material: true }), { ...work, material: {} })).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ material: {}, seed: { from: "earlier", material: true } });
+    // Work that is given some of its own, going on from work that had none: what it comes to leave holds them from here on.
+    expect(await sandboxWorker.start!(env(left), { ...work, material: { text: GIVEN } })).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ material: { text: GIVEN }, seed: { from: "earlier", material: true } });
+    // With nothing of the kind on either side, nothing of the kind is said.
+    expect(await sandboxWorker.start!(env(left), work)).toEqual({ state: "started" });
+    expect(starts.at(-1)).not.toHaveProperty("material");
+    expect(starts.at(-1).seed).not.toHaveProperty("material");
+  });
+});

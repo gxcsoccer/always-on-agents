@@ -17,7 +17,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { shows, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, under, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -142,7 +142,6 @@ export class BrainAgent extends DurableObject<Env> {
       respond,
       quoted: (connector, event) => quoted(this.env, connector, this.#store.scope(), event),
       pictures: (connector, event, refs) => pictures(this.env, connector, this.#store.scope(), event, refs),
-      under,
       // Built after this part: read when they are used.
       get requests() {
         return brain.#requests;
@@ -203,10 +202,12 @@ export class BrainAgent extends DurableObject<Env> {
       actingOn: (events, kept) => this.#runner.actingOn(events, kept),
       enqueueMessage: (...args) => this.#outbox.enqueue(...args),
       notice: (which, sessionId) => this.#outbox.notice(which, sessionId),
+      noticeIs: (which, text) => this.#outbox.noticeIs(which, text),
       direct,
       aside,
       handsTo: (connector, tool) => toolsOf(connector).find((each) => each.name === tool)?.hands_to,
       closeInvitation: (target, receipt, interaction, how) => closeInvitation(this.env, target, receipt, interaction, how),
+      unshown: (interaction) => unshown(this.env, interaction),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
     });
     this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks];
@@ -442,6 +443,13 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends_shared WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (What was attached to a task goes with it: work further down its line is then not shown to stand on it, and is not gone on from.)
+      this.#store.sql.exec("DELETE FROM task_material WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (A place is kept as long as what it is the place of: not by how old the words asked with are.)
+      this.#store.sql.exec("DELETE FROM task_where WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM timer_where WHERE timer_id NOT IN (SELECT id FROM timers)");
+      this.#store.sql.exec("DELETE FROM run_place WHERE run_id NOT IN (SELECT id FROM runs)");
+      this.#store.sql.exec("DELETE FROM answers_lost WHERE run_id NOT IN (SELECT id FROM runs)");
       this.#store.sql.exec("DELETE FROM outbox_reminds WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM outbox_names WHERE idem NOT IN (SELECT idem FROM outbox)");
       this.#store.sql.exec("DELETE FROM reminded WHERE at < ?", old);
@@ -506,10 +514,15 @@ export class BrainAgent extends DurableObject<Env> {
    * (now, or by an earlier calling) on its way: not where the conversation is not one of this
    * scope's, or there is nowhere of its own to answer it.
    */
-  async announce(sessionKey: string, name: string, text: string): Promise<{ ok: boolean }> {
+  async announce(sessionKey: string, name: string, text: string, chat: { connector: string; app_id: string; chat_id: string }): Promise<{ ok: boolean }> {
     const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
-    if (!session || !this.#outbox.whereTo(session.id).own) return { ok: false };
-    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000));
+    // What changed for a whole chat is said to the chat, as a message of its own: under nobody's question (several
+    // may have waited for it, each answered where they asked), and never wherever the conversation was last
+    // answered. Only to the very chat this scope is: named by which chat and nothing else, so that it cannot be
+    // one message's, one thread's or one person's. Anything else is said nowhere.
+    const scope = this.#store.scope();
+    if (!session || scope.kind !== "chat" || chat.chat_id !== scope.id) return { ok: false };
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }) });
     await this.#wakeBy(Date.now());
     return { ok: true };
   }
@@ -525,6 +538,15 @@ export class BrainAgent extends DurableObject<Env> {
   /** Called by a worker to report: see Tasks.event. */
   async taskEvent(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     return this.#tasks.event(taskId, seq, kind, report);
+  }
+
+  /**
+   * Called by a worker before it brings back anything it kept of a task that was given messages of
+   * the conversation (its own, or those of work it goes on from): whether all of them still stand
+   * as they were attached. See Tasks.materialStands.
+   */
+  async materialStands(taskId: string): Promise<"holds" | "gone"> {
+    return this.#tasks.materialStands(taskId);
   }
 
   /** Whether this text quotes the code of an approval question that is open in this conversation: see Tasks.quotesOpenQuestion. */
@@ -658,6 +680,17 @@ export class BrainAgent extends DurableObject<Env> {
 
   async inspect(): Promise<Record<string, unknown>> {
     const count = (table: string, where = "1") => this.#store.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`)[0].n;
+    // An address, turned into the kind of place it is before anything is shown of it; a word in its place (that there
+    // is none, or how a timer's stands) is left as it is.
+    const scope = this.#store.scope();
+    const placed = <T extends { place?: unknown }>(row: T): T => {
+      if (typeof row.place !== "string" || !row.place.startsWith("{")) return row;
+      try {
+        return { ...row, place: placeKind(scope, JSON.parse(row.place) as Target) };
+      } catch {
+        return { ...row, place: "unknown" };
+      }
+    };
     return {
       scope: this.#store.meta("scope"),
       alarm_at: await this.ctx.storage.getAlarm(),
@@ -674,13 +707,18 @@ export class BrainAgent extends DurableObject<Env> {
       ),
       // The shape of what the model was shown when it was last asked in each of the latest runs, noted then (see Runner.shapeOf): never what anyone said.
       shapes: this.#store.rows<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC LIMIT 3").map((each) => ({ run: each.id, ...(this.#runner.shapeOf(each.id) ?? { noted: false }) })),
-      runs: this.#store.rows("SELECT id, status, entries, steps, input_tokens, output_tokens, started_at, ended_at, error FROM runs ORDER BY started_at DESC LIMIT 10"),
+      // Where things were said, by kind and never by which: the connector's name and one word of its own for the kind
+      // of place (a chat, a reply to a message of it, a thread, a person's own chat, something for one person alone).
+      // Of a run, its place ("nowhere" for one that has none; nothing for one from before places were kept, or of
+      // automation with nowhere to answer); of work and of a timer, where it was asked for or set; of a message,
+      // where it went. (See `placed`: the address itself goes no further than that.)
+      runs: this.#store.rows(`SELECT id, status, entries, steps, input_tokens, output_tokens, started_at, ended_at, error, (SELECT COALESCE(p.target, 'nowhere') FROM run_place p WHERE p.run_id = runs.id) AS place FROM runs ORDER BY started_at DESC LIMIT 10`).map(placed),
       sessions: this.#store.rows("SELECT session_key, (SELECT COUNT(*) FROM items WHERE session_id = sessions.id) AS items FROM sessions"),
       memory: this.#store.rows("SELECT path, LENGTH(content) AS size FROM memory ORDER BY path"),
-      timers: this.#store.rows("SELECT id, due_at, every_s, status, substr(note, 1, 120) AS note FROM timers ORDER BY due_at DESC LIMIT 10"),
-      tasks: this.#store.rows("SELECT id, title, status, requested_by, last_progress, substr(result, 1, 300) AS result FROM tasks ORDER BY created_at DESC LIMIT 10"),
+      timers: this.#store.rows(`SELECT id, due_at, every_s, status, substr(note, 1, 120) AS note, (SELECT CASE WHEN w.before = 1 THEN 'from before' WHEN w.before = 2 THEN 'to be set anew' ELSE COALESCE(w.target, 'nowhere') END FROM timer_where w WHERE w.timer_id = timers.id) AS place FROM timers ORDER BY due_at DESC LIMIT 10`).map(placed),
+      tasks: this.#store.rows(`SELECT id, title, status, requested_by, last_progress, substr(result, 1, 300) AS result, COALESCE((SELECT w.target FROM task_where w WHERE w.task_id = tasks.id), 'nowhere') AS place FROM tasks ORDER BY created_at DESC LIMIT 10`).map(placed),
       // What was written after reading outside text is not shown here either, sent or not.
-      outbox: this.#store.rows("SELECT id, status, attempts, CASE WHEN private = 1 OR continuation IS NOT NULL THEN '' ELSE substr(text, 1, 200) END AS text, error FROM outbox ORDER BY id DESC LIMIT 10"),
+      outbox: this.#store.rows(`SELECT id, status, attempts, CASE WHEN private = 1 OR continuation IS NOT NULL THEN '' ELSE substr(text, 1, 200) END AS text, error, target AS place, substr(idem, 1, instr(idem || ':', ':') - 1) AS kind FROM outbox ORDER BY id DESC LIMIT 10`).map(placed),
       // What this scope's tenant may use, as the registry last gave it here (the defaults before it ever did).
       limits: (() => {
         try {

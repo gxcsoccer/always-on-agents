@@ -323,3 +323,6 @@ function mended(inside: string, seen: string, left: string | undefined, right: s
   if (body.length === 0 || !holds(body[0], lead || left) || !holds(body.at(-1), trail || right)) return asWas;
   return `${lead}**${body.join("")}**${trail}`;
 }
+
+/** A display name squeezed into one token, so no word of it can be read as part of the message. */
+export const mentionToken = (name: unknown) => `@${String(name ?? "").replace(/[^\p{L}\p{N}_-]/gu, "") || "someone"}`;

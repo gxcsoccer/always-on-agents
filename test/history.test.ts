@@ -42,7 +42,7 @@ function bench(state: DurableObjectState) {
   /** Words of the agent's own that reached the conversation, some time ago. */
   const answered = (text: string, ago: number, key = "private:ann", to: string | null = AT(key, `om_${made}`)): number => {
     const id = ++made + 1_000;
-    store.sql.exec("INSERT INTO said (outbox_id, run_id, session_id, text, sent_at, reads) VALUES (?, 'earlier', ?, ?, ?, '[]')", id, session(key), text, NOW - ago);
+    store.sql.exec("INSERT INTO said (outbox_id, run_id, session_id, text, sent_at, reads, target) VALUES (?, 'earlier', ?, ?, ?, '[]', ?)", id, session(key), text, NOW - ago, to);
     // The row it was sent by, with where it really went; none where that is no longer kept.
     if (to !== null) store.sql.exec("INSERT INTO outbox (id, idem, run_id, target, text, status, next_at, created_at) VALUES (?, ?, 'earlier', ?, '', 'sent', 1, 1)", id, `msg:${id}`, to);
     return id;
@@ -69,9 +69,9 @@ describe("reading further back in a conversation", () => {
       wrote("and who signs it off?", 2 * DAY);
       expect(read()).toEqual({
         messages: [
-          { at: new Date(NOW - 3 * DAY).toISOString(), by: `Ann (${ANN})`, text: "what is the plan for the launch?" },
-          { at: new Date(NOW - 3 * DAY + 1_000).toISOString(), by: "you", text: "The launch is on Friday." },
-          { at: new Date(NOW - 2 * DAY).toISOString(), by: `Ann (${ANN})`, text: "and who signs it off?" },
+          { ref: expect.stringMatching(/^[ms]\d+$/), at: new Date(NOW - 3 * DAY).toISOString(), by: `Ann (${ANN})`, text: "what is the plan for the launch?" },
+          { ref: expect.stringMatching(/^[ms]\d+$/), at: new Date(NOW - 3 * DAY + 1_000).toISOString(), by: "you", text: "The launch is on Friday." },
+          { ref: expect.stringMatching(/^[ms]\d+$/), at: new Date(NOW - 2 * DAY).toISOString(), by: `Ann (${ANN})`, text: "and who signs it off?" },
         ],
         earlier: null,
       });
@@ -97,7 +97,8 @@ describe("reading further back in a conversation", () => {
 
   it("gives of the agent's words only those known to have gone to this very conversation", async () => {
     await within(({ answered, read, store }) => {
-      answered("went here", DAY);
+      const sent = answered("went here", DAY);
+      store.sql.exec("DELETE FROM outbox WHERE id = ?", sent);
       answered("went to the scope's last known place instead", DAY, "private:ann", AT("oc_elsewhere", "om_1"));
       answered("the row it was sent by is no longer kept", DAY, "private:ann", null);
       // One known here to have been taken back since, by what its channel calls it.
@@ -105,6 +106,53 @@ describe("reading further back in a conversation", () => {
       store.sql.exec("UPDATE said SET receipt_subject = 'feishu:message:om_back' WHERE outbox_id = ?", back);
       store.sql.exec("INSERT INTO revisions (subject, revision, deleted, holder) VALUES ('feishu:message:om_back', 1, 1, '')");
       expect(read().messages.map((each) => each.text)).toEqual(["went here"]);
+    });
+  });
+
+  it.each(["punctuation", "emoji", "card", "question", "reply_only", "routed_from", "about_question"])("review: sender aliases are grounded in ordinary messages (%s)", async (kind) => {
+    await runInDurableObject(env.BRAIN.getByName("review:chat:" + kind), (_instance: unknown, state: DurableObjectState) => {
+      const { store, wrote, run, read } = bench(state);
+      const key = "chat";
+      const turn = run(key);
+      const here = JSON.stringify({ connector: "feishu", address: { chat_id: "room" } });
+      store.sql.exec("UPDATE sessions SET target=? WHERE id=?", here, turn.session_id);
+      const symbol = kind === "emoji" || kind === "punctuation";
+      const words = wrote("Release delayed", DAY, { key, principal: { kind: "human", id: ANN }, data: { group: true } });
+      const alias = wrote("Alias", DAY, { key, by: "ou_third", data: { group: true, mentioned: [{ name: symbol ? "@someone" : "@Alias", id: ANN }], ...(symbol ? {} : { [kind]: true }) } });
+      store.sql.exec("UPDATE inbox SET reply_to=? WHERE id IN (?,?)", here, words, alias);
+      expect(read({ from: kind === "emoji" ? "🎉" : kind === "punctuation" ? "???" : "Alias" }, turn).messages).toEqual([]);
+      // (Nor by the stand-in word itself, however it is capitalised.)
+      if (symbol) for (const stand of ["someone", "Someone", "@SOMEONE"]) expect(read({ from: stand }, turn).messages, stand).toEqual([]);
+      expect(read({ from: ANN }, turn).messages.map(m => m.text)).toEqual(["Release delayed"]);
+    });
+  });
+  it("searches group history by verified mention name and never matches hidden words or a neighbouring topic", async () => {
+    await runInDurableObject(env.BRAIN.getByName("history:chat:room"), (_instance: unknown, state: DurableObjectState) => {
+      const { store, wrote, answered, run, read, gone } = bench(state);
+      const key = "thread:t1";
+      const here = JSON.stringify({ connector: "feishu", address: { chat_id: "room", thread: "1", thread_id: "t1" } });
+      const there = here.replace("t1", "t2");
+      const turn = run(key);
+      store.sql.exec("UPDATE sessions SET target = ? WHERE id = ?", here, turn.session_id);
+      const speaker = { kind: "human", id: ANN };
+      const words = wrote("Release delayed", DAY, { key, principal: speaker, data: { group: true } });
+      const alias = wrote("Ask our maintainer", DAY, { key, by: "ou_colleague", data: { group: true, mentioned: [{ name: "@张三", id: ANN }, { name: "@AliceSmith", id: ANN }] } });
+      store.sql.exec("UPDATE inbox SET reply_to = ? WHERE id IN (?, ?)", here, words, alias);
+      const open = answered("ordinary group result", DAY, key, JSON.stringify({ address: { thread_id: "t1", chat_id: "room", thread: "1" }, connector: "feishu" }));
+      const hidden = answered("classified sentence", DAY, key, here);
+      answered("classified old answer", DAY, key, here);
+      const other = answered("ordinary different topic", DAY, key, there);
+      store.sql.exec("UPDATE said SET restricted = 0 WHERE outbox_id IN (?, ?)", open, other);
+      store.sql.exec("UPDATE said SET restricted = 1 WHERE outbox_id = ?", hidden);
+      store.sql.exec("DELETE FROM outbox");
+      expect(read({ from: "张三" }, turn).messages.map((m) => m.text)).toEqual(["Release delayed"]);
+      expect(read({ from: "@Alice S.mith" }, turn).messages.map((m) => m.text)).toEqual(["Release delayed"]);
+      expect(read({ from: "you" }, turn).messages.filter((m) => m.text.includes("answer was delivered"))).toHaveLength(2);
+      expect(read({ from: "you", query: "source access" }, turn).messages).toEqual([]);
+      gone.add(alias);
+      expect(read({ from: "张三" }, turn).messages).toEqual([]);
+      expect(read({ from: "you", query: "classified" }, turn).messages).toEqual([]);
+      expect(read({ from: "you", query: "ordinary" }, turn).messages.map((m) => m.ref)).toEqual([`s${open}`]);
     });
   });
 
@@ -125,6 +173,7 @@ describe("reading further back in a conversation", () => {
       const texts = (ask: Parameters<typeof read>[0]) => read(ask).messages.map((each) => each.text);
       expect(texts({ query: "budget" })).toEqual(["The Budget is 100% spent", "budget_2026 has room left"]);
       expect(texts({ query: "100%" })).toEqual(["The Budget is 100% spent"]);
+      expect(texts({ query: "spent budget", from: "ann" })).toEqual(["The Budget is 100% spent"]);
       expect(texts({ query: "budget_" })).toEqual(["budget_2026 has room left"]);
       expect(texts({ from: "you" })).toEqual(["budget_2026 has room left"]);
       expect(texts({ from: ANN })).toEqual(["The Budget is 100% spent", "nothing about money"]);
@@ -248,14 +297,18 @@ describe("the tool that reads further back", () => {
     expect(JSON.parse(modelCalls[1].input.find((each: any) => each.type === "function_call_output" && each.call_id === "look").output).error).toBeDefined();
   });
 
-  it("is not there where several people talk, and a call of it does nothing", async () => {
+  it("searches only ordinary messages addressed to this group in this conversation", async () => {
     const { stub } = brain("chat");
-    model.replies([call("read_history", { query: null, from: null, before: null, limit: null }, "look")], [say("")]);
-    await stub.ingest(message("what did the others say?", { session_key: "chat" }));
+    const here = { session_key: "chat", data: { group: true } };
+    model.replies([say("")], [say("")], [call("read_history", { query: "Friday", from: null, before: null, limit: null }, "look")], [say("")]);
+    await stub.ingest(message("launch Friday", here));
     await wake(stub);
-    expect(offered(0)).not.toContain("read_history");
-    const given = JSON.parse(modelCalls[1].input.find((each: any) => each.type === "function_call_output" && each.call_id === "look").output);
-    expect(given.messages).toBeUndefined();
-    expect(given.error).toBeDefined();
+    await stub.ingest(message("other topic Friday", { ...here, session_key: "thread:B" }));
+    await wake(stub);
+    await stub.ingest(message("what did we settle?", here));
+    await wake(stub);
+    expect(offered(2)).toContain("read_history");
+    const result = JSON.parse(modelCalls[3].input.find((item: any) => item.type === "function_call_output" && item.call_id === "look").output);
+    expect(result.messages.map((item: any) => item.text)).toEqual(["launch Friday"]);
   });
 });

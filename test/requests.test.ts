@@ -24,6 +24,8 @@ const ELSEWHERE = JSON.stringify({ connector: "feishu", address: { chat_id: "oc_
 const PERSON: Acting = { connector: "feishu", person: "ou_1", origin: { app_id: "cli_1", tenant_key: "org_1" }, said: [], recent: [], recentIds: [] };
 
 afterEach(() => vi.restoreAllMocks());
+/** Lets what was put off until the present step is over happen. */
+const tick = () => new Promise<void>((done) => setTimeout(done, 0));
 
 let scopes = 0;
 function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>): Promise<T> {
@@ -35,6 +37,7 @@ function bench(state: DurableObjectState) {
   const woken: number[] = [];
   const appended: unknown[] = [];
   const settings: Record<string, string> = {};
+  const unshown: string[] = [];
   const host: RequestsHost & { acting: Acting | undefined } = {
     env: settings as unknown as Env,
     outside: new Set<string>(),
@@ -51,12 +54,17 @@ function bench(state: DurableObjectState) {
       return { ok: true };
     },
     notice: (which) => `notice:${which}`,
+    noticeIs: (which, text) => text === `notice:${which}`,
     // The person's own chat with the bot, as the connector would address it from a verified origin.
     direct: (connector, origin, person) => (settings.noDirect ? undefined : { connector, address: { app_id: origin.app_id, open_id: person } }),
     // In the conversation the request was made in, for that person's eyes only, where the connector can.
     aside: (connector, origin, person, from) => (settings.noAside ? undefined : { connector, address: { app_id: origin.app_id, chat_id: from.address.chat_id, visible_to: person } }),
     // Whether the tool hands its work to a worker: by its name here.
     handsTo: (_connector, tool) => (tool.startsWith("hand_") ? "elsewhere" : undefined),
+    closeInvitation: async () => false,
+    // Which ways in their makers were told are before nobody any more.
+    unshown: async (interaction) => void unshown.push(interaction),
+    waitUntil: () => undefined,
   };
   const requests = new Requests(store, host);
   store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES (?, ?, ?, 1, 1)", SESSION, SESSION_KEY, TARGET);
@@ -132,7 +140,7 @@ function bench(state: DurableObjectState) {
   const sent = (idem: string) => store.rows<Record<string, unknown>>("SELECT * FROM outbox WHERE idem = ?", idem)[0];
   const audited = (action: string) => store.rows<{ detail: string }>("SELECT detail FROM audit WHERE action = ? ORDER BY id", action).map((each) => JSON.parse(each.detail) as Record<string, unknown>);
   const hints = () => store.rows<{ source_id: string }>("SELECT source_id FROM inbox WHERE source = 'request' ORDER BY id").map((each) => each.source_id);
-  return { store, host, settings, requests, woken, appended, request, kept, message, sourceId, run, outgoing, sent, audited, hints };
+  return { store, host, settings, requests, woken, appended, request, kept, message, sourceId, run, outgoing, sent, audited, hints, unshown };
 }
 
 describe("requests that wait, by themselves", () => {
@@ -399,6 +407,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -427,6 +436,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -487,6 +497,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -504,6 +515,7 @@ describe("requests that wait, by themselves", () => {
       store.sql.exec("ALTER TABLE continuations DROP COLUMN person");
       store.sql.exec("ALTER TABLE continuations DROP COLUMN direct");
       store.sql.exec("ALTER TABLE runs DROP COLUMN closed");
+      store.sql.exec("DROP VIEW group_answers; DROP INDEX said_parent; ALTER TABLE said DROP COLUMN in_reply_to; ALTER TABLE said DROP COLUMN target; ALTER TABLE said DROP COLUMN restricted");
       store.sql.exec("ALTER TABLE said DROP COLUMN person");
       store.sql.exec("DROP TABLE IF EXISTS work");
       store.sql.exec("UPDATE meta SET value = '25' WHERE key = 'schema_version'");
@@ -849,6 +861,145 @@ describe("keeping a request that has to wait", () => {
       );
     });
 
+    it("says how the next way in went when the same request, carried on, waits again on one sent to them directly", async () => {
+      await asking(({ requests, store, kept, sent }) => {
+        // Shown where they asked, with where they are reached directly kept beside it.
+        expect(JSON.parse(kept("call_1").events).directly).toBeDefined();
+        // Taken up (they confirmed there), and the tool says it has to wait once more: on a way in that goes to them directly.
+        store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
+        const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
+        requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: true });
+        expect(kept("call_1")).toMatchObject({ status: "waiting", direct: 1, interaction: "grant_1.next" });
+        // Nothing is kept of a second place to try: this one is the direct one.
+        expect(JSON.parse(kept("call_1").events).directly).toBeUndefined();
+        expect(sent("invite:grant_1.next").target).toBe(DIRECT);
+        // So how it went is said where they asked: that it was sent to them, with its mark; or that it was not.
+        requests.shown(sent("invite:grant_1.next") as never, "reached");
+        expect(sent(told("grant_1.next", "call_1"))).toMatchObject({ target: TARGET, text: expect.stringMatching(/^notice:invitedElsewhere \([2-9A-Z]{4}\)$/) });
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.next'");
+        requests.shown(sent("invite:grant_1.next") as never, "failed");
+        expect(sent(told("grant_1.next", "call_1"))).toMatchObject({ text: "notice:inviteNotSent" });
+      });
+    });
+
+    it("keeps where they are reached directly when a request carried on waits again on a way in shown where they asked", async () => {
+      await asking(
+        ({ requests, store, kept, settings }) => {
+          expect(kept("call_1").direct).toBe(1);
+          expect(JSON.parse(kept("call_1").events).directly).toBeUndefined();
+          settings.noAside = "";
+          store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
+          const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
+          requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: "here" });
+          expect(kept("call_1")).toMatchObject({ direct: 2 });
+          expect(JSON.parse(kept("call_1").events).directly).toEqual(JSON.parse(DIRECT));
+        },
+        ({ settings }) => (settings.noAside = "1"),
+      );
+    });
+
+    it("a failed enqueue leaves the private fallback live for its retry", async () => {
+      await asking(async ({ requests, store, host, kept, unshown, sent }, invite) => {
+        store.sql.exec("UPDATE outbox SET status='dead', started=1, attempts=1 WHERE idem=?", invite().idem);
+        const enqueue=host.enqueueMessage;
+        host.enqueueMessage=(key,...args)=>{ if(key.endsWith(":direct")) throw new Error("temporary queue error"); return enqueue(key,...args); };
+        requests.shown(invite() as never,"failed");
+        expect(kept("call_1").direct).toBe(2);
+        host.enqueueMessage=enqueue;
+        requests.deadlines(Date.now());
+        expect(sent("invite:grant_1.nonce:direct")).toBeDefined();
+        await Promise.resolve();
+        expect(unshown).toEqual([]);
+      });
+    });
+    it("a rolled back replacement leaves the original card actionable", async () => {
+      await asking(async ({requests,store,host,kept,unshown})=>{
+        const active=store.rows<RunRow>("SELECT * FROM runs WHERE id='r1'")[0];
+        const old=kept("call_1");
+        const enqueue=host.enqueueMessage;
+        host.enqueueMessage=(key,...args)=>{if(key==="invite:replacement-card") throw new Error("temporary queue error"); return enqueue(key,...args);};
+        expect(()=>requests.wait(active,{...acting,events:JSON.parse(old.events)},"new-request",old.tool,{...waiting,interaction:"replacement-card",privately:true},{record:old,by:"change"})).toThrow("temporary queue error");
+        expect(kept("call_1").status).toBe("waiting");
+        expect(kept("new-request")).toBeUndefined();
+        await tick();
+        // (The card that was to replace it, which nothing came to wait on, is said to be before nobody; the original is not.)
+        expect(unshown).toEqual(["replacement-card"]);
+      });
+    });
+    it("tells whoever made the way in once it is before nobody: the request ended without it, or it certainly reached no one and goes nowhere else", async () => {
+      // Called off while it waits: told. Used (the request went on and was done): not.
+      await asking(async ({ requests, unshown }) => {
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
+        expect(unshown).toEqual(["grant_1.nonce"]);
+      });
+      await asking(async ({ requests, store, unshown }) => {
+        store.sql.exec("UPDATE continuations SET status = 'resuming' WHERE id = 'call_1'");
+        requests.endRequest("call_1", "done", "answered");
+        await tick();
+        expect(unshown).toEqual([]);
+      });
+      // Certainly not shown where they asked: it goes to them directly, and is still on its way. Not there either: told.
+      await asking(async ({ requests, store, unshown, sent }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "failed");
+        await tick();
+        expect(unshown).toEqual([]);
+        store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce:direct'");
+        requests.shown(sent("invite:grant_1.nonce:direct") as never, "failed");
+        await tick();
+        expect(unshown).toEqual(["grant_1.nonce"]);
+      });
+      // One that may have arrived is not said to be before nobody.
+      await asking(async ({ requests, store, unshown }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'unverified', attempts = 1, started = 1, uncertain = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "unknown");
+        await tick();
+        expect(unshown).toEqual([]);
+      });
+    });
+
+    it("tells its maker again where telling failed, shows the card as over once told, and gives up when the note has run out", async () => {
+      await asking(async ({ requests, store, host, unshown }) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', receipt = '{}' WHERE idem = 'invite:grant_1.nonce'");
+        const tell = host.unshown;
+        let down = true;
+        host.unshown = async (interaction) => (down ? Promise.reject(new Error("not reachable just now")) : tell(interaction));
+        // (As a connector does: shown as over only once its maker says it can no longer be used.)
+        host.closeInvitation = async () => unshown.length > 0;
+        const note = () => store.rows<{ value: string }>("SELECT value FROM meta WHERE key = 'unshown:grant_1.nonce'")[0]?.value;
+        const closed = () => store.rows<{ closed: string | null }>("SELECT closed FROM outbox WHERE idem = 'invite:grant_1.nonce'")[0].closed;
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
+        // Not told: the note stays, to be looked at again; the card is as it was.
+        expect(unshown).toEqual([]);
+        expect(Number(note()!.split("|")[0])).toBeGreaterThan(Date.now());
+        expect(closed()).toBeNull();
+        expect(requests.nextWakeAt(Date.now())).not.toBeNull();
+        // Before its time, nothing; at its time, told, and the card is shown as over then.
+        requests.deadlines(Date.now());
+        await tick();
+        expect(unshown).toEqual([]);
+        down = false;
+        requests.deadlines(Date.now() + 31_000);
+        await tick();
+        expect(unshown).toEqual(["grant_1.nonce"]);
+        expect(note()).toBeUndefined();
+        expect(closed()).toBe("over");
+      });
+      // One that could never be told is given up once its note has run out: nothing is looked at for ever.
+      await asking(async ({ requests, store, host, unshown }) => {
+        host.unshown = async () => Promise.reject(new Error("never reachable"));
+        requests.endRequest("call_1", "cancelled", "the person called it off");
+        await tick();
+        store.sql.exec("UPDATE meta SET value = '0|1' WHERE key = 'unshown:grant_1.nonce'");
+        requests.deadlines(Date.now());
+        await tick();
+        expect(store.rows("SELECT 1 FROM meta WHERE key = 'unshown:grant_1.nonce'")).toEqual([]);
+        expect(unshown).toEqual([]);
+      });
+    });
+
     it("goes to the person directly instead, once, when it was certainly not shown there; how that goes is said as for any sent directly", async () => {
       await asking(({ requests, store, kept, sent }, invite) => {
         store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1 WHERE idem = 'invite:grant_1.nonce'");
@@ -940,6 +1091,16 @@ describe("keeping a request that has to wait", () => {
           const line = sent(told("grant_1.nonce", "call_1"));
           expect(line).toMatchObject({ target: TARGET, text: "notice:inviteNotShown" });
           expect(await requests.gate(line as never)).toBe("send");
+          // Its maker, told that it is before nobody, takes away what the request waited for, and the request ends for
+          // that before the word has gone out (it had to be tried again, say): the word is still owed, and goes.
+          requests.endRequest("call_1", "void", "what it waited for was taken away");
+          expect(await requests.gate(line as never)).toBe("send");
+          // Not once the person called it off themselves; and not where some sending of it may have arrived.
+          store.sql.exec("UPDATE continuations SET status = 'cancelled' WHERE id = 'call_1'");
+          expect(await requests.gate(line as never)).toBe("void");
+          store.sql.exec("UPDATE continuations SET status = 'void' WHERE id = 'call_1'");
+          store.sql.exec("UPDATE outbox SET uncertain = 1 WHERE idem = 'invite:grant_1.nonce'");
+          expect(await requests.gate(line as never)).toBe("void");
         },
         ({ settings }) => (settings.noDirect = "1"),
       );
@@ -950,6 +1111,95 @@ describe("keeping a request that has to wait", () => {
         expect(store.rows("SELECT idem FROM outbox WHERE interaction IS NOT NULL")).toHaveLength(1);
         expect(sent(told("grant_1.nonce", "call_1"))).toMatchObject({ target: TARGET, text: "notice:inviteUnknownHere" });
       });
+    });
+
+    it.each(["reached", "unknown"] as const)("an old %s notice stays suppressed after its delivery evidence is pruned", async (how) => {
+      await asking(async ({ requests, store, sent }, invite) => {
+        const cutoff = Date.now() - 30 * 86_400_000;
+        const idem = invite().idem;
+        store.sql.exec("UPDATE outbox SET status = ?, uncertain = ?, created_at = ? WHERE idem = ?", how === "reached" ? "sent" : "unverified", how === "reached" ? 0 : 1, cutoff - 1, idem);
+        requests.shown(invite() as never, how);
+        const line = sent(told("grant_1.nonce", "call_1"));
+        expect(line.status).toBe("pending");
+        expect(line.text).toMatch(how === "reached" ? /invitedElsewhere/ : /inviteUnknown/);
+        requests.endRequest("call_1", "void", "what it waited for was taken away");
+        expect(await requests.gate(line as never)).toBe("void");
+        store.sql.exec("DELETE FROM outbox WHERE status IN ('sent','dead','withdrawn','reconciling','void','unverified') AND created_at < ?",cutoff);
+        store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?",cutoff);
+        expect(sent(idem)).toBeUndefined();
+        expect(sent(line.idem).status).toBe("pending");
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+
+    it.each(["reached", "unknown"] as const)("a retry supersedes a failed notice with %s", async how => {
+      await asking(async ({requests,store,sent},invite)=>{
+        const interaction=invite().interaction;
+        const idem=invite().idem;
+        const update=(status:string,uncertain:number)=>store.sql.exec("UPDATE outbox SET status=?,uncertain=? WHERE idem=?",status,uncertain,idem);
+        update("dead",0); requests.shown(invite() as never,"failed");
+        expect(sent(told(interaction,"call_1")).text).toBe("notice:inviteNotSent");
+        update("pending",0); update(how==="reached"?"sent":"unverified",how==="unknown"?1:0);
+        requests.shown(invite() as never,how);
+        const line=sent(told(interaction,"call_1"));
+        expect(line.text).toMatch(how==="reached"?/invitedElsewhere/:/inviteUnknown/);
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        store.sql.exec("DELETE FROM outbox WHERE idem=? AND status IN ('sent','unverified')",idem);
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+    it("the genuine failure notice survives pruning and is suppressed if the requester cancels",async()=>{
+      await asking(async ({requests,store,sent},invite)=>{
+        const interaction=invite().interaction, idem=invite().idem;
+        store.sql.exec("UPDATE outbox SET status='dead',uncertain=0 WHERE idem=?",idem);
+        requests.shown(invite() as never,"failed");
+        const line=sent(told(interaction,"call_1"));
+        expect(line.text).toBe("notice:inviteNotSent");
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        store.sql.exec("DELETE FROM outbox WHERE idem=? AND status='dead'",idem);
+        expect(await requests.gate(line as never)).toBe("send");
+        store.sql.exec("UPDATE continuations SET status='cancelled' WHERE id='call_1'");
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+    it("after a retried withdrawal one card gets exactly one successful close",async()=>{
+      await asking(async ({requests,store,host})=>{
+        const pending:Promise<unknown>[]=[];
+        host.waitUntil=p=>void pending.push(p);
+        const drain=async()=>{while(pending.length) await Promise.all(pending.splice(0));};
+        let attempts=0,closed=0;
+        host.unshown=async()=>{if(++attempts===1) throw Error("unavailable");};
+        host.closeInvitation=async()=>{if(attempts===1) return false; closed++;return true;};
+        store.sql.exec("UPDATE outbox SET status='sent',receipt='{}' WHERE idem='invite:grant_1.nonce'");
+        requests.endRequest("call_1","cancelled","cancelled");
+        await drain();
+        expect(closed).toBe(0);
+        await Promise.all([requests.owed(),requests.owed()]);
+        await drain();
+        requests.deadlines(Date.now()+60000);await drain();
+        expect({attempts,closed}).toEqual({attempts:2,closed:1});
+      });
+    });
+    it.each([["authorisation","中文","English"],["confirmation","English","中文"]])("a queued %s failure survives a language switch", async (on,first,last)=>{
+      await asking(async ({requests,store,host,message,sent}, invite)=>{
+        const {Outbox}=await import("../src/brain/outbox");
+        const renderer=new Outbox(store,{} as never);
+        host.notice=(key,session)=>renderer.notice(key,session);
+        host.noticeIs=(key,text)=>renderer.noticeIs(key,text);
+        message(first);
+        const idem=invite().idem,interaction=invite().interaction;
+        store.sql.exec("UPDATE continuations SET events=json_set(events,'$.on',?) WHERE id='call_1'",on);
+        store.sql.exec("UPDATE outbox SET status='dead', uncertain=0, started=1,attempts=1 WHERE idem=?",idem);
+        requests.shown(invite() as never,"failed");
+        const notice=sent(told(interaction,"call_1"));
+        const key=on==="confirmation"?"confirmNotSent":"inviteNotSent";
+        expect(notice.text).toBe(renderer.notice(key,SESSION));
+        requests.endRequest("call_1","void","what it waited for was taken away");
+        expect(await requests.gate(notice as never)).toBe("send");
+        message(last);
+        expect(renderer.notice(key,SESSION)).not.toBe(notice.text);
+        expect(await requests.gate(notice as never)).toBe("send");
+      },({settings})=>{settings.noAside="1";});
     });
 
     it("is one request when the same messages ask for the same thing twice over: one answer will come of it", async () => {

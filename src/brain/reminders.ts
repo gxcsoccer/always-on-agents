@@ -47,7 +47,13 @@ export function placeOf(target: string | null | undefined): string | undefined {
   try {
     const { connector, address } = JSON.parse(target) as { connector?: unknown; address?: Record<string, unknown> };
     if (typeof connector !== "string" || !address || typeof address !== "object") return undefined;
-    const { message_id: _, ...rest } = address;
+    // Old topic addresses only identify the individual message. Two such addresses
+    // can only be matched when that very message is the same.
+    const { message_id, ...rest } = address;
+    if (rest.thread === "1" && !rest.thread_id) {
+      if (!message_id) return undefined;
+      rest.message_id = message_id;
+    }
     return JSON.stringify([connector, Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1))]);
   } catch {
     return undefined;

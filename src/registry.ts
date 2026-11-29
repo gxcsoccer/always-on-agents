@@ -678,7 +678,7 @@ export class Registry extends DurableObject<Env> {
     // What came of an invitation is told to the chat's Brain: whatever waits there on that link has its condition asked
     // again, and the chat is told, in fixed words, under a name that is the invitation's (told twice, it is said once).
     // Tried again a little later where the Brain could not be told, a number of times.
-    for (const due of sql.exec<{ id: string; tenant: string; chat: string; repo: string; outcome: string; settled_by: string; session_key: string | null; tell_tries: number }>("SELECT id, tenant, chat, repo, outcome, settled_by, session_key, tell_tries FROM chat_link_invitations WHERE tell_at <= ?", now).toArray()) {
+    for (const due of sql.exec<{ id: string; tenant: string; chat: string; app_id: string; repo: string; outcome: string; settled_by: string; session_key: string | null; tell_tries: number }>("SELECT id, tenant, chat, app_id, repo, outcome, settled_by, session_key, tell_tries FROM chat_link_invitations WHERE tell_at <= ?", now).toArray()) {
       const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
       const text = linkNotice(due.outcome, due.repo, due.settled_by);
       const told = await (async () => {
@@ -686,7 +686,7 @@ export class Registry extends DurableObject<Env> {
         // (Said where it was asked for; where that is not known, or is no more, it is not said anywhere else.)
         // (An invitation from before it was kept where it was asked for: noted, and not tried again for that.)
         if (text !== undefined && !due.session_key) console.log(JSON.stringify({ chat_link: "not_announced", why: "no_conversation_kept" }));
-        return text === undefined || !due.session_key || (await brain.announce(due.session_key, `chat-link:${due.id}`, text)).ok;
+        return text === undefined || !due.session_key || (await brain.announce(due.session_key, `chat-link:${due.id}`, text, { connector: "feishu", app_id: due.app_id, chat_id: due.chat })).ok;
       })().catch(() => false);
       if (told) sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);
       else if (due.tell_tries + 1 >= CHAT_LINK_TELL_TRIES) {

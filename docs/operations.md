@@ -69,7 +69,7 @@ Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key
 
 | Request | Returns |
 |---|---|
-| `GET /v1/admin/scopes/:scope` | A scope's state: inbox counts, recent events, runs, memory files, timers, tasks, outbox, today's tokens, health figures, the latest audit entries, and `waits` (below). The outbox entries show no text for a message written after a run read outside text, or for the answer to a request that waited. URL-encode the scope name. |
+| `GET /v1/admin/scopes/:scope` | A scope's state: inbox counts, recent events, runs, memory files, timers, tasks, outbox, today's tokens, health figures, the latest audit entries, and `waits` (below). The outbox entries show no text for a message written after a run read outside text, or for the answer to a request that waited. Runs, tasks, timers and outbox entries each carry a `place`: the kind of place they speak at or went to, as the connector's name and one word of its own for the kind (`feishu:chat` a chat itself, `feishu:reply` a reply to one message, `feishu:thread` inside a thread, `feishu:private_chat` a person's own chat, `feishu:private_interaction` shown to one person alone; `unknown` where the connector does not say), and nothing of which chat, message or person; `nowhere` means there is no place and nothing is sent anywhere else instead, and a timer's `to be set anew` that it was set before places were kept and its place could not be made out, so that it has to be cancelled and set again. URL-encode the scope name. |
 | `GET /v1/admin/scopes/:scope/memory?path=...` | One memory file. |
 | `GET /v1/admin/tasks/:id` | A sandbox task's state. Secrets are hidden. |
 | `GET /v1/admin/tasks/:id/files/{events,hooks,stderr}` | The tail of one of the task's logs. |

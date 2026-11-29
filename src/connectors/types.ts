@@ -88,6 +88,53 @@ export interface Connector {
    * a connector writes there itself is believed.
    */
   offers?(env: Env, event: InboundEvent): Promise<string[]>;
+  /**
+   * For a connector that plugs into another: someone pressed one of the choices an Invitation of
+   * this connector's offered (see `Invitation.choices`), as the chat connector verified it from
+   * its own signed callback. `press` is the opaque word the choice carried and nothing else: it
+   * names no place, no person and no request, and whatever it stands for is looked up here, in
+   * what this connector itself keeps for the very person who pressed (`by`, as the chat connector
+   * says who they are; never anything the card carried). Where the press was made says nothing:
+   * a card sent to a person directly is pressed in another chat than the request was made in.
+   * Undefined for a word that is not one of this connector's for that person.
+   */
+  pressed?(env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined>;
+  /**
+   * What to show in place of one of this connector's invitations once it is over, where the
+   * channel can replace it: its own words for how it ended. Undefined where it has none (the
+   * channel's own words for an invitation that is over are shown).
+   */
+  ended?(env: Env, interaction: string): Promise<Ended | undefined>;
+  /**
+   * One of this connector's ways in is before nobody any more: every request that waited on it
+   * has ended without its being used, or it certainly reached no one and is not being sent
+   * anywhere else. Told when that comes about (more than once, possibly). What the connector
+   * makes of it is its own: a way in that serves whichever request asks next stays as it is; one
+   * made for a single request is over, so that nothing pressed on it later is taken for a
+   * decision, and the same thing asked again is shown afresh. Nothing for an interaction that is
+   * not this connector's.
+   */
+  unshown?(env: Env, interaction: string): Promise<void>;
+}
+
+/** Who pressed a choice, as the chat connector verified them: of which tenant, through which app and organisation (`origin`, as on their messages), and their id. */
+export interface Presser {
+  tenant: string;
+  origin: Record<string, string>;
+  person: string;
+}
+
+/** What the person who pressed is told at once, where they pressed, in the connector's own fixed words. */
+export interface Pressed {
+  ok: boolean;
+  say: string;
+}
+
+/** How an invitation that is over is shown: fixed words, nothing of what it was for. */
+export interface Ended {
+  title: string;
+  text: string;
+  tone: "done" | "off";
 }
 
 /**
@@ -116,10 +163,26 @@ export function markOf(interaction: string): string {
 }
 
 /** Something to put before a person so that they can bring a condition about: what it is, and the one place to go. */
+/** The kinds of place something can be said at: a chat itself, a reply to one message of it, inside a thread of it, a person's own chat, or something shown to one person alone. */
+export type PlaceKind = "chat" | "reply" | "thread" | "private_chat" | "private_interaction";
+
 export interface Invitation {
   title: string;
   text: string;
-  action: { label: string; url: string };
+  /** The one place to go: a link. Absent where the person chooses on the card itself (`choices`). */
+  action?: { label: string; url: string };
+  /**
+   * What exactly is put before the person to decide on, each part under its label: shown whole,
+   * as the plain text it is. A channel that cannot show all of it does not send the card at all
+   * (it throws DeliveryRejected): none of it is ever shortened.
+   */
+  parts?: { label: string; text: string }[];
+  /**
+   * What the person can choose, on the card itself. Each carries one opaque word (`press`), made
+   * afresh and at random by the connector that offers it, which comes back to that connector
+   * through `Connector.pressed` with who pressed. The word is all a choice carries.
+   */
+  choices?: { label: string; press: string; kind: "go" | "stop" }[];
   note?: string;
 }
 
@@ -353,6 +416,13 @@ export interface ToolContext {
    */
   relied?(from: "said" | "recent", index: number): void;
   /**
+   * Whether a request of this conversation's Brain waits, now, on one of this connector's ways in
+   * (a `Waiting.interaction` it returned before), or is being carried on from it. For a tool that
+   * keeps something of its own about a way in: what it keeps is before the person only while this
+   * is so.
+   */
+  waits?(interaction: string): boolean;
+  /**
    * To be called by a tool that has read something, before it returns: the call that would read
    * the same thing again, in the tool's own canonical form, and a name for the very thing that
    * was read as the outside system resolved it (a link can come to point elsewhere). Kept by the
@@ -415,7 +485,8 @@ export interface Channel {
    * next request may be shown the same one): resolves to whether it was shown as over. Best
    * effort; nothing depends on it.
    */
-  closeInvitation?(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean>;
+  /** `ended`: how whoever made it says it ended, where it says (see `Connector.ended`): shown in place of the channel's own words. */
+  closeInvitation?(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over", ended?: Ended): Promise<boolean>;
   /**
    * Required of a system where what was said can be changed afterwards (edited or deleted). Says
    * what a message says now, so that an approval is never acted on unseen. Such a connector gives
@@ -473,6 +544,20 @@ export interface Channel {
    */
   under?(target: Target): string | undefined;
   /**
+   * The place of a conversation's own, made out from an address something of that conversation
+   * was once answered at: where a message goes that is the conversation's and under no one
+   * message of it (a chat itself; a thread, by a message that is in it; a person's own chat).
+   * Only where the address is shown to be of that very conversation of that scope; undefined
+   * otherwise, and nothing is then taken for its place. (For what was set before the place it was
+   * set at was kept: see timers.)
+   */
+  settled?(scope: Scope, sessionKey: string, target: Target): Target | undefined;
+  /**
+   * What kind of place an address is, for someone looking after the deployment to be shown: one
+   * word, and nothing of which chat, message or person. Undefined where it cannot be told.
+   */
+  kindOf?(scope: Scope, target: Target): PlaceKind | undefined;
+  /**
    * The message this one was written in reply to, where the Brain was never sent it (a group
    * sends the agent only what mentions it). Asked once, before the run that takes the message
    * up, with a limit on how long it may take; nothing depends on it. Its words are given only
@@ -519,6 +604,19 @@ export class DeliveryRejected extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DeliveryRejected";
+  }
+}
+
+/**
+ * Thrown by `deliver` when the outside system refused the message because the place it was for is
+ * no longer there: the message it answers was taken back, or its thread does not exist. Nothing was
+ * posted, and trying again cannot help. (Not for a place that merely cannot be seen: that does not
+ * say it is gone.)
+ */
+export class DeliveryGone extends DeliveryRejected {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeliveryGone";
   }
 }
 
@@ -623,6 +721,8 @@ export interface ApprovalQuestion {
 export interface Receipt {
   subject: string;
   holder: string;
+  /** The physical message this delivery replied to, if confirmed by the channel. */
+  in_reply_to?: string;
   /** When it was actually posted, if that was on an earlier attempt than the one that confirmed it. */
   posted_at?: number;
 }

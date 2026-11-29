@@ -382,7 +382,105 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS approvals_void (event_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL);`,
   // Whether what a task was bound to is the conversation's (see Prepared's "shared"), not lent to the one who asked.
   `CREATE TABLE IF NOT EXISTS task_lends_shared (task_id TEXT PRIMARY KEY);`,
+  // NULL means the old delivery did not record whether it rested on a grant. Keep its
+  // receipt for navigation. Only confirmed, unrestricted group deliveries supply reusable words.
+  `ALTER TABLE said ADD COLUMN restricted INTEGER;
+   ALTER TABLE said ADD COLUMN target TEXT;
+   ALTER TABLE said ADD COLUMN in_reply_to TEXT;
+   INSERT OR REPLACE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox;
+   UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent');
+   UPDATE said SET in_reply_to = 'feishu:message:' || json_extract(target, '$.address.message_id')
+     WHERE json_extract(target, '$.connector') = 'feishu' AND json_type(target, '$.address.message_id') = 'text'
+       AND json_extract(target, '$.address.thread') IS NOT '1' AND json_extract(target, '$.address.open_id') IS NULL
+       AND json_extract(target, '$.address.visible_to') IS NULL;
+   CREATE INDEX said_parent ON said(session_id, in_reply_to, outbox_id);
+   -- Older topic addresses have no thread_id. Keep their receipts in said, but never infer the
+   -- topic from the session's latest target: the delivery may have used a fallback address.
+   CREATE VIEW group_answers AS
+     SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.receipt_subject, a.reads, a.person, a.target, a.in_reply_to, a.restricted,
+       CASE WHEN a.restricted = 0 THEN a.text
+            ELSE '[An answer was delivered here. Read the source again under current access for its contents.]' END AS text
+     FROM said a JOIN sessions s ON s.id = a.session_id
+     WHERE json_extract(a.target, '$.address.visible_to') IS NULL AND json_extract(a.target, '$.address.open_id') IS NULL
+       AND json_extract(a.target, '$.connector') = json_extract(s.target, '$.connector')
+       AND json_type(a.target, '$.address') = 'object' AND json_type(s.target, '$.address') = 'object'
+       AND (SELECT json_group_object(key, value ORDER BY key) FROM json_each(a.target, '$.address') WHERE key != 'message_id')
+         = (SELECT json_group_object(key, value ORDER BY key) FROM json_each(s.target, '$.address') WHERE key != 'message_id')
+       AND (json_extract(a.target, '$.address.thread') IS NOT '1' OR 'thread:' || json_extract(a.target, '$.address.thread_id') = s.session_key)
+       AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = a.receipt_subject AND r.deleted = 1);`,
+  // Where things are said that come later than what was asked. A run has one place, fixed as it
+  // begins: everything it sends goes there. A piece of work and a timer keep the place of the run
+  // that made them, and what comes of them is said there, wherever the conversation has gone since.
+  //
+  // A run that has a row here with no target has no place: what it would send is sent nowhere,
+  // and not somewhere else instead. A run with no row at all is one that says where to answer
+  // nothing and is of no work or timer (automation with nowhere to answer): as before places were kept.
+  // A timer marked `before` (1) was set before places were kept: its place is made out once, as
+  // it first fires, from where its conversation is answered, and kept; where none can be made
+  // out it is marked (2) as to be set anew, and says nothing anywhere.
+  //
+  // What there is as this step runs is given its place from what is still kept of how it was asked
+  // for. Work (ended or not: what it brought may still be waiting, or be in a run that was put off):
+  // from the request it was made again for, or from the events taken up by the run, of the work's
+  // own conversation, that is shown to have handed it over (see below). A run under way: from the request it carries on,
+  // the events it took up, or the work whose report (or overdue word) it took up; one that took up
+  // such a report of work with no place is marked as having none. Work of which nothing is kept
+  // gets none: its end is then said nowhere, rather than to whoever spoke last.
+  `CREATE TABLE IF NOT EXISTS run_place (run_id TEXT PRIMARY KEY, target TEXT);
+   CREATE TABLE IF NOT EXISTS task_where (task_id TEXT PRIMARY KEY, target TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS timer_where (timer_id TEXT PRIMARY KEY, target TEXT, before INTEGER NOT NULL DEFAULT 0);
+   -- Runs of which an answer was written and certainly reached nobody, the place it was for being gone: that it was so, and when. Nothing of the answer.
+   CREATE TABLE IF NOT EXISTS answers_lost (run_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+   INSERT OR IGNORE INTO task_where (task_id, target)
+     SELECT t.id, c.target FROM tasks t JOIN continuations c ON c.id = t.op_id WHERE c.target IS NOT NULL;
+   -- Otherwise from the runs that are shown to have made it: a call of the tool that hands work over, answered,
+   -- in the work's own conversation, with this very piece of work. (Not by the call's id alone: ids of calls come
+   -- round again, and an older call of another tool may bear the same one.) Each such run's place is where the
+   -- latest of the events it took up says to answer. Only where every such run has one, and it is one and the same.
+   INSERT OR IGNORE INTO task_where (task_id, target)
+     SELECT task_id, MIN(place) FROM (
+       SELECT made.task_id AS task_id, (SELECT i.reply_to FROM inbox i WHERE i.run_id = made.run_id AND i.session_key = made.session_key AND i.reply_to IS NOT NULL ORDER BY i.id DESC LIMIT 1) AS place
+       FROM (
+         SELECT DISTINCT t.id AS task_id, t.session_key AS session_key, answered.run_id AS run_id
+         FROM tasks t
+         JOIN sessions s ON s.session_key = t.session_key
+         JOIN items answered ON answered.session_id = s.id AND answered.run_id IS NOT NULL AND json_valid(answered.item)
+           AND json_extract(answered.item, '$.type') = 'function_call_output'
+           AND json_valid(json_extract(answered.item, '$.output'))
+           AND COALESCE(json_extract(json_extract(answered.item, '$.output'), '$.work_id'), json_extract(json_extract(answered.item, '$.output'), '$.task_id')) = t.id
+         JOIN items called ON called.session_id = s.id AND called.run_id = answered.run_id AND json_valid(called.item)
+           AND json_extract(called.item, '$.type') = 'function_call'
+           AND json_extract(called.item, '$.call_id') = json_extract(answered.item, '$.call_id')
+           AND json_extract(called.item, '$.name') IN ('hand_over', 'dispatch_task')
+       ) made
+     ) GROUP BY task_id HAVING COUNT(*) = COUNT(place) AND COUNT(DISTINCT place) = 1;
+   INSERT OR IGNORE INTO run_place (run_id, target)
+     SELECT id, place FROM (
+       SELECT r.id AS id, COALESCE(
+         (SELECT c.target FROM continuations c WHERE c.run_id = r.id AND c.status = 'resuming' AND c.target IS NOT NULL LIMIT 1),
+         (SELECT i.reply_to FROM inbox i WHERE i.run_id = r.id AND i.reply_to IS NOT NULL ORDER BY i.id DESC LIMIT 1),
+         (SELECT w.target FROM task_where w WHERE w.task_id = (
+            SELECT CASE i.source WHEN 'worker' THEN json_extract(i.principal, '$.id') ELSE json_extract(i.data, '$.task_id') END
+            FROM inbox i WHERE i.run_id = r.id AND i.source IN ('worker', 'timer') ORDER BY i.id LIMIT 1))) AS place
+       FROM runs r WHERE r.status = 'running') WHERE place IS NOT NULL;
+   INSERT OR IGNORE INTO run_place (run_id, target)
+     SELECT r.id, NULL FROM runs r WHERE r.status = 'running' AND EXISTS (
+       SELECT 1 FROM inbox i WHERE i.run_id = r.id AND (i.source = 'worker' OR (i.source = 'timer' AND json_extract(i.data, '$.task_id') IS NOT NULL)));
+   INSERT OR IGNORE INTO timer_where (timer_id, target, before) SELECT id, NULL, 1 FROM timers WHERE data IS NULL OR json_extract(data, '$.task_id') IS NULL;`,
+  // 48: messages of the conversation attached to a task as it was handed over (see Attached). Which
+  // messages (`refs`: each by its ref, with when it was written and how long it was then; never its
+  // words, which are read from the record each time the task is started); every earlier task in the
+  // line it goes on from that was given some (`lineage`: their words are in what those left);
+  // where they were attached from (`bound`: this Brain, the conversation, the place it is
+  // answered at); and whether a worker was ever asked to start the task with them (`sent`: it may
+  // then hold them, whatever was heard back). A row only for a task that has either. Tasks from
+  // before this have none, and are as they were.
+  `CREATE TABLE IF NOT EXISTS task_material (task_id TEXT PRIMARY KEY, refs TEXT NOT NULL, lineage TEXT NOT NULL, bound TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);`,
 ];
+
+/** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
+export const TIMER_FROM_BEFORE = 1;
+export const TIMER_TO_BE_SET_ANEW = 2;
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

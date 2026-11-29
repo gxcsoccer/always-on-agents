@@ -19,6 +19,13 @@ export class FakeTask extends DurableObject {
   async start(input: unknown) {
     this.#record("start", input);
     this.ctx.storage.kv.put("started", true);
+    // As the real task given messages of the conversation: before anything is run on them it asks its own Brain, by
+    // its own id, whether they still stand. Asked from inside the start the Brain is waiting for, across real objects.
+    const given = input as { id?: string; brain?: string; material?: unknown };
+    if (given?.material !== undefined && given.brain && given.id) {
+      const said = await Promise.race([(this.env as any).BRAIN.getByName(given.brain).materialStands(given.id).catch((err: unknown) => `threw: ${String(err)}`), new Promise((resolve) => setTimeout(() => resolve("not answered in 5s"), 5_000))]);
+      this.#record("askedBrain", said);
+    }
     // A test can have the start take effect and the word of it never get back: by what the work is said to be.
     if (String((input as { prompt?: unknown })?.prompt ?? "").includes("(the start is not answered)")) throw new Error("connection lost");
     return { phase: "running" };
@@ -42,7 +49,8 @@ export class FakeTask extends DurableObject {
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
     if (first.lend !== undefined && first.lend?.kind !== "github-chat") return "lent";
-    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000 };
+    // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
+    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
   /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
   async cameUnder(): Promise<{ repo: string; under: string } | undefined> {

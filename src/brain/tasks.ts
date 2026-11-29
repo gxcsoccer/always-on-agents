@@ -15,6 +15,8 @@ import { type RefUpdate, standingEligible } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
 import type { Actor, Prepared } from "../workers/types";
+import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
+import { History } from "./history";
 import type { Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { decidingReply, speaksAgainst, wantsStanding } from "./approval";
@@ -66,6 +68,8 @@ function within<T>(call: Promise<T>, ms = CONFIRM_CALL_MS): Promise<T> {
 /** Why a task whose worker could never be asked is ended. */
 const NOT_KNOWN = "its worker could not be reached after the start was requested: it is not known whether it began, or what became of it";
 
+/** Said of work an answer about which was lost: fixed words, and nothing of the answer or of why beyond that. */
+const ANSWER_LOST_NOTE = "an answer about this work was written and could not be delivered: the message it was a reply to is no longer there. It was sent nowhere else. What the work came to is as given here";
 /** What is said of a task whose start was not answered, wherever its standing is told. */
 export const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
 
@@ -133,11 +137,41 @@ export class Tasks implements Wakes {
   readonly #s: BrainStore;
   readonly #r: Revisions;
   readonly #b: TasksHost;
+  /** Messages of the conversation attached to work: see Attached. */
+  readonly #a: Attached;
 
   constructor(store: BrainStore, revisions: Revisions, host: TasksHost) {
     this.#s = store;
     this.#r = revisions;
     this.#b = host;
+    // What may be attached is what may be read back, by the one judgement of that (see History.named).
+    this.#a = new Attached(store, new History(store, { stillStands: (event) => revisions.stillStands(event) }));
+  }
+
+  /**
+   * Whether everything attached to a task, and to the work it goes on from, still stands as it was
+   * attached: asked by its worker before it brings back anything it kept of the task (see Work.material).
+   */
+  materialStands(taskId: string): "holds" | "gone" {
+    return this.#a.stands(taskId) ? "holds" : "gone";
+  }
+
+  /**
+   * What a worker is given with a task, of what is attached, as it is asked to start it: read
+   * from the record at that moment, and noted as given from then on (the worker may have it,
+   * whatever is heard back). Undefined where what is attached no longer stands: it is then not asked.
+   */
+  #material(taskId: string): { material?: { text?: string } } | undefined {
+    const given = this.#a.given(taskId);
+    if ("gone" in given) return undefined;
+    if (!given.carries) return {};
+    this.#a.sent(taskId);
+    return { material: given.text !== undefined ? { text: given.text } : {} };
+  }
+
+  /** Why a task whose attached messages no longer stand is not started: by whether they are its own, or in what it goes on from. */
+  #materialGone(taskId: string): string {
+    return this.#a.ownStand(taskId) ? LEFT_GONE : ATTACHED_GONE;
   }
 
   /**
@@ -249,8 +283,11 @@ export class Tasks implements Wakes {
    * the worker it is for; null where the call does not say (a tool call from before there was
    * more than one): then the worker the deployment names for that tool (`firstWorker`), while it is offered. `options`
    * are that worker's own, and it is the worker that says whether they will do.
+   * `attach`: messages of this conversation, by their refs, whose words the worker is to be given
+   * beside the brief (see Attached). They are looked at for something new only: work already
+   * written is given what was kept with it then, however the call is made again.
    */
-  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>): Promise<unknown> {
+  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>, attach: string[] = []): Promise<unknown> {
     const scope = this.#s.scope();
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
@@ -283,6 +320,13 @@ export class Tasks implements Wakes {
     // that names no worker is the tool from before there were several: it goes to the worker the
     // deployment says that tool was for, if it still offers that one, and to no other.
     const offered = task ? undefined : name !== null ? this.#b.workerNamed(name) : this.#b.firstWorker();
+    // Messages to be attached are looked at before anyone is asked anything, so that what cannot be
+    // attached is said at once: only a worker that gives its agent such words apart from the brief
+    // takes any, and every one named has to be attachable here now. (Looked at again as the task is written.)
+    if (!task && attach.length > 0) {
+      if (!offered?.start || !offered.takes_material) throw new Error(`messages cannot be attached to work handed to "${offered?.name ?? name}"; nothing was handed over. Put what the work needs in the brief`);
+      this.#a.look(run, sessionKey, attach);
+    }
     // The worker's own look at a new piece of work, before anything is written, taken or started
     // (see Worker.prepareStart). It may ask others, which takes time: so it comes first, and
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
@@ -413,6 +457,8 @@ export class Tasks implements Wakes {
         if (!kept || kept.status !== "resuming" || kept.run_id !== run.id || kept.person !== asker) throw new Error("what this was waiting as has ended, or is no longer this run's to carry on; nothing was started");
       }
       const id = crypto.randomUUID();
+      // What is attached, as it stands now that everyone has been asked: with nothing awaited from here to the task being written.
+      const looked = attach.length > 0 ? this.#a.look(run, sessionKey, attach) : undefined;
       // The task and its row in the index of work exist together or not at all.
       this.#s.transaction(() => {
         this.#s.sql.exec(
@@ -428,10 +474,18 @@ export class Tasks implements Wakes {
           now,
           now,
         );
+        // Where it was asked for: the place of the run that hands it over (for one made again for a request that
+        // waited, that is where the request came from). What comes of it is said there, wherever the conversation
+        // has gone by then: its end, its questions, a word that it is overdue.
+        // (Of a run that has no place of its own kept, where its messages go: where its conversation is answered. Of one that has none at all, none.)
+        this.#s.sql.exec("INSERT OR IGNORE INTO task_where (task_id, target) SELECT ?1, place FROM (SELECT COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END) AS place) WHERE place IS NOT NULL", id, run.id, run.session_id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.
         if (from !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_follows (task_id, from_id) VALUES (?, ?)", id, from);
+        // The messages attached to it, and whether what it goes on from was given any: kept with it, and
+        // every one of them standing as this is written, or the task is not written at all.
+        this.#a.write(id, looked, from);
         this.#s.sql.exec("INSERT OR IGNORE INTO task_bounds (task_id, bounds) VALUES (?, ?)", id, JSON.stringify({ lifetime_ms: this.#limits().task_minutes * 60_000, model_calls: this.#limits().task_model_calls }));
         workIs(this.#s, { id, worker: WORKER, sessionKey, person: requestedBy }, "open");
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.
@@ -456,7 +510,8 @@ export class Tasks implements Wakes {
       });
       // (One that waits is watched from when it is let through to be started, not while it waits.)
       if (!waits) this.#watch(id, sessionKey, title, now, this.#limits().task_minutes * 60_000);
-      this.#s.audit(requestedBy ?? "(automation)", "task.dispatched", { ...options, task_id: id, title, ...(from !== null ? { continue_from: from } : {}), ...(waits ? { queued: true } : {}) });
+      // (Which messages were attached, by their refs: never their words.)
+      this.#s.audit(requestedBy ?? "(automation)", "task.dispatched", { ...options, task_id: id, title, ...(from !== null ? { continue_from: from } : {}), ...(waits ? { queued: true } : {}), ...(looked ? { attached: looked.kept.map((each) => each.ref) } : {}) });
       task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", id)[0];
       if (waits) return this.#told(task);
     }
@@ -541,15 +596,32 @@ export class Tasks implements Wakes {
     const follows = this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", task.id)[0]?.from_id ?? null;
     // The worker may first take it only so long after it was first written, however often this is repeated.
     const until = Date.now() + START_WAIT_MS;
-    const start = () => within(worker.start!(this.#b.env, { id: task.id, brief, options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}) }), Math.max(1, until - Date.now())).catch(() => undefined);
+    // What is attached is read from the record as the worker is asked, each time it is asked: also for a
+    // start made again, however long after the first. Where it no longer stands the worker is not asked.
+    let withheld = false;
+    const start = (): Promise<Started | undefined> => {
+      const given = this.#material(String(task.id));
+      if (!given) return (withheld = true), Promise.resolve(undefined);
+      return within(worker.start!(this.#b.env, { id: task.id, brief, options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
+    };
     const heard = () => this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0].status !== "dispatching" || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0;
     let started: Started | undefined = await start();
     // Asked once more only if nothing was heard meanwhile, and there is time left to wait.
-    if (!started && !heard() && Date.now() < until) started = await start();
+    if (!started && !withheld && !heard() && Date.now() < until) started = await start();
     // Read again after the wait: the worker may have reported meanwhile, and what it reported is
     // what happened, whatever became of the answer to the call.
     const now = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0];
     if (now.status !== "dispatching") return this.#told(now);
+    // Not asked, because what is attached no longer stands, and never asked with it before (by this
+    // making of the call or an earlier one): it is certain that nothing began. Ended as that, its
+    // place given back. (Where the worker was asked once and not heard from, it may hold what was
+    // attached and be at work: that is found out below, as for any start that was not answered.)
+    if (withheld && !started && !this.#a.wasSent(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
+      const why = this.#materialGone(String(task.id));
+      this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
+      await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
+      throw new Error(why);
+    }
     if (started?.state === "refused") {
       this.#set(task.id, "failed", { result: JSON.stringify({ error: started.error }) });
       await this.#b.registry().releaseTaskSlot(task.id);
@@ -675,7 +747,14 @@ export class Tasks implements Wakes {
           } else this.#s.sql.exec("UPDATE task_queued SET next_at = ? WHERE task_id = ?", limit ?? Date.now() + QUEUED_PLACE_MS, row.task_id);
           continue;
         }
-        // Its turn. Whether there is room is looked at now, not when it was written.
+        // Its turn. What was attached to it, or to the work it goes on from (whose words are in what that left), has
+        // to stand still, as its turn comes: before a place is asked for, and again as its worker is asked (below).
+        if (!this.#a.mayStart(row.task_id)) {
+          done();
+          await this.#ended(task, "failed", this.#materialGone(row.task_id), false);
+          continue;
+        }
+        // Whether there is room is looked at now, not when it was written.
         const may = turn();
         if (typeof may === "object") {
           done();
@@ -792,9 +871,28 @@ export class Tasks implements Wakes {
         continue;
       }
       if (left() === 0) break;
+      // What is attached, read from the record as its worker is asked, on this pass and on every later one.
+      // No longer standing, the worker is not asked. Never asked with it before: it is certain that nothing
+      // began, and it ends as that, its place given back. Asked before, by a pass that was not answered: it
+      // may have been taken then, and is found out about as any start that was not answered.
+      const asked = this.#a.wasSent(row.task_id);
+      const given = this.#material(row.task_id);
+      if (!given) {
+        if (asked) {
+          done();
+          this.#unconfirmed(row.task_id);
+          await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
+          continue;
+        }
+        owe(row.task_id);
+        done();
+        await this.#ended(task, "failed", this.#materialGone(row.task_id), false);
+        await giveBack(row.task_id);
+        continue;
+      }
       let answer: Started | undefined;
       try {
-        answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}) }), Math.min(left(), CONFIRM_CALL_MS));
+        answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
       } catch {
         answer = undefined;
       }
@@ -828,9 +926,11 @@ export class Tasks implements Wakes {
   }
 
   /** How a task stands, as a call that made it (or made it again) is told. */
-  #told(task: Row): { task_id: string; status: string; note?: string } {
+  #told(task: Row): { task_id: string; status: string; note?: string; attached?: string[] } {
     const after = task.status === "queued" ? this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", task.id)[0]?.from_id : undefined;
-    return { task_id: String(task.id), status: String(task.status), ...(task.status === "unconfirmed" ? { note: UNCONFIRMED_NOTE } : {}), ...(after ? { note: queuedNote(after) } : {}) };
+    // (Which messages were attached to it, by their refs: so that whoever handed it over knows what its worker was given.)
+    const attached = this.#a.refsOf(String(task.id));
+    return { task_id: String(task.id), status: String(task.status), ...(task.status === "unconfirmed" ? { note: UNCONFIRMED_NOTE } : {}), ...(after ? { note: queuedNote(after) } : {}), ...(attached.length > 0 ? { attached } : {}) };
   }
 
   /**
@@ -929,8 +1029,12 @@ export class Tasks implements Wakes {
     if (!task || (sessionKey !== undefined && task.session_key !== sessionKey)) throw new Error(`there is no piece of work ${taskId} here`);
     delete task.session_key;
     const after = task.status === "queued" ? this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", taskId)[0]?.from_id : undefined;
+    // An answer that a run wrote on taking up what this work brought, and that certainly reached nobody because the
+    // message it replied to was gone: said so, to whoever may ask how this work stands, with nothing of the answer.
+    const lost = this.#s.rows("SELECT 1 FROM answers_lost l JOIN inbox i ON i.run_id = l.run_id WHERE i.source = 'worker' AND json_extract(i.principal, '$.id') = ? LIMIT 1", taskId).length > 0;
     return {
       ...task,
+      ...(lost ? { answer_not_delivered: ANSWER_LOST_NOTE } : {}),
       ...(task.status === "unconfirmed" ? { note: UNCONFIRMED_NOTE } : {}),
       ...(after ? { queued_after: after, note: queuedNote(after) } : {}),
       pending: task.pending ? JSON.parse(task.pending) : null,
@@ -1487,10 +1591,18 @@ export class Tasks implements Wakes {
               ? { resource: String(body.resource ?? ""), refs: Array.isArray(body.refs) ? (body.refs as ApprovalQuestion["refs"]) : [], standing_offered: !truncated && this.#s.scope().kind === "user" && standingEligible(Array.isArray(body.refs) ? (body.refs as RefUpdate[]) : []) }
               : {}),
           };
-          this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question);
+          // (Asked where the work was asked for. Of work that has no such place kept, it is asked nowhere, rather than of
+          // whoever spoke last: noted, and the work is left to run out of its time.)
+          const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
+          if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
+          else {
+            // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
+            this.#s.log("task_question_has_no_place", { task: taskId });
+            ask = undefined;
+          }
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
-          if (guard) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
+          if (guard && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
           ask = undefined;

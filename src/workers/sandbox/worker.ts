@@ -18,6 +18,7 @@ export const sandboxWorker: Worker = {
     if (scope.kind === "repo" && repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase() !== scope.id.toLowerCase()) throw new Error(`in this repository's conversation a task can only work on ${scope.id}`);
   },
   goes_on: true,
+  takes_material: true,
   // Whether it is lent anything for the repository is the GitHub connector's to say.
   prepareStart: (env, about) => lendForStart(env, about),
   // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
@@ -38,7 +39,7 @@ export const sandboxWorker: Worker = {
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; under?: string } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; under?: string; material?: true } | undefined;
     const child = env.TASKS.getByName(work.id);
     const told = (state: { phase: string; error?: string }): Started => (state.phase === "failed" || state.phase === "lost" ? { state: "refused", error: state.error ?? "unknown error" } : { state: "started" });
     if (work.continue_from !== undefined) {
@@ -81,13 +82,25 @@ export const sandboxWorker: Worker = {
         }
         return { state: "refused", error: "what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief" };
       }
+      // What the earlier one left holds messages of the conversation that were attached to it, or to work before it: gone
+      // on from only as work the Brain itself says carries them (it then answers for whether they still stand, asked
+      // by the new task as those files are about to be brought to it). Where the Brain says nothing of the kind of
+      // this work, it cannot be shown that they may still be had, and what was left is not brought anywhere.
+      if (left.material && work.material === undefined) {
+        if ((await child.claimed()) === "there") {
+          const now = await child.status();
+          if ("phase" in now) return told(now as { phase: string; error?: string });
+        }
+        return { state: "refused", error: "what that earlier piece of work left holds messages of the conversation that were attached to it, and it cannot be shown here that they still stand: it is not gone on from. Nothing was started; hand this over as something new, and put what it needs to know in the brief" };
+      }
       // It works where the earlier one worked. Another repository is other work.
       const same = (url: string) => url.replace(/\.git$/, "").toLowerCase();
       if (repository !== undefined && (left.repository === undefined || same(repository) !== same(left.repository))) return { state: "refused", error: `that earlier piece of work was ${left.repository ? `on ${left.repository}` : "not on a repository"}: to go on with it leave repository null; for another repository hand this over as something new` };
       // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
-      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}) };
+      // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
+      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}) });
+    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

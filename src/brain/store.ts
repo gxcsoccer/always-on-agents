@@ -76,6 +76,11 @@ export class BrainStore {
     return parseScope(this.scopeName());
   }
 
+  /** The delivered answers available as history in this scope. */
+  get answers(): "group_answers" | "said" {
+    return this.scope().kind === "chat" ? "group_answers" : "said";
+  }
+
   /** Who decided what. Append-only, kept long after the events themselves are gone. */
   audit(actor: string, action: string, detail: Record<string, unknown>): void {
     this.sql.exec("INSERT INTO audit (at, actor, action, detail) VALUES (?, ?, ?, ?)", Date.now(), actor, action, JSON.stringify(detail));

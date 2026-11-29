@@ -88,8 +88,10 @@ export interface RequestsHost {
   append(sessionId: string, runId: string, item: Item, outside?: boolean): void;
   actingFor(runId: string): Acting | undefined;
   actingOn(events: InboxRow[], kept?: number[]): Acting | undefined;
-  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean }): { ok: true };
+  enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
   notice(which: NoticeKey, sessionId: string): string;
+  /** Whether a text is that fixed notice, in any of the languages it is said in. */
+  noticeIs(which: NoticeKey, text: unknown): boolean;
   /** Where a person is reached directly through a connector, from a verified origin; undefined where they cannot be. */
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
   /** An address in the conversation `from` points into at which only this person sees what is sent, if the connector has one. */
@@ -98,6 +100,8 @@ export interface RequestsHost {
   handsTo(connector: string, tool: string): string | undefined;
   /** Shows a delivered invitation as over where it was shown. Never holds anything up. */
   closeInvitation(target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean>;
+  /** Tells whoever made a way in that it is before nobody any more (see Connector.unshown). */
+  unshown(interaction: string): Promise<void>;
   waitUntil(promise: Promise<unknown>): void;
 }
 
@@ -118,6 +122,15 @@ export function handedOverTo(record: { tool: string; args: string }): string | u
     return undefined;
   }
 }
+
+/** Notes of ways in that may be before nobody (see `Requests.#mayBeUnshown`): kept under this, each with when it is next looked at. */
+const UNSHOWN = "unshown:";
+const UNSHOWN_AGAIN_MS = 30_000;
+const UNSHOWN_FOR_MS = 60 * 60_000;
+const unshownAt = (value: string): { next: number; until: number } => {
+  const [next, until] = value.split("|").map(Number);
+  return { next: next || 0, until: until || 0 };
+};
 
 export class Requests implements Wakes {
   readonly #s: BrainStore;
@@ -151,6 +164,8 @@ export class Requests implements Wakes {
     }
     // And soon, where going to someone directly is still to be written down (see `deadlines`).
     if (this.#unredirected(now).length > 0) candidates.push(now + 2_000);
+    // And where whoever made a way in is still to be told that it is before nobody.
+    for (const noted of this.#s.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", UNSHOWN, `${UNSHOWN}\uffff`)) candidates.push(Math.max(now + 2_000, unshownAt(noted.value).next));
     return candidates.length > 0 ? Math.min(...candidates) : null;
   }
 
@@ -221,7 +236,7 @@ export class Requests implements Wakes {
       this.#s.setMeta(`waited:${id}`, JSON.stringify({ request: twice.id, run: run.id }));
       return { waiting: true, request: twice.id, note: shows ? WAITING_NOTE : UNDER_WAY_NOTE };
     }
-    this.#s.transaction(() => {
+    this.#keeping(waiting.interaction, () => {
       // A way in meant for the person alone goes to them directly: where that is, the connector
       // says from where the request verifiably came and who made it. The tool names no address.
       const existing = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
@@ -240,7 +255,12 @@ export class Requests implements Wakes {
       if (existing && existing.status !== "resuming") throw new Error("that request has ended");
       if (existing) {
         // Carried on and told to wait once more: the same request, waiting on what it needs now.
-        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, id);
+        // (And what kind of thing it waits on now, for the words it is spoken of in: see `#line`.)
+        // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
+        // otherwise than the one before it was.)
+        const { directly: _before, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
+        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), on: waiting.on });
+        this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
         // Its answer goes back where the person's own message came from, as that message said:
@@ -253,7 +273,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}) }),
+          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -282,7 +302,7 @@ export class Requests implements Wakes {
         return void this.hint(now, `asked:${id}:${waiting.condition}:${existing?.claimed_at ?? 0}`);
       }
       // One message per way in, whoever is waiting on it: two requests can share an invitation.
-      this.#b.enqueueMessage(`invite:${waiting.interaction}`, now.session_id, null, this.#b.notice("invite", now.session_id), undefined, undefined, { interaction: waiting.interaction, target: aside ? JSON.stringify(aside) : now.target });
+      this.#b.enqueueMessage(`invite:${waiting.interaction}`, now.session_id, null, this.#b.notice(this.#line(now, "invite"), now.session_id), undefined, undefined, { interaction: waiting.interaction, target: aside ? JSON.stringify(aside) : now.target });
       // One set aside because nobody waited on it any more is wanted again, and so is one that
       // was given up, now that the person asks afresh: as long as it is certain that it never
       // arrived. One that may have (kept as unverified) is not sent a second time. A time it
@@ -351,6 +371,102 @@ export class Requests implements Wakes {
       if (original && waiting.direct === 1 && directly(waiting)) continue;
       this.#tell(waiting, how);
     }
+    // It may now be before nobody at all (certainly not arrived, and on its way to them nowhere else): looked at.
+    if (how === "failed") this.#b.waitUntil(this.#mayBeUnshown(row.interaction));
+  }
+
+  /**
+   * Keeps a wait in one step. Where the step cannot be kept, nothing waits on the way in the tool
+   * made for it and nothing shows it: it may be before nobody, and is looked at as that, so that
+   * what its maker keeps of it does not stand in the way of the same thing asked again.
+   */
+  #keeping(interaction: string, step: () => void): void {
+    try {
+      this.#s.transaction(step);
+    } catch (err) {
+      try {
+        this.#b.waitUntil(this.#mayBeUnshown(interaction));
+      } catch {
+        // Not even noted: the way in runs out at its own time.
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Whether a way in is before nobody, by what is kept now. Either nothing waits on it and nothing
+   * took it up; or what waits on it cannot have it: every sending of it certainly reached no one
+   * (none still to go out, none that may have arrived), and none is still to be sent to the person
+   * directly in its place (see `#unredirected`: written down or not yet).
+   */
+  #beforeNobody(interaction: string): boolean {
+    const on = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction = ? AND status IN ('waiting', 'resuming', 'answering', 'done')", interaction);
+    if (on.length === 0) return true;
+    if (on.some((each) => each.status !== "waiting")) return false;
+    if (this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", interaction).length > 0) return false;
+    const redirected = this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", `invite:${interaction}:direct`).length > 0;
+    return redirected || !on.some((each) => each.direct === 2 && each.until > Date.now() && (JSON.parse(each.events) as { directly?: Target }).directly !== undefined);
+  }
+
+  /**
+   * A way in may have come to be before nobody (see Connector.unshown): noted beside whatever
+   * brought that about, in the same step, so that a step that is undone leaves no note; and looked
+   * at once that step is over. Whoever made it is told only if it is so by what is kept then, and
+   * until they have been told the note stays and is looked at again (see `deadlines`).
+   */
+  #mayBeUnshown(interaction: string): Promise<void> {
+    // (Kept as: when it is next looked at, and until when at all. No way in outlasts that, told of or not.)
+    this.#s.setMeta(`${UNSHOWN}${interaction}`, `0|${Date.now() + UNSHOWN_FOR_MS}`);
+    return Promise.resolve().then(() => this.#tellUnshown(Date.now()));
+  }
+
+  #telling = new Map<string, Promise<void>>();
+
+  /**
+   * Tells now whatever makers of ways in are still owed to be told (see `#mayBeUnshown`), whenever
+   * each was next to be looked at. Before a connector's tool is called: what it keeps of a way in
+   * is then what is so here, also where telling it failed a moment ago. Never holds a call up for
+   * a telling that fails again.
+   */
+  owed(): Promise<void> {
+    return this.#tellUnshown(Infinity);
+  }
+
+  /** Looks at every way in noted as perhaps before nobody whose time to be looked at has come: one that is not so is no longer noted; of one that is, its maker is told, and the note goes once they have been. */
+  async #tellUnshown(now: number): Promise<void> {
+    const noted = this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", UNSHOWN, `${UNSHOWN}\uffff`);
+    await Promise.all(
+      noted
+        .filter((each) => unshownAt(each.value).next <= now)
+        .map((each) => {
+          const interaction = each.key.slice(UNSHOWN.length);
+          const before = this.#telling.get(interaction);
+          if (before) return before;
+          const forget = () => void this.#s.sql.exec("DELETE FROM meta WHERE key = ?", each.key);
+          if (!this.#beforeNobody(interaction)) return forget();
+          const { until } = unshownAt(each.value);
+          if (Date.now() >= until) return (this.#s.log("way_in_never_told_unshown", {}), forget());
+          const telling = this.#b
+            .unshown(interaction)
+            .then(
+              () => {
+                forget();
+                // Told at a later try than the first: where it is shown, it is shown as over now.
+                this.#close(interaction, Promise.resolve());
+              },
+              (err) => {
+                // Not told: asked again shortly, for as long as it stays so.
+                const next = Date.now() + UNSHOWN_AGAIN_MS;
+                this.#s.sql.exec("UPDATE meta SET value = ? WHERE key = ?", `${next}|${until}`, each.key);
+                this.#s.log("way_in_not_told_unshown", { error: String(err).slice(0, 300) });
+                return this.#b.wakeBy(next).catch(() => undefined);
+              },
+            )
+            .finally(() => void this.#telling.delete(interaction));
+          this.#telling.set(interaction, telling);
+          return telling;
+        }),
+    );
   }
 
   /** Requests still waiting, in time, whose way in was certainly not shown where they asked and has not yet been sent to them directly although it can be. */
@@ -375,13 +491,30 @@ export class Requests implements Wakes {
     try {
       this.#s.transaction(() => {
         this.#s.sql.exec("UPDATE continuations SET direct = 1 WHERE id = ? AND direct = 2", waiting.id);
-        this.#b.enqueueMessage(`invite:${waiting.interaction}:direct`, waiting.session_id, null, this.#b.notice("invite", waiting.session_id), undefined, undefined, { interaction: waiting.interaction, target: JSON.stringify(directly) });
+        this.#b.enqueueMessage(`invite:${waiting.interaction}:direct`, waiting.session_id, null, this.#b.notice(this.#line(waiting, "invite"), waiting.session_id), undefined, undefined, { interaction: waiting.interaction, target: JSON.stringify(directly) });
       });
       return true;
     } catch {
       // Looked at again shortly (see nextWakeAt).
       return false;
     }
+  }
+
+  /**
+   * Which of the system's lines about a way in is said for this request: the one about
+   * authorising, or, where what the request waits on is the person's confirmation of something
+   * (the tool said so, in `Waiting.on`, as it was kept), the one about confirming. Fixed words
+   * either way; nothing of the tool's own is said.
+   */
+  #line(waiting: Continuation, which: "invite" | "invitedElsewhere" | "inviteNotSent" | "inviteNotShown" | "inviteUnknownHere" | "inviteUnknown"): NoticeKey {
+    let on: unknown;
+    try {
+      on = (JSON.parse(waiting.events) as { on?: unknown }).on;
+    } catch {
+      // Not told: spoken of as ever.
+    }
+    if (on !== "confirmation") return which;
+    return ({ invite: "confirm", invitedElsewhere: "confirmElsewhere", inviteNotSent: "confirmNotSent", inviteNotShown: "confirmNotShown", inviteUnknownHere: "confirmUnknownHere", inviteUnknown: "confirmUnknown" } as const)[which];
   }
 
   #tell(waiting: Continuation, how: "reached" | "failed" | "unknown"): void {
@@ -395,7 +528,7 @@ export class Requests implements Wakes {
     try {
       const which = here ? (how === "failed" ? "inviteNotShown" : "inviteUnknownHere") : how === "reached" ? "invitedElsewhere" : how === "failed" ? "inviteNotSent" : "inviteUnknown";
       // Sent to them somewhere else: with the mark that is on it there, so that they can tell which it is.
-      const text = `${this.#b.notice(which, waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
+      const text = `${this.#b.notice(this.#line(waiting, which), waiting.session_id)}${which === "invitedElsewhere" ? ` (${markOf(waiting.interaction)})` : ""}`;
       this.#b.enqueueMessage(told(waiting), waiting.session_id, null, text, undefined, undefined, { target: waiting.target });
       // One line per request. While it has certainly not reached anyone, it says how things
       // stand now; once it has gone out, or may have, it is not said again in other words.
@@ -464,6 +597,8 @@ export class Requests implements Wakes {
     // A way in certainly not shown where the person asked, whose going to them directly instead
     // was not written down when that was found out: done now, for requests still waiting in time.
     for (const waiting of this.#unredirected(now)) this.#redirect(waiting);
+    // Ways in noted as perhaps before nobody, whose makers have not been told yet.
+    this.#b.waitUntil(this.#tellUnshown(now));
     for (const waiting of this.#s.rows<Continuation & { check_at: number | null }>("SELECT * FROM continuations WHERE status = 'waiting' AND (until <= ? OR check_at <= ?)", now, now)) {
       if (waiting.check_at != null && waiting.check_at <= now) {
         this.#s.sql.exec("UPDATE continuations SET check_at = NULL WHERE id = ?", waiting.id);
@@ -535,6 +670,8 @@ export class Requests implements Wakes {
       }
       this.#s.sql.exec("UPDATE inbox SET status = 'claimed', run_id = ? WHERE id = ?", runId, event.id);
       this.#s.sql.exec("INSERT INTO runs (id, session_id, status, started_at) VALUES (?, ?, 'running', ?)", runId, now.session_id, Date.now());
+      // (The run's place is the request's: where it came from, as it was then.)
+      if (now.target) this.#s.sql.exec("INSERT OR REPLACE INTO run_place (run_id, target) VALUES (?, ?)", runId, now.target);
       const asked = basis.map((each) => each.text ?? "").join("\n");
       this.#b.append(now.session_id, runId, {
         role: "user",
@@ -565,6 +702,11 @@ export class Requests implements Wakes {
   }
 
   /** Whether the person was ever told that what this request asked for is under way: it was handed over, whatever it waits on now. */
+  /** Whether a request waits on this way in, or is being carried on from it. */
+  waitsOn(interaction: string): boolean {
+    return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status IN ('waiting', 'resuming', 'answering') LIMIT 1", interaction).length > 0;
+  }
+
   promised(id: string): boolean {
     return this.#s.rows("SELECT 1 FROM outbox WHERE idem >= ? AND idem < ? LIMIT 1", `underway:${id}:`, `underway:${id};`).length > 0;
   }
@@ -614,10 +756,22 @@ export class Requests implements Wakes {
    * for: a request has been taken up through it, or none has.
    */
   #wayInOver(interaction: string): void {
+    // Nothing waits on it and nothing took it up: whoever made it is told first, so that what it says of the way
+    // in from now on is that. (One that serves whoever asks next stays as it is: that is its maker's to say.)
+    // (Looked at once this step is over, by what is kept then: a step undone ends nothing.)
+    const told = this.#mayBeUnshown(interaction);
+    this.#b.waitUntil(told);
+    this.#close(interaction, told);
+  }
+
+  /** Looks, after `after`, at each delivered card of a way in that is not yet shown as over, and shows it so unless its maker says it can still be used. */
+  #close(interaction: string, after: Promise<void>): void {
+    const told = after;
     for (const row of this.#s.rows<{ id: number; target: string; receipt: string }>("SELECT id, target, receipt FROM outbox WHERE idem IN (?, ?) AND receipt IS NOT NULL AND closed IS NULL", `invite:${interaction}`, `invite:${interaction}:direct`)) {
       // One look at a time for each card, each after the one before: a later reason to look (it
       // has since been used, say) is not lost to an earlier look that is still out.
       const look = (this.#closing.get(row.id) ?? Promise.resolve())
+        .then(() => told)
         .then(async () => {
           if (this.#s.rows("SELECT 1 FROM outbox WHERE id = ? AND closed IS NULL", row.id).length === 0) return;
           const how = this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status IN ('resuming', 'answering', 'done') LIMIT 1", interaction).length > 0 ? "used" : "over";
@@ -641,7 +795,18 @@ export class Requests implements Wakes {
     if (row.interaction) return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status = 'waiting' AND until > ? LIMIT 1", row.interaction, Date.now()).length > 0 ? "send" : "void";
     // Word of how a way in fared is for a request that still waits on it, and for no other.
     const about = toldOf(String(row.idem));
-    if (about) return this.#s.rows("SELECT 1 FROM continuations WHERE id = ? AND interaction = ? AND status = 'waiting' AND direct IN (1, 2) AND until > ? LIMIT 1", about.request, about.interaction, Date.now()).length > 0 ? "send" : "void";
+    // (And one more: the word that the way in did not arrive, for a request whose wait ended because what it waited
+    // for was taken away. That is why it ended, and the word is still owed. Told by the line itself, which is one of
+    // the system's fixed lines for that and nothing else, in whichever language it was written in when it was kept:
+    // not by what is, or is no longer, kept of the sendings, nor by what language the conversation is in by now.)
+    if (about) {
+      const of = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND interaction = ? AND direct IN (1, 2)", about.request, about.interaction)[0];
+      if (!of) return "void";
+      if (of.status === "waiting" && of.until > Date.now()) return "send";
+      const didNotArrive = () => (["inviteNotSent", "inviteNotShown", "confirmNotSent", "confirmNotShown"] as const).some((which) => this.#b.noticeIs(which, row.text));
+      const mayHaveArrived = () => this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", about.interaction).length > 0;
+      return of.status === "void" && didNotArrive() && !mayHaveArrived() ? "send" : "void";
+    }
     // Written after reading under a condition: not handed over once that is over. Asked last,
     // after everything else that is waited for, so nothing comes between its answer and the send.
     const guarded = async (): Promise<"send" | "void" | "unasked"> => {
@@ -754,7 +919,7 @@ export class Requests implements Wakes {
     // which message asked, about which requests, and when it reached the person. Its opening
     // words are the model's, so that it is in the person's language; the list is their own words.
     const key = `which:${by}`;
-    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`);
+    this.#b.enqueueMessage(key, run.session_id, null, `${ask.trim() || this.#b.notice("which", run.session_id)}\n${this.#labels(candidates).map((label, index) => `${index + 1}. "${label}"`).join("\n")}`, undefined, undefined, { run: run.id });
     this.#s.setMeta(which, JSON.stringify({ ids: candidates.map((each) => each.id), question: key }));
     throw new Error(`more than one request could be meant, so none was cancelled. The person has been asked which one, by the system itself; do not ask again. They could mean: ${describe(candidates)}`);
   }

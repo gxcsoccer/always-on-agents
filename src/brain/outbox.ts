@@ -6,7 +6,7 @@
  * hearing so (unverified). The Brain builds this part on its own database; what it needs from the
  * rest of the Brain it is handed (OutboxHost).
  */
-import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow } from "../connectors";
+import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
 import { type Target, isPrivateSession } from "../events";
 import type { Continuation, Requests } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
@@ -33,6 +33,7 @@ const NOTICES = {
   withheld: { en: "I stopped before finishing: the authorisation for what I was reading has ended. Please ask again.", zh: "我在完成之前停下了：读取所依据的授权已经结束。请再问一次。" },
   retired: { en: "I stopped before finishing: this rested on an earlier answer of mine that is no longer kept. Please ask again.", zh: "我在完成之前停下了：这件事依据的是我之前的一份答复，那份答复已经不再保存。请再问一次。" },
   notSent: { en: "I did not send what I had written for you: the authorisation for what I had read has ended, or too much time had passed. Please ask again.", zh: "我写好的内容没有发给你：读取所依据的授权已经结束，或者已经过了太久。请再问一次。" },
+  undelivered: { en: "An answer could not be delivered. If it is still needed, please ask again where it was asked.", zh: "有一条答复未能送达；如仍需要，请在原会话重新询问。" },
   notAnswered: { en: "I could not finish what you asked for earlier. Please ask again.", zh: "你之前让我做的事我没能完成，请再问一次。" },
   limit: { en: "I have reached today's usage limit here and could not finish what you asked for earlier. Please ask again tomorrow.", zh: "我今天的用量已经用完，没能完成你之前让我做的事。请明天再问一次。" },
   which: { en: "More than one of your requests could be meant. Which one?", zh: "你指的可能不止一件事，是哪一件？" },
@@ -50,6 +51,13 @@ const NOTICES = {
   inviteNotShown: { en: "I need you to authorise this before I can go on, but I could not show you how here. Message me directly with the link.", zh: "需要你先授权，我才能继续，但授权卡片没能在这里发给你。请私聊我，把链接发给我。" },
   inviteUnknownHere: { en: "I need you to authorise this before I can go on. The card for that may not have reached you; if you do not see it, ask me again.", zh: "需要你先授权，我才能继续。授权卡片可能没有发出去，没看到的话请再 @ 我问一次。" },
   inviteUnknown: { en: "I need you to authorise this before I can go on. I cannot tell whether what I sent you in a direct message arrived; please look there first.", zh: "需要你先授权，我才能继续。我无法确认授权卡片是否送达，请先看看和我的私聊。" },
+  // The same lines for a way in that asks the person to confirm something, not to authorise (see `Waiting.on`).
+  confirm: { en: "I need you to confirm this before I go on.", zh: "需要你先确认，我才会继续。" },
+  confirmElsewhere: { en: "I need you to confirm this before I go on. I have sent you a card for that in a direct message.", zh: "需要你先确认，我才会继续。确认卡片已私聊发你。" },
+  confirmNotSent: { en: "I need you to confirm this before I go on, but I could not reach you in a direct message, so nothing was done. Message me directly and ask again.", zh: "需要你先确认，我才会继续，但确认卡片没能私聊发给你，所以什么都没做。请私聊我再说一次。" },
+  confirmNotShown: { en: "I need you to confirm this before I go on, but I could not show you the card for that here, so nothing was done. Message me directly and ask again.", zh: "需要你先确认，我才会继续，但确认卡片没能在这里发给你，所以什么都没做。请私聊我再说一次。" },
+  confirmUnknownHere: { en: "I need you to confirm this before I go on. The card for that may not have reached you; if you do not see it, ask me again.", zh: "需要你先确认，我才会继续。确认卡片可能没有发出去，没看到的话请再 @ 我说一次。" },
+  confirmUnknown: { en: "I need you to confirm this before I go on. I cannot tell whether the card I sent you in a direct message arrived; please look there first.", zh: "需要你先确认，我才会继续。我无法确认确认卡片是否送达，请先看看和我的私聊。" },
   externalChat: { en: "This chat includes people from outside the organisation, so I do not answer about documents here. Message me directly with the link.", zh: "这是外部群，文档内容不在这里回复，请私聊我发链接。" },
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
   tomorrow: { en: "I have reached today's usage limit here and will pick this up tomorrow.", zh: "我今天的用量已经用完，明天接着处理。" },
@@ -103,17 +111,23 @@ export class Outbox implements Wakes {
 
   /**
    * Where a message of this conversation goes: the answer to a request that waited, where the
-   * request came from, as it was then; otherwise where it is told, then where the conversation is
-   * answered, then the scope's last known place. `own` says it is one of the first three: the
-   * last is not known to be this conversation's, and nobody is reminded there.
+   * request came from, as it was then; otherwise where it is told; then the place of the run it
+   * is of (fixed as that run began: see run_place), which is where the thing the run is about was
+   * asked for. Only a run that has none (begun before places were kept, or by a timer set before
+   * they were) falls back on where the conversation was last answered, and then the scope's last
+   * known place. `own` says it is not that last one: that is not known to be this
+   * conversation's, and nobody is reminded there.
    */
-  whereTo(sessionId: string, bound?: { continuation?: Pick<Continuation, "target">; target?: string }): { target: string | undefined; own: boolean } {
-    const own = bound?.continuation?.target ?? bound?.target ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
+  whereTo(sessionId: string, bound?: { continuation?: Pick<Continuation, "target">; target?: string; run?: string | null }): { target: string | undefined; own: boolean } {
+    const of = bound?.run ? this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", bound.run)[0] : undefined;
+    // (A run of something that has no place: said nowhere, and not where the conversation, or the scope, was last answered instead.)
+    if (of && of.target === null && !bound?.target) return { target: bound?.continuation?.target ?? undefined, own: bound?.continuation?.target !== undefined };
+    const own = bound?.continuation?.target ?? bound?.target ?? of?.target ?? (this.#s.rows<Row>("SELECT target FROM sessions WHERE id = ?", sessionId)[0]?.target as string | null | undefined) ?? undefined;
     return { target: own ?? this.#s.meta("default_target") ?? undefined, own: own !== undefined };
   }
 
-  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string> }): { ok: true } {
-    const { target, own } = this.whereTo(sessionId, bound);
+  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null }): { ok: true } {
+    const { target, own } = this.whereTo(sessionId, { ...bound, run: bound?.run ?? runId });
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
     const already = this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0;
@@ -141,7 +155,7 @@ export class Outbox implements Wakes {
     if (mention.length > 0) this.#s.sql.exec("INSERT OR IGNORE INTO outbox_reminds (idem, mention) VALUES (?, ?)", idem, JSON.stringify(mention));
     // (With the names some of them were named by, kept beside it, for a channel that puts its mention where the words name the person.)
     if (mention.length > 0) this.names(idem, mention, bound?.names?.() ?? {});
-    if (runId && this.#b.sawOutside(runId)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
+    if (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
     if (runId) this.#b.requests.stampGuards(runId);
     return { ok: true };
   }
@@ -166,15 +180,21 @@ export class Outbox implements Wakes {
     return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
   }
 
+  /** Whether a text is, word for word, the given fixed notice: in whichever language it was written in then. */
+  noticeIs(which: NoticeKey, text: unknown): boolean {
+    return typeof text === "string" && (Object.values(NOTICES[which]) as string[]).includes(text);
+  }
+
   /** Whether this names one of the system's fixed lines. */
   isNotice(name: unknown): name is NoticeKey {
     return typeof name === "string" && Object.hasOwn(NOTICES, name);
   }
 
   /** A message from the system rather than the model. Having nowhere to send it must never fail the caller. */
-  notify(idem: string, sessionId: string, runId: string | null, text: string, continuation?: Continuation): void {
+  /** (`where`: for one that is kept apart from its run (`runId` null), the run whose place it goes to, or the very place.) */
+  notify(idem: string, sessionId: string, runId: string | null, text: string, continuation?: Continuation, where?: { run?: string; target?: string }): void {
     try {
-      this.enqueue(idem, sessionId, runId, text, undefined, undefined, continuation ? { continuation } : undefined);
+      this.enqueue(idem, sessionId, runId, text, undefined, undefined, continuation || where ? { ...(continuation ? { continuation } : {}), ...where } : undefined);
     } catch {
       // Conversations started by automation (a CI run on a branch, say) can have no reply address.
     }
@@ -232,7 +252,7 @@ export class Outbox implements Wakes {
           // because they called it off: they are told so, in fixed words, rather than left waiting.
           const calledOff = row.continuation ? this.#s.rows<{ status: string }>("SELECT status FROM continuations WHERE id = ?", row.continuation)[0]?.status === "cancelled" : false;
           const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", row.run_id ?? "")[0]?.session_id;
-          if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session));
+          if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session), undefined, { target: row.target });
           if (row.continuation) this.#b.requests.endRequest(row.continuation, how, how === "void" ? "it no longer stood when its answer was to be sent" : "its answer may have been delivered; that could not be verified");
           if (how === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
           // A way in whose one attempt was begun and never heard of (the process stopped in between, say): where it was to be shown is told so.
@@ -288,22 +308,24 @@ export class Outbox implements Wakes {
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
-        this.#s.sql.exec("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ?", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status);
-        // What the person was told, in their private conversation, as it reached them: part of
-        // the conversation's history from now on, whatever becomes of this row. Only the agent's
-        // own messages (not questions, notices or reviews), and only the words that went out.
-        const nowSent = this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "sent";
-        if (nowSent && this.#isOwnPrivateMessage(row)) {
+        const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
+        // Archive the actual delivery and its audience together, before the outbox can be cleared.
+        if (sent && this.#isConversationMessage(row)) {
+          const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);
+          const restricted = sent.private === 1 || Boolean(sent.guard) || (sent.reads != null && sent.reads !== "[]");
           this.#s.sql.exec(
-            "INSERT OR IGNORE INTO said (outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person) SELECT ?, ?, session_id, ?, ?, ?, ?, ? FROM runs WHERE id = ?",
+            "INSERT OR IGNORE INTO said (outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person, restricted, target, in_reply_to) SELECT ?, ?, session_id, ?, ?, ?, ?, ?, ?, ?, ? FROM runs WHERE id = ?",
             row.id,
             row.run_id,
             row.text,
             sentAt,
             receipt?.subject ?? null,
-            row.reads ?? "[]",
+            sent.reads ?? "[]",
             // Whom it was written for: the person whose request it answers, or the one the run acted for.
             this.#answeredFor(row) ?? this.#b.actedFor(row.run_id) ?? null,
+            known ? Number(restricted) : null,
+            row.target,
+            receipt?.in_reply_to ?? under(JSON.parse(row.target) as Target) ?? null,
             row.run_id,
           );
         }
@@ -343,7 +365,9 @@ export class Outbox implements Wakes {
       // unanswered, after a few quick tries.
       // Where the outside system never drops a repeat, an attempt that may have arrived is the last.
       const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
-      const dead = tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || (Boolean(row.interaction) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
+      // (Where the place is gone, trying again cannot help: given up at once.)
+      const gone = err instanceof DeliveryGone && !uncertain;
+      const dead = gone || tooFar || attempts > OUTBOX_RETRY_DELAYS_MS.length || (uncertain && window === 0) || (Boolean(row.interaction) && (err instanceof DeliveryRejected || attempts >= MAX_INVITE_ATTEMPTS));
       const nextAt = Math.max(Date.now() + (OUTBOX_RETRY_DELAYS_MS[attempts - 1] ?? 0), notBefore);
       // An error can quote what was being sent. For a message from a run that read outside text, only the fact is kept.
       const isPrivate = this.#s.rows<{ private: number }>("SELECT private FROM outbox WHERE id = ?", row.id)[0]?.private === 1;
@@ -356,8 +380,46 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
+      if (gone) {
+        // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
+        if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());
+        this.#undelivered(row, isPrivate);
+      }
       this.scrub("id = ?", row.id);
       return false;
+    }
+  }
+
+  /**
+   * An answer was written, and it is certain that it reached nobody because the message it was a reply to is gone.
+   * Its words are sent nowhere else: wherever else they went, others might see them than were to. One thing is said,
+   * in fixed words that say nothing of what was asked or answered, to the chat itself, and only where all of this
+   * holds: it was an ordinary answer in a chat's own conversation, as a reply to a message that was received
+   * there as an ordinary message of the chat's (so that something was asked was plain to the whole chat already); it rested on nothing read under a condition, was
+   * nobody's alone, no question and no way in, and the answer of no request that waited; and the chat is the
+   * very one this scope is, as its connector shows. Once for the run it was of, however many of its messages are
+   * lost so. Everything else is only noted (see the row's error, and the log).
+   */
+  #undelivered(row: Row, restricted: boolean): void {
+    try {
+      const scope = this.#s.scope();
+      const target = JSON.parse(String(row.target)) as Target;
+      const session = this.#s.rows<{ session_id: string; session_key: string }>("SELECT r.session_id, s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", row.run_id ?? "")[0];
+      if (!session || scope.kind !== "chat" || restricted || row.review || row.guard || row.continuation || row.interaction || row.ask || !String(row.idem).startsWith("msg:")) return;
+      if (placeKind(scope, target) !== `${target.connector}:reply`) return;
+      // And the message it replied to is one that was received here as an ordinary message of the chat's own
+      // conversation: that something was asked there was the whole chat's to see. (Not taken from the address alone.)
+      const asked = under(target);
+      const prefix = `${target.connector}:message:`;
+      if (!asked?.startsWith(prefix)) return;
+      const request = this.#s.rows<{ data: string | null }>("SELECT data FROM inbox WHERE source = ? AND source_id = ? AND session_key = ? AND kind = 'message' AND status IN ('done', 'claimed')", target.connector, asked.slice(prefix.length), session.session_key)[0];
+      const data = request ? (JSON.parse(request.data ?? "{}") as Record<string, unknown>) : undefined;
+      if (!data || data.group !== true || ["routed_from", "card", "question", "reply_only", "about_question"].some((key) => data[key] !== undefined)) return;
+      const chat = settled(scope, session.session_key, target);
+      if (!chat || placeKind(scope, chat) !== `${chat.connector}:chat`) return;
+      this.enqueue(`undelivered:${row.run_id}`, session.session_id, null, this.notice("undelivered", session.session_id), undefined, undefined, { target: JSON.stringify(chat) });
+    } catch {
+      // (Nowhere to say it, or it cannot be told where: then it is not said.)
     }
   }
 
@@ -367,13 +429,11 @@ export class Outbox implements Wakes {
    * removed; what is needed to know they were sent, and where, stays. While a message is still to
    * be delivered or reconciled it is kept, since it cannot be sent otherwise.
    */
-  /** One of the agent's own messages (written with send_message, or a request's answer), to a person in their private conversation. */
-  #isOwnPrivateMessage(row: Row): boolean {
+  /** A delivered, agent-authored answer in a conversation that keeps them. */
+  #isConversationMessage(row: Row): boolean {
     // Written by the model, under one of the keys its own messages go by; never the system's fixed words.
     const own = row.authored === 1 && typeof row.idem === "string" && (row.idem.startsWith("msg:") || row.idem.startsWith("answer:"));
-    // In a person's private conversation, always. Where several people talk, only what a run
-    // that acted for one of them there said: that is what its record is then cleared down to.
-    return own && !row.ask && !row.review && typeof row.run_id === "string" && (isPrivateSession(this.#b.requests.sessionKeyOf(row.target, row.run_id)) || this.#b.actedFor(row.run_id) !== undefined || this.#answeredFor(row) !== undefined);
+    return own && !row.ask && !row.review && typeof row.run_id === "string" && (this.#s.scope().kind === "chat" || isPrivateSession(this.#b.requests.sessionKeyOf(row.target, row.run_id)) || this.#b.actedFor(row.run_id) !== undefined || this.#answeredFor(row) !== undefined);
   }
 
   /** The person whose kept request this is the answer of, if it is one: by the time it goes out the run that wrote it is no longer carrying the request on. */

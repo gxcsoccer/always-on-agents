@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
-import { normalize } from "../src/connectors/feishu";
+import { MAX_CARD_BYTES, normalize, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -28,6 +28,8 @@ const PRIVATE = "acme/core";
 /** GitHub and the chat service, as far as these tests need them. */
 const world = {
   sent: [] as { to: string; type: string; content: any }[],
+  /** Cards the chat service was asked to take away, or to show as over (with what they were written over with). */
+  closed: [] as { id: string; card?: any }[],
   codes: new Map<string, { account: number; challenge: string; redirect: string }>(),
   /** Tokens GitHub has issued: whose, and whether each is still good. */
   tokens: new Map<string, { account: number; good: boolean }>(),
@@ -63,6 +65,7 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  cardsRefused: false,
   /** Who administers which repository ("owner/name:account"), and the tokens given back to GitHub. */
   admins: new Set<string>(),
   /** GitHub does not take tokens back just now. */
@@ -81,6 +84,7 @@ const loginOf = (account: number) => `user${account}`;
 
 function installWorld() {
   world.sent.length = 0;
+  world.closed.length = 0;
   world.codes.clear();
   world.tokens.clear();
   world.refreshes.clear();
@@ -105,6 +109,7 @@ function installWorld() {
   world.backDown = false;
   world.givenBack = [];
   world.chatsDown = false;
+  world.cardsRefused = false;
   world.left.clear();
   world.strangers.clear();
   world.repos.clear();
@@ -130,12 +135,22 @@ function installWorld() {
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: bearer.startsWith("t-cli_says_") ? bearer.includes("outside") : world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      // (The chat service refusing to show any card, outright.)
+      if (world.cardsRefused && (url.pathname.endsWith("/ephemeral/v1/send") || body.msg_type === "interactive")) return Response.json({ code: 230099, msg: "refused" }, { status: 400 });
       if (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {
         const content = JSON.parse(body.content);
         const words = body.msg_type === "text" || body.msg_type === "post";
         world.sent.push({ to: body.receive_id ?? `reply:${/\/messages\/([^/]+)\/reply$/.exec(url.pathname)?.[1] ?? ""}`, type: words ? "text" : body.msg_type, content: body.msg_type === "post" ? { text: content.zh_cn.content.flat().map((each: any) => each.text).join("") } : content });
         return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
       }
+      // A card shown to one member of a chat, there; and a card taken away or written over once it is over.
+      if (url.pathname.endsWith("/ephemeral/v1/send")) {
+        world.sent.push({ to: `only:${body.chat_id}:${body.open_id}`, type: body.msg_type, content: body.card });
+        return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
+      }
+      if (url.pathname.endsWith("/ephemeral/v1/delete")) world.closed.push({ id: body.message_id });
+      const patched = init?.method === "PATCH" ? /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
+      if (patched) world.closed.push({ id: patched[1], card: JSON.parse(body.content) });
       return Response.json({ code: 0, data: {} });
     }
     if (url.host === "github.com" && url.pathname === "/login/oauth/access_token") {
@@ -415,13 +430,21 @@ describe("opening an issue on GitHub as the person who asked", () => {
   it("is done only in a repository the person named themselves, and only in one the tenant has connected", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
-    // The model names a repository she did not.
-    model.replies([opens(PRIVATE)], ...done("哪个仓库？"));
+    // The model names a repository she did not: nothing is created on its word. It is put before
+    // her to confirm instead (see "confirming an issue whose repository the person did not write out whole").
+    const before = world.writes.length;
+    model.replies([opens(PRIVATE)], [say("")]);
     await alone.says("提个 issue：重连后消息重复");
-    expect(toolOutputs()[0].error).toContain("has not named that repository");
-    // Nor is a name that only contains it, or is contained in it, hers for that repository.
+    expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.any(String) }]);
+    expect(world.writes).toHaveLength(before);
+    // Nor is a name that only contains it, or is contained in it, hers for that repository: and it is none the tenant has connected.
     model.replies([opens("acme/sit")], ...done("哪个仓库？"));
     await alone.says("提个 issue：重连后消息重复");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    expect(world.writes).toHaveLength(before);
+    // A comment is still only where she named the repository herself.
+    model.replies([comments(PRIVATE, 1)], ...done("哪个仓库？"));
+    await alone.says("去那个 issue 下面评论一句：我这边也遇到了。");
     expect(toolOutputs()[0].error).toContain("has not named that repository");
     // By its address on GitHub she has named it; an address elsewhere that ends the same way has not.
     model.replies([opens(PRIVATE, "按地址")], ...done("好了"));
@@ -430,7 +453,7 @@ describe("opening an issue on GitHub as the person who asked", () => {
     const sofar = world.writes.length;
     model.replies([opens("docs/site")], ...done("哪个仓库？"));
     await alone.says("看 https://example.com/docs/site 提个 issue");
-    expect(toolOutputs()[0].error).toContain("has not named that repository");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
     expect(world.writes).toHaveLength(sofar);
     // One she named, which is not this tenant's: whatever her own account can reach there.
     model.replies([opens("other/thing")], ...done("不行"));
@@ -1445,7 +1468,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const link = (await registry().chatRepos(TENANT, room))[0];
     expect(started[0].args.lend).toEqual({ v: 1, kind: "github-chat", scope: scopeName({ tenant: TENANT, kind: "chat", id: room }), repo: PRIVATE, under: `link:${link.version}` });
     const said = hers.heard().join("\n");
-    expect(said).toContain(`这个群已绑定 GitHub 仓库 ${PRIVATE}`);
+    expect(said).toContain(`这个群绑定了 GitHub 仓库 ${PRIVATE}`);
     expect(said).toContain("@user31");
     expect(said).toContain("开始看了");
     // Told again (the telling is tried until it is known to have been heard): said once, started once.
@@ -1455,7 +1478,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     });
     expect(await seenTo()).toBe(true);
     await rest(hers.stub);
-    expect(hers.heard().filter((each) => each.includes("这个群已绑定"))).toHaveLength(1);
+    expect(hers.heard().filter((each) => each.includes("这个群绑定了"))).toHaveLength(1);
     expect(await rowsOf(hers.stub, "SELECT id FROM tasks")).toHaveLength(1);
     // What the work says is taken in only while the link it was handed over under stands. It cannot be found out just
     // now: not taken yet, and it comes again. The link is taken away (and made anew, which is another link): taken as
@@ -1647,6 +1670,48 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await endAll();
   });
 
+  it("says a link once, to the chat itself and under nobody's question, however many waited for it; and each of them goes on where they asked", async () => {
+    const ann = someone();
+    const bob = someone();
+    const room = fresh();
+    const hers = ann.at(room);
+    const his = bob.at(room);
+    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null });
+    model.replies([hand("甲的")], [say("")]);
+    await hers.says(`看下 ${PRIVATE}`);
+    model.replies([hand("乙的")], [say("")]);
+    await his.says(`我也要看 ${PRIVATE}`);
+    // One invitation for the chat and the repository, whoever asked: the second joins what waits for it.
+    const invitations = await rowsOf(registry(), "SELECT id FROM chat_link_invitations WHERE chat = ?", room);
+    expect(invitations).toHaveLength(1);
+    admin(41);
+    expect((await post("link/confirm", confirmOf(await (await signIn(invitations[0].id, 41)).text()))).status).toBe(200);
+    model.replies(...done("甲开始了"), ...done("乙开始了"));
+    await seenTo();
+    await rest(hers.stub);
+    // Told again, as the telling is until it is known to have been heard: still once.
+    await runInDurableObject(registry(), async (_: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE chat_link_invitations SET tell_at = 1 WHERE id = ?", invitations[0].id);
+      await state.storage.setAlarm(Date.now());
+    });
+    await seenTo();
+    await rest(hers.stub);
+    const went = (words: string) => world.sent.filter((each) => each.type === "text" && String(each.content.text).includes(words)).map((each) => each.to);
+    // The announcement: one message of the chat's own, a reply to nobody.
+    expect(went("这个群绑定了")).toEqual([room]);
+    // Each of the two is answered as a reply to their own message.
+    expect(went("甲开始了")).toEqual([expect.stringMatching(new RegExp(`^reply:om_.*${ann.openId}_\\d+$`))]);
+    expect(went("乙开始了")).toEqual([expect.stringMatching(new RegExp(`^reply:om_.*${bob.openId}_\\d+$`))]);
+    // (The work started here is ended: places for work are the tenant's, and few.)
+    for (const { id } of await rowsOf(hers.stub, "SELECT id FROM tasks")) {
+      const before = model.remaining();
+      model.replies([say("")]);
+      await hers.stub.taskEvent(id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+      await rest(hers.stub);
+      model.keep(before);
+    }
+  });
+
   it("takes up what waits in the chat however the invitation was settled, and says what was done where it was asked, or not at all", async () => {
     const ann = someone();
     const room = fresh();
@@ -1664,7 +1729,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     await rest(hers.stub);
     const tasks = await rowsOf(hers.stub, "SELECT id FROM tasks");
     expect(tasks).toHaveLength(1);
-    expect(hers.heard().join("\n")).not.toContain("已绑定 GitHub 仓库");
+    expect(hers.heard().join("\n")).not.toContain("绑定了 GitHub 仓库");
     model.replies([say("")], [say("")]);
     await hers.stub.taskEvent(tasks[0].id, 99, "failed", { error: "the test is over" });
     await rest(hers.stub);
@@ -1675,7 +1740,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     expect((await post("link/confirm", confirmOf(await (await signIn(elsewhere.id, 33)).text()))).status).toBe(200);
     await seenTo();
     expect(await told()).toEqual({ tell_tries: 1, told: 0 });
-    expect(world.sent.filter((each) => JSON.stringify(each.content).includes("已绑定 GitHub 仓库") && each.to.includes(other))).toEqual([]);
+    expect(world.sent.filter((each) => JSON.stringify(each.content).includes("绑定了 GitHub 仓库") && each.to.includes(other))).toEqual([]);
     // A credential from another installation than the one a link was made under is not handed over under it.
     const numbered = fresh();
     const made = await registry().linkChatRepo(TENANT, numbered, PRIVATE, { repo_id: 102, installation: "77" });
@@ -1710,7 +1775,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     model.replies([asks()], [say("")]);
     await seenTo();
     await rest(hers.stub);
-    expect(hers.heard().join("\n")).toContain(`这个群与 GitHub 仓库 ${PRIVATE} 的绑定已解除`);
+    expect(hers.heard().join("\n")).toContain(`这个群与 GitHub 仓库 ${PRIVATE} 的绑定被解除了`);
     expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: room }) }, PRIVATE, "read")).toBe(false);
     // Not on the model's word alone (the person did not name it); not a link the operator made; not alone with the agent.
     const other = ann.at(fresh());
@@ -3929,5 +3994,619 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(JSON.stringify([toolOutputs(), after])).toContain("nothing is kept of such work to go on from");
       for (const each of after) expect(await startsOf(each.id)).toEqual([]);
     });
+  });
+});
+
+describe("confirming an issue whose repository the person did not write out whole", () => {
+  const REPO = "gxcsoccer/always-on-agents";
+  const TITLE = "不要让人重新输入完整的 owner/name";
+  const BODY = "在同一对话里已经说过仓库名和 owner，助手仍然要求逐字发送完整路径。\n\n期望：结合前文直接沿用。";
+  const proposes = (repo = REPO, title = TITLE, body = BODY) => call("github_create_issue", { repo, title, body });
+  const waited = () => [{ waiting: true, request: expect.any(String), note: expect.any(String) }];
+  const buttons = (card: any): any[] => card.elements.find((each: any) => each.tag === "action").actions;
+  /** What a card shows under one of its labels, whole. */
+  const part = (card: any, label: string): string | undefined =>
+    card.elements
+      .map((each: any) => each.text?.content)
+      .find((content: unknown) => typeof content === "string" && content.startsWith(`${label}\n`))
+      ?.slice(label.length + 1);
+  let pressed = 0;
+  /** A press as the chat service reports it: who pressed and where is its word, what was pressed is the button's own value. */
+  const press = async (card: any, which: "confirm" | "cancel" | Record<string, unknown>, by: { openId: string; org?: string; app?: FeishuApp; chat?: string }) => {
+    const value = typeof which === "string" ? buttons(card)[which === "confirm" ? 0 : 1].value : which;
+    const app = by.app ?? APP;
+    const answer: any = await receiveFeishu(env as any, app, {
+      schema: "2.0",
+      header: { event_id: `press-${++pressed}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
+      event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value }, context: { open_chat_id: by.chat ?? `oc_${by.openId}` } },
+    });
+    return answer.toast as { type: string; content: string };
+  };
+  /** Lets what a press set going happen. */
+  // (At once: the press has told the Brain by the time it is answered, and the Brain's own alarm for that is run here, not left to go off beside this.)
+  const after = (stub: any) => rest(stub);
+  const ops = async (person: ReturnType<typeof someone>): Promise<Record<string, any>> =>
+    runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => Object.fromEntries(await state.storage.list({ prefix: "op:" })));
+  const only = (chat: string, person: ReturnType<typeof someone>) => world.sent.filter((each) => each.to === `only:${chat}:${person.openId}`).map((each) => each.content);
+  const created = () => world.writes.filter((each) => each.repo === REPO);
+
+  beforeEach(async () => {
+    world.repos.set(REPO, { id: 136, private: false, full_name: "gxcsoccer/always-on-agents", members: [] });
+    await registry().linkGithubRepo(REPO, TENANT);
+  });
+
+  it("a fresh request can recover a confirmation whose original wait never committed",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at();
+    const prior=here.cards().length;
+    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("CREATE TRIGGER review_stop_wait BEFORE INSERT ON continuations WHEN NEW.interaction LIKE 'github.confirm.%' BEGIN SELECT RAISE(ABORT,'queue write failed'); END");});
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(here.cards()).toHaveLength(prior);
+    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("DROP TRIGGER review_stop_wait");});
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
+  });
+  it("cancelling an approved draft during the OAuth wait prevents a later write",async()=>{
+    const ann=someone(), here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("给这个仓库建一个 issue，仓库叫 always-on-agents，owner 是 gxcsoccer");
+    const original=here.cards()[0];
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(here.cards()).toHaveLength(2);
+    const oauth=linkOn(here.cards()[1]);
+    await press(original,"cancel",ann);await after(here.stub);
+    model.replies(...done("finished"));
+    await consent(oauth,ann.account);await here.settle();
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(0);
+    expect(Object.values(await ops(ann)).filter((o)=>o.confirm).map((o)=>o.confirm.state)).toEqual(["cancelled"]);
+  });
+
+  it("expiring a waiting Brain request closes a card without creating an issue",async()=>{
+    const ann=someone(), here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("请在上面的仓库提 issue");
+    const original=here.cards()[0];
+    const req=(await rowsOf(here.stub,"SELECT id FROM continuations WHERE status='waiting'"))[0].id;
+    await rowsOf(here.stub,"UPDATE continuations SET until=1,check_at=1 WHERE id=?",req);
+    await runInDurableObject(here.stub,async(_x:unknown,state:DurableObjectState)=>{await state.storage.setAlarm(Date.now());});
+    await after(here.stub);
+    expect((await rowsOf(here.stub,"SELECT status FROM continuations WHERE id=?",req))[0].status).not.toBe("waiting");
+    await press(original,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(0);
+  });
+
+  it("replacing an existing draft with an unavailable repo retires the earlier card",async()=>{
+    const ann=someone(); await authorised(ann); const here=ann.at();
+    model.replies([proposes()],[say("")]);await here.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
+    const old=here.cards().at(-1), n=created().length;
+    model.replies([proposes("acme/absent-repo",TITLE,"改用新的仓库")],[say("")]);await here.says("改一下，刚才的 issue 改到 acme/absent-repo");
+    model.replies(...done("done"));await press(old,"confirm",ann);await after(here.stub);
+    expect(created()).toHaveLength(n);
+  });
+
+  it("after a transient withdrawal RPC failure the next identical request gets a working card",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at();
+    const prior=here.cards().length;
+    model.replies([proposes()],[say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request=toolOutputs()[0].request;
+    expect(here.cards()).toHaveLength(prior+1);
+    await runInDurableObject(await ann.grant(),async(inst:any)=>{
+      const proto=Object.getPrototypeOf(inst);
+      const actual=proto.confirmUnshown;
+      proto.confirmUnshown=async function(..._args: any[]) {proto.confirmUnshown=actual;throw new Error("temporary delivery failure");};
+    });
+    model.replies([call("cancel_request",{request_id:request})],...done("好，不建了"));
+    await here.says("算了，先不建");
+    await after(here.stub);
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:2,outputs:"waiting"});
+    expect(created()).toEqual([]);
+  });
+  it("a lost reply from draft creation still lets the person ask again",async()=>{
+    const ann=await (async p=>(await authorised(p),p))(someone());
+    const here=ann.at(); const prior=here.cards().length;
+    await runInDurableObject(await ann.grant(),async(inst:any)=>{
+      const proto=Object.getPrototypeOf(inst); const original=proto.begin;
+      proto.begin=async function(...args:any[]){proto.begin=original;await original.apply(this,args);throw new Error("reply lost after the draft was saved");};
+    });
+    model.replies([proposes()],[say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(here.cards()).toHaveLength(prior);
+    expect(Object.values(await ops(ann)).filter(each=>each.confirm?.state==="shown")).toHaveLength(1);
+    model.replies([proposes()],[say("")]);
+    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
+  });
+  it("shows them, alone, the exact repository, title and whole body when the name and the owner came in separate messages, and creates it once when they press confirm: never on a word in the chat", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    const sofar = alone.cards().length;
+    // The repository's name in one message, its owner in the next: the whole path is never typed.
+    model.replies(...done("owner 是谁？"));
+    await alone.says("给 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    model.replies([proposes()], [say("")]);
+    await alone.says("owner 是 gxcsoccer");
+    expect(toolOutputs()).toEqual(waited());
+    expect(created()).toEqual([]);
+    // One card, hers: the repository as GitHub writes it, what will be done, the title, and the body to its last character.
+    expect(alone.cards()).toHaveLength(sofar + 1);
+    const card = alone.cards().at(-1);
+    expect(card.header.title.content).toContain("确认在 GitHub 上建 issue");
+    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
+    expect(part(card, "操作")).toContain("新建 issue");
+    expect(part(card, "标题")).toBe(TITLE);
+    expect(part(card, "正文")).toBe(BODY);
+    // Each button carries one opaque word and nothing else: no chat, no person, no request, no repository.
+    for (const each of buttons(card)) expect(each.value).toEqual({ aoa: "press", press: expect.stringMatching(/^[A-Za-z0-9_-]{40,}$/) });
+    expect(buttons(card)[0].value.press).not.toBe(buttons(card)[1].value.press);
+    expect(JSON.stringify(buttons(card))).not.toMatch(/gxcsoccer|oc_|ou_|call_/);
+
+    // "对", typed in the chat, confirms nothing: also where the model takes it for a yes and asks for the same again.
+    model.replies([proposes()], ...done("请在卡片上点「确认创建」"));
+    await alone.says("对");
+    expect(toolOutputs()[0].error).toContain("only their pressing confirm");
+    expect(created()).toEqual([]);
+    expect(alone.cards()).toHaveLength(sofar + 1);
+
+    // She presses confirm: created once, as her, with exactly what the card showed; and said where she asked.
+    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
+    expect(await press(card, "confirm", ann)).toMatchObject({ type: "info", content: expect.stringContaining("已确认") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+    expect(world.tokens.get(created()[0].bearer)).toMatchObject({ account: ann.account });
+    expect(created()[0].body.title).toBe(TITLE);
+    expect(created()[0].body.body.startsWith(`${BODY}\n\n<!-- always-on-agent:request:`)).toBe(true);
+    expect(created()[0].body.body).toMatch(/\n\n<!-- always-on-agent:request:[0-9a-f]{32} -->$/);
+    expect(created()[0].body.body).toHaveLength(BODY.length + 2 + "<!-- always-on-agent:request: -->".length + 32);
+    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: "https://github.com/gxcsoccer/always-on-agents/issues/2" })]);
+    expect(alone.heard().at(-1)).toContain("https://github.com/gxcsoccer/always-on-agents/issues/2");
+    // The card is shown as over, in words of its own, with nothing left to press.
+    await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("已确认"), { interval: 5 });
+    expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("press");
+
+    // Pressed again, the same press delivered again, both at once, cancel afterwards: nothing more is created.
+    expect(await press(card, "confirm", ann)).toMatchObject({ content: expect.stringContaining("不会重复提交") });
+    expect((await Promise.all([press(card, "confirm", ann), press(card, "confirm", ann)])).map((each) => each.content)).toEqual([expect.stringContaining("不会重复提交"), expect.stringContaining("不会重复提交")]);
+    expect(await press(card, "cancel", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("无法取消") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["posted", "approved"]]);
+  });
+
+  it("is one creation however the confirming press arrives: twice at once, before she has authorised, again while she is authorising, and when GitHub's answer is lost", async () => {
+    // She has given no authorisation yet: confirming comes first, then the authorising, under the same call.
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = alone.cards()[0];
+    expect(part(card, "仓库")).toBe(REPO);
+    // Two presses at once are one decision.
+    const both = await Promise.all([press(card, "confirm", ann), press(card, "confirm", ann)]);
+    expect(both.map((each) => each.content).sort((a, b) => a.length - b.length)).toEqual([expect.stringContaining("不会重复提交"), expect.stringContaining("正在提交")]);
+    await after(alone.stub);
+    // Nothing is created without her authorisation: she is shown how to give it, for this same request.
+    expect(created()).toEqual([]);
+    expect(alone.cards()).toHaveLength(2);
+    const [kept] = Object.keys(await ops(ann));
+    // Pressed again while that waits: still nothing, and no second request.
+    expect(await press(card, "confirm", ann)).toMatchObject({ content: expect.stringContaining("不会重复提交") });
+    await after(alone.stub);
+    expect(created()).toEqual([]);
+    expect(Object.keys(await ops(ann))).toEqual([kept]);
+    // She authorises; GitHub takes the issue and its answer never arrives. It is found by its mark, not sent again.
+    world.dropAnswers = 1;
+    model.replies(...done("建好了"));
+    expect((await consent(linkOn(alone.cards()[1]), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.title).toBe(TITLE);
+    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true })]);
+    // Whatever asks for it again (the press, the call itself): the one that is there.
+    expect(await press(card, "confirm", ann)).toMatchObject({ content: expect.stringContaining("不会重复提交") });
+    expect(await (await ann.grant()).post(kept.slice("op:".length))).toMatchObject({ stage: "posted", issue: { number: world.issues.at(-1)!.number } });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("creates nothing when she cancels, when the card runs out, or for a press that is not hers: another member's, another organisation's, another tenant's", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const bob = await (async (p) => (await authorised(p), p))(someone());
+    const here = ann.at("oc_team");
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(toolOutputs()).toEqual(waited());
+    // In the chat itself, for her eyes only: the others are shown nothing, and nothing goes to her directly.
+    const card = only("oc_team", ann)[0];
+    expect(part(card, "仓库")).toBe(REPO);
+    expect(here.cards()).toEqual([]);
+    expect(ann.directly("interactive")).toHaveLength(0);
+    expect(here.heard().join("\n")).not.toContain("always-on-agents");
+
+    // Bob, a member of the same chat with an authorisation of his own, presses her button (he was shown its word somehow).
+    expect(await press(card, "confirm", { ...bob, chat: "oc_team" })).toMatchObject({ type: "error", content: expect.stringContaining("不是发给你的") });
+    // The same id under another organisation, and through another tenant's app.
+    expect(await press(card, "confirm", { openId: ann.openId, org: "org_other", chat: "oc_team" })).toMatchObject({ type: "error" });
+    await registry().createTenant("two", "two");
+    await registry().setFeishuApp("two", { app_id: "cli_two", app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
+    expect(await press(card, "confirm", { openId: ann.openId, app: { ...APP, app_id: "cli_two", tenant: "two" }, chat: "oc_team" })).toMatchObject({ type: "error" });
+    // A press whose header is of one organisation and whose presser of another; and one that brings anything besides its word.
+    const forged: any = await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_id: "press-forged", event_type: "card.action.trigger", app_id: CHAT_APP, tenant_key: "org_other" }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value: buttons(card)[0].value }, context: { open_chat_id: "oc_team" } } });
+    expect(forged.toast.type).toBe("error");
+    expect(await press(card, { ...buttons(card)[0].value, to: "chat", chat_id: "oc_team", open_id: ann.openId }, ann)).toMatchObject({ type: "error", content: "这个操作无法处理" });
+    // Nor is her word an answer to an approval question, or anyone's message.
+    expect(await press(card, { aoa: "answer", decision: "approve", code: "K7PW", q: buttons(card)[0].value.press, to: "chat" }, ann)).toMatchObject({ type: "error" });
+    await after(here.stub);
+    expect(created()).toEqual([]);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => each.confirm.state)).toEqual(["shown"]);
+
+    // She cancels: over. Confirm pressed afterwards creates nothing.
+    expect(await press(card, "cancel", { ...ann, chat: "oc_team" })).toMatchObject({ type: "info", content: expect.stringContaining("已取消") });
+    await after(here.stub);
+    expect(await press(card, "confirm", { ...ann, chat: "oc_team" })).toMatchObject({ type: "warning", content: expect.stringContaining("已经取消") });
+    await after(here.stub);
+    expect(created()).toEqual([]);
+    expect(await rowsOf(here.stub, "SELECT status FROM continuations WHERE tool = 'github_create_issue' AND status IN ('waiting', 'resuming', 'answering')")).toEqual([]);
+    // Shown to her alone, it cannot be written over: it is taken away.
+    await vi.waitFor(() => expect(world.closed.length).toBeGreaterThan(0), { interval: 5 });
+
+    // Another one, left until its time is up: pressed then, it creates nothing.
+    model.replies([proposes(REPO, "过期的")], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 再提一个：过期的");
+    const late = only("oc_team", ann).at(-1);
+    expect(part(late, "标题")).toBe("过期的");
+    await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+      for (const [key, op] of await state.storage.list<any>({ prefix: "op:" })) if (op.confirm?.state === "shown") await state.storage.put(key, { ...op, confirm: { ...op.confirm, expires_at: Date.now() - 1 } });
+    });
+    expect(await press(late, "confirm", { ...ann, chat: "oc_team" })).toMatchObject({ type: "warning", content: expect.stringContaining("已经失效") });
+    await after(here.stub);
+    expect(created()).toEqual([]);
+    const waitedOn = (await rowsOf(here.stub, "SELECT condition, generation FROM continuations WHERE tool = 'github_create_issue' ORDER BY created_at DESC LIMIT 1"))[0];
+    expect(await holds(env as any, "feishu", { tenant: TENANT, kind: "chat", id: "oc_team" }, waitedOn.condition, waitedOn.generation)).toEqual({ state: "gone" });
+  });
+
+  it("is asked in a topic of a chat and confirmed in her own chat with the agent: the press there finds where she asked, and what tells of a repository the others may not see stays hers", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const stub = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: "oc_topics" })) as any;
+    let n = 0;
+    const inTopic = async (text: string) => {
+      const id = `om_oc_topics_${ann.openId}_t${++n}`;
+      await stub.ingest(
+        normalize(APP, {
+          schema: "2.0",
+          header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: CHAT_APP },
+          event: {
+            sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: ann.openId } },
+            message: { message_id: id, chat_id: "oc_topics", chat_type: "group", thread_id: "omt_1", message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }] },
+          },
+        })!.event,
+      );
+      await rest(stub);
+      return id;
+    };
+    const inChat = () => world.sent.filter((each) => each.to === "oc_topics" || each.to.startsWith("reply:om_oc_topics_") || each.to.startsWith("only:oc_topics"));
+    model.replies([proposes(PRIVATE)], [say("")]);
+    const asked = await inTopic("给 acme 的 core 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(toolOutputs()).toEqual(waited());
+    // A card cannot be shown to one person inside a topic: it goes to her directly, and the topic is told only that.
+    expect(inChat().filter((each) => each.type === "interactive")).toEqual([]);
+    const card = ann.directly("interactive").at(-1);
+    expect(part(card, "仓库")).toBe(PRIVATE);
+    expect(part(card, "正文")).toBe(BODY);
+    expect(inChat().map((each) => String(each.content.text))).toEqual([expect.stringContaining("确认卡片已私聊发你")]);
+    expect(inChat()[0].to).toBe(`reply:${asked}`);
+    const before = world.writes.length;
+
+    // Pressed in her own chat with the agent, which is another chat than the one she asked in. Nothing
+    // the press says of where decides anything.
+    model.replies(...done("建好了，链接私聊发你了"));
+    expect(await press(card, "confirm", { ...ann, chat: `oc_${ann.openId}` })).toMatchObject({ type: "info" });
+    await after(stub);
+    expect(world.writes).toHaveLength(before + 1);
+    const made = world.issues.at(-1)!;
+    expect(made).toMatchObject({ repo: PRIVATE, title: TITLE });
+    // It is carried on where she asked: the answer goes under her message in the topic, and the
+    // request is the one kept there, under the call it was first made with.
+    const said = inChat().filter((each) => each.type === "text").at(-1)!;
+    expect(said).toMatchObject({ to: `reply:${asked}`, content: { text: "建好了，链接私聊发你了" } });
+    expect(await rowsOf(stub, "SELECT s.session_key, c.status FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.tool = 'github_create_issue'")).toEqual([{ session_key: "thread:omt_1", status: "done" }]);
+    // The repository is not public and the chat is not set up for it: the run in the topic is given
+    // neither link nor number, nothing said there names them, and she is sent them directly, once.
+    expect(toolOutputs()).toEqual([{ created: true, note: expect.stringContaining("sent to them directly") }]);
+    expect(JSON.stringify(inChat())).not.toContain(made.html_url);
+    expect(JSON.stringify(inChat())).not.toContain("acme/core");
+    expect(ann.directly("text").map((each) => each.text)).toEqual([`acme/core#${made.number}\n${made.html_url}`]);
+    // Her own chat with the agent got no message and no run from the press.
+    const own = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "user", id: ann.openId })) as any;
+    expect(await rowsOf(own, "SELECT 1 FROM inbox WHERE source_id LIKE 'card:%' OR source_id LIKE 'press%'")).toEqual([]);
+    expect(await press(card, "confirm", { ...ann, chat: "oc_topics" })).toMatchObject({ content: expect.stringContaining("不会重复提交") });
+    await after(stub);
+    expect(world.writes).toHaveLength(before + 1);
+  });
+
+  it("is confirmed in the chat itself where the card can be shown to her alone there, and the result is said to the chat under what she asked", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const here = ann.at("oc_open");
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = only("oc_open", ann)[0];
+    expect(part(card, "正文")).toBe(BODY);
+    expect(created()).toEqual([]);
+    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
+    expect(await press(card, "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+    // A public repository: its link is said in the chat, as a reply to her message there.
+    expect(world.sent.filter((each) => each.type === "text").at(-1)).toMatchObject({ to: expect.stringMatching(new RegExp(`^reply:om_oc_open_${ann.openId}_`)), content: { text: expect.stringContaining("issues/2") } });
+    expect(ann.directly("text")).toEqual([]);
+  });
+
+  it("says in the chat that the way to authorise went to her directly, when she confirms there before she has authorised", async () => {
+    const ann = someone();
+    const here = ann.at("oc_open");
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = only("oc_open", ann)[0];
+    expect(await press(card, "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    // Nothing is created yet: the link to authorise by is hers alone, sent to her directly; and the chat, under what she asked, is told that it was.
+    expect(created()).toEqual([]);
+    expect(ann.directly("interactive")).toHaveLength(1);
+    const replies = world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text);
+    expect(replies.filter((each) => /\([2-9A-Z]{4}\)$/.test(each))).toHaveLength(1);
+    // She authorises: created once, said in the chat.
+    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
+    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    await here.settle();
+    expect(created()).toHaveLength(1);
+  });
+
+  it("is over once she calls the request off in the chat: its card is shown as over, a press on it decides nothing, and the same issue asked again is put before her afresh", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    const sofar = alone.cards().length;
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = alone.cards().at(-1);
+    const request = toolOutputs()[0].request;
+    model.replies([call("cancel_request", { request_id: request })], ...done("好，不建了"));
+    await alone.says("算了，先不建");
+    await after(alone.stub);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]);
+    await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("确认卡片已失效"), { interval: 5 });
+    // The old card, pressed after all: no decision, and it is not said to be on its way.
+    const toast = await press(card, "confirm", ann);
+    expect(toast.content).not.toContain("正在提交");
+    await after(alone.stub);
+    expect(created()).toEqual([]);
+    // She asks for the very same again within the card's time: a new card, and confirming on it creates the issue.
+    model.replies([proposes()], [say("")]);
+    await alone.says("还是建吧，owner 是 gxcsoccer，仓库 always-on-agents");
+    expect(toolOutputs()).toEqual(waited());
+    expect(alone.cards()).toHaveLength(sofar + 2);
+    model.replies(...done("建好了"));
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ content: expect.stringContaining("已确认") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("is over where its card certainly reached no one: she is told, and the same issue asked again is put before her afresh", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const here = ann.at("oc_open");
+    world.cardsRefused = true;
+    model.replies([proposes()], [say("")]);
+    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    await after(here.stub);
+    expect(only("oc_open", ann)).toEqual([]);
+    expect(ann.directly("interactive")).toEqual([]);
+    await vi.waitFor(async () => expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]), { interval: 5 });
+    await after(here.stub);
+    // Said in the chat, under what she asked: the card could not be sent to her.
+    expect(world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text)).toEqual([expect.stringContaining("确认卡片没能私聊发给你")]);
+    // Asked again once cards can be shown: not "already before her", but a card.
+    world.cardsRefused = false;
+    model.replies([proposes()], [say("")]);
+    await here.says("再试一次：给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(toolOutputs()).toEqual(waited());
+    expect(only("oc_open", ann)).toHaveLength(1);
+    model.replies(...done("建好了"));
+    expect(await press(only("oc_open", ann)[0], "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
+    await after(here.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("never sends on a confirmation of something else: a draft put right, another repository, or the same asked again with the repository written out", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const first = alone.cards().at(-1);
+    // The body is put right: a new card, and the first one is over.
+    model.replies([proposes(REPO, TITLE, "改过的正文")], [say("")]);
+    await alone.says("正文改成：改过的正文");
+    const second = alone.cards().at(-1);
+    expect(part(second, "正文")).toBe("改过的正文");
+    expect(buttons(second)[0].value.press).not.toBe(buttons(first)[0].value.press);
+    expect(await press(first, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+    await after(alone.stub);
+    expect(created()).toEqual([]);
+    // Another repository: a third card, and the second is over too.
+    model.replies([proposes(PRIVATE, TITLE, "改过的正文")], [say("")]);
+    await alone.says("不对，是 acme 的 core");
+    const third = alone.cards().at(-1);
+    expect(part(third, "仓库")).toBe(PRIVATE);
+    expect(await press(second, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+    await after(alone.stub);
+    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
+    // She writes the repository out whole: created at once, as ever, with no card; and the third card creates nothing after.
+    const cards = alone.cards().length;
+    model.replies([proposes()], ...done("建好了"));
+    await alone.says(`在 ${REPO} 提个 issue：不要让人重新输入完整的 owner/name`);
+    expect(alone.cards()).toHaveLength(cards);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.body).toContain(BODY);
+    expect(await press(third, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+    await after(alone.stub);
+    expect(world.writes.filter((each) => each.body.title === TITLE)).toHaveLength(1);
+    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why, each.confirm.state])).toEqual([["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"]]);
+  });
+
+  it("ends the earlier card the moment another issue is asked for there, also where that other one comes to nothing: a repository that is not connected, a draft too long to show, a title that will not do", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    const n = created().length;
+    const pending = async () => {
+      model.replies([proposes()], [say("")]);
+      await alone.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
+      expect(toolOutputs()).toEqual(waited());
+      return alone.cards().at(-1);
+    };
+    // She corrects the repository to one that is not there, or not the tenant's: the new one fails as ever, and the old card creates nothing.
+    for (const [elsewhere, said] of [["acme/absent-repo", "not one this organisation has connected"], ["other/thing", "not one this organisation has connected"], ["not a repository", "name the repository as owner/name"]] as const) {
+      const old = await pending();
+      model.replies([proposes(elsewhere, TITLE, "改用新的仓库")], ...done("那个仓库用不了"));
+      await alone.says(`改一下，刚才的 issue 改到 ${elsewhere}`);
+      expect(toolOutputs()[0].error).toContain(said);
+      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+      await after(alone.stub);
+      expect(created()).toHaveLength(n);
+    }
+    // The body changed to one too long to be shown whole; and the title to one that will not do.
+    for (const [title, body, said] of [[TITLE, "长".repeat(20_000), "too long to be shown whole"], ["", BODY, "give the issue a title"], [TITLE, "长".repeat(30_001), "the body is too long"]] as const) {
+      const old = await pending();
+      model.replies([proposes(REPO, title, body)], ...done("不行"));
+      await alone.says("内容改一下");
+      expect(toolOutputs()[0].error).toContain(said);
+      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+      await after(alone.stub);
+      expect(created()).toHaveLength(n);
+    }
+    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
+    expect(await rowsOf(alone.stub, "SELECT 1 FROM continuations WHERE tool = 'github_create_issue' AND status IN ('waiting', 'resuming', 'answering')")).toEqual([]);
+  });
+
+  it("ends one she had confirmed that still waited for her to authorise, when she asks for another meanwhile", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    expect(await press(alone.cards()[0], "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    // Confirmed, and waiting on her authorisation. She turns to a repository that is not connected.
+    expect(alone.cards()).toHaveLength(2);
+    model.replies([proposes("other/thing")], ...done("那个仓库用不了"));
+    await alone.says("算了，改到 other/thing");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    // She authorises through the card she was shown before: nothing is created of what she turned from.
+    model.replies(...done("没有创建"));
+    expect((await consent(linkOn(alone.cards()[1]), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(world.writes).toEqual([]);
+    expect(Object.values(await ops(ann)).map((each) => [each.stage, each.why, each.confirm?.state])).toEqual([["failed", "superseded", "superseded"]]);
+  });
+
+  it("is left standing by what is not another issue asked for there by her: other talk, another member, another conversation, the same thing asked again, one already sent", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const bob = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const card = alone.cards().at(-1);
+    const n = world.writes.length;
+    // Talk of something else, with nothing asked for.
+    model.replies(...done("今天周日"));
+    await alone.says("今天星期几？");
+    // Another member asks for another issue, in his own chat and in a chat they share.
+    for (const where of [bob.at(), bob.at("oc_both")]) {
+      model.replies([proposes("acme/absent-repo", "他的", "他的正文")], ...done("不行"));
+      await where.says("给 acme 的 absent-repo 提个 issue：他的");
+    }
+    // She asks for another one herself, in another conversation: a chat several share.
+    const there = ann.at("oc_both");
+    model.replies([proposes("acme/absent-repo", "别处的", "别处的正文")], ...done("不行"));
+    await there.says("给 acme 的 absent-repo 提个 issue：别处的");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    // Nor by the same conversation's name in another Brain, or another conversation of the same Brain (a topic of the chat, say).
+    const [kept] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm?.state === "shown");
+    const grant = await ann.grant();
+    const other = { repo: "acme/absent-repo", title: "x", raw: "y" };
+    expect(await grant.retire(ann.who, "call-elsewhere", "gh:chat:oc_both", kept[1].confirm.session, other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-topic", kept[1].brain, "thread:omt_other", other)).toBe(0);
+    // Nor by the same repository, title and body asked for again; nor is the call itself another.
+    expect(await grant.retire(ann.who, "call-again", kept[1].brain, kept[1].confirm.session, { repo: REPO, title: TITLE, raw: BODY })).toBe(0);
+    expect(await grant.retire(ann.who, kept[0].slice("op:".length), kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect(world.writes).toHaveLength(n);
+    // Her card still stands: pressed, it creates what it showed, once.
+    model.replies(...done("建好了"));
+    expect(await press(card, "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body).toMatchObject({ title: TITLE });
+    // Sent, it is what it is: another issue asked for afterwards changes nothing of it.
+    expect(await grant.retire(ann.who, "call-after", kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect((await ops(ann))[kept[0]]).toMatchObject({ stage: "posted", confirm: { state: "approved" } });
+    // And in the very conversation, another draft does end one still open.
+    model.replies([proposes(REPO, "第二个")], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 再提一个：第二个");
+    expect(await grant.retire(ann.who, "call-here", kept[1].brain, kept[1].confirm.session, other)).toBe(1);
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
+    await after(alone.stub);
+    expect(created()).toHaveLength(1);
+  });
+
+  it("asks GitHub again as it sends: not where the name has come to mean another repository, or she can no longer see it; and never one that was not confirmed, whoever asks", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    // Not confirmed: asked to send it all the same, the object that keeps it does not.
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const [unconfirmed] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm).map(([key]) => key.slice("op:".length));
+    expect(await (await ann.grant()).post(unconfirmed)).toBeUndefined();
+    expect(created()).toEqual([]);
+    // The name comes to mean another repository between the card and the press.
+    world.repos.set(REPO, { ...world.repos.get(REPO)!, id: 9_136 });
+    model.replies(...done("没建成"));
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    expect(toolOutputs()[0].error).toContain("nothing was created");
+    expect(created()).toEqual([]);
+    // She can no longer see the repository when she confirms.
+    model.replies([proposes(PRIVATE)], [say("")]);
+    await alone.says("那给 acme 的 core 提：不要让人重新输入完整的 owner/name");
+    world.strangers.add(ann.account);
+    model.replies(...done("没建成"));
+    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "info" });
+    await after(alone.stub);
+    expect(toolOutputs()[0].error).toContain("did not let the person open an issue");
+    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
+  });
+
+  it("shows a long draft whole or not at all", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    // Long, and it fits: every character of it is on the card.
+    const long = Array.from({ length: 300 }, (_, line) => `第 ${line} 行：重连之后同一条消息收到两次。`).join("\n");
+    model.replies([proposes(REPO, TITLE, long)], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue，把这些都写上");
+    const card = alone.cards().at(-1);
+    expect(part(card, "正文")).toBe(long);
+    expect(new TextEncoder().encode(JSON.stringify(card)).length).toBeLessThan(MAX_CARD_BYTES);
+    // Too long for a card: it is not shown shortened and nothing waits on it. The model is told to shorten it, or that she can write the repository out.
+    const cards = alone.cards().length;
+    const tooLong = "长".repeat(20_000);
+    model.replies([proposes(REPO, TITLE, tooLong)], ...done("太长了"));
+    await alone.says("再长一点");
+    expect(toolOutputs()[0].error).toContain("too long to be shown whole");
+    expect(alone.cards()).toHaveLength(cards);
+    expect(Object.values(await ops(ann)).filter((each) => each.body === tooLong)).toEqual([]);
+    // Written out by her, the same body needs no card and is created as ever.
+    model.replies([proposes(REPO, TITLE, tooLong)], ...done("建好了"));
+    await alone.says(`在 ${REPO} 提`);
+    expect(created()).toHaveLength(1);
+    expect(created()[0].body.body.startsWith(tooLong)).toBe(true);
   });
 });

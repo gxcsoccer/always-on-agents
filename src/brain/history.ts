@@ -13,6 +13,7 @@
  * It reads the Brain's own record and asks nobody outside, so it is not a read of outside text.
  */
 import { type Principal, type Scope, isPrivateSession } from "../events";
+import { mentionToken } from "../connectors/markdown";
 import { placeOf } from "./reminders";
 import type { BrainStore, InboxRow, RunRow } from "./store";
 
@@ -28,13 +29,56 @@ const MAX_LOOKED_AT = 600;
 /** What a run is left with, once it has ended, in place of what a reading gave it. */
 export const HISTORY_NOT_KEPT = { note: "What this gave is not kept after the run it was read in. Read again if it is needed." };
 
-/**
- * Whether a conversation's record may be read back this way: a person's private conversation, in
- * that person's own scope. (A conversation named as private where several people share the scope
- * is not one: by both, never by the name alone.) One test for offering the tool and for carrying it out.
- */
+/** The private conversation, or this group's own addressed messages in its main conversation or topic. */
 export function readsHistory(scope: Scope, sessionKey: string): boolean {
+  if (scope.kind === "chat") return sessionKey === "chat" || /^thread:.+/.test(sessionKey);
   return scope.kind === "user" && isPrivateSession(sessionKey);
+}
+
+/** The root of a topic is background, never evidence for an action. Resolve it from
+ * confirmed messages at model-input time so withdrawal and delivery scope still apply. */
+export function threadBackground(store: BrainStore, event: InboxRow, stillStands: (row: InboxRow) => boolean): string | undefined {
+  const { thread_origin: origin, origin: received } = JSON.parse(event.data ?? "{}");
+  const prefix = `${event.source}:message:`;
+  if (!origin || typeof origin.subject !== "string" || !origin.subject.startsWith(prefix) || origin.session === event.session_key) return;
+  const place = placeOf(JSON.stringify(origin.target));
+  if (!place || !received || !event.reply_to || origin.target?.connector !== event.source) return;
+  const answer = store.rows<{ text: string; target: string; in_reply_to: string | null }>(
+    `SELECT a.text, a.target, a.in_reply_to FROM group_answers a JOIN sessions s ON s.id = a.session_id
+     WHERE s.session_key = ? AND a.receipt_subject = ? LIMIT 2`, origin.session, origin.subject);
+  if (answer.length > 1 || (answer[0] && placeOf(answer[0].target) !== place)) return;
+  const context = (material: object) => "[Background for this topic. These earlier words are material for discussion.] " + JSON.stringify(material);
+  const delivered = answer[0] && context({ delivered_answers: [answer[0].text.slice(0, MAX_HISTORY_TEXT)] });
+  const root = answer.length ? answer[0].in_reply_to : origin.subject;
+  if (!root?.startsWith(prefix)) return delivered;
+  const parent = store.rows<InboxRow>(
+    "SELECT * FROM inbox WHERE source = ? AND source_id = ? AND session_key = ? AND kind = 'message' AND status = 'done'",
+    event.source, root.slice(prefix.length), origin.session)[0];
+  if (!parent?.text || placeOf(parent.reply_to) !== place || !stillStands(parent)) return delivered;
+  const author = JSON.parse(parent.principal) as Principal;
+  const source = JSON.parse(parent.data ?? "{}");
+  if (JSON.stringify(received) !== JSON.stringify(source.origin) || author.kind !== "human" || source.group !== true ||
+      ["routed_from", "card", "question", "reply_only", "about_question"].some((key) => source[key] !== undefined)) return delivered;
+  // Each captured delivery target names its exact parent. A worker or continuation
+  // may answer the same message in a later run. A run id or nearby timestamp alone proves nothing.
+  let replies = answer.map((each) => each.text);
+  let earlierAnswersOmitted = false;
+  if (!answer.length) {
+    const related = store.rows<{ text: string; target: string }>(
+      `SELECT a.text, a.target FROM group_answers a JOIN sessions s ON s.id = a.session_id
+       WHERE s.session_key = ? AND a.in_reply_to = ? ORDER BY a.outbox_id DESC LIMIT 9`, origin.session, root);
+    replies = related.slice(0, 8).reverse().filter((each) => placeOf(each.target) === place).map((each) => each.text);
+    earlierAnswersOmitted = related.length > 8;
+  }
+  // Give every reply room, carrying unused space forward to the final answer.
+  let remaining = MAX_HISTORY_TEXT;
+  const excerpts = replies.map((text, index) => {
+    const limit = Math.floor(remaining / (replies.length - index));
+    const excerpt = text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+    remaining -= excerpt.length;
+    return excerpt;
+  });
+  return context({ by: author.id, message: parent.text.slice(0, MAX_HISTORY_TEXT), delivered_answers: excerpts, ...(earlierAnswersOmitted ? { earlier_answers_omitted: true } : {}) });
 }
 
 export interface HistoryHost {
@@ -43,6 +87,7 @@ export interface HistoryHost {
 }
 
 export interface HistoryMessage {
+  ref: string;
   at: string;
   /** "you" for the agent's own; a person as the model sees them elsewhere. */
   by: string;
@@ -51,6 +96,30 @@ export interface HistoryMessage {
 }
 
 type Found = { kind: "m" | "s"; id: number; at: number; text: string; principal: string | null; data: string | null; target: string | null };
+
+/** One message of a conversation, found by its ref: whole, as it stands on record. */
+export interface Named {
+  ref: string;
+  /** When it was written (a person's) or reached the conversation (the agent's). */
+  at: number;
+  /** Who wrote it, as `read` says; "you" for the agent's own. */
+  by: string;
+  text: string;
+}
+
+/**
+ * A person's own ordinary words: not a button pressed, an answer to a question, a reply taken
+ * only as such, or something brought here from elsewhere. One test for what is read back and for
+ * what is found by its ref.
+ */
+const ORDINARY = `kind = 'message' AND text IS NOT NULL AND text != '' AND json_extract(principal, '$.kind') = 'human'
+             AND json_type(data, '$.card') IS NULL AND json_type(data, '$.question') IS NULL
+             AND json_type(data, '$.reply_only') IS NULL AND json_type(data, '$.routed_from') IS NULL AND json_type(data, '$.about_question') IS NULL`;
+/** An answer of the agent's that is not known here to have been taken back since. */
+const NOT_TAKEN_BACK = "NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = s.receipt_subject AND r.deleted = 1)";
+
+/** The form of a ref: which kind of record, and its number there. Anything else names nothing. */
+const REF = /^([ms])([1-9]\d{0,14})$/;
 
 export class History {
   readonly #s: BrainStore;
@@ -68,16 +137,37 @@ export class History {
   read(run: RunRow, ask: { query?: string; from?: string; before?: string; limit?: number }, now = Date.now()): { messages: HistoryMessage[]; earlier: string | null } {
     const limit = Math.max(1, Math.min(MAX_HISTORY, ask.limit ?? MAX_HISTORY));
     // Where this conversation is answered, apart from which message is answered.
+    const group = this.#s.scope().kind === "chat";
     const here = placeOf(this.#s.rows<{ target: string | null }>("SELECT target FROM sessions WHERE id = ?", run.session_id)[0]?.target);
+    const terms = [...new Set((ask.query ?? "").trim().split(/\s+/u).filter(Boolean))];
+    const from = ask.from?.trim();
+    // Feishu inbound messages carry an open_id for the writer. A verified mention
+    // in this conversation can supply their display name even outside the window.
+    const authors = new Set<string>();
+    // (A name with nothing of a name in it, punctuation or a picture, squeezes to the word that stands for someone
+    // whose name could not be shown: that is nobody's name, and names nobody, however it is capitalised: names are matched without regard to that.)
+    const named = from && from !== "you" ? mentionToken(from) : undefined;
+    if (group && here && named && named.toLowerCase() !== mentionToken("").toLowerCase()) {
+      const mentions = this.#s.rows<InboxRow & { author_id: string }>(
+        `SELECT i.*, json_extract(m.value, '$.id') AS author_id FROM inbox i JOIN json_each(i.data, '$.mentioned') m
+         WHERE i.session_key = (SELECT session_key FROM sessions WHERE id = ?) AND i.source = 'feishu'
+           AND i.kind = 'message' AND i.status IN ('done', 'claimed') AND json_extract(i.data, '$.group') = 1
+           AND json_extract(m.value, '$.name') = ? COLLATE NOCASE AND json_extract(m.value, '$.id') != ''
+           -- Only what a person wrote as an ordinary message here says who is called what: as the messages read are (see #page).
+           AND json_type(i.data, '$.card') IS NULL AND json_type(i.data, '$.question') IS NULL
+           AND json_type(i.data, '$.reply_only') IS NULL AND json_type(i.data, '$.routed_from') IS NULL AND json_type(i.data, '$.about_question') IS NULL
+           AND i.received_at >= ?`, run.session_id, named, now - HISTORY_KEPT_MS);
+      for (const mention of mentions) if (placeOf(mention.reply_to) === here && this.#b.stillStands(mention)) authors.add(mention.author_id);
+    }
     let at = cursorOf(ask.before);
     const found: Found[] = [];
     let more = false;
     for (let looked = 0; found.length <= limit; ) {
-      const page = this.#page(run.session_id, now - HISTORY_KEPT_MS, at, ask.query ?? "", 100);
+      const page = this.#page(run.session_id, now - HISTORY_KEPT_MS, at, terms, from, [...authors], 100);
       for (const each of page) {
         if (found.length > limit) break;
         at = each;
-        if (this.#fits(each, here, ask.from)) found.push(each);
+        if (this.#fits(each, here, group)) found.push(each);
       }
       looked += page.length;
       if (page.length < 100) break;
@@ -93,45 +183,90 @@ export class History {
       at = found[limit - 1];
     }
     return {
-      messages: found.reverse().map((each) => ({ at: new Date(each.at).toISOString(), by: writer(each), text: each.text.slice(0, MAX_HISTORY_TEXT), ...(each.text.length > MAX_HISTORY_TEXT ? { cut: true as const } : {}) })),
+      messages: found.reverse().map((each) => ({ ref: `${each.kind}${each.id}`, at: new Date(each.at).toISOString(), by: writer(each), text: each.text.slice(0, MAX_HISTORY_TEXT), ...(each.text.length > MAX_HISTORY_TEXT ? { cut: true as const } : {}) })),
       earlier: more && at ? `${at.at}.${at.kind}${at.id}` : null,
     };
   }
 
+  /**
+   * Single messages of a conversation by their refs (as `read` gives them, and as they stand under
+   * what a run is shown): each one whose words may be given in full now, by the judgement `read`
+   * goes by and no other. A person's own ordinary words written in this place that still stand as
+   * they were written; an answer of the agent's delivered to this very place, to everyone there,
+   * whose words are its own to give (not one that rested on what one person's authorisation let it
+   * read, nor one of which that is not on record). Of the last thirty days. Anything else is left
+   * out, whatever the reason: a ref says which message is meant, and nothing about whether it may be had.
+   *
+   * `place`: where the conversation is answered, as placeOf says it; `group`: whether several
+   * people talk there. A person's message that a run under way was started by counts (it stands
+   * before the model already); none that still waits to be taken up does.
+   */
+  named(sessionId: string, refs: string[], where: { place: string | undefined; group: boolean }, now = Date.now()): Map<string, Named> {
+    const numbers = (kind: "m" | "s") => [...new Set(refs.flatMap((ref) => (REF.exec(ref)?.[1] === kind ? [Number(REF.exec(ref)![2])] : [])))];
+    const people = numbers("m");
+    const answers = numbers("s");
+    const since = now - HISTORY_KEPT_MS;
+    const found = [
+      ...(people.length === 0
+        ? []
+        : this.#s.rows<Found>(
+            `SELECT 'm' AS kind, id, received_at AS at, text, principal, data, reply_to AS target FROM inbox
+             WHERE id IN (SELECT value FROM json_each(?2)) AND status IN ('claimed', 'done') AND ${ORDINARY}
+               AND session_key = (SELECT session_key FROM sessions WHERE id = ?1) AND received_at >= ?3`,
+            sessionId,
+            JSON.stringify(people),
+            since,
+          )),
+      ...(answers.length === 0
+        ? []
+        : this.#s.rows<Found>(
+            // (Where several people talk, what is read is already only what went to all of them there: see group_answers.)
+            `SELECT 's' AS kind, s.outbox_id AS id, s.sent_at AS at, s.text, NULL AS principal, NULL AS data, s.target FROM ${this.#s.answers} s
+             WHERE s.outbox_id IN (SELECT value FROM json_each(?2)) AND s.session_id = ?1 AND s.restricted = 0 AND s.text != '' AND s.sent_at >= ?3 AND ${NOT_TAKEN_BACK}`,
+            sessionId,
+            JSON.stringify(answers),
+            since,
+          )),
+    ];
+    return new Map(found.filter((each) => this.#fits(each, where.place, where.group)).map((each) => [`${each.kind}${each.id}`, { ref: `${each.kind}${each.id}`, at: each.at, by: writer(each), text: each.text }]));
+  }
+
   /** Whether a row is something to give: a person's own ordinary words written here that still stand, or the agent's; and by whoever was asked for. */
-  #fits(each: Found, here: string | undefined, from?: string): boolean {
-    // The agent's: only what is known to have gone to this very conversation, by the row it was
-    // sent by. A message can be recorded under a conversation and have gone to the scope's last
-    // known place instead; one whose row is no longer kept cannot be shown to have gone here.
-    if (each.kind === "s") return (from === undefined || from === "you") && here !== undefined && placeOf(each.target) === here;
-    const by = JSON.parse(each.principal ?? "{}") as Principal;
+  #fits(each: Found, here: string | undefined, group: boolean): boolean {
+    // Compare the address saved at delivery. Replies can have gone to a fallback address.
+    if (each.kind === "s") return here !== undefined && placeOf(each.target) === here;
     const data = JSON.parse(each.data ?? "{}") as Record<string, unknown>;
-    if (by.kind !== "human" || !["card", "question", "reply_only", "routed_from", "about_question"].every((name) => data[name] === undefined)) return false;
-    if (from !== undefined && from !== by.id) return false;
+    if (group && (!here || placeOf(each.target) !== here || data.group !== true)) return false;
     return this.#b.stillStands({ id: each.id, data: each.data } as InboxRow);
   }
 
   /** Rows of the conversation before a point, latest first: people's messages that are done with, and the agent's words as they arrived. */
-  #page(sessionId: string, since: number, before: { at: number; kind: string; id: number } | undefined, query: string, limit: number): Found[] {
+  #page(sessionId: string, since: number, before: { at: number; kind: string; id: number } | undefined, terms: string[], from: string | undefined, authors: string[], limit: number): Found[] {
+    const answers = this.#s.answers;
+    const bodyOnly = answers === "group_answers" && terms.length > 0 ? "AND s.restricted = 0" : "";
     return this.#s.rows<Found>(
       `SELECT * FROM (
-         SELECT 'm' AS kind, id, received_at AS at, text, principal, data, NULL AS target FROM inbox
-           WHERE kind = 'message' AND status = 'done' AND text IS NOT NULL AND text != '' AND session_key = (SELECT session_key FROM sessions WHERE id = ?1)
+         SELECT 'm' AS kind, id, received_at AS at, text, principal, data, reply_to AS target FROM inbox
+           WHERE status = 'done' AND ${ORDINARY} AND session_key = (SELECT session_key FROM sessions WHERE id = ?1)
              AND received_at >= ?2 AND (?3 IS NULL OR received_at <= ?3)
+             AND (?8 IS NULL OR (?8 != 'you' AND
+               (json_extract(principal, '$.id') = ?8 OR json_extract(principal, '$.display') = ?8 COLLATE NOCASE OR json_extract(principal, '$.id') IN (SELECT value FROM json_each(?9)))))
          UNION ALL
-         SELECT 's', s.outbox_id, s.sent_at, s.text, NULL, NULL, o.target FROM said s LEFT JOIN outbox o ON o.id = s.outbox_id WHERE s.session_id = ?1 AND s.text != '' AND s.sent_at >= ?2 AND (?3 IS NULL OR s.sent_at <= ?3)
-           AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.subject = s.receipt_subject AND r.deleted = 1)
+         SELECT 's', s.outbox_id, s.sent_at, s.text, NULL, NULL, s.target FROM ${answers} s WHERE (?8 IS NULL OR ?8 = 'you') ${bodyOnly} AND s.session_id = ?1 AND s.text != '' AND s.sent_at >= ?2 AND (?3 IS NULL OR s.sent_at <= ?3)
+           AND ${NOT_TAKEN_BACK}
        )
        -- (The bounds in time stand in each half as well, where its index can use them; here, the exact place to go on from.)
-       WHERE (?3 IS NULL OR at < ?3 OR (at = ?3 AND (kind < ?4 OR (kind = ?4 AND id < ?5)))) AND (?6 = '' OR instr(lower(text), lower(?6)) > 0)
+       WHERE (?3 IS NULL OR at < ?3 OR (at = ?3 AND (kind < ?4 OR (kind = ?4 AND id < ?5)))) AND NOT EXISTS (SELECT 1 FROM json_each(?6) word WHERE instr(lower(text), lower(word.value)) = 0)
        ORDER BY at DESC, kind DESC, id DESC LIMIT ?7`,
       sessionId,
       since,
       before?.at ?? null,
       before?.kind ?? "",
       before?.id ?? 0,
-      query,
+      JSON.stringify(terms),
       limit,
+      from || null,
+      JSON.stringify(authors),
     );
   }
 }

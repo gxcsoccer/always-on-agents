@@ -16,7 +16,7 @@
  * Outbound: replies as the bot, using the app's tenant_access_token. An approval question goes out
  * as a card, and is replaced by a closed card once it is decided or withdrawn.
  */
-import { mentionsOf, emphasised } from "./markdown";
+import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { type FeishuApp, registry } from "../registry";
@@ -24,7 +24,14 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { markOf, type ApprovalQuestion, type Connector, type Invitation, DeliveryDeferred, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Quoted, type Receipt, type Shows } from "./types";
+import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
+
+/**
+ * A choice pressed on a card a plugged-in connector had shown, put to those connectors. Reached
+ * through the list of connectors, which is put together from this module among others: asked for
+ * only when a press arrives.
+ */
+const pressedBy = async (env: Env, source: string, by: Presser, press: string): Promise<Pressed | undefined> => (await import("./index")).pressed(env, source, by, press);
 
 export const feishuConnector: Connector = {
   name: "feishu",
@@ -87,7 +94,7 @@ export const feishuConnector: Connector = {
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
   // Feishu drops a repeat of the same message within an hour.
-  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
+  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, kindOf: kindOfFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
   tools: [readDocument],
   holds: (env, scope, condition, generation) => authorisationHolds(env, scope, condition, generation),
 };
@@ -162,6 +169,25 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
+    // A choice on a card another connector had shown: a signed action of its own, handed to that
+    // connector with who pressed. It is not a message, starts no run and reaches no model; and it
+    // is never taken for an answer to an approval question (told apart before anything else, by
+    // what kind of button it says it is, which decides nothing more than which branch this is).
+    if (body.event?.action?.value?.aoa === "press") {
+      const press = pressOf(app, body);
+      if (!press) return { toast: { type: "error", content: "这个操作无法处理" } };
+      const deciding: Promise<{ type: string; content: string }> = pressedBy(env, "feishu", press.by, press.press).then(
+        (answer) => (answer ? { type: answer.ok ? "info" : "warning", content: answer.say } : { type: "error", content: "这张卡片已经失效，或者不是发给你的" }),
+        () => {
+          // Nothing of the error is logged: it can quote what was to be decided on.
+          console.log(JSON.stringify({ feishu_press_not_decided: true, app: app.app_id }));
+          return { type: "error", content: "没能处理你的选择，请再点一次" };
+        },
+      );
+      const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
+      if (toast === "slow") defer?.(deciding);
+      return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次" } : toast };
+    }
     const pressed = normalizeCardAction(app, body);
     if (!pressed) return { toast: { type: "error", content: "这个操作无法处理" } };
     // The press is filed before the person is told it was received: a refusal that was shown as
@@ -321,7 +347,7 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
     const may = typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id) && id.toLowerCase() !== "all" && id !== app.bot_open_id && ((each.mentioned_type === "user" && each.tenant_key === sender.tenant_key) || each.mentioned_type === "bot");
     return may ? id : "";
   };
-  const listed = mentions.filter((each: any) => each?.id?.open_id !== app.bot_open_id).map((each: any) => ({ name: token(each.name), of: each }));
+  const listed = mentions.filter((each: any) => each?.id?.open_id !== app.bot_open_id).map((each: any) => ({ name: mentionToken(each.name), of: each }));
   const mentioned = [...new Map([...shown, ...listed].map((each) => [`${whose(each.of)} ${each.name}`, { id: whose(each.of), name: each.name }])).values()];
 
   // A topic thread is a conversation of its own. An ordinary reply to a message is not: it stays in
@@ -375,20 +401,20 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
         // cannot be told from a reply to it, and an answer has to use the button or the code.
         // When they wrote it, by Feishu's clock: it can reach here later than things that happened after.
         ...(Number.isFinite(Number(message.create_time)) && Number(message.create_time) > 0 ? { written_at: Number(message.create_time) } : {}),
+        ...(group && thread && typeof message.root_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(message.root_id)
+          ? { thread_origin: { session: "chat", subject: `feishu:message:${message.root_id}`, target: { connector: "feishu", address: { app_id: app.app_id, chat_id: message.chat_id } } } }
+          : {}),
         ...(!message.thread_id && typeof (message.parent_id || message.root_id) === "string" ? { replies_to: `feishu:message:${message.parent_id || message.root_id}` } : {}),
         // Said by Feishu to be the message this was written in reply to itself, not only where the exchange began.
         ...(!message.thread_id && typeof message.parent_id === "string" && message.parent_id !== "" ? { replied_directly: true } : {}),
       },
       reply_to: {
         connector: "feishu",
-        address: { app_id: app.app_id, chat_id: message.chat_id, ...(group ? { message_id: message.message_id, ...(thread ? { thread: "1" } : {}) } : {}) },
+        address: { app_id: app.app_id, chat_id: message.chat_id, ...(group ? { message_id: message.message_id, ...(thread ? { thread: "1", thread_id: thread } : {}) } : {}) },
       },
     },
   };
 }
-
-/** A display name squeezed into one token, so no word of it can be read as part of the message. */
-const token = (name: unknown) => `@${String(name ?? "").replace(/[^\p{L}\p{N}_-]/gu, "") || "someone"}`;
 
 /** The text of a message with its mention placeholders replaced, in one pass; the bot's own is dropped. Each name it shows for one is told to `showed`, with whose the list says it is. */
 function named(text: string, mentions: any[], own: (string | null)[], showed?: (name: string, of?: any) => void): string {
@@ -402,7 +428,7 @@ function named(text: string, mentions: any[], own: (string | null)[], showed?: (
       // An event carries the id as { open_id }; a message that was asked for, as the id itself, and a bot's as its app id.
       const id = typeof mention?.id === "string" ? mention.id : mention?.id?.open_id;
       if (typeof id === "string" && own.includes(id)) return " ";
-      const name = mention ? token(mention.name) : "@unknown";
+      const name = mention ? mentionToken(mention.name) : "@unknown";
       showed?.(name, mention);
       return name;
     })
@@ -620,8 +646,8 @@ function flat(post: any, mentions: any[] = [], own: (string | null)[] = [], show
       const id = meant ? idOf(meant) : each.user_id;
       if (typeof id === "string" && own.includes(id)) return " ";
       // (The name it is shown by, and whose the list says it is, are said together to whoever asks.)
-      showed?.(token(meant?.name ?? each.user_name), meant);
-      return `${token(meant?.name ?? each.user_name)} `;
+      showed?.(mentionToken(meant?.name ?? each.user_name), meant);
+      return `${mentionToken(meant?.name ?? each.user_name)} `;
     }
     if (each?.tag === "img" || each?.tag === "media") return each.tag === "img" ? PICTURE : "[a video, which I cannot see yet]";
     return `[${String(each?.tag ?? "?")}]`;
@@ -682,6 +708,43 @@ export function asideFeishu(origin: Record<string, string>, person: string, from
 export function underFeishu(target: Target): string | undefined {
   const { message_id: messageId, thread, visible_to: only, open_id: openId } = target.address;
   return target.connector === "feishu" && messageId && /^[A-Za-z0-9_-]{1,100}$/.test(messageId) && thread !== "1" && !only && !openId ? `feishu:message:${messageId}` : undefined;
+}
+
+/**
+ * The place of a conversation's own, from an address it was once answered at (see Channel.settled).
+ * A chat's own conversation: the chat, under no message, where the address is of the very chat the
+ * scope is. A thread's: the message the address names, in the thread, where the address is of that
+ * chat, says it is in a thread, and does not say another thread than the conversation's (an address
+ * from before threads were named in them says none: it was taken from a message of that conversation,
+ * which is what puts a message in it). A person's own chat with the app: that chat, where the scope
+ * is a person's and the conversation is their private one through that very app.
+ */
+export function settledFeishu(scope: Scope, sessionKey: string, target: Target): Target | undefined {
+  const { app_id: appId, chat_id: chatId, open_id: openId, message_id: messageId, thread, thread_id: threadId, visible_to: only } = target.address;
+  const plain = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value);
+  if (target.connector !== "feishu" || !plain(appId) || only) return undefined;
+  if (scope.kind === "chat") {
+    if (chatId !== scope.id || openId) return undefined;
+    if (sessionKey === "chat") return thread === "1" ? undefined : { connector: "feishu", address: { app_id: appId, chat_id: chatId } };
+    const of = /^thread:([A-Za-z0-9_-]{1,100})$/.exec(sessionKey)?.[1];
+    if (!of || thread !== "1" || !plain(messageId) || (threadId !== undefined && threadId !== of)) return undefined;
+    return { connector: "feishu", address: { app_id: appId, chat_id: chatId, message_id: messageId, thread: "1", thread_id: of } };
+  }
+  if (scope.kind === "user" && sessionKey.startsWith("private:feishu:") && sessionKey.includes(JSON.stringify(["app_id", appId])) && thread !== "1") {
+    if (plain(chatId) && !openId) return { connector: "feishu", address: { app_id: appId, chat_id: chatId } };
+    if (plain(openId) && !chatId && openId === scope.id) return { connector: "feishu", address: { app_id: appId, open_id: openId } };
+  }
+  return undefined;
+}
+
+/** What kind of place an address is (see Channel.kindOf). A person's own chat with the app is addressed as a chat is: which it is, the scope says. */
+export function kindOfFeishu(scope: Scope, target: Target): PlaceKind | undefined {
+  const { chat_id: chatId, open_id: openId, message_id: messageId, thread, visible_to: only } = target.address;
+  if (target.connector !== "feishu") return undefined;
+  if (only) return "private_interaction";
+  if (openId || (chatId && scope.kind === "user")) return "private_chat";
+  if (!chatId) return undefined;
+  return thread === "1" ? "thread" : messageId ? "reply" : "chat";
 }
 
 export async function deliverFeishu(env: Env, scope: Scope, target: Target, message: OutboundMessage): Promise<Receipt | void> {
@@ -773,7 +836,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify(body),
       });
-  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; data?: { message_id?: string } };
+  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; data?: { message_id?: string; parent_id?: string } };
   const said = `Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`;
   // Not now, which is not no: too many requests (it may say for how long), or the app's token
   // lapsed before its time (forgotten, so the next attempt asks for a fresh one). Nothing was posted.
@@ -786,6 +849,9 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
     await forgetTenantAccessToken(env, appId, token);
     throw new DeliveryDeferred(said, Date.now());
   }
+  // The message this was a reply to has been taken back (230011), or its thread is not there (230019): the place is gone.
+  // (That a message cannot be seen, 230050, does not say it is gone.)
+  if (response.status < 500 && (result.code === 230011 || result.code === 230019)) throw new DeliveryGone(said);
   // Feishu answered and said no: nothing was posted. A failure on its side leaves that open.
   if (response.status < 500 && typeof result.code === "number" && result.code !== 0) throw new DeliveryRejected(said);
   if (!response.ok || result.code !== 0) throw new Error(said);
@@ -795,22 +861,56 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   // (A card shown to one person was taken all the same: there is no finding it again, and no second one is made for that.)
   if (!result.data?.message_id && !only) throw new Error("Feishu accepted the message without naming it");
   if (!result.data?.message_id) return undefined;
-  return { subject: `feishu:message:${result.data.message_id}`, holder: "" };
+  // The reply endpoint confirms the physical parent even inside a topic. Archiving
+  // that fact does not make a later topic post a direct answer to this message.
+  const parent = !only && messageId && (result.data.parent_id || messageId);
+  return { subject: `feishu:message:${result.data.message_id}`, holder: "", ...(parent ? { in_reply_to: `feishu:message:${parent}` } : {}) };
 }
 
 /** A card with a title, words, one button that opens a link, and a note: for what another connector asks to have shown. */
 function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
-  return {
+  // What is put before the person to decide on is shown whole or not at all: never cut.
+  const whole = (content: string) => ({ tag: "plain_text", content });
+  // A choice carries its one opaque word and nothing else: no chat, no person, no request. Who
+  // pressed it is Feishu's to say, in its signed callback (see `pressOf`).
+  const choices = (invitation.choices ?? []).map((each) => ({ tag: "button", text: plain(each.label), type: each.kind === "go" ? "primary" : "default", value: { aoa: "press", press: each.press } }));
+  const card = {
     // So that it can be replaced once it is over.
     config: { wide_screen_mode: true, update_multi: true },
     header: { template: "blue", title: plain(invitation.title) },
     elements: [
       { tag: "div", text: plain(invitation.text) },
-      { tag: "action", actions: [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] },
+      ...(invitation.parts ?? []).flatMap((each) => [{ tag: "hr" }, { tag: "div", text: whole(`${each.label}\n${each.text}`) }]),
+      ...(invitation.parts?.length ? [{ tag: "hr" }] : []),
+      ...(invitation.action || choices.length > 0 ? [{ tag: "action", actions: [...(invitation.action ? [{ tag: "button", text: plain(invitation.action.label), type: "primary", url: invitation.action.url }] : []), ...choices] }] : []),
       ...(invitation.note ? [{ tag: "note", elements: [plain(invitation.note)] }] : []),
     ],
   };
+  // Feishu takes a card of up to 30 KB. One whose parts do not fit is not sent: a person is never asked to decide on less than all of it.
+  if (invitation.parts?.length && new TextEncoder().encode(JSON.stringify(card)).length > MAX_CARD_BYTES) throw new DeliveryRejected("what is to be decided on is too long to be shown whole on a card");
+  return card;
+}
+
+/** Feishu's limit for a card, in bytes of its content, with a margin for the rest of the request. */
+export const MAX_CARD_BYTES = 28_000;
+
+/**
+ * A press of a choice on a card another connector had shown (see `Invitation.choices`): who
+ * pressed, as Feishu's callback says (never the card), and the one opaque word the choice carried.
+ * Through this app and no other; of the organisation the callback is of. Where it was pressed
+ * (`context.open_chat_id`) is not read at all: a card sent to a person directly is pressed in
+ * their own chat with the bot, which is not where they asked, and nothing is decided by it.
+ */
+export function pressOf(app: FeishuApp, body: any): { by: Presser; press: string } | undefined {
+  const { operator, action } = body.event ?? {};
+  const value = action?.value;
+  if (!value || typeof value !== "object" || value.aoa !== "press") return undefined;
+  if (body.header?.app_id !== app.app_id || typeof operator?.tenant_key !== "string" || !operator.tenant_key || operator.tenant_key !== body.header?.tenant_key) return undefined;
+  const openId: unknown = operator.open_id;
+  if (typeof openId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(openId)) return undefined;
+  if (typeof value.press !== "string" || !/^[A-Za-z0-9_-]{20,100}$/.test(value.press) || Object.keys(value).some((key) => key !== "aoa" && key !== "press")) return undefined;
+  return { by: { tenant: app.tenant, origin: { app_id: app.app_id, tenant_key: operator.tenant_key }, person: openId }, press: value.press };
 }
 
 /** Feishu's limit for a post, in bytes of the request, with a margin. */
@@ -912,7 +1012,7 @@ export async function unreceivedFeishu(env: Env, _scope: Scope, event: { data?: 
  * nothing of the invitation is kept to repeat. One shown to a single member of a chat cannot be
  * replaced, only taken away, and is.
  */
-export async function closeInvitationFeishu(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over"): Promise<boolean> {
+export async function closeInvitationFeishu(env: Env, target: Target, receipt: Receipt, interaction: string, how: "used" | "over", ended?: Ended): Promise<boolean> {
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt.subject)?.[1];
   const appId = target.address.app_id;
   if (!messageId || !appId) return false;
@@ -921,7 +1021,8 @@ export async function closeInvitationFeishu(env: Env, target: Target, receipt: R
   if (await invitationFor(env, interaction)) return false;
   const plain = (content: string) => ({ tag: "plain_text", content });
   // "over" says no more than that: whoever sees it may have had what they asked for meanwhile.
-  const [template, title, text] = how === "used" ? ["green", "已授权", "授权已完成，不需要再操作。"] : ["grey", "授权入口已关闭", "这张卡片不用再点了。"];
+  // (In the words of whoever made it, where it said how it ended: fixed words of its own, and no button.)
+  const [template, title, text] = ended ? [ended.tone === "done" ? "green" : "grey", ended.title.slice(0, 100), ended.text.slice(0, 500)] : how === "used" ? ["green", "已授权", "授权已完成，不需要再操作。"] : ["grey", "授权入口已关闭", "这张卡片不用再点了。"];
   const card = { config: { wide_screen_mode: true, update_multi: true }, header: { template, title: plain(title) }, elements: [{ tag: "div", text: plain(text) }] };
   const token = await tenantAccessToken(env, appId);
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" };
