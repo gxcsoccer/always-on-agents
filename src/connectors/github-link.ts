@@ -112,6 +112,8 @@ async function judged(env: Env, invitation: ChatLinkInvitation, token: string): 
     const facts = await chatFactsFor(env, invitation.app_id, invitation.chat);
     if (chatIs(facts, invitation.tenant_key) !== "internal") return "chat_not_internal";
     const seen = await github(token, `/repos/${invitation.repo}`);
+    // (Trouble in asking is not an answer. What is shown is the same; only what is noted of it differs.)
+    if (!seen.ok && seen.status !== 404 && seen.status !== 401) return "unknown";
     const theirs = (seen.ok ? await seen.json().catch(() => null) : null) as { id?: unknown; full_name?: unknown; permissions?: { admin?: unknown } } | null;
     if (!theirs || typeof theirs.id !== "number" || typeof theirs.full_name !== "string" || theirs.full_name.toLowerCase() !== invitation.repo) return "repo_unseen";
     if (theirs.permissions?.admin !== true) return "not_admin";
