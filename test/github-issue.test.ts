@@ -1987,6 +1987,26 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       expect(backOf()).toEqual([14]);
     });
 
+    it("says the card is over, not to use its address, where it was settled in a browser while a press that came to nothing was being looked into", async () => {
+      const ann = await connected();
+      admin(ann.account);
+      admin(14);
+      const chat = fresh();
+      const { id, word } = await invited(chat);
+      const html = await (await signIn(id, 14)).text();
+      // As GitHub is asked for the press, the page confirms; and GitHub cannot say whose account the presser's is.
+      world.userDown = true;
+      world.duringRepo = async () => {
+        world.duringRepo = undefined;
+        expect((await post("link/confirm", confirmOf(html))).status).toBe(200);
+      };
+      const answered = await press(word, ann);
+      world.userDown = false;
+      expect(answered.type).toBe("error");
+      expect(answered.content).not.toBe(REFUSED);
+      expect(await links(chat)).toEqual([PRIVATE]);
+    });
+
     it("takes a link away on a press the same way, and only the very link: not one taken away and made again since", async () => {
       const ann = await connected();
       admin(ann.account);
