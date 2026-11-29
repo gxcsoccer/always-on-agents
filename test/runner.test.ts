@@ -1766,6 +1766,9 @@ describe("the run loop, by itself", () => {
       // stands. Which work is its own is told by the request's own name on it: other work of the conversation, begun
       // in the same moment, is not it; its own is, whenever it was begun (a call made again finds the work made before).
       for (const [op, status, queued, at, said] of [
+        ["req_1", "dispatching", "let through", 0, "notice:handedUnconfirmed"],
+        ["req_1", "failed", "let through", 0, "notice:notAnswered"],
+        ["req_1", "failed", true, 0, "notice:notAnswered"],
         ["req_1", "running", false, -1, "notice:underWay"],
         ["req_1", "succeeded", false, 0, "notice:underWay"],
         ["req_1", "dispatching", true, 0, "notice:handedQueued"],
@@ -1781,7 +1784,7 @@ describe("the run loop, by itself", () => {
           const run = store.rows<{ session_id: string; started_at: number }>("SELECT session_id, started_at FROM runs WHERE id = ?", id)[0];
           const key = store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", run.session_id)[0].session_key;
           store.sql.exec("INSERT INTO tasks (id, op_id, worker, title, brief, session_key, requested_by, status, created_at, updated_at) VALUES ('t1', ?, 'sandbox', 't', 'b', ?, 'p', ?, ?, 1)", op, key, status, run.started_at + at);
-          if (queued) store.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES ('t1', '{}', 0)");
+          if (queued) store.sql.exec("INSERT INTO task_queued (task_id, options, next_at, started_at) VALUES ('t1', '{}', 0, ?)", queued === true ? null : 1);
           await runner.execute(id);
           expect(of("draft"), `${op} ${status} ${queued}`).toEqual([["req_1", id, said]]);
         });
