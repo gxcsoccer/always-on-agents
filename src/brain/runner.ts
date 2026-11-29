@@ -825,12 +825,13 @@ export class Runner {
       this.#s.sql.exec("DELETE FROM meta WHERE key LIKE 'waited:%' AND json_valid(value) AND json_extract(value, '$.run') = ?", runId);
       const carried = this.#b.requests.continuationOf(runId);
       if (carried?.status === "resuming") {
-        // A run that stopped without answering has not answered: the person is told so. Unless it handed work on
-        // while it ran (one run at a time here, so work begun in this conversation since it started is its own):
-        // then what comes of the work is the answer, and they are told that it is under way.
+        // A run that stopped without answering has not answered: the person is told so. Unless the hand-over it
+        // carried on was made: then what comes of that work is the answer, and they are told how it stands. Which
+        // work that is, is known exactly: a hand-over carried on is made under the request's own name (see run-tools).
         if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ? AND status = 'draft'", `answer:${carried.id}`).length === 0) {
-          const began = this.#s.rows("SELECT 1 FROM tasks WHERE session_key = (SELECT session_key FROM sessions WHERE id = ?) AND created_at >= (SELECT started_at FROM runs WHERE id = ?) AND status IN ('dispatching', 'unconfirmed', 'running', 'needs_input', 'succeeded') LIMIT 1", run.session_id, runId).length > 0;
-          this.#b.requests.draft(carried, run, this.#b.outbox.notice(began ? "underWay" : "notAnswered", run.session_id));
+          const handed = this.#s.rows<{ status: string; queued: number }>("SELECT status, EXISTS (SELECT 1 FROM task_queued WHERE task_id = tasks.id) AS queued FROM tasks WHERE op_id = ?", carried.id)[0];
+          const how = !handed ? "notAnswered" : handed.queued ? "handedQueued" : ["running", "needs_input", "succeeded"].includes(handed.status) ? "underWay" : ["dispatching", "unconfirmed"].includes(handed.status) ? "handedUnconfirmed" : "notAnswered";
+          this.#b.requests.draft(carried, run, this.#b.outbox.notice(how, run.session_id));
         }
         // Whom the answer reminds is settled now that it is let go, and taken for the thing in this same step.
         const draft = this.#s.rows<{ notify: string | null }>("SELECT notify FROM outbox_reminds WHERE idem = ? AND mention IS NULL", `answer:${carried.id}`)[0];
