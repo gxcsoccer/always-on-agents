@@ -490,14 +490,26 @@ export const TIMER_TO_BE_SET_ANEW = 2;
  * and what it answered (the one that makes `group_answers`), as a database may have run it in an
  * earlier form: with some of those columns, or with the view made without them. Whatever is
  * missing is added and filled as that step fills it, and the view is made again as it is now.
- * Nothing is changed where everything is there. Run once, as a step of its own.
+ *
+ * Such a database is known by what the step as it is leaves behind and the earlier forms did not:
+ * the view showing `restricted`, and the mark of which deliveries were made before it. There,
+ * whatever was kept until now of whether words may be given again was kept without what makes
+ * that sure (a turn made private after it had spoken was not marked back): all of it is taken as
+ * not known, which is how what was said before the step is taken anyway, and the mark is set at
+ * what has been queued so far, sent or not. Nothing is changed where everything is there. Run
+ * once, as a step of its own.
  */
 function repairAnswers(sql: SqlStorage): void {
   const step = MIGRATIONS.find((each) => each.includes("CREATE VIEW group_answers AS"))!;
   const view = step.slice(step.lastIndexOf("CREATE VIEW group_answers AS"));
   const has = new Set((sql.exec("SELECT name FROM pragma_table_info('said')").toArray() as { name: string }[]).map((each) => each.name));
   for (const [column, type] of [["restricted", "INTEGER"], ["target", "TEXT"], ["in_reply_to", "TEXT"]] as const) if (!has.has(column)) sql.exec(`ALTER TABLE said ADD COLUMN ${column} ${type}`);
-  sql.exec("INSERT OR IGNORE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox");
+  const shown = new Set((sql.exec("SELECT name FROM pragma_table_info('group_answers')").toArray() as { name: string }[]).map((each) => each.name));
+  const marked = sql.exec("SELECT 1 FROM meta WHERE key = 'legacy_delivery_through'").toArray().length > 0;
+  if (!shown.has("restricted") || !marked) {
+    sql.exec("UPDATE said SET restricted = NULL WHERE restricted IS NOT NULL");
+    sql.exec("INSERT OR REPLACE INTO meta(key,value) SELECT 'legacy_delivery_through', CAST(coalesce(max(id),0) AS TEXT) FROM outbox");
+  }
   if (!has.has("target")) sql.exec("UPDATE said SET target = (SELECT target FROM outbox WHERE outbox.id = said.outbox_id AND status = 'sent') WHERE target IS NULL");
   if (!has.has("in_reply_to"))
     sql.exec(

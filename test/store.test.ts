@@ -28,7 +28,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
         store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at) VALUES (1, 's', 'old words', 1)");
       } else {
         store.sql.exec("INSERT INTO said (outbox_id, session_id, text, sent_at, target, in_reply_to, restricted) VALUES (1, 's', 'old words', 1, ?, 'feishu:message:om_root', 0)", target);
-        if (how !== "as it should be") store.sql.exec("DROP VIEW group_answers; CREATE VIEW group_answers AS SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.text FROM said a");
+        // (As the earlier form left it: the three columns, the view made without one of them, and no mark of what came before.)
+        if (how !== "as it should be") store.sql.exec("DROP VIEW group_answers; CREATE VIEW group_answers AS SELECT a.outbox_id, a.run_id, a.session_id, a.sent_at, a.text FROM said a; DELETE FROM meta WHERE key = 'legacy_delivery_through'");
       }
       // The view read as the code reads it fails on such a database, before the step.
       const read = () => store.rows<{ restricted: number | null; text: string }>("SELECT s.restricted, s.text, s.target, s.in_reply_to FROM group_answers s WHERE s.session_id = 's'");
@@ -36,8 +37,10 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("UPDATE meta SET value = '48' WHERE key = 'schema_version'");
       migrate(state.storage);
       expect(store.meta("schema_version")).toBe(String(MIGRATIONS.length));
-      expect(read()).toEqual([how === "without the columns" ? expect.objectContaining({ restricted: null, target, in_reply_to: "feishu:message:om_root", text: expect.stringContaining("An answer was delivered here") }) : { restricted: 0, text: "old words", target, in_reply_to: "feishu:message:om_root" }]);
-      expect(store.meta("legacy_delivery_through")).toBeDefined();
+      // What such a database kept of whether words may be given again is taken as not known; one that is whole keeps it.
+      expect(read()).toEqual([how !== "as it should be" ? expect.objectContaining({ restricted: null, target, in_reply_to: "feishu:message:om_root", text: expect.stringContaining("An answer was delivered here") }) : { restricted: 0, text: "old words", target, in_reply_to: "feishu:message:om_root" }]);
+      // (And the mark of what was delivered before stands at everything queued so far.)
+      expect(store.meta("legacy_delivery_through")).toBe(how === "as it should be" ? "0" : "1");
       // Run again, it changes nothing.
       store.sql.exec("UPDATE meta SET value = '48' WHERE key = 'schema_version'");
       migrate(state.storage);
