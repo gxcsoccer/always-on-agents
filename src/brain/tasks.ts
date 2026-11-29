@@ -371,14 +371,13 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
-        // (What it would be done with once it can be is lent for it alone: nothing follows such work, said before anyone is asked to do anything.)
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
 
       if (prepared.kind === "bound") {
-        // Nothing is named to follow work that is bound: what would follow is done later, on the
-        // strength of whatever stands then, and what this work was bound to may be gone by then.
+        // (Something may be named to follow work that is bound, as any other: it is done by the run that brings the
+        // work's result, which reads that result only while what the work was bound to still stands.)
         // What it is bound to has to be something that can be kept and read again as it was given:
         // settled here, before anything is written, and kept as it is written out now.
         const record = prepared.record as unknown;
@@ -400,7 +399,6 @@ export class Tasks implements Wakes {
       // that work: lent under it and no other, and what it says is said only while it stands.
       if (prepared.kind === "ordinary" && from !== null) {
         const earlier = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ? AND task_id IN (SELECT task_id FROM task_lends_shared)", from)[0];
-        // (And nothing is named to follow it, as nothing is named to follow any bound work.)
         if (earlier) bound = { record: earlier.record, by, shared: true, options: mine };
       }
     }
@@ -1634,7 +1632,10 @@ export class Tasks implements Wakes {
         session_key: task.session_key,
         principal: { kind: "worker", id: taskId, explicit: false },
         text: guard ? `[Task ${taskId}: "${String(task.title)}"] ${GUARDED[kind] ?? "reported something."} What it says is not given here: read it with work_status (or task_status), which says it only while what the work was allowed under still stands.` : renderWorkerEvent(task, kind, body),
-        data: guard ? { task_id: taskId, guarded: true } : { task_id: taskId, ...body },
+        // (Of what is read only under a condition, nothing the worker said is kept with the event. What its host
+        // counted of the work, which repository it was on and when it began are not the worker's words: kept, for
+        // whatever was named to follow the work and is held to what the work is seen to have done.)
+        data: guard ? { task_id: taskId, guarded: true, ...(body.github_reads && typeof body.github_reads === "object" ? { github_reads: body.github_reads } : {}), ...(typeof body.repository === "string" ? { repository: body.repository } : {}), ...(typeof body.first_at === "number" ? { first_at: body.first_at } : {}) } : { task_id: taskId, ...body },
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });

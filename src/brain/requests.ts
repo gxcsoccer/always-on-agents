@@ -978,6 +978,12 @@ export class Requests implements Wakes {
     return [...new Map(whole.map((each) => [each.identity, { connector: each.connector, tool: each.tool, args: each.args, identity: each.identity }])).values()];
   }
 
+  /** The pieces of work whose words this run read under a condition (see RunTools' reading of a task). */
+  worksRead(runId: string): string[] {
+    const noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]") as { work?: unknown }[];
+    return [...new Set(noted.flatMap((each) => (typeof each.work === "string" ? [each.work] : [])))];
+  }
+
   /** What this run's reads were made under. */
   guards(runId: string): Guard[] {
     const noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]") as (Source & { until?: unknown })[];

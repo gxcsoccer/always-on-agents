@@ -3056,6 +3056,33 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.writes).toHaveLength(before + 1);
   });
 
+  it("holds what follows work done under a chat's link to its condition by what the work is seen to have done, which is kept with the result though the work's words are not", async () => {
+    const ann = someone();
+    await authorised(ann);
+    world.repos.get(PRIVATE)!.members.push(ann.account);
+    const room = "oc_cond";
+    await registry().linkChatRepo(TENANT, room, PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    const here = ann.at(room);
+    const before = world.writes.length;
+    const tried = async (reads: unknown) => {
+      model.replies([call("hand_over", { worker: "sandbox", title: "查时区相关的 issue", brief: "在这个仓库的 issue 里找和提醒时区有关的。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_create_issue:if_none_found"] })], [say("")]);
+      await here.says(`看看 ${PRIVATE} 有没有时区相关的 issue，没有就提一个`);
+      const id = toolOutputs()[0].work_id as string;
+      left.push({ stub: here.stub, id });
+      model.replies([call("work_status", { work_id: id })], [opens(PRIVATE, "提醒时间没有按用户时区换算", "提醒按 UTC 触发。")], ...done("看结果"));
+      await here.stub.taskEvent(id, 1, "result", { text: NONE, ...(reads === undefined ? {} : { github_reads: reads }) });
+      await rest(here.stub);
+      return toolOutputs().at(-1);
+    };
+    // No search is seen to have been made: not opened, whatever the work says.
+    expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
+    expect(world.writes).toHaveLength(before);
+    // One search, read from its first page to its last, with nothing found: opened, as her.
+    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { a: { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    expect(world.writes).toHaveLength(before + 1);
+    expect(world.writes.at(-1)).toMatchObject({ repo: PRIVATE });
+  });
+
   it("comments in the repository the work was done on, whatever other one the person has spoken of", async () => {
     const ann = someone();
     const alone = await authorised(ann);
@@ -4706,15 +4733,21 @@ describe("confirming an issue whose repository the person did not write out whol
     const id = toolOutputs()[0].work_id as string;
     expect(id).toEqual(expect.any(String));
     expect(only(room, ann)).toEqual([]);
-    // The work ends; the run that takes its result drafts the issue from it. Nothing is created: it is put before her, alone, whole.
-    model.replies([proposes(REPO, "Roadmap", "背景：……\n\n分阶段计划：……")], [say("")]);
-    await here.stub.taskEvent(id, 1, "result", { text: "计划：分四个阶段。" });
+    // The work ends. What it found is not given with the event: the run that takes it reads it (under the link,
+    // which stands), and drafts the issue from what it read. Nothing is created: it is put before her, alone, whole.
+    const FOUND = "可达性检查尚未完成，编号 R-4417。";
+    model.replies([call("work_status", { work_id: id })], [proposes(REPO, "Roadmap", `背景：${FOUND}\n\n分阶段计划：……`)], [say("")]);
+    await here.stub.taskEvent(id, 1, "result", { text: `计划：分四个阶段。${FOUND}` });
     await rest(here.stub);
+    // (It was not told what the work found until it read it; having read it, it could still do the one thing named to follow.)
+    expect(JSON.stringify(modelCalls.at(-3)!.input)).not.toContain("R-4417");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("R-4417");
+    expect(toolOutputs().at(-1)).toMatchObject({ waiting: true });
     expect(created()).toEqual([]);
     const card = only(room, ann).at(-1);
     expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
     expect(part(card, "标题")).toBe("Roadmap");
-    expect(part(card, "正文")).toBe("背景：……\n\n分阶段计划：……");
+    expect(part(card, "正文")).toBe(`背景：${FOUND}\n\n分阶段计划：……`);
     // She confirms: created once, as her.
     model.replies(...done("建好了"));
     expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
@@ -4722,6 +4755,7 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(created()).toHaveLength(1);
     expect(world.tokens.get(created()[0].bearer)).toMatchObject({ account: ann.account });
     expect(created()[0].body.title).toBe("Roadmap");
+    expect(created()[0].body.body).toContain("R-4417");
     // Pressed again: nothing more.
     await press(card, "confirm", { ...ann, chat: room });
     await after(here.stub);
