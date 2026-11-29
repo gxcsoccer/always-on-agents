@@ -1112,6 +1112,25 @@ describe("keeping a request that has to wait", () => {
       });
     });
 
+    it.each(["reached", "unknown"] as const)("an old %s notice stays suppressed after its delivery evidence is pruned", async (how) => {
+      await asking(async ({ requests, store, sent }, invite) => {
+        const cutoff = Date.now() - 30 * 86_400_000;
+        const idem = invite().idem;
+        store.sql.exec("UPDATE outbox SET status = ?, uncertain = ?, created_at = ? WHERE idem = ?", how === "reached" ? "sent" : "unverified", how === "reached" ? 0 : 1, cutoff - 1, idem);
+        requests.shown(invite() as never, how);
+        const line = sent(told("grant_1.nonce", "call_1"));
+        expect(line.status).toBe("pending");
+        expect(line.text).toMatch(how === "reached" ? /invitedElsewhere/ : /inviteUnknown/);
+        requests.endRequest("call_1", "void", "what it waited for was taken away");
+        expect(await requests.gate(line as never)).toBe("void");
+        store.sql.exec("DELETE FROM outbox WHERE status IN ('sent','dead','withdrawn','reconciling','void','unverified') AND created_at < ?",cutoff);
+        store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?",cutoff);
+        expect(sent(idem)).toBeUndefined();
+        expect(sent(line.idem).status).toBe("pending");
+        expect(await requests.gate(line as never)).toBe("void");
+      },({settings})=>{settings.noAside="1";});
+    });
+
     it("is one request when the same messages ask for the same thing twice over: one answer will come of it", async () => {
       await asking(({ requests, store, kept, hints }) => {
         const before = hints().length;

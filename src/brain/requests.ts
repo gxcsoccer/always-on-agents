@@ -793,12 +793,16 @@ export class Requests implements Wakes {
     if (row.interaction) return this.#s.rows("SELECT 1 FROM continuations WHERE interaction = ? AND status = 'waiting' AND until > ? LIMIT 1", row.interaction, Date.now()).length > 0 ? "send" : "void";
     // Word of how a way in fared is for a request that still waits on it, and for no other.
     const about = toldOf(String(row.idem));
-    // (And for one whose wait ended because what it waited for was taken away, where every sending of the way in
-    // certainly reached no one: the word then is that it did not arrive, which is why it ended, and is still owed.)
+    // (And one more: the word that the way in did not arrive, for a request whose wait ended because what it waited
+    // for was taken away. That is why it ended, and the word is still owed. Told by the line itself, which is one of
+    // the system's two fixed lines for that and nothing else: not by what is, or is no longer, kept of the sendings.)
     if (about) {
-      const of = this.#s.rows<{ status: string; until: number }>("SELECT status, until FROM continuations WHERE id = ? AND interaction = ? AND direct IN (1, 2)", about.request, about.interaction)[0];
-      const arrivedNowhere = () => this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", about.interaction).length === 0;
-      return of && ((of.status === "waiting" && of.until > Date.now()) || (of.status === "void" && arrivedNowhere())) ? "send" : "void";
+      const of = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND interaction = ? AND direct IN (1, 2)", about.request, about.interaction)[0];
+      if (!of) return "void";
+      if (of.status === "waiting" && of.until > Date.now()) return "send";
+      const didNotArrive = () => (["inviteNotSent", "inviteNotShown"] as const).some((which) => row.text === this.#b.notice(this.#line(of, which), of.session_id));
+      const mayHaveArrived = () => this.#s.rows("SELECT 1 FROM outbox WHERE interaction = ? AND (status NOT IN ('dead', 'void') OR uncertain != 0) LIMIT 1", about.interaction).length > 0;
+      return of.status === "void" && didNotArrive() && !mayHaveArrived() ? "send" : "void";
     }
     // Written after reading under a condition: not handed over once that is over. Asked last,
     // after everything else that is waited for, so nothing comes between its answer and the send.
