@@ -1445,7 +1445,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const link = (await registry().chatRepos(TENANT, room))[0];
     expect(started[0].args.lend).toEqual({ v: 1, kind: "github-chat", scope: scopeName({ tenant: TENANT, kind: "chat", id: room }), repo: PRIVATE, under: `link:${link.version}` });
     const said = hers.heard().join("\n");
-    expect(said).toContain(`这个群已绑定 GitHub 仓库 ${PRIVATE}`);
+    expect(said).toContain(`这个群绑定了 GitHub 仓库 ${PRIVATE}`);
     expect(said).toContain("@user31");
     expect(said).toContain("开始看了");
     // Told again (the telling is tried until it is known to have been heard): said once, started once.
@@ -1710,7 +1710,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     model.replies([asks()], [say("")]);
     await seenTo();
     await rest(hers.stub);
-    expect(hers.heard().join("\n")).toContain(`这个群与 GitHub 仓库 ${PRIVATE} 的绑定已解除`);
+    expect(hers.heard().join("\n")).toContain(`这个群与 GitHub 仓库 ${PRIVATE} 的绑定被解除了`);
     expect(await lendsTo(env as any, { scope: scopeName({ tenant: TENANT, kind: "chat", id: room }) }, PRIVATE, "read")).toBe(false);
     // Not on the model's word alone (the person did not name it); not a link the operator made; not alone with the agent.
     const other = ann.at(fresh());
