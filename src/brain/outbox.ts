@@ -82,6 +82,13 @@ export interface OutboxHost {
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
 }
 
+/** Which language words are written in, where they say: Chinese where there is any; otherwise English where there is a word of letters; nothing where there is neither, once addresses and names called out are set aside. */
+export function languageOf(text: string): "zh" | "en" | undefined {
+  const words = text.replace(/\S+:\/\/\S+/g, " ").replace(/@\S+/g, " ");
+  if (/[\u4e00-\u9fff]/.test(words)) return "zh";
+  return /[A-Za-z]{2,}/.test(words) ? "en" : undefined;
+}
+
 /**
  * The encoding a message is first sent with now. One whose sending began under an earlier one keeps
  * that (see `OutboundMessage.encoding`): 1 was the first a connector could choose by; 2 is where a
@@ -174,10 +181,19 @@ export class Outbox implements Wakes {
     if (Object.keys(kept).length > 0) this.#s.sql.exec("INSERT OR IGNORE INTO outbox_names (idem, names) VALUES (?, ?)", idem, JSON.stringify(kept));
   }
 
-  /** One of the system's fixed notices, in the language the person last wrote in in this conversation. */
+  /**
+   * One of the system's fixed notices, in the language last written in in this conversation: by
+   * the latest message that says, in its own words, which that is. One that is only figures and
+   * signs, an address, or a name called out ("1+1", a link, a mention) says nothing of it, and
+   * the one before it is looked at; a few back at most.
+   */
   notice(which: keyof typeof NOTICES, sessionId: string): string {
-    const last = this.#s.rows<{ text: string | null }>("SELECT text FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND session_key = (SELECT session_key FROM sessions WHERE id = ?) ORDER BY id DESC LIMIT 1", sessionId)[0]?.text ?? "";
-    return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
+    const recent = this.#s.rows<{ text: string }>("SELECT text FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND session_key = (SELECT session_key FROM sessions WHERE id = ?) ORDER BY id DESC LIMIT 8", sessionId);
+    for (const each of recent) {
+      const written = languageOf(each.text);
+      if (written) return NOTICES[which][written];
+    }
+    return NOTICES[which].en;
   }
 
   /** Whether a text is, word for word, the given fixed notice: in whichever language it was written in then. */

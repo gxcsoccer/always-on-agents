@@ -187,6 +187,22 @@ describe("the outbox, by itself", () => {
       });
     });
 
+    it("keep to that language after a message that says nothing of it: figures and signs, an address, a name called out", async () => {
+      await within(({ outbox, said }) => {
+        said("帮我看一下");
+        const chinese = outbox.notice("notAnswered", SESSION);
+        for (const nothing of ["1+1", "@agent 1+1", "https://github.com/acme/core", "👍", "@agent https://example.com/readme ?"]) {
+          said(nothing);
+          expect(outbox.notice("notAnswered", SESSION)).toBe(chinese);
+        }
+        // An address beside words of their own: the words say it.
+        said("https://github.com/acme/core look at this");
+        expect(outbox.notice("notAnswered", SESSION)).toMatch(/^I could not finish/);
+        said("https://github.com/acme/core 看看");
+        expect(outbox.notice("notAnswered", SESSION)).toBe(chinese);
+      });
+    });
+
     it("never fail the caller for having nowhere to go", async () => {
       await within(({ outbox, store, row }) => {
         store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES ('s2', 'ci', NULL, 1, 1)");
