@@ -1878,6 +1878,12 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("已绑定"), { interval: 5 });
       expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("授权");
       expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("press");
+      // What it says is what this card came to, not how things stand now; and once nothing is kept of the invitation,
+      // only that it is over. Never anything about authorising.
+      const { linkEnded } = await import("../src/connectors/github-link");
+      expect(await linkEnded(env as any, id)).toEqual({ title: "已绑定", text: "这次绑定已经确认，这张卡片不需要再操作。", tone: "done" });
+      await rowsOf(registry(), "DELETE FROM chat_link_invitations WHERE id = ?", id);
+      expect(await linkEnded(env as any, id)).toEqual({ title: "仓库绑定邀请已结束", text: "这张卡片不需要再操作。", tone: "off" });
       // (The work started here is ended: places for work are the tenant's, and few.)
       const before = model.remaining();
       model.replies([say("")]);

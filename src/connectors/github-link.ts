@@ -152,16 +152,23 @@ export async function linkCard(env: Env, id: string): Promise<Invitation | null>
 }
 
 /**
- * What an invitation's card is shown as once it is over, in words of its own: that the chat was
- * linked, or the link taken away, or that the invitation ran out or came to nothing. Never the
- * channel's words for an authorisation, which this is not.
+ * What an invitation's card is shown as once it is over, in words of its own: what this card came
+ * to (the chat was linked by it, or the link taken away by it), or that the invitation ran out or
+ * came to nothing. Said of the card and of then, never of how things stand now: the link may have
+ * been taken away, or made again, since. Where what it came to is no longer kept, or cannot be
+ * read just now, only that the invitation is over. Never the channel's words for an
+ * authorisation, which this is not. (Asked only of a card that can no longer be used.)
  */
 export async function linkEnded(env: Env, id: string): Promise<Ended | undefined> {
-  const ended = NAME.test(id) ? await registry(env).chatLinkEnded(id) : null;
-  if (!ended) return undefined;
-  if (ended.outcome === "linked" || ended.outcome === "already") return { title: "已绑定", text: "这个群现在可以使用这个仓库，不需要再操作。", tone: "done" };
-  if (ended.outcome === "unlinked") return { title: "已解除", text: "这个群不再能使用这个仓库，不需要再操作。", tone: "done" };
-  return { title: "这张卡片已失效", text: ended.kind === "link" ? "没有绑定。需要的话，请在群里重新提出。" : "没有解除。需要的话，请在群里重新提出。", tone: "off" };
+  if (!NAME.test(id)) return undefined;
+  const over: Ended = { title: "仓库绑定邀请已结束", text: "这张卡片不需要再操作。", tone: "off" };
+  const ended = await registry(env)
+    .chatLinkEnded(id)
+    .catch(() => null);
+  if (!ended) return over;
+  if (ended.outcome === "linked" || ended.outcome === "already") return { title: "已绑定", text: "这次绑定已经确认，这张卡片不需要再操作。", tone: "done" };
+  if (ended.outcome === "unlinked") return { title: "已解除", text: "这次解除已经确认，这张卡片不需要再操作。", tone: "done" };
+  return { title: "这张卡片已失效", text: ended.kind === "link" ? "这张卡片没有完成绑定。需要的话，请在群里重新提出。" : "这张卡片没有完成解除。需要的话，请在群里重新提出。", tone: "off" };
 }
 
 /** What is said to whoever pressed where the press settles nothing: the same words whatever the reason, and to them alone. */
