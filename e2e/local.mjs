@@ -143,7 +143,9 @@ const scenarios = {
         if (!timer) await new Promise((done) => setTimeout(done, 1_000));
       }
       const found = timer ? await p.hears((each) => each.text.includes(m) && each.at >= timer.due_at, { within: 120_000 }) : undefined;
-      return { ok: Boolean(found), timer: Boolean(timer), after_s: found ? Math.round((found.at - sent) / 1000) : null };
+      // And that very timer (by its id) has fired: a message made late by something else does not count.
+      const fired = found ? ((await p.scope()).timers ?? []).find((t) => t.id === timer.id)?.status === "done" : false;
+      return { ok: Boolean(found) && fired, timer: timer?.id ? "set" : "none", fired, after_s: found ? Math.round((found.at - sent) / 1000) : null };
     },
   },
   sandbox: {
