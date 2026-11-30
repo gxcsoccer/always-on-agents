@@ -1,0 +1,47 @@
+# 在本机验收群聊和仓库操作
+
+本机运行同一个 Worker 入口、Durable Objects 和沙箱容器。按下面的顺序接入外部服务，每一层都能独立验收。真实模型、飞书和 GitHub 仍是在线服务。
+
+| 要验证的行为 | 所需条件 | 通过的证据 |
+| --- | --- | --- |
+| 私聊答复、定时器、交办给沙箱 | Console、本地存储、可调用的模型和 Docker | 收到模型答复、到期后的第二条消息，以及容器实际执行的任务结果 |
+| 群里发问、话题内回答、点卡 | 单独发布的测试聊天应用、测试群和飞书出站 WebSocket | 客户端能看到答复落点，按钮触发对应操作；涉及他人身份的用例由第二个测试成员参与 |
+| 用户授权后在仓库建单 | 上一行的条件，加测试 GitHub App、测试仓和浏览器可访问的 HTTPS 回调 | 在测试仓核对 issue 数量和内容，在原话题核对回执 |
+| GitHub 事件进入本地 Brain | 测试 App 向公网 HTTPS 地址发送 webhook，安装登记在本地测试租户 | GitHub 有对应的 delivery，本地处理了该事件并产生预期效果 |
+
+## 启动与停止
+
+在干净的工作树安装锁定版本的依赖。按仓库快速开始准备 Docker 和模型，使用本次测试的管理密钥。为每批独立场景建一个新的本地状态目录；需要验证进程重启时，第二次启动沿用同一个目录。运行前选用空闲端口。[快速开始](../README.zh-CN.md#快速开始)
+
+```sh
+pnpm install --frozen-lockfile
+cp .dev.vars.example .dev.vars
+# 现在填写本地 .dev.vars 中的 OPENAI_API_KEY 和 ADMIN_KEY。
+E2E_STATE=$(mktemp -d)
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STATE"
+```
+
+另开终端运行 `curl -fsS http://127.0.0.1:8798/healthz`。用 README 的 Console 示例，把 `B` 改为这个地址，通过本地管理接口创建测试租户，保存此次返回的租户密钥。给任务加唯一标记，看见受理后继续用 Console 的 `after` 游标查询直至收到最终答复。测试结束时停止本次启动的 Wrangler 与隧道。状态目录中可能含授权和测试历史，按本次测试的保留需要处置。
+
+## 接入真实平台
+
+**飞书。** 在测试应用后台将事件和回调都配置为长连接，订阅 `im.message.receive_v1` 与 `card.action.trigger`，发布后把应用加入测试群。用本地管理接口登记到测试租户，并查询长连接状态。一个应用有多个在线客户端时，事件可能分给其中任何一个；每轮使用只连接本次测试实例的应用。只有测试个人文档授权时才需要另外登记 HTTPS 回调 `/v1/feishu/oauth/callback`。[飞书接入步骤](connectors.zh-CN.md#接入方式长连接推荐)
+
+**GitHub。** 仅在测试仓安装测试 App，按接入文档登记安装和 webhook 密钥。以个人名义发 issue 时，另配测试 App 的 `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、本地专用的 `GRANTS_KEY` 和 `PUBLIC_ORIGIN`。当前实现要求该 origin 使用 HTTPS。网页流程需要同时到达回调页和确认表单；给 App 增加 OAuth 回调不会把它现有的 webhook 改送到本机。[GitHub 安装步骤](connectors.zh-CN.md#用-github-app推荐) · [个人授权设计](design/github-as-the-person.zh-CN.md)
+
+| 接入场景 | 允许进入本地服务的路径 |
+| --- | --- |
+| 个人 GitHub OAuth | `GET /v1/github/oauth/callback`、`POST /v1/github/oauth/confirm` |
+| 从群里自助绑定仓库 | 在上述路径上增加 `GET /v1/github/link/<邀请>`、`POST /v1/github/link/<邀请>/login`、`POST /v1/github/link/confirm`；测试安装后的返回流程时还需 `GET /v1/github/setup` |
+| 接收 GitHub 事件 | `POST /v1/github/webhook` |
+| 测试飞书个人文档 OAuth | `GET /v1/feishu/oauth/callback` |
+
+本地管理、Console 和调试入口保留在回环地址。反复测试宜用固定的测试 HTTPS 域名，通过命名隧道按路径放行，其余路径返回 404。用临时域名时让隧道指向只转发上述路由的本地代理；域名变化后同步更新平台登记和 `PUBLIC_ORIGIN`，重新开始授权。开测前从公网地址验证所需路由能到达，且 `/v1/admin/tenants` 和 `/v1/console/users/test/messages` 都被入口挡住。[Cloudflare 隧道路由配置](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/)
+
+## 三组验收
+
+1. **#166，两张确认卡。** 在测试群的话题里，用一句话请求创建两条带不同标记的 issue。确认一张，取消另一张；查询测试仓，只有确认的那一条，链接回到原话题。另起一轮分别确认两张，各建一条。记录卡片数、实际写入数和结果落点。[PR #166](https://github.com/gxcsoccer/always-on-agents/pull/166)
+2. **#165，群聊上下文。** 逐项执行 §0.2 的 A1、A2、B、C、E、G。撤权场景先用合成材料证明授权有效时能读到唯一标记，再撤权，用本地测试探针在模型输入边界检查该标记是否出现，只输出布尔值。测试另一名成员在两类话题里追问、非本人按卡、取消和过期，记录输入边界和写入次数。在这版 Worker 中没有名为 `run-shape` 的管理路由；本地管理接口 `/v1/admin/scopes/<scope>` 返回的 `shapes` 和 `recent_shapes` 只给出每轮输入的形状（有哪些字段、有没有引用和回复链），可以作为旁证，但证明不了模型没看到正文。缺少输入边界的证据时，该项记为待验。§0.3 的旧数据另用合成旧记录验迁移，和真实环境的存量核对分别记录。[Issue #165](https://github.com/gxcsoccer/always-on-agents/issues/165)
+3. **#144，接续任务首次启动。** 在本地同一项任务上控制绑定核验结果，先暂时不可用，再恢复有效；检查任务 ID 一致且只启动一次。另测绑定确已失效时停止。记录重试次数和实际启动次数。这项属于受控故障回归，可在没有测试应用时先做。[Issue #144](https://github.com/gxcsoccer/always-on-agents/issues/144)
+
+验收记录保留提交号、场景、哪些服务是真实的、断言和结果。公开结果使用代号；聊天应用名称、标识、成员和消息正文留在本地。等待平台配置的场景标为待验。
