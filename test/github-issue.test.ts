@@ -12,7 +12,7 @@ import { MAX_CARD_BYTES, normalize, receiveFeishu } from "../src/connectors/feis
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
-import { grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
+import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -860,7 +860,7 @@ describe("whose GitHub account it is", () => {
     expect(world.writes.filter((each) => each.body.title === "找回")).toHaveLength(1);
   });
 
-  it("says of an issue that is there that it is there, and of one that may be that it is not known, when the same call is made again and a check cannot be made", async () => {
+  it("says of an issue that is there that it is there (and nothing of what it is), and of one that may be that it is not known, when the same call is made again and a check cannot be made", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
     // (Each confirmed by her already, as it was put before her: what this is about is the call made again.)
@@ -875,7 +875,9 @@ describe("whose GitHub account it is", () => {
     expect(await again("call_same_1", "已建成")).toMatchObject({ created: true });
     const made = world.issues.at(-1)!;
     world.reposDown = true;
-    expect(await again("call_same_1", "已建成")).toMatchObject({ created: true, url: made.html_url });
+    const replayed = await again("call_same_1", "已建成");
+    expect(replayed).toMatchObject({ done: true, note: expect.stringContaining("already created") });
+    expect(JSON.stringify(replayed)).not.toContain(made.html_url);
     world.reposDown = false;
     // Taken by GitHub and not confirmed; then the same.
     world.dropAnswers = 1;
@@ -4345,7 +4347,7 @@ describe("acting on GitHub as the person who asked, at once", () => {
     await here.says(`给 ${REPO} 开一个 issue`);
     expect(created().map((each) => each.body.title)).toEqual(["同一个"]);
     const outs = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output)).filter((each: any) => each.created);
-    expect(outs.at(-1).note).toContain("already asked for in this turn and done once");
+    expect(outs.at(-1).note).toContain("already asked for and done once");
     // In another run, the same asked again is another issue: she asked again.
     model.replies([proposes(REPO, "同一个", "一")], ...done("又建了一个"));
     await here.says(`再给 ${REPO} 开一个一样的`);
@@ -4386,17 +4388,104 @@ describe("acting on GitHub as the person who asked, at once", () => {
     expect(world.writes.filter((each) => ["改名了", "看不到了", "公开了"].includes(each.body.title))).toEqual([]);
   });
 
-  it("sends nothing on the strength of a confirmation card kept from before, never pressed", async () => {
+  it("withdraws what waits on her authorising when she asks for another thing in its place, also where the other cannot be done", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    // First use: it waits on her authorising.
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request = toolOutputs()[0].request;
+    expect(request).toEqual(expect.any(String));
+    // She changes her mind: another repository, and not that one. The other is not one the organisation has connected.
+    model.replies([call("github_create_issue", { repo: "nobody/unlinked", title: TITLE, body: BODY, replaces: request })], ...done("那个仓库没接入，原来的也不提了"));
+    await alone.says("算了，改到 nobody/unlinked 提，原来那个仓库不要提了");
+    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
+    // She finishes authorising: nothing is created in the first repository.
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(created()).toEqual([]);
+    expect(world.writes).toEqual([]);
+  });
+
+  it("is one issue for the same one asked for again while it waits on her authorising; another one, or the same once the first is done, is its own", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    // Said again, in another turn, exactly the same: it is the one that waits.
+    model.replies([proposes()], ...done("还是那一条，授权后就建"));
+    await alone.says("还是刚才那一条，只要一条");
+    expect(toolOutputs()[0]).not.toHaveProperty("waiting");
+    model.replies(...done("建好了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(created().map((each) => each.body.title)).toEqual([TITLE]);
+    // Once it is done, the same asked for again is another issue; and another one asked for meanwhile is its own.
+    model.replies([proposes()], ...done("又建了一条"));
+    await alone.says("再建一条一样的");
+    model.replies([proposes(REPO, "另一条", "别的事")], ...done("建好了"));
+    await alone.says("再提一条：另一条");
+    expect(created().map((each) => each.body.title)).toEqual([TITLE, TITLE, "另一条"]);
+  });
+
+  it("says of one done before, where it cannot be shown here now, only that it was done: never its title or link", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 9, "只有里面的人知道的标题");
+    const here = ann.at("oc_disclose");
+    // Commented once, in the group.
+    model.replies([comments(PRIVATE, 9, "接在这里。")], ...done("评论了"));
+    await here.says(`在 ${PRIVATE}#9 下评论：接在这里。`);
+    expect(world.commentWrites).toHaveLength(1);
+    // The same call is made again (a request carried on, say) after she has left the chat: it is not posted again, and
+    // nothing of the private issue is said.
+    const grant = await ann.grant();
+    const [key] = [...(await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:" })).entries()].filter(([, op]) => op.kind === "comment").map(([k]) => k)))];
+    world.gone.add(`oc_disclose:${ann.openId}`);
+    const again = await githubComment.run({ env, scope: { tenant: TENANT, kind: "chat", id: "oc_disclose" }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId: key.slice("op:".length) } as any, { repo: PRIVATE, number: 9, body: "接在这里。" });
+    expect(JSON.stringify(again)).not.toContain("只有里面的人知道的标题");
+    expect(JSON.stringify(again)).not.toContain("issuecomment");
+    expect(again).toMatchObject({ done: true });
+    expect(world.commentWrites).toHaveLength(1);
+  });
+
+  it("checks her authorisation again before saying of the same one asked twice in a run what it is", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const here = ann.at("oc_twice_hidden");
+    // The second call of the same, in the same run, comes after she can no longer see the repository.
+    world.duringWrite = () => void world.strangers.add(ann.account);
+    model.replies([proposes(PRIVATE, "私有的", "一")], [proposes(PRIVATE, "私有的", "一")], ...done("建好了"));
+    await here.says(`给 ${PRIVATE} 开一个 issue`);
+    world.duringWrite = undefined;
+    const outs = modelCalls.at(-1).input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output)).filter((each: any) => JSON.stringify(each) !== '{"ok":true}');
+    expect(outs.filter((each: any) => each.created)).toHaveLength(1);
+    expect(outs.at(-1)).toMatchObject({ done: true });
+    expect(JSON.stringify(outs.at(-1))).not.toContain("acme/core/issues/");
+    expect(world.writes.filter((each) => each.body.title === "私有的")).toHaveLength(1);
+  });
+
+  it("ends an operation kept from before (asked, with no confirmation and no mark of this way of doing it), and sends one approved then only as the account it was approved as", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const grant = await ann.grant();
-    await grant.begin(ann.who, "call-carded", { repo: REPO, repo_id: 136, private: false, title: "卡片还在", body: "" }, "b");
-    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
-      const op = await state.storage.get<any>("op:call-carded");
-      await state.storage.put("op:call-carded", { ...op, confirm: { id: "x".repeat(24), state: "shown" } });
-    });
+    const legacy = async (call: string, title: string, confirm?: Record<string, unknown>) => {
+      await grant.begin(ann.who, call, { repo: REPO, repo_id: 136, private: false, title, body: "" }, "b");
+      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+        const { v: _v, ...op } = await state.storage.get<any>(`op:${call}`);
+        await state.storage.put(`op:${call}`, { ...op, ...(confirm ? { confirm } : {}) });
+      });
+    };
+    await legacy("call-old", "以前的");
+    expect(await grant.post("call-old")).toMatchObject({ stage: "failed", why: "withdrawn" });
+    await legacy("call-carded", "卡片还在", { state: "shown" });
     expect(await grant.post("call-carded")).toMatchObject({ stage: "failed", why: "withdrawn" });
-    expect(created()).toEqual([]);
+    await legacy("call-other-account", "换号", { state: "approved", account: 424242 });
+    expect(await grant.post("call-other-account")).toMatchObject({ stage: "failed", why: "changed" });
+    await legacy("call-approved", "批准过", { state: "approved", account: ann.account });
+    expect(await grant.post("call-approved")).toMatchObject({ stage: "posted" });
+    expect(created().map((each) => each.body.title)).toEqual(["批准过"]);
   });
+
 });
 
 describe("reading a repository's issues and files (github_read)", () => {

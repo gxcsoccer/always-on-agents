@@ -82,13 +82,19 @@ export interface Op {
   account?: number;
   /** The conversation it was asked in, by the scope name of its Brain. */
   brain?: string;
-  /** The run it was asked in: exactly the same thing asked for twice in one run is one thing (see `begin`). */
+  /** The run it was asked in, and the conversation within the Brain: exactly the same thing asked for again is that one thing (see `begin`). */
   run?: string;
+  session?: string;
+  /**
+   * 2: asked for since things are done at once in the person's name (RFC #170), with nothing put before them first.
+   * One kept from before has none: it is sent only where it was approved on a card as an account, and as that account.
+   */
+  v?: 2;
   /**
    * Kept by ops from when what was done in a person's name was first put before them on a card. None is made any
    * more; one still undecided is never sent (see #post).
    */
-  confirm?: { state: string };
+  confirm?: { state: string; account?: number };
 }
 
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
@@ -391,20 +397,32 @@ export class GithubGrant extends DurableObject<Env> {
 
   /**
    * Keeps an issue as it is first asked for. Asked for again by the same call, it is the one kept, as it was kept.
-   * Exactly the same thing (kind, repository, what it is on, title and body) asked for again in the same run, under
-   * another call, is that one: `same` names the call it is kept under, and nothing new is begun.
+   * Exactly the same thing (kind, repository, what it is on, title and body) asked for again under another call is
+   * that one, and nothing new is begun (`same` names the call it is kept under): in the same run, whatever became of
+   * it; in another turn of the same conversation, while it is not done yet (it waits for them to authorise, say).
+   * Once it is done, the same asked for again is another.
    */
-  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number" | "target">, brain: string, until?: number, run?: string): Promise<Op | "full" | { same: string }> {
+  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number" | "target">, brain: string, until?: number, place: { run?: string; session?: string } = {}): Promise<Op | "full" | { same: string }> {
     const stored = (await this.#load()) ?? { who, generation: 1, pending: [] };
     if (!same(stored.who, who)) throw new Error("this record belongs to someone else");
     const before = await this.op(call);
     if (before) return before;
     const now = Date.now();
     const kept = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].sort(([, a], [, b]) => a.created_at - b.created_at);
-    if (run !== undefined) {
-      const twice = kept.find(([, each]) => each.run === run && each.brain === brain && each.stage !== "failed" && (each.kind ?? "issue") === (what.kind ?? "issue") && each.repo_id === what.repo_id && each.number === what.number && each.title === what.title && each.body === what.body);
-      if (twice) return { same: twice[0].slice("op:".length) };
-    }
+    const { run, session } = place;
+    const twice = kept.find(
+      ([, each]) =>
+        each.v === 2 &&
+        each.brain === brain &&
+        each.stage !== "failed" &&
+        ((run !== undefined && each.run === run) || (session !== undefined && each.session === session && each.stage !== "posted")) &&
+        (each.kind ?? "issue") === (what.kind ?? "issue") &&
+        each.repo_id === what.repo_id &&
+        each.number === what.number &&
+        each.title === what.title &&
+        each.body === what.body,
+    );
+    if (twice) return { same: twice[0].slice("op:".length) };
     // One is dropped only once nothing can ask about it again.
     for (let over = kept.length - MAX_OPS + 1; over > 0; over--) {
       const oldest = kept.findIndex(([, each]) => now >= each.deadline + KEPT_AFTER_MS);
@@ -413,7 +431,7 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
-    const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, ...(run !== undefined ? { run } : {}) };
+    const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, v: 2, ...(run !== undefined ? { run } : {}), ...(session !== undefined ? { session } : {}) };
     void this.ctx.storage.put("grant", stored);
     void this.ctx.storage.put(`op:${call}`, op);
     return op;
@@ -441,9 +459,10 @@ export class GithubGrant extends DurableObject<Env> {
       await this.ctx.storage.put(`op:${call}`, now);
       return now;
     };
-    // One kept from when things were first put before the person on a card, and never confirmed there: not sent on the
-    // strength of a card nobody can press any more. They can ask again.
-    if (op.stage === "asked" && op.confirm && op.confirm.state !== "approved") return end("failed", { why: "withdrawn" });
+    // One kept from before things were done at once: sent only where it was approved on a card as an account (and, below,
+    // only as that account). Anything else of then is over; they can ask again.
+    const approvedAs = op.v !== 2 && op.confirm?.state === "approved" && typeof op.confirm.account === "number" ? op.confirm.account : undefined;
+    if (op.stage === "asked" && op.v !== 2 && approvedAs === undefined) return end("failed", { why: "withdrawn" });
     const stands = async () => (await this.#load())?.generation === op.generation;
     const comment = op.kind === "comment";
     const mark = await markOf(this.ctx.id.toString(), call, op.kind);
@@ -472,6 +491,7 @@ export class GithubGrant extends DurableObject<Env> {
     const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
     if (!repository) return end("failed", { why: seen.status === 404 || seen.status === 403 ? "no_access" : seen.status >= 300 && seen.status < 400 ? "moved" : "unreachable" });
     if (repository.id !== op.repo_id) return end("failed", { why: "moved" });
+    if (approvedAs !== undefined && approvedAs !== held.account) return end("failed", { why: "changed" });
     // To no wider audience than when it was asked for: a repository that was not public then is not public now.
     if (op.private && (repository as { private?: unknown }).private === false) return end("failed", { why: "audience" });
     // What is commented on: that it is there, and what it is called, as the person themselves can
@@ -974,7 +994,7 @@ export const memberKey = (person: string) => `connected:${person}`;
 export const githubCreateIssue: ConnectorTool = {
   name: "github_create_issue",
   description:
-    "Opens an issue on GitHub as the person who asked, in their own name. Only when they ask for one. `repo` is the whole owner/name: work out the one repository they mean from the conversation and call this with it, without asking them to type owner/name out; if more than one could be meant, ask which first. It is done at once, in their name, as you judge they asked: nothing is put before them to confirm first, so make it what they asked for. Afterwards give them the link; to change it they can ask (it can be edited or closed on GitHub). The first time, they are asked to authorise. Write `title` and `body` for what they asked for, from whatever they want it made of: what was said here, what you read for them, or what a piece of work found. If it is not plain which matter they mean, ask which.",
+    "Opens an issue on GitHub as the person who asked, in their own name. Only when they ask for one. `repo` is the whole owner/name: work out the one repository they mean from the conversation and call this with it, without asking them to type owner/name out; if more than one could be meant, ask which first. It is done at once, in their name, as you judge they asked: nothing is put before them to confirm first, so make it what they asked for. Afterwards give them the link; to change it they can ask (it can be edited or closed on GitHub). The first time, they are asked to authorise. If they want this instead of one of theirs that still waits (to authorise, say), pass that request's id as `replaces`: the earlier one is then not done, also where this one cannot be. Write `title` and `body` for what they asked for, from whatever they want it made of: what was said here, what you read for them, or what a piece of work found. If it is not plain which matter they mean, ask which.",
   effect: "act",
   asAsker: true,
   optional: true,
@@ -990,7 +1010,7 @@ export const githubCreateIssue: ConnectorTool = {
 export const githubComment: ConnectorTool = {
   name: "github_comment",
   description:
-    "Posts a comment on an issue or a pull request on GitHub as the person who asked, in their own name (not a review of lines of code). Only when they ask for one. `repo` is the whole owner/name and `number` the issue or pull request: the one they mean, worked out from the conversation (or the one a piece of work they asked for found); if more than one could be meant, ask which first. It is done at once, in their name, as you judge they asked: nothing is put before them to confirm first, so make it what they asked for. Afterwards give them the link; to change it they can ask (it can be edited or deleted on GitHub). The first time, they are asked to authorise. Write `body` for what they asked for, from whatever they want it made of. A mention (@name) notifies that person only if the person who asked wrote it so themselves; any other is shown and notifies no one.",
+    "Posts a comment on an issue or a pull request on GitHub as the person who asked, in their own name (not a review of lines of code). Only when they ask for one. `repo` is the whole owner/name and `number` the issue or pull request: the one they mean, worked out from the conversation (or the one a piece of work they asked for found); if more than one could be meant, ask which first. It is done at once, in their name, as you judge they asked: nothing is put before them to confirm first, so make it what they asked for. Afterwards give them the link; to change it they can ask (it can be edited or deleted on GitHub). The first time, they are asked to authorise. If they want this instead of one of theirs that still waits (to authorise, say), pass that request's id as `replaces`: the earlier one is then not done, also where this one cannot be. Write `body` for what they asked for, from whatever they want it made of. A mention (@name) notifies that person only if the person who asked wrote it so themselves; any other is shown and notifies no one.",
   effect: "act",
   asAsker: true,
   optional: true,
@@ -1016,8 +1036,15 @@ async function act(kind: Kind, context: ToolContext, args: Record<string, unknow
   // fact about what is kept, for whoever keeps count of what a request has had done.
   // (Only where it was looked for and is not there: a call stopped before that says nothing of what is kept.)
   if (failed && seen.op && !now) return { ...(result as Record<string, unknown>), untouched: true };
-  // (Said where it was asked, as anything else is.)
-  return (now?.stage === "posted" ? receipt(now) : undefined) ?? result;
+  // Done before, under this call, and stopped short now (it can no longer be told that the person may see it here,
+  // say): that it was done is said, and never sent again; what it is (its title, its link) is not.
+  if (failed && now?.stage === "posted") return doneUnsaid(kind, (result as { error?: unknown }).error);
+  return result;
+}
+
+/** That one is there, without anything of what it is: for where whether it may be shown here cannot be told now. */
+function doneUnsaid(kind: Kind, why?: unknown): Record<string, unknown> {
+  return { done: true, note: `This ${kind} was already ${kind === "issue" ? "created" : "posted"} on GitHub as the person, earlier; nothing was sent again. What it is (its title, its link) is not said here now${typeof why === "string" ? `, because: ${why}` : ""}. Tell them it was done, and that they can find it on GitHub.` };
 }
 
 /** What is said of one that is there. */
@@ -1182,13 +1209,22 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
 
   // Done in their name once they have asked for it: the model's judgement of what they asked is trusted, and nothing
   // is put before them on a card first (the user's decision, RFC #170). What it is checked against is checked when it is sent.
-  const begun = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, context.run));
+  const begun = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { run: context.run, session: context.sessionKey }));
   if (begun === "full") return { error: `too many issues and comments were asked for and are still being kept track of for this person; ${none}. Try again later` };
-  // Exactly this was asked for already in this run: that one is said of, and nothing more is done.
+  // Exactly this was asked for already (in this run, or earlier in this conversation and not done yet): that one, and
+  // nothing new is begun. It is sent, where it is not yet and may be now, under its own call; what it is is said only
+  // as anything is, under the authorisation that stands and to someone who can see it now.
   if ("same" in begun) {
-    const earlier = await grant.op(begun.same);
-    const made = earlier?.stage === "posted" ? receipt(earlier, repository.name) : undefined;
-    return made ? { ...made, note: `Exactly this was already asked for in this turn and done once; nothing more was sent. ${made.note}` } : { error: `exactly this ${kind} was already asked for in this turn; nothing more was started. Say what became of that one` };
+    let earlier = await grant.op(begun.same);
+    if (earlier?.stage === "asked" && standing.authorised !== true) return { error: `exactly this ${kind} was already asked for and waits for the person to authorise on GitHub, by the link they were sent; nothing new was started. It is done once they have` };
+    if (earlier && (earlier.stage === "asked" || earlier.stage === "lost") && standing.authorised === true) {
+      const sent = await grant.post(begun.same);
+      if (typeof sent === "object") earlier = sent;
+    }
+    if (earlier?.stage !== "posted") return { error: `exactly this ${kind} was already asked for; nothing new was started. ${earlier?.stage === "failed" ? `It was not done: ${why(kind, earlier.why ?? "") ?? NONE[kind]}` : "Whether it was done is not known yet"}` };
+    const seeing = standing.authorised === true && earlier.generation === standing.generation ? await grant.sees(earlier.repo, earlier.repo_id).catch(() => "unreachable" as const) : undefined;
+    const made = typeof seeing === "object" ? receipt(earlier, repository.name) : undefined;
+    return made ? { ...made, note: `Exactly this was already asked for and done once; nothing more was sent. ${made.note}` } : doneUnsaid(kind, "it could not be told just now that the person may still see it here");
   }
   const op = begun;
   if (op.generation !== standing.generation) return changed(kind);
