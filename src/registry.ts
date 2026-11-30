@@ -87,6 +87,8 @@ export interface ChatAmbient {
   cleared_gen: number;
   /** The generation under which its Brain last confirmed it is on (with who was in the chat): turning on is done only then. */
   ready_gen: number;
+  /** Goes up with every change of how it is set (how long what is heard is kept): its Brain takes the newest. */
+  conf: number;
 }
 
 /** How long what is heard in a chat is kept, unless whoever turns it on says otherwise; and the longest that may be said. */
@@ -236,6 +238,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_ambient", "announced_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "cleared_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "ready_gen INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("chat_ambient", "conf INTEGER NOT NULL DEFAULT 0");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. */
@@ -411,7 +414,7 @@ export class Registry extends DurableObject<Env> {
            ON CONFLICT(app_id, chat) DO UPDATE SET
              retention_ms = CASE WHEN ? IS NOT NULL THEN excluded.retention_ms WHEN on_ = 1 THEN retention_ms ELSE excluded.retention_ms END,
              gen = CASE WHEN on_ = 1 THEN gen ELSE gen + 1 END, by_ = CASE WHEN on_ = 1 THEN by_ ELSE excluded.by_ END,
-             at = CASE WHEN on_ = 1 THEN at ELSE excluded.at END, on_ = 1, decided = 1
+             at = CASE WHEN on_ = 1 THEN at ELSE excluded.at END, on_ = 1, decided = 1, conf = conf + 1
            RETURNING *`,
           appId,
           chat,
@@ -442,8 +445,9 @@ export class Registry extends DurableObject<Env> {
    * operator), and recording on by default never turns it on there again; not where it ended because
    * of something that happened (the bot taken out, the chat disbanded or opened to people from outside).
    */
-  async disableChatAmbient(appId: string, chat: string, decided = true): Promise<ChatAmbient | null> {
-    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = ? WHERE app_id = ? AND chat = ? AND on_ = 1 RETURNING *", decided ? 1 : 0, appId, chat).toArray()[0];
+  async disableChatAmbient(appId: string, chat: string, decided = true, gen?: number): Promise<ChatAmbient | null> {
+    // (`gen`: only where it is on under that very generation: what was found of an older one ends nothing since.)
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = ? WHERE app_id = ? AND chat = ? AND on_ = 1 AND (? IS NULL OR gen = ?) RETURNING *", decided ? 1 : 0, appId, chat, gen ?? null, gen ?? null).toArray()[0];
     return row ? ambientOf(row) : null;
   }
 
@@ -464,7 +468,7 @@ export class Registry extends DurableObject<Env> {
       const row = this.ctx.storage.sql
         .exec(
           `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided) VALUES (?, ?, ?, 1, 1, '(default)', ?, ?, 0)
-           ON CONFLICT(app_id, chat) DO UPDATE SET on_ = 1, gen = gen + 1, by_ = '(default)', at = excluded.at, retention_ms = excluded.retention_ms
+           ON CONFLICT(app_id, chat) DO UPDATE SET on_ = 1, gen = gen + 1, by_ = '(default)', at = excluded.at, retention_ms = excluded.retention_ms, conf = conf + 1
            RETURNING *`,
           appId,
           chat,
@@ -494,7 +498,7 @@ export class Registry extends DurableObject<Env> {
    */
   async setAmbientRetention(appId: string, chat: string, gen: number, retentionMs: number): Promise<ChatAmbient | "bad_retention" | null> {
     if (!Number.isInteger(retentionMs) || retentionMs < 3_600_000 || retentionMs > AMBIENT_RETENTION_MAX_MS) return "bad_retention";
-    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET retention_ms = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING *", retentionMs, appId, chat, gen).toArray()[0];
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET retention_ms = ?, conf = conf + 1 WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING *", retentionMs, appId, chat, gen).toArray()[0];
     return row ? ambientOf(row) : null;
   }
 
@@ -1220,5 +1224,5 @@ export function registry(env: Env) {
 }
 
 function ambientOf(row: Record<string, unknown>): ChatAmbient {
-  return { app_id: String(row.app_id), chat: String(row.chat), tenant: String(row.tenant), on: row.on_ === 1, gen: Number(row.gen), by: (row.by_ as string | null) ?? null, at: (row.at as number | null) ?? null, retention_ms: Number(row.retention_ms), decided: row.decided !== 0, announced_gen: Number(row.announced_gen ?? 0), cleared_gen: Number(row.cleared_gen ?? 0), ready_gen: Number(row.ready_gen ?? 0) };
+  return { app_id: String(row.app_id), chat: String(row.chat), tenant: String(row.tenant), on: row.on_ === 1, gen: Number(row.gen), by: (row.by_ as string | null) ?? null, at: (row.at as number | null) ?? null, retention_ms: Number(row.retention_ms), decided: row.decided !== 0, announced_gen: Number(row.announced_gen ?? 0), cleared_gen: Number(row.cleared_gen ?? 0), ready_gen: Number(row.ready_gen ?? 0), conf: Number(row.conf ?? 0) };
 }

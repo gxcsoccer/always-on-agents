@@ -205,3 +205,13 @@ describe("after review of #172, in the chat's Brain", () => {
     expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: false, gen: gen + 1 });
   });
 });
+
+describe("after Codex's fifth review of #172, in the chat's Brain", () => {
+  it("takes how long to keep what is heard only from word at least as new as what it has, within one generation (1)", async () => {
+    const { stub, gen } = await listening();
+    expect(await stub.ambient({ on: true, gen, retention_ms: 3_600_000, conf: 3 }, [])).toBe("same");
+    // Older word of the same generation, come late: kept as it was.
+    await stub.ambient({ on: true, gen, retention_ms: 48 * 3_600_000, conf: 2 }, []);
+    expect((await stub.inspect()).listening).toMatchObject({ retention_ms: 3_600_000 });
+  });
+});

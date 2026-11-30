@@ -349,7 +349,7 @@ export class BrainAgent extends DurableObject<Env> {
    * `members`: who the connector found in the chat as it was turned on.
    */
   async ambient(next: Listening, members: string[] = [], options: { quiet?: boolean } = {}): Promise<"changed" | "same" | "late"> {
-    if (typeof next?.on !== "boolean" || !Number.isInteger(next.gen) || next.gen < 0 || !Number.isInteger(next.retention_ms) || next.retention_ms <= 0) throw new Error("not a state of listening");
+    if (typeof next?.on !== "boolean" || !Number.isInteger(next.gen) || next.gen < 0 || !Number.isInteger(next.retention_ms) || next.retention_ms <= 0 || (next.conf !== undefined && !Number.isInteger(next.conf))) throw new Error("not a state of listening");
     if (next.place !== undefined && (typeof next.place?.connector !== "string" || typeof next.place.address !== "object")) throw new Error("not a place");
     if (!Array.isArray(members) || members.length > 10_000 || members.some((each) => typeof each !== "string" || each === "")) throw new Error("members are a list of ids");
     const before = this.#side.state();

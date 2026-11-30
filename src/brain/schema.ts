@@ -500,6 +500,8 @@ export const MIGRATIONS: string[] = [
   // later than that is word from before they left, come late, and counts them in from nothing.
   // (The column is added just before, where it is not there yet: see BEFORE.)
   `SELECT 1;`,
+  // 53: the same again, for a database that ran step 52 in an earlier form of it (without guessed_at).
+  `SELECT 1;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -557,7 +559,7 @@ function memberLeftAt(sql: SqlStorage): void {
   if (!has.has("guessed_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN guessed_at INTEGER");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt };
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

@@ -21,6 +21,8 @@ export interface Listening {
   on: boolean;
   gen: number;
   retention_ms: number;
+  /** How it is set, by the registry's count of changes within a generation: older word of the same generation changes nothing. */
+  conf?: number;
   place?: Target;
 }
 
@@ -67,8 +69,10 @@ export class SideChat implements Wakes {
     // registry (it could not be told just then), and only a new generation turns it on again.
     if (now && next.gen === now.gen && !now.on && next.on) return "late";
     const same = now !== undefined && now.gen === next.gen && now.on === next.on;
+    // (How long it keeps what is heard, from older word of the same generation than it has: kept as it is.)
+    if (same && (next.conf ?? 0) < (now.conf ?? 0)) return "late";
     this.#s.transaction(() => {
-      this.#s.setMeta("listening", JSON.stringify({ on: next.on, gen: next.gen, retention_ms: next.retention_ms, ...(next.place ? { place: next.place } : now?.place ? { place: now.place } : {}) }));
+      this.#s.setMeta("listening", JSON.stringify({ on: next.on, gen: next.gen, retention_ms: next.retention_ms, conf: next.conf ?? 0, ...(next.place ? { place: next.place } : now?.place ? { place: now.place } : {}) }));
       if (!next.on) {
         this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL");
         this.#s.sql.exec("DELETE FROM side_chat_members");

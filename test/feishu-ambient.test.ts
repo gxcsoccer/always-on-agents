@@ -90,7 +90,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
+type Fake = { externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -123,11 +123,13 @@ function feishuFake(over: Fake = {}) {
     }
     if (/\/im\/v1\/chats\/[^/]+$/.test(url.pathname)) {
       const chat = url.pathname.split("/").at(-1)!;
-      // (Something done meanwhile, while Feishu is asked about the chat: once.)
+      // (Something done meanwhile, while Feishu is asked about the chat: once. And, where the test says, the first answer stale.)
+      const first = !over.factsSeen;
+      over.factsSeen = true;
       const during = over.duringFacts;
       over.duringFacts = undefined;
       await during?.();
-      const external = typeof over.external === "object" ? (over.external[chat] ?? false) : (over.external ?? false);
+      const external = over.externalFirst && first ? true : typeof over.external === "object" ? (over.external[chat] ?? false) : (over.external ?? false);
       return Response.json({ code: 0, data: { external, tenant_key: "t", chat_mode: "group", chat_status: "normal" } });
     }
     throw new Error(`unexpected fetch to ${url}`);
@@ -707,5 +709,40 @@ describe("after Codex's fourth review of #172, in the connector", () => {
     const answer = await admin("POST", ["feishu-apps", "cli_list_failed", "ambient"], { allowed: true, default_on: true });
     expect(answer.status).toBe(503);
     expect((await answer.json()).next_cursor).not.toBeNull();
+  });
+});
+
+describe("after Codex's fifth review of #172, in the connector", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("never lets an old finishing, answered late that the chat no longer qualifies, end a generation turned on since (2)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_stale_off", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient("cli_stale_off", true);
+    const on = await registry().enableChatAmbient("cli_stale_off", "oc_stale_off", "(operator)");
+    await registry().markAmbientAnnounced("cli_stale_off", "oc_stale_off", on.gen);
+    // While the old finishing waits on Feishu, recording is turned off and on again, and that is done; Feishu's answer to the old one is stale.
+    feishuFake({
+      members: ["ou_alice"],
+      externalFirst: true,
+      duringFacts: async () => {
+        await admin("POST", ["feishu-apps", "cli_stale_off", "chats", "oc_stale_off", "ambient"], { on: false });
+        expect((await admin("POST", ["feishu-apps", "cli_stale_off", "chats", "oc_stale_off", "ambient"], { on: true })).status).toBe(200);
+      },
+    });
+    expect((await admin("POST", ["feishu-apps", "cli_stale_off", "chats", "oc_stale_off", "ambient"], { on: true })).status).toBe(409);
+    const now = await registry().chatAmbient("cli_stale_off", "oc_stale_off");
+    expect(now).toMatchObject({ on: true, gen: on.gen + 2 });
+    expect(now.ready_gen).toBe(now.gen);
+  });
+
+  it("gives each change of how long a chat keeps what is heard a number of its own, which goes up (1)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_conf", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient("cli_conf", true);
+    const on = await registry().enableChatAmbient("cli_conf", "oc_conf", "(operator)", 2 * 3_600_000);
+    const again = await registry().setAmbientRetention("cli_conf", "oc_conf", on.gen, 3 * 3_600_000);
+    expect(again.conf).toBeGreaterThan(on.conf);
+    const more = await registry().enableChatAmbient("cli_conf", "oc_conf", "(operator)", 4 * 3_600_000);
+    expect(more.conf).toBeGreaterThan(again.conf);
   });
 });

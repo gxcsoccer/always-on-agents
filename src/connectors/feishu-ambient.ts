@@ -91,7 +91,7 @@ const placeOf = (app: string, chat: string): Target => ({ connector: "feishu", a
 /** Tells a chat's Brain how listening stands there, with who is in the chat where it was just turned on. */
 async function tellBrain(env: Env, state: ChatAmbient, members: string[] = [], quiet = false): Promise<void> {
   const scope: Scope = { tenant: state.tenant, kind: "chat", id: state.chat };
-  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, place: placeOf(state.app_id, state.chat) }, members, { quiet });
+  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { quiet });
 }
 
 export type Answer = { status: number; body: Record<string, unknown> };
@@ -125,7 +125,8 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     // out, meanwhile. Where it is no longer the organisation's own, with the bot in it, it is ended, as by what happened.)
     const now = await chatFactsFor(env, appId, chat);
     if (now.info.external !== false || now.member.is_in_chat !== true) {
-      await turnOff(env, appId, chat, false);
+      // (Only the generation this set out to finish: what Feishu said may be older than a turning on since.)
+      await turnOff(env, appId, chat, false, was.gen);
       return { status: 409, body: { error: "the chat is no longer the organisation's own with the bot in it, or that could not be told; recording was ended" } };
     }
     // (A retention given is taken, as on any turning on: but only under the generation this set out to finish,
@@ -218,9 +219,11 @@ export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{
  * heard; then the registry is told it did. Where an earlier turning off was cut short before the Brain
  * confirmed, asking again tells it again. `decided`: see Registry.disableChatAmbient.
  */
-export async function turnOff(env: Env, appId: string, chat: string, decided = true): Promise<ChatAmbient | null> {
-  let state = await registry(env).disableChatAmbient(appId, chat, decided);
+export async function turnOff(env: Env, appId: string, chat: string, decided = true, gen?: number): Promise<ChatAmbient | null> {
+  let state = await registry(env).disableChatAmbient(appId, chat, decided, gen);
   await forgetEverywhere(env, appId);
+  // (Ending only a given generation that is no longer on, there is nothing of it to tell.)
+  if (!state && gen !== undefined) return null;
   if (!state) {
     const was = await registry(env).chatAmbient(appId, chat);
     if (was && !was.on && was.cleared_gen < was.gen) state = was;
