@@ -40,7 +40,8 @@ const heard = (id: string, text: string, gen: number, over: { by?: string; data?
   session_key: over.session_key ?? "chat",
   principal: { kind: "human", id: over.by ?? "ou_bob", explicit: false },
   text,
-  data: { ambient: true, ambient_gen: gen, group: true, ...over.data },
+  // (When it was written, as the connector gives it.)
+  data: { ambient: true, ambient_gen: gen, group: true, written_at: Date.now(), ...over.data },
   reply_to: CONSOLE,
 });
 
@@ -127,6 +128,8 @@ describe("listening in a group, in the chat's Brain", () => {
     const [said] = await rows(stub, "SELECT text, status FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
     expect(String(said.text)).toMatch(/群聊记录已关闭/);
     expect((await rows(stub, "SELECT status FROM inbox WHERE source_id = ?", off.source_id))[0].status).toBe("done");
+    // And the registry is told this Brain emptied what it kept under that generation.
+    expect(await registry().chatAmbient(app, chat)).toMatchObject({ cleared_gen: gen + 1 });
   });
 
   it("answers its fixed words for how it stands, without the model", async () => {

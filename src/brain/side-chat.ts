@@ -132,7 +132,6 @@ export class SideChat implements Wakes {
       this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO NOTHING", person, now);
       return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
     }
-    const since = Math.max(known.joined_at, now - state.retention_ms);
     // Before a time, or before the very message an earlier call stopped at (`earlier`: its time and
     // its place, so that messages of the same millisecond are neither skipped nor given twice).
     const cursor = /^c(\d+)\.(\d+)$/.exec(ask.before ?? "");
@@ -145,11 +144,14 @@ export class SideChat implements Wakes {
     const until = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
     const rows = this.#s.rows<{ id: number; person: string; text: string; received_at: number; written_at: number | null }>(
       `SELECT id, person, text, received_at, written_at FROM side_chat
-        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
+        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at >= ? AND written_at IS NOT NULL AND written_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
         ORDER BY received_at DESC, id DESC LIMIT ?`,
       sessionKey,
       state.gen,
-      since,
+      now - state.retention_ms,
+      // (Whether it was said while they were here goes by when it was written, as the chat service says: a message
+      // can reach the agent later than people came and went. One whose writing time is not known is not shown to be.)
+      known.joined_at,
       until,
       until,
       beforeId,

@@ -418,10 +418,10 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /** People came into the chat, or left it, as its connector heard. */
-  async heardMembers(change: { joined?: string[]; left?: string[] }): Promise<void> {
+  async heardMembers(change: { joined?: string[]; left?: string[]; at?: number }): Promise<void> {
     const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter((each): each is string => typeof each === "string" && each !== "").slice(0, 1_000) : []);
     this.#side.left(ids(change?.left));
-    this.#side.joined(ids(change?.joined));
+    this.#side.joined(ids(change?.joined), Number.isFinite(change?.at) && Number(change.at) > 0 ? Number(change.at) : Date.now());
   }
 
   /** Whether a message names one of the agent's own answers in this conversation, as delivered here, and not a question the system put. */
@@ -458,7 +458,7 @@ export class BrainAgent extends DurableObject<Env> {
     let gen = state.gen;
     if (typeof app === "string") {
       try {
-        const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id);
+        const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true);
         if (ended && ended.gen > gen) gen = ended.gen;
       } catch {
         // Off here all the same: the connector stops passing on what it hears once the registry is told.
@@ -467,6 +467,8 @@ export class BrainAgent extends DurableObject<Env> {
     }
     this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
     this.#store.audit(event.principal.id, "listening.off", { gen });
+    // (Emptied here, as the registry is told: so that turning off is not asked of this Brain again.)
+    if (typeof app === "string") await registry(this.env).markAmbientCleared(app, this.#store.scope().id, gen).catch(() => undefined);
     if (answerAt) this.#sayFixed(`listening:${gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
     await this.#wakeBy(Date.now());
   }

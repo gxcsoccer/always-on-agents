@@ -26,10 +26,18 @@ const heard = (id: string, text: string, by = "ou_ann", over: Partial<InboundEve
   ...over,
 });
 
+/** As the connector hands messages over: each with when it was written, here when it arrived unless a test says otherwise (or that it is not known). */
+class Heard extends SideChat {
+  keep(event: InboundEvent, gen: number, at = Date.now()): boolean {
+    const data = event.data ?? {};
+    return super.keep(data.unknownTime ? event : { ...event, data: { ...data, written_at: data.written_at ?? at } }, gen, at);
+  }
+}
+
 const within = <T>(use: (side: SideChat, store: BrainStore) => T | Promise<T>): Promise<T> =>
   runInDurableObject((env as any).BRAIN.getByName(`side${++scopes}:chat:oc_room`), (_i: unknown, state: DurableObjectState) => {
     const store = new BrainStore(state);
-    return use(new SideChat(store), store);
+    return use(new Heard(store), store);
   });
 
 const ON = (gen = 1, retention_ms = AMBIENT_RETENTION_MS) => ({ on: true, gen, retention_ms });
@@ -179,6 +187,9 @@ describe("the registry's word on where listening is on", () => {
     const on = await registry().enableChatAmbient(id, "oc_room", "(operator)");
     expect(on).toMatchObject({ on: true, gen: 1, tenant: "acme", retention_ms: AMBIENT_RETENTION_MS });
     expect((await registry().enableChatAmbient(id, "oc_room", "ou_other")).gen).toBe(1);
+    // Listed to the connector only once the group has been told.
+    expect(await registry().ambientChats(id)).toEqual([]);
+    await registry().markAmbientAnnounced(id, "oc_room", 1);
     expect(await registry().ambientChats(id)).toEqual([{ chat: "oc_room", gen: 1 }]);
     expect(await registry().disableChatAmbient(id, "oc_room")).toMatchObject({ on: false, gen: 2 });
     expect(await registry().disableChatAmbient(id, "oc_room")).toBeNull();
@@ -263,5 +274,42 @@ describe("after review of #172", () => {
     expect(again).toMatchObject({ retention_ms: 72 * HOUR, fresh: false });
     await registry.disableChatAmbient("cli_keep_ret", "oc_r");
     expect(await registry.enableChatAmbient("cli_keep_ret", "oc_r", "(operator)")).toMatchObject({ retention_ms: AMBIENT_RETENTION_MS, fresh: true });
+  });
+});
+
+describe("after Codex's review of #172", () => {
+  it("reads back to someone only what was written after they came in, by when it was written, however late it arrived (1)", () =>
+    within((side) => {
+      side.set(ON(1), [], NOW - 5 * HOUR);
+      side.joined(["ou_carol"], NOW - 2 * HOUR);
+      // Written before she came in, delivered to the bot after: not hers to have read back.
+      side.keep(heard("om_late", "written before carol came", "ou_bob", { data: { written_at: NOW - 3 * HOUR } }), 1, NOW - HOUR);
+      side.keep(heard("om_after", "written after carol came", "ou_bob", { data: { written_at: NOW - 30 * 60_000 } }), 1, NOW - 29 * 60_000);
+      // A message whose writing time is not known is not shown to be after anyone came in.
+      side.keep(heard("om_unknown", "no time known", "ou_bob", { data: { unknownTime: true } }), 1, NOW - 20 * 60_000);
+      expect(side.read("ou_carol", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["written after carol came"]);
+      // Left and came back: what was written while she was away is not hers either, though it arrived after.
+      side.left(["ou_carol"]);
+      side.joined(["ou_carol"], NOW - 10 * 60_000);
+      side.keep(heard("om_away", "written while she was away", "ou_bob", { data: { written_at: NOW - 15 * 60_000 } }), 1, NOW - 5 * 60_000);
+      expect(side.read("ou_carol", "chat", {}, NOW).messages).toEqual([]);
+    }));
+
+  it("lists to the connector only chats whose group has been told, and turns on by default only where nobody decided (3)", async () => {
+    const registry = (env as any).REGISTRY.getByName("global");
+    await registry.createTenant("acme", "Acme");
+    await registry.setFeishuApp("acme", { app_id: "cli_codex", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry.setFeishuAmbient("cli_codex", true, true);
+    const on = await registry.enableChatAmbient("cli_codex", "oc_c1", "(operator)");
+    expect(await registry.ambientChats("cli_codex")).toEqual([]);
+    await registry.markAmbientAnnounced("cli_codex", "oc_c1", on.gen);
+    expect(await registry.ambientChats("cli_codex")).toEqual([{ chat: "oc_c1", gen: on.gen }]);
+    // Turned off by a person: decided. By default it never comes back.
+    await registry.disableChatAmbient("cli_codex", "oc_c1", true);
+    expect(await registry.enableChatAmbientByDefault("cli_codex", "oc_c1")).toBe("decided");
+    // Turned off by something that happened (the bot taken out): not decided. By default it comes back.
+    const two = await registry.enableChatAmbient("cli_codex", "oc_c2", "(operator)");
+    await registry.disableChatAmbient("cli_codex", "oc_c2", false);
+    expect(await registry.enableChatAmbientByDefault("cli_codex", "oc_c2")).toMatchObject({ on: true, gen: two.gen + 2, by: "(default)", fresh: true });
   });
 });
