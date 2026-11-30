@@ -541,3 +541,28 @@ describe("after Codex's second review of #172", () => {
     expect(now.decided).toBe(false);
   });
 });
+
+describe("after Codex's third review of #172", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("starts a new generation afresh: who is in the chat replaced whole, and what was kept under the old one emptied, though the old one's clean-up was cut short", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_fresh_gen", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient("cli_fresh_gen", true, true);
+    const a = (await registry().feishuApp("cli_fresh_gen")) as FeishuApp;
+    const added = () => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: "im.chat.member.bot.added_v1", app_id: a.app_id, tenant_key: "t", create_time: String(Date.now()) }, event: { chat_id: "oc_fresh_gen" } });
+    const brain = (env as any).BRAIN.getByName("acme:chat:oc_fresh_gen");
+    feishuFake({ members: ["ou_alice", "ou_bob"] });
+    await receiveFeishu(env as any, a, added());
+    forgetListened(a.app_id);
+    await receiveFeishu(env as any, a, envelope({ chat_id: "oc_fresh_gen", message_id: "om_old_gen" }, undefined, a.app_id));
+    expect((await brain.inspect()).heard).toEqual({ heard: 1, with_words: 1 });
+    // Ended because the bot was taken out; its Brain not told (cut short). Then the bot is added back, with Bob gone.
+    await registry().disableChatAmbient(a.app_id, "oc_fresh_gen", false);
+    feishuFake({ members: ["ou_alice"] });
+    await receiveFeishu(env as any, a, added());
+    expect((await brain.inspect()).listening).toMatchObject({ on: true });
+    const members = await runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT person FROM side_chat_members ORDER BY person").toArray().map((each: any) => each.person));
+    expect(members).toEqual(["ou_alice"]);
+    expect((await brain.inspect()).heard).toEqual({ heard: 1, with_words: 0 });
+  });
+});

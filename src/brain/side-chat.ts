@@ -73,6 +73,12 @@ export class SideChat implements Wakes {
         this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL");
         this.#s.sql.exec("DELETE FROM side_chat_members");
       } else if (!same) {
+        // On under a new generation, it starts afresh, whatever was told or not told of the one before
+        // (its turning off may have been cut short): what was kept under any earlier generation is emptied,
+        // and who is in the chat is the list the connector found now, whole, each counted from now. Word of
+        // the same generation again changes nothing (`same`, above).
+        this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL AND gen < ?", next.gen);
+        this.#s.sql.exec("DELETE FROM side_chat_members");
         for (const person of members) this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO NOTHING", person, at);
       }
     });
