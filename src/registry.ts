@@ -244,7 +244,8 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_ambient", "cleared_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "ready_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "conf INTEGER NOT NULL DEFAULT 0");
-    this.#addColumn("chat_ambient", "announce INTEGER NOT NULL DEFAULT 0");
+    // (1 for every generation from before the setting, all of which were announced on a card; each made since names it.)
+    this.#addColumn("chat_ambient", "announce INTEGER NOT NULL DEFAULT 1");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. */

@@ -1089,3 +1089,33 @@ describe("after Codex's review of #177", () => {
     expect(await registry().feishuApp(a.app_id)).toMatchObject({ ambient_announce: 0, ambient_default: 0 });
   });
 });
+
+describe("after Codex's second review of #177: generations from before the setting", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  // A chat's row as the version before wrote it, which never named announce (and always sent the card).
+  const asBefore = (app: string, chat: string, over: Record<string, number>) =>
+    runInDurableObject((env as any).REGISTRY.getByName("global"), (_i: unknown, state: DurableObjectState) =>
+      state.storage.sql.exec("INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided, announced_gen, ready_gen) VALUES (?, ?, 'acme', 1, 1, '(operator)', ?, ?, 1, ?, ?)", app, chat, Date.now(), 24 * 3_600_000, over.announced_gen ?? 0, over.ready_gen ?? 0),
+    );
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("says a generation on and ready from before was announced on a card", async () => {
+    const a = await app("cli_upgraded_ready");
+    await asBefore(a.app_id, "oc_upgraded_ready", { announced_gen: 1, ready_gen: 1 });
+    expect(await registry().chatAmbient(a.app_id, "oc_upgraded_ready")).toMatchObject({ on: true, announce: true });
+  });
+
+  it("finishes a generation from before, cut short before its card, with the card", async () => {
+    const a = await app("cli_upgraded_cut");
+    await asBefore(a.app_id, "oc_upgraded_cut", {});
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_upgraded_cut", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_upgraded_cut" && each.type === "interactive")).toHaveLength(1);
+  });
+});
