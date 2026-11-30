@@ -94,7 +94,7 @@ async function tellBrain(env: Env, state: ChatAmbient, members: string[] = []): 
   // (Ending said in the chat only where the generation ending was told of there, on a card that went out:
   // it was made to post one, and was marked told, which is only once the card went out.)
   const told = !state.on && state.announce && state.announced_gen === state.gen - 1;
-  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat), ...(state.at !== null ? { at: state.at } : {}) }, members, { told });
+  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { told });
 }
 
 export type Answer = { status: number; body: Record<string, unknown> };

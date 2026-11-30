@@ -21,7 +21,7 @@ import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRev
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
-import { type ChatAmbient, registry } from "../registry";
+import { registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
 import { BrainStore, type Row, type Wakes } from "./store";
@@ -352,12 +352,6 @@ export class BrainAgent extends DurableObject<Env> {
     if (typeof next?.on !== "boolean" || !Number.isInteger(next.gen) || next.gen < 0 || !Number.isInteger(next.retention_ms) || next.retention_ms <= 0 || (next.conf !== undefined && !Number.isInteger(next.conf))) throw new Error("not a state of listening");
     if (next.place !== undefined && (typeof next.place?.connector !== "string" || typeof next.place.address !== "object")) throw new Error("not a place");
     if (!Array.isArray(members) || members.length > 10_000 || members.some((each) => typeof each !== "string" || each === "")) throw new Error("members are a list of ids");
-    // (Not on, under a generation turned on before a member's words to stop it that the registry is yet to be told of.)
-    const stop = this.#store.meta("listening_stop");
-    if (stop && next.on && (next.at ?? 0) <= (JSON.parse(stop) as { written: number }).written) {
-      await this.#wakeBy(Date.now());
-      return "late";
-    }
     const before = this.#side.state();
     // (The language is told before anything kept is emptied.)
     const zh = this.#speaksChinese();
@@ -451,15 +445,11 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Which of the fixed words about listening a message is, where it counts as such: a member's own ordinary message, in a chat that was ever told of listening. */
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
-    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
+    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
     const data = event.data ?? {};
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
-    const command = listeningCommand(event.text);
-    // (Where this Brain was never told of recording, only turning it off, from a chat of an app: it may be
-    // being turned on in the registry, this Brain not yet told.)
-    if (this.#side.state() === undefined && (command !== "off" || typeof (data.origin as { app_id?: unknown } | undefined)?.app_id !== "string")) return undefined;
-    return command;
+    return listeningCommand(event.text);
   }
 
   /**
@@ -468,61 +458,33 @@ export class BrainAgent extends DurableObject<Env> {
    * since off is the direction that is never wrong to go. The answer is the system's own words.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
-    const state = this.#side.state();
+    const state = this.#side.state()!;
     const zh = this.#speaksChinese();
-    const answerAt = event.reply_to ?? state?.place;
-    const said = `listening:said:${event.source}:${event.source_id}`;
-    const written = Number(event.data?.written_at) > 0 ? Number(event.data?.written_at) : Date.now();
-    // How it stands; and words written before the generation on here was turned on are not its to end.
-    if (command === "status" || (state?.on && state.at !== undefined && state.at > written)) {
-      if (answerAt) this.#sayFixed(said, answerAt, listeningLine(state?.on ? "isOn" : "isOff", zh, state?.retention_ms ?? 0));
+    const answerAt = event.reply_to ?? state.place;
+    if (command === "status" || !state.on) {
+      if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(state.on ? "isOn" : "isOff", zh, state.retention_ms));
       await this.#wakeBy(Date.now());
       return;
     }
-    // Off here first, before the registry is asked: cut short while it is, it is off all the same.
-    if (state?.on) this.#side.set({ on: false, gen: state.gen, retention_ms: state.retention_ms });
     const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
-    if (typeof app !== "string") {
-      this.#store.audit(event.principal.id, "listening.off", { gen: state?.gen ?? 0 });
-      if (answerAt) this.#sayFixed(state?.on ? `listening:${state.gen}:off` : said, answerAt, listeningLine(state?.on ? "off" : "isOff", zh, state?.retention_ms ?? 0));
-      await this.#wakeBy(Date.now());
-      return;
+    let gen = state.gen;
+    // Off here first, before the registry is asked: cut short while it is, it is off all the same, and the
+    // registry is told again by what is heard next (#registryOffToo).
+    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
+    if (typeof app === "string") {
+      try {
+        const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true);
+        if (ended && ended.gen > gen) gen = ended.gen;
+      } catch {
+        // Off here all the same: the connector stops passing on what it hears once the registry is told.
+        this.#store.log("listening_off_unregistered", {});
+      }
     }
-    // Then the registry, by when the words were written: kept until it answers (it may be being turned on
-    // there, this Brain not yet told), and asked again until it does.
-    this.#store.setMeta("listening_stop", JSON.stringify({ app, written, by: event.principal.id, answer_at: answerAt ?? null, said, was: state?.on ? state.gen : null, retention_ms: state?.retention_ms ?? 0 }));
-    await this.#stopInRegistry();
-  }
-
-  /** Tells the registry of a member's words to stop recording, kept here until it answers; then answers them. */
-  async #stopInRegistry(): Promise<void> {
-    const kept = this.#store.meta("listening_stop");
-    if (!kept) return;
-    const stop = JSON.parse(kept) as { app: string; written: number; by: string; answer_at: Target | null; said: string; was: number | null; retention_ms: number };
-    const chat = this.#store.scope().id;
-    let answer: { ended: ChatAmbient | null; now: ChatAmbient | null };
-    try {
-      answer = await registry(this.env).stopChatAmbient(stop.app, chat, stop.written);
-    } catch {
-      this.#store.log("listening_off_unregistered", {});
-      await this.#wakeBy(Date.now() + 30_000);
-      return;
-    }
-    this.#store.sql.exec("DELETE FROM meta WHERE key = 'listening_stop'");
-    const zh = this.#speaksChinese();
-    const { ended, now } = answer;
-    if (ended) {
-      this.#side.set({ on: false, gen: ended.gen, retention_ms: ended.retention_ms });
-      this.#store.audit(stop.by, "listening.off", { gen: ended.gen });
-      await registry(this.env).markAmbientCleared(stop.app, chat, ended.gen).catch(() => undefined);
-      if (stop.answer_at) this.#sayFixed(`listening:${ended.gen}:off`, stop.answer_at, listeningLine("off", zh, ended.retention_ms));
-    } else if (now?.on) {
-      // (On under a generation turned on after the words were written: not theirs to end.)
-      if (stop.answer_at) this.#sayFixed(stop.said, stop.answer_at, listeningLine("isOn", zh, now.retention_ms));
-    } else {
-      if (stop.was !== null) this.#store.audit(stop.by, "listening.off", { gen: stop.was });
-      if (stop.answer_at) this.#sayFixed(stop.was !== null ? `listening:${stop.was}:off` : stop.said, stop.answer_at, listeningLine(stop.was !== null ? "off" : "isOff", zh, stop.retention_ms));
-    }
+    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
+    this.#store.audit(event.principal.id, "listening.off", { gen });
+    // (Emptied here, as the registry is told: so that turning off is not asked of this Brain again.)
+    if (typeof app === "string") await registry(this.env).markAmbientCleared(app, this.#store.scope().id, gen).catch(() => undefined);
+    if (answerAt) this.#sayFixed(`listening:${gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
     await this.#wakeBy(Date.now());
   }
 
@@ -551,7 +513,6 @@ export class BrainAgent extends DurableObject<Env> {
       this.#requests.deadlines(Date.now());
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
-      await this.#stopInRegistry();
       await this.#outbox.flush();
       await this.#tasks.settle();
       // A few runs per wake-up at most, so one busy scope cannot hold an invocation forever.
@@ -599,8 +560,6 @@ export class BrainAgent extends DurableObject<Env> {
     }
     // What is still owed for a run that was ended without its record being read is seen to again before long.
     if (this.#runner.owes()) candidates.push(now + 30_000);
-    // A member's words to stop recording that the registry is yet to be told of.
-    if (this.#store.meta("listening_stop")) candidates.push(now + 30_000);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);

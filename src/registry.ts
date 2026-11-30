@@ -391,21 +391,6 @@ export class Registry extends DurableObject<Env> {
     });
   }
 
-  /**
-   * A member's own words to stop recording, written at `writtenAt`: ends the generation on now only where
-   * it was turned on no later than that (words written before a turning on since are not that one's to end).
-   * `ended`, the chat as it stands after, where one was; `now`, the chat as it stands either way.
-   */
-  async stopChatAmbient(appId: string, chat: string, writtenAt: number): Promise<{ ended: ChatAmbient | null; now: ChatAmbient | null }> {
-    if (!Number.isFinite(writtenAt)) throw new Error("writtenAt is a time");
-    return this.ctx.storage.transactionSync(() => {
-      const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 1 WHERE app_id = ? AND chat = ? AND on_ = 1 AND (at IS NULL OR at <= ?) RETURNING *", appId, chat, writtenAt).toArray()[0];
-      if (row) return { ended: ambientOf(row), now: ambientOf(row) };
-      const now = this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
-      return { ended: null, now: now ? ambientOf(now) : null };
-    });
-  }
-
   /** Whether turning recording on in this app's chats posts a card there. Null for an app that is not known. */
   async setFeishuAmbientAnnounce(appId: string, announce: boolean): Promise<boolean | null> {
     if (typeof announce !== "boolean") throw new Error("announce must be true or false");
