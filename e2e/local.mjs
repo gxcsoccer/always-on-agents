@@ -1,0 +1,171 @@
+// Runs the whole Worker on this machine (Durable Objects, storage and the sandbox container) and
+// checks, through the console connector, what a person would see. The model is the real one.
+// See docs/local-runtime-e2e.zh-CN.md.
+//
+// Usage: node e2e/local.mjs [scenario ...]        (no names: every scenario whose services are there)
+// Needs: Docker (DOCKER_HOST), and OPENAI_API_KEY and ADMIN_KEY in .dev.vars.
+// E2E_BASE=http://127.0.0.1:8798 uses a local Worker already running instead of starting one.
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const vars = Object.fromEntries(
+  readFileSync(join(root, ".dev.vars"), "utf8")
+    .split("\n")
+    .map((line) => /^\s*([A-Z_]+)\s*=\s*"?(.*?)"?\s*$/.exec(line))
+    .filter(Boolean)
+    .map((m) => [m[1], m[2]]),
+);
+if (!vars.ADMIN_KEY || !vars.OPENAI_API_KEY) {
+  console.error("set OPENAI_API_KEY and ADMIN_KEY in .dev.vars");
+  process.exit(2);
+}
+
+/** A mark no earlier run could have written: what each check looks for. */
+const mark = () => `e2e-${Math.random().toString(36).slice(2, 10)}`;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function freePort() {
+  return new Promise((done) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => done(port));
+    });
+  });
+}
+
+/** Starts the Worker with its own, empty state; stopped when this process ends. */
+async function start() {
+  if (process.env.E2E_BASE) return { base: process.env.E2E_BASE, stop: () => undefined };
+  const port = await freePort();
+  const state = mkdtempSync(join(tmpdir(), "aoa-e2e-"));
+  const child = spawn("pnpm", ["exec", "wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  let log = "";
+  child.stdout.on("data", (chunk) => (log += chunk));
+  child.stderr.on("data", (chunk) => (log += chunk));
+  const stop = () => {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {}
+  };
+  process.on("exit", stop);
+  const base = `http://127.0.0.1:${port}`;
+  // (The sandbox image is built on the first start, which takes a while.)
+  for (let waited = 0; waited < 600_000; waited += 1_000) {
+    if (child.exitCode !== null) throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
+    const ok = await fetch(`${base}/healthz`).then((r) => r.ok, () => false);
+    if (ok) return { base, stop, state };
+    await sleep(1_000);
+  }
+  stop();
+  throw new Error(`the Worker did not start:\n${log.slice(-2000)}`);
+}
+
+/** A person talking to the agent through the console connector, in a tenant made for this run. */
+async function person(base) {
+  const admin = { authorization: `Bearer ${vars.ADMIN_KEY}`, "content-type": "application/json" };
+  const tenant = mark();
+  const made = await fetch(`${base}/v1/admin/tenants`, { method: "POST", headers: admin, body: JSON.stringify({ id: tenant, name: tenant }) }).then((r) => r.json());
+  if (!made.api_key) throw new Error(`no tenant: ${JSON.stringify(made)}`);
+  const headers = { authorization: `Bearer ${made.api_key}`, "content-type": "application/json" };
+  const user = "e2e";
+  let after = 0;
+  return {
+    tenant,
+    async says(text) {
+      const r = await fetch(`${base}/v1/console/users/${user}/messages`, { method: "POST", headers, body: JSON.stringify({ text }) });
+      if (!r.ok) throw new Error(`not accepted: ${r.status}`);
+    },
+    /** The replies until one satisfies `until`, or the time runs out: every reply seen, in order. */
+    async hears(until, within = 60_000) {
+      const seen = [];
+      for (const end = Date.now() + within; Date.now() < end; ) {
+        const got = await fetch(`${base}/v1/console/users/${user}/messages?after=${after}&wait=25`, { headers }).then((r) => r.json());
+        for (const each of got.messages ?? []) {
+          after = Math.max(after, Number(each.id ?? each.seq ?? after));
+          seen.push(String(each.text ?? ""));
+        }
+        if (seen.some(until)) return seen;
+      }
+      return seen;
+    },
+    async scope() {
+      return fetch(`${base}/v1/admin/scopes/${tenant}:user:${user}`, { headers: admin }).then((r) => r.json());
+    },
+  };
+}
+
+/** Each scenario: the services it needs that are not on this machine, and what it checks. */
+const scenarios = {
+  reply: {
+    needs: [],
+    async run(base) {
+      const p = await person(base);
+      const m = mark();
+      await p.says(`请原样回我这个标记，不要别的：${m}`);
+      const seen = await p.hears((each) => each.includes(m));
+      return { ok: seen.some((each) => each.includes(m)), replies: seen.length };
+    },
+  },
+  timer: {
+    needs: [],
+    async run(base) {
+      const p = await person(base);
+      const m = mark();
+      await p.says(`20 秒后提醒我，提醒的话里带上这个标记：${m}。现在先只回一个字：好`);
+      const first = await p.hears(() => true);
+      const later = await p.hears((each) => each.includes(m), 90_000);
+      return { ok: first.length > 0 && later.some((each) => each.includes(m)), replies: first.length + later.length };
+    },
+  },
+  sandbox: {
+    needs: ["docker"],
+    async run(base) {
+      const p = await person(base);
+      const m = mark();
+      await p.says(`交给沙箱做：在沙箱里运行 echo ${m}，把输出原样告诉我`);
+      const seen = await p.hears((each) => each.includes(m), 600_000);
+      const tasks = (await p.scope()).tasks ?? [];
+      return { ok: seen.some((each) => each.includes(m)) && tasks.some((t) => t.status === "succeeded"), replies: seen.length, tasks: tasks.map((t) => t.status) };
+    },
+  },
+  // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
+  "two-cards": { needs: ["feishu", "github"] },
+  "group-context": { needs: ["feishu"] },
+};
+
+const have = new Set(["docker", ...(process.env.E2E_FEISHU_APP ? ["feishu"] : []), ...(process.env.E2E_GITHUB_REPO ? ["github"] : [])]);
+const asked = process.argv.slice(2);
+const chosen = asked.length > 0 ? asked : Object.keys(scenarios);
+const unknown = chosen.filter((name) => !scenarios[name]);
+if (unknown.length > 0) {
+  console.error(`no such scenario: ${unknown.join(", ")}`);
+  process.exit(2);
+}
+
+const runnable = chosen.filter((name) => scenarios[name].run && scenarios[name].needs.every((each) => have.has(each)));
+const { base, stop } = runnable.length > 0 ? await start() : { base: "", stop: () => undefined };
+let failed = 0;
+for (const name of chosen) {
+  const scenario = scenarios[name];
+  const missing = scenario.needs.filter((each) => !have.has(each));
+  if (!scenario.run || missing.length > 0) {
+    console.log(`PENDING ${name}  (needs ${missing.join(", ") || "a scenario"})`);
+    continue;
+  }
+  const began = Date.now();
+  try {
+    const { ok, ...seen } = await scenario.run(base);
+    if (!ok) failed++;
+    console.log(`${ok ? "PASS" : "FAIL"}    ${name}  ${Math.round((Date.now() - began) / 1000)}s  ${JSON.stringify(seen)}`);
+  } catch (err) {
+    failed++;
+    console.log(`FAIL    ${name}  ${String(err?.message ?? err).slice(0, 300)}`);
+  }
+}
+stop();
+process.exit(failed > 0 ? 1 : 0);
