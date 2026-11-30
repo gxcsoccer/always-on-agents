@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { feishuConnector, normalize, receiveFeishu } from "../src/connectors/feishu";
 import { forgetListened, ignorable, listenedChats, turnOn } from "../src/connectors/feishu-ambient";
 import type { FeishuApp } from "../src/registry";
-import { message } from "./helpers";
+import { message, wake } from "./helpers";
 
 const APP: FeishuApp = { app_id: "cli_test", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
 const LISTENED = new Map([["oc_room", 3]]);
@@ -92,7 +92,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { tokenFails?: boolean; externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
+type Fake = { duringSend?: () => Promise<unknown>; tokenFails?: boolean; externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -105,6 +105,8 @@ function feishuFake(over: Fake = {}) {
       if (over.lapseOnce) return (over.lapseOnce = false), Response.json({ code: 99991663, msg: "token invalid" }, { status: 400 });
       const message = JSON.parse(String(init.body));
       sent.push({ chat: message.receive_id, type: message.msg_type, content: JSON.parse(message.content) });
+      // (Sent, and something done before the sender hears so.)
+      if (over.duringSend) await over.duringSend();
       return Response.json({ code: 0, data: { message_id: `om_sent_${sent.length}` } });
     }
     if (url.pathname === "/open-apis/im/v1/chats") {
@@ -1189,5 +1191,62 @@ describe("after Codex's third review of #177", () => {
     expect((await brainOf("oc_no_card_sent").inspect()).listening).toMatchObject({ on: true });
     await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
     expect(await offLines("oc_no_card_sent")).toHaveLength(0);
+  });
+});
+
+describe("after Codex's fourth review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const outbox = (chat: string) => runInDurableObject(brainOf(chat), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem, text FROM outbox WHERE idem LIKE 'listening:%'").toArray());
+  const words = (a: FeishuApp, written = Date.now()) => message("关闭群聊记录", { session_key: "chat", user: "ou_bob", reply_to: { connector: "console", address: {} }, data: { group: true, written_at: written, origin: { app_id: a.app_id, tenant_key: "t" } } });
+  /** The registry not answering for a while: its chats' table out of the way. */
+  const registryDown = (down: boolean) =>
+    runInDurableObject((env as any).REGISTRY.getByName("global"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(down ? "ALTER TABLE chat_ambient RENAME TO chat_ambient_away" : "ALTER TABLE chat_ambient_away RENAME TO chat_ambient"));
+
+  it("keeps a member's off words the registry could not be told of, refuses the turning on they came before, and ends it when the registry answers again (1)", async () => {
+    const a = await app("cli_stop_unknown", false);
+    feishuFake({ members: ["ou_alice"] });
+    const meanwhile = racing("markAmbientAnnounced", async () => {
+      await registryDown(true);
+      await brainOf("oc_stop_unknown").ingest(words(a));
+      await registryDown(false);
+    });
+    await turnOn(meanwhile, a.app_id, "oc_stop_unknown", "(operator)");
+    // Not told it is off, nor that it is not on: nothing is known yet.
+    expect((await outbox("oc_stop_unknown")).map((each: any) => each.idem)).toEqual([]);
+    expect((await brainOf("oc_stop_unknown").inspect()).listening?.on ?? false).toBe(false);
+    await wake(brainOf("oc_stop_unknown"));
+    expect(await registry().chatAmbient(a.app_id, "oc_stop_unknown")).toMatchObject({ on: false, decided: true });
+    expect((await outbox("oc_stop_unknown")).filter((each: any) => /:off$/.test(each.idem))).toHaveLength(1);
+  });
+
+  it("does not let off words written before a turning on since end it (2)", async () => {
+    const a = await app("cli_stop_old", false);
+    feishuFake({ members: ["ou_alice"] });
+    const written = Date.now() - 60_000;
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_stop_old", "ambient"], { on: true })).status).toBe(200);
+    await brainOf("oc_stop_old").ingest(words(a, written));
+    const now = await registry().chatAmbient(a.app_id, "oc_stop_old");
+    expect(now).toMatchObject({ on: true });
+    expect((await brainOf("oc_stop_old").inspect()).listening).toMatchObject({ on: true, gen: now.gen });
+    // And where its Brain was not told of it yet, the registry itself keeps to the same.
+    expect(await registry().stopChatAmbient(a.app_id, "oc_stop_old", written)).toMatchObject({ ended: null });
+    expect(await registry().chatAmbient(a.app_id, "oc_stop_old")).toMatchObject({ on: true, gen: now.gen });
+  });
+
+  it("says it is off where the card went out and the generation was ended before its sending was heard back, once (3)", async () => {
+    const a = await app("cli_sent_unheard", true);
+    feishuFake({ members: ["ou_alice"], duringSend: () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false }) });
+    expect((await turnOn(env as any, a.app_id, "oc_sent_unheard", "(operator)")).status).toBe(409);
+    const offs = async () => (await outbox("oc_sent_unheard")).filter((each: any) => /:off$/.test(each.idem));
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
   });
 });

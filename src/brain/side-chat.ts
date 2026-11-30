@@ -24,6 +24,8 @@ export interface Listening {
   /** How it is set, by the registry's count of changes within a generation: older word of the same generation changes nothing. */
   conf?: number;
   place?: Target;
+  /** When this generation was turned on, by the registry's clock: words to stop it written before are not its to end. */
+  at?: number;
 }
 
 /** How much of one message is kept. */
@@ -72,7 +74,7 @@ export class SideChat implements Wakes {
     // (How long it keeps what is heard, from older word of the same generation than it has: kept as it is.)
     if (same && (next.conf ?? 0) < (now.conf ?? 0)) return "late";
     this.#s.transaction(() => {
-      this.#s.setMeta("listening", JSON.stringify({ on: next.on, gen: next.gen, retention_ms: next.retention_ms, conf: next.conf ?? 0, ...(next.place ? { place: next.place } : now?.place ? { place: now.place } : {}) }));
+      this.#s.setMeta("listening", JSON.stringify({ on: next.on, gen: next.gen, retention_ms: next.retention_ms, conf: next.conf ?? 0, ...(next.at !== undefined ? { at: next.at } : {}), ...(next.place ? { place: next.place } : now?.place ? { place: now.place } : {}) }));
       if (!next.on) {
         this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL");
         this.#s.sql.exec("DELETE FROM side_chat_members");

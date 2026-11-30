@@ -94,7 +94,7 @@ async function tellBrain(env: Env, state: ChatAmbient, members: string[] = []): 
   // (Ending said in the chat only where the generation ending was told of there, on a card that went out:
   // it was made to post one, and was marked told, which is only once the card went out.)
   const told = !state.on && state.announce && state.announced_gen === state.gen - 1;
-  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { told });
+  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat), ...(state.at !== null ? { at: state.at } : {}) }, members, { told });
 }
 
 export type Answer = { status: number; body: Record<string, unknown> };
@@ -177,9 +177,11 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // on is undone, as though it never was: the chat stays one nobody decided for.
   // (Told already, by another turning on of this generation: not told again, and never undone here.)
   // (Without a card where the generation was made so, as the app was set then: it is taken as told all the same, and turning on goes on as one path.)
+  let carded = false;
   if (state.announced_gen !== state.gen && state.announce) {
     try {
       await announce(env, appId, chat, state);
+      carded = true;
     } catch {
       // (Not undone where the group was told meanwhile by another turning on, or it was turned off: as that left it.)
       if (await registry(env).undoChatAmbient(appId, chat, state.gen)) {
@@ -189,7 +191,12 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     }
   }
   // (Turned off meanwhile: this generation is over, and so is this turning on.)
-  if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) return overtaken;
+  if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) {
+    // (The card went out for a generation ended before that was heard back: recorded, and its ending said in the chat, as for any told.)
+    const ended = carded ? await registry(env).markAmbientAnnouncedEnded(appId, chat, state.gen) : null;
+    if (ended) await tellBrain(env, ended);
+    return overtaken;
+  }
   await tellBrain(env, state, members);
   if (!(await registry(env).markAmbientReady(appId, chat, state.gen))) return overtaken;
   await forgetEverywhere(env, appId);
