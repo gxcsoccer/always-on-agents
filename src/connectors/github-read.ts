@@ -73,18 +73,18 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
     if (refused) return later(`answer ${refused.status} ${by}${refused.status === 422 ? ` ${whyRefused(refused.body)}` : ""}`);
     const bodies = answers.map((each) => each.body as Record<string, any> | null);
     const halves = bodies.every((each) => Array.isArray(each?.items)) ? bodies.map((each) => each!.items as any[]) : undefined;
-    // Asked as two (issues, then pull requests): each half only of its own kind, and nothing in both. Where GitHub
-    // answered otherwise, the rows are kept once each, but no count is added up and it is not said to be whole.
-    const strayed =
-      halves !== undefined &&
-      halves.length === 2 &&
-      (halves[0].some((each) => each?.pull_request) || halves[1].some((each) => !each?.pull_request) || new Set(halves.flat().map((each) => each?.number)).size !== halves[0].length + halves[1].length);
-    const rows = halves && (strayed ? [...new Map(halves.flat().map((each) => [each?.number, each])).values()] : halves.flat());
     // Rows of this repository only: GitHub may answer with more than was asked for. Where it did, or said less
     // than a whole answer, the search is not said to have been read whole, and its count is not given.
-    if (!rows || rows.some((each) => typeof each?.repository_url !== "string")) return { error: "GitHub's answer to this search could not be read; it is not known what there is" };
-    const items = rows.filter((each) => each.repository_url.toLowerCase() === `${API}/repos/${repo}`);
-    const mixed = items.length !== rows.length || strayed;
+    if (!halves || halves.flat().some((each) => typeof each?.repository_url !== "string")) return { error: "GitHub's answer to this search could not be read; it is not known what there is" };
+    const own = halves.map((half) => half.filter((each) => each.repository_url.toLowerCase() === `${API}/repos/${repo}`));
+    const elsewhere = own.some((half, at) => half.length !== halves[at].length);
+    // Asked as two (issues, then pull requests): each half only of its own kind, and nothing in both. Where GitHub
+    // answered otherwise, each of this repository's rows is kept once, put with its own kind, and no count is added
+    // up, nor is it said to be whole.
+    const strayed = own.length === 2 && (own[0].some((each) => each.pull_request) || own[1].some((each) => !each.pull_request) || new Set(own.flat().map((each) => each.number)).size !== own[0].length + own[1].length);
+    const once = strayed ? [...new Map(own.flat().map((each) => [each.number, each])).values()] : own.flat();
+    const items = strayed ? [...once.filter((each) => !each.pull_request), ...once.filter((each) => each.pull_request)] : once;
+    const mixed = elsewhere || strayed;
     const counted = bodies.every((each) => Number.isSafeInteger(each!.total_count) && (each!.total_count as number) >= 0);
     const total = counted ? bodies.reduce((sum, each) => sum + (each!.total_count as number), 0) : undefined;
     // Whole only where each was read whole.
