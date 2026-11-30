@@ -153,6 +153,12 @@ curl -X POST $B/v1/admin/tenants/acme/chat-repos -H "authorization: Bearer $ADMI
 
 Tasks started in that group can then clone and push to that repository (pushes still need approval). Pass `"repo": null` to remove the link; it takes effect at once, for running tasks too. Direct chats cannot be linked.
 
+**Without a link (RFC #170).** In a group chat of the organisation's own, private repositories the person who asked named themselves are read, when work is handed to the sandbox, with **that person's own** GitHub authorisation (cloning, fetching, and reading the repository's issues, pull requests, comments and search), with no link card first. Someone who has not authorised is shown the authorisation card alone, and the work starts once they have. The link flow above is used only where the person asks for the chat to be set up lastingly for the repository (`link_chat: true` on the hand-over). Where the chat is linked to the repository and the work is on that one repository alone, it is worked on under the link as before; a link that no longer stands is said so (not quietly replaced by the person's authorisation); and one whose state cannot be found out just now waits.
+
+- **One task can work on several repositories.** The first is `repository`, the others `repositories`, cloned to `/workspace/<owner>__<name>`. Each is read with its own credential (the person's, asked for one repository at a time, never one token for several; a public one as anyone would), and only the first can be pushed to. Work on several repositories is always lent the person's authorisation, never a mix with a chat's link, and its repositories and the source of its credentials are fixed while it runs.
+- **Checked again at every token request and before what it comes to is said**: the same person, the same GitHub account, the same giving of the authorisation; each repository still the organisation's installation's and still the one it was; the same conversation; the group still the organisation's own with the person in it. If any fails, no token is given and nothing of the result is said.
+- **External groups are unchanged**: nothing of a person's is lent there.
+
 ### Reading a person's documents
 
 In a direct chat, a person can give the agent a link to a Feishu document (`…/docx/…`, or a `…/wiki/…` page that is a document) and ask about it. The agent reads it **as that person**, with their own access, through the tool `feishu_read_document`. What the person cannot open, the agent cannot open for them; what the bot could open plays no part.

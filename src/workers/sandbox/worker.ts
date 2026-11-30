@@ -1,16 +1,27 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, readChatLend } from "../../connectors/github-lend";
+import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, lentCondition, readChatLend, readLend } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
 export const sandboxWorker: Worker = {
   name: "sandbox",
   description:
-    "A coding agent that runs in its own sandbox: it runs shell commands, reads and changes code, runs what is already there, and uses git on the repository you gave it. It can also read that repository on GitHub (its issues, pull requests and their comments; searching its issues), and no other. It cannot open links that need a login, message anyone, post a comment, open an issue or a pull request, and it cannot download packages from registries such as npm: never ask it to. For a day after a piece of its work ended well it can go on from it (continue_from): the files as it left them and what it did are there again in a new sandbox; nothing that was approved then is. Alone with one person, on a repository of the organisation's that is not public and that they named themselves, it reads the repository with their own GitHub authorisation: no copy is kept of the files of such work (its result is told as ever), so it cannot be gone on from, and if its sandbox is lost it ends and has to be handed over anew (say so to them when you hand it over); nothing can be named to follow it. Ask for what you need in its final answer; you are the one who tells people. When you pass a result on, say what was found, and leave out what it could not do only because of how you briefed it.",
+    "A coding agent that runs in its own sandbox: it runs shell commands, reads and changes code, runs what is already there, and uses git on the repository you gave it (or on several, where one piece of work needs them together: give the first as repository and the rest as repositories, one task for all of them). It can also read those repositories on GitHub (their issues, pull requests and comments; searching their issues), and no other. It cannot open links that need a login, message anyone, post a comment, open an issue or a pull request, and it cannot download packages from registries such as npm: never ask it to. For a day after a piece of its work ended well it can go on from it (continue_from): the files as it left them and what it did are there again in a new sandbox; nothing that was approved then is. Alone with one person, or in a group chat of the organisation's own (no setting up of the chat needed), on repositories of the organisation's that are not public and that the person who asked named themselves, it reads them with that person's own GitHub authorisation (they are asked to authorise first if they have not): no copy is kept of the files of such work (its result is told as ever), so it cannot be gone on from, and if its sandbox is lost it ends and has to be handed over anew (say so to them when you hand it over); nothing can be named to follow it. Ask for what you need in its final answer; you are the one who tells people. When you pass a result on, say what was found, and leave out what it could not do only because of how you briefed it.",
   acts_as: "agent",
-  options: { repository: { type: ["string", "null"], description: "An https://github.com/... URL to clone first, or null." } },
+  options: {
+    repository: { type: ["string", "null"], description: "An https://github.com/... URL to clone first (it is where the work runs), or null." },
+    repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
+    link_chat: { type: ["boolean", "null"], description: "Only where the person asked for this group chat to be set up lastingly for the repository (so that anyone here may have work done on it): true. Otherwise null: the person's own authorisation is used for what they named." },
+  },
   accepts(options, scope) {
     const repository = options.repository ?? null;
+    const others = options.repositories ?? null;
+    if (others !== null) {
+      if (!Array.isArray(others) || others.length > 5 || !others.every((each) => typeof each === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(each))) throw new Error("repositories must be at most 5 https://github.com/owner/name URLs");
+      if (others.length > 0 && repository === null) throw new Error("give the first repository as repository, and only the others as repositories");
+      if (others.length > 0 && scope.kind === "repo") throw new Error(`in this repository's conversation a task can only work on ${scope.id}`);
+    }
+    if (options.link_chat != null && typeof options.link_chat !== "boolean") throw new Error("link_chat must be true or null");
     if (repository === null) return;
     if (typeof repository !== "string" || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(repository)) throw new Error("repository must be an https://github.com/owner/name URL");
     // Credentials for a repository are lent only inside that repository's own scope, so that is the
@@ -33,6 +44,10 @@ export const sandboxWorker: Worker = {
   guard: async (env, record, work) => {
     const chat = readChatLend(record);
     if (chat) return { connector: "github", condition: chatLendCondition(chat) };
+    // Lent a person's own authorisation in a group: said there only while that stands (see lentCondition).
+    const person = readLend(record);
+    const lent = person ? lentCondition(person) : undefined;
+    if (lent) return { connector: "github", condition: lent };
     const came = record === undefined ? await env.TASKS.getByName(work.id).cameUnder() : undefined;
     return came ? { connector: "github", condition: `github|under|${came.repo}|${came.under}` } : undefined;
   },
@@ -103,7 +118,8 @@ export const sandboxWorker: Worker = {
       // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
       seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    const others = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]).filter((each) => repositoryNamed(each) !== repositoryNamed(repository)) : [];
+    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, ...(!seed && others.length > 0 ? { repositories: others } : {}), brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

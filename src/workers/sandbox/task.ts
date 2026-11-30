@@ -22,7 +22,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
+import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
 import { standingEligible, BRAIN_HOST, type Outbound, type RefUpdate, describePush } from "./outbound";
@@ -80,6 +80,8 @@ export interface TaskState {
   phase: Phase;
   prompt?: string;
   repository?: string;
+  /** The other repositories it was given, beside the first: fixed for as long as it runs. */
+  others?: string[];
   cwd: string;
   created_at: number;
   agent_version?: string;
@@ -227,6 +229,8 @@ export interface StartInput {
   id: string;
   prompt?: string;
   repository?: string;
+  /** More repositories the same work needs, each cloned beside the first (see `besideDirectory`). */
+  repositories?: string[];
   ref?: string;
   /**
    * The latest moment this task may first be taken, as whoever hands it over fixed it when the
@@ -263,6 +267,8 @@ interface CommandResult {
 const WORKSPACE_DIRECTORY = "/workspace/job";
 const REPOSITORY_DIRECTORY = `${WORKSPACE_DIRECTORY}/repo`;
 const SCRATCH_DIRECTORY = `${WORKSPACE_DIRECTORY}/scratch`;
+/** Where another repository given to a task is cloned: beside the first, by its owner and name. */
+const besideDirectory = (repository: string) => `${WORKSPACE_DIRECTORY}/${repositoryNamed(repository).replace("/", "__")}`;
 const TASK_DIRECTORY = `${WORKSPACE_DIRECTORY}/task`;
 const SESSIONS_DIRECTORY = `${TASK_DIRECTORY}/sessions`;
 const STDERR_PATH = `${TASK_DIRECTORY}/stderr.log`;
@@ -451,7 +457,8 @@ export class TaskSandbox extends DurableObject<Env> {
       const chat = readChatLend(input.lend);
       // (Nor together with going on from other work, which names no repository of its own: that brings the right its
       // files came under with it, and the two are not mixed.)
-      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase())) {
+      // (A chat's link is for its one repository: work on several is lent the person's own for each, or nothing.)
+      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase() || (input.repositories?.length ?? 0) > 0)) {
         this.ctx.storage.kv.put("closed", true);
         return { phase: "failed", error: "what this work was allowed under is not for this conversation and repository" };
       }
@@ -491,6 +498,7 @@ export class TaskSandbox extends DurableObject<Env> {
       prompt: input.prompt,
       // One that goes on from an earlier task works where that one worked, on what it worked on.
       repository: input.seed ? input.seed.repository : input.repository,
+      ...(!input.seed && input.repository && input.repositories && input.repositories.length > 0 ? { others: input.repositories.filter((each) => repositoryNamed(each) !== repositoryNamed(input.repository)) } : {}),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -614,8 +622,13 @@ export class TaskSandbox extends DurableObject<Env> {
           WORKSPACE_DIRECTORY,
           TRUST_ENV,
         );
-        state.timings.clone_ms = Date.now() - t1;
         if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.slice(-1_000)}`);
+        // The others, each beside it (read with its own credential, through the same way out).
+        for (const other of state.others ?? []) {
+          const beside = await this.#run(["git", "clone", "--depth", "1", "--no-single-branch", "--", other, besideDirectory(other)], WORKSPACE_DIRECTORY, TRUST_ENV);
+          if (beside.exitCode !== 0) throw new Error(`git clone of ${repositoryNamed(other)} failed: ${beside.stderr.slice(-1_000)}`);
+        }
+        state.timings.clone_ms = Date.now() - t1;
       } else {
         await this.#files.mkdir(SCRATCH_DIRECTORY);
       }
@@ -1001,6 +1014,22 @@ export class TaskSandbox extends DurableObject<Env> {
     return repositoryNamed(this.#state()?.repository);
   }
 
+  /** Every repository this task was given: the first, then the others, as lowercase owner/name. Fixed for as long as it runs. */
+  async repositories(): Promise<string[]> {
+    const state = this.#state();
+    return [state?.repository, ...(state?.others ?? [])].map((each) => repositoryNamed(each)).filter((each) => each !== "");
+  }
+
+  /** What a person's authorisation was lent for this task reads one of its repositories with: asked each time; `false` where it is no longer to be had. */
+  async #lentFor(repo: string): Promise<string | false> {
+    const state = this.#state();
+    const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");
+    if (!state?.lend || !state.brain || !working(state)) return false;
+    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo }).catch(() => undefined);
+    // That took a moment; the task may have ended meanwhile.
+    return (working(this.#state()) && token) || false;
+  }
+
   /**
    * A GitHub token for this task's repository, or nothing.
    *
@@ -1019,8 +1048,14 @@ export class TaskSandbox extends DurableObject<Env> {
    * from what a push goes out under, so that one can be lent where the other is not. Lent by the
    * same rule today.
    */
-  async githubFetchToken(): Promise<string | false | undefined> {
+  async githubFetchToken(repo?: string): Promise<string | false | undefined> {
     const state = this.#state();
+    // Another of its repositories: lent the person's for it where it was lent that; otherwise read as anyone would.
+    const first = await this.repository();
+    if (repo !== undefined && repo !== first) {
+      if (!(await this.repositories()).includes(repo)) return undefined;
+      return state?.lend && lentRepos(state.lend).some((each) => each.repo === repo) ? this.#lentFor(repo) : undefined;
+    }
     // What git reads with can only read: one that can write is lent for a push, and for nothing
     // else. (Without an App there is no credential that only reads: local development reads with
     // the one it has.)
@@ -1068,7 +1103,13 @@ export class TaskSandbox extends DurableObject<Env> {
    * public, now or a minute ago. Where such a one cannot be had, none: the read is anonymous, as
    * it would have been.
    */
-  async githubReadToken(): Promise<string | undefined> {
+  async githubReadToken(repo?: string): Promise<string | undefined> {
+    // One it was lent the person's authorisation for (RFC #170): theirs, for reading only, asked each time.
+    const state = this.#state();
+    const target = repo ?? (await this.repository());
+    if (state?.lend && lentRepos(state.lend).some((each) => each.repo === target)) return (await this.#lentFor(target)) || undefined;
+    // Another of its repositories, not lent anything: read as anyone would.
+    if (target !== (await this.repository())) return undefined;
     return this.#lend("read");
   }
 
@@ -1791,6 +1832,7 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async #launch(state: TaskState, kind: Run["kind"], material?: string): Promise<void> {
     const asked = kind === "resume" ? RESUME_PROMPT : kind === "follow_up" ? `${FOLLOW_UP_PROMPT}\n\n${state.prompt ?? ""}` : (state.prompt ?? "");
+    const besides = state.others ?? [];
     const argv = [
       "pi",
       "--mode",
@@ -1808,7 +1850,7 @@ export class TaskSandbox extends DurableObject<Env> {
       "--session-dir",
       SESSIONS_DIRECTORY,
       "--append-system-prompt",
-      SYSTEM_PROMPT,
+      besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT,
       // Continue the session that was restored with the workspace.
       ...(kind === "resume" || kind === "follow_up" ? ["--continue"] : []),
       "--",

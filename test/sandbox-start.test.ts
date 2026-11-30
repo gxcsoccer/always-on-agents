@@ -882,6 +882,30 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     return made;
   };
 
+  it("is given several repositories: clones each beside the first, tells the agent where, and reads each with its own credential", async () => {
+    const { task, container } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    lending.asked.length = 0;
+    lending.answer = async () => "ghu_person";
+    const lend = { ...LEND, v: 2, brain: "t:chat:oc_1", chat: "oc_1", others: [{ repo: "acme/infra", repo_id: 103, installation: "77", ref: 7 }] };
+    await task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra", "https://github.com/acme/open"], lend });
+    const flat = commands.map((each) => each.join(" "));
+    expect(flat.filter((each) => each.startsWith("git clone"))).toEqual([
+      expect.stringMatching(/acme\/core .*\/repo$/),
+      expect.stringMatching(/acme\/infra .*\/acme__infra$/),
+      expect.stringMatching(/acme\/open .*\/acme__open$/),
+    ]);
+    expect(flat.find((each) => each.includes("--append-system-prompt"))).toMatch(/acme\/infra at \S+\/acme__infra/);
+    expect(await task.repositories()).toEqual(["acme/core", "acme/infra", "acme/open"]);
+    // Each lent repository its own token, asked for apart; one lent nothing is read as anyone would; one not given, nothing.
+    expect(await task.githubFetchToken("acme/infra")).toBe("ghu_person");
+    expect(lending.asked.at(-1)!.task).toMatchObject({ repo: "acme/infra" });
+    expect(await task.githubReadToken("acme/infra")).toBe("ghu_person");
+    expect(await task.githubFetchToken("acme/open")).toBeUndefined();
+    expect(await task.githubReadToken("acme/open")).toBeUndefined();
+    expect(await task.githubFetchToken("acme/secret")).toBeUndefined();
+  });
+
   it("reads with what the connector hands it for each request, keeps none of it, and is lent nothing else by that", async () => {
     const { task, records } = await lentTask();
     expect(await task.githubFetchToken()).toBe("ghu_person");
@@ -891,10 +915,10 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     expect(JSON.stringify([...records.values()])).not.toContain("ghu_person");
     // How it stands says nothing of what it was lent or by whom.
     expect(JSON.stringify(await task.status())).not.toMatch(/github-person|"lend"|"mark"|requested_by/);
-    // A push, and GitHub's API, are lent as ever: not from the person.
+    // A push is lent as ever: not from the person. Reading GitHub's API for that repository is (RFC #170): theirs, asked for apart.
     expect(await task.githubToken()).toBeUndefined();
-    expect(await task.githubReadToken()).toBeUndefined();
-    expect(lending.asked).toHaveLength(2);
+    expect(await task.githubReadToken()).toBe("ghu_person");
+    expect(lending.asked).toHaveLength(3);
     // No longer to be had, or it cannot be asked: the read is not to be made at all (which is not "none, as a stranger").
     lending.answer = async () => undefined;
     expect(await task.githubFetchToken()).toBe(false);

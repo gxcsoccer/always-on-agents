@@ -32,6 +32,12 @@ import type { RefUpdate } from "../questions";
 
 export { type RefUpdate, standingEligible } from "../questions";
 
+/** Whether a search names a repository with repo:, as a term of its own (not inside quotes). */
+function namedIn(query: string, repo: string): boolean {
+  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
+  return terms.some((term) => term.toLowerCase() === `repo:${repo}`);
+}
+
 export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
   get #task() {
     return this.env.TASKS.getByName(this.ctx.props.taskId);
@@ -116,7 +122,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     const git = classifyGit(url, request.method);
     // Only git's smart-HTTP endpoints. The rest of github.com is not needed and not offered.
     if (!git) return this.#refuse(request, url, "only git over HTTPS is allowed on github.com");
-    const own = git.repo.toLowerCase() === (await this.#task.repository());
+    const repo = git.repo.toLowerCase();
+    // The one it was started on (the only one it may push to), and every one it was given (each read with its own credential).
+    const own = repo === (await this.#task.repository());
+    const given = own || (await this.#task.repositories()).includes(repo);
     // A token is lent only for the repository this task was started on, and it is one issued for
     // this task's tenant and that repository alone. Anything else is reached anonymously, so a task
     // cannot read private code it was not given.
@@ -129,8 +138,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // Asking takes a moment, and no credential is also what a task that has ended is given: such a
     // one sends nothing, with a credential or without.
     const credited = async (lent: () => Promise<string | false | undefined>): Promise<Response | undefined> => {
-      const token = own ? await lent() : undefined;
-      if (own && !(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
+      const token = given ? await lent() : undefined;
+      if (given && !(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
       // Lent something that is no longer to be had: not sent as a stranger's request instead.
       if (token === false) return new Response("what this task read this repository with is no longer lent to it\n", { status: 403 });
       if (token) headers.set("authorization", `Basic ${btoa(`x-access-token:${token}`)}`);
@@ -140,7 +149,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // What git reads with goes to the address made here from what the request was taken to be
     // (which repository, which of git's endpoints, for reading), not to the address as the guest wrote it.
     const reading = `https://github.com/${git.repo}.git/${git.endpoint}${git.endpoint === "info/refs" ? "?service=git-upload-pack" : ""}`;
-    if (!git.push) return (await credited(() => this.#task.githubFetchToken())) ?? fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
+    if (!git.push) return (await credited(() => this.#task.githubFetchToken(repo))) ?? fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
     if (!own) return this.#refuse(request, url, "this task may only push to the repository it was started on");
     // Asking what the remote has is harmless; the push itself is the request that carries commits.
     if (git.endpoint === "info/refs") return (await credited(() => this.#task.githubToken())) ?? fetch(new Request(`https://github.com/${git.repo}.git/info/refs?service=git-receive-pack`, new Request(request, { headers, redirect: "manual" })));
@@ -181,9 +190,13 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    */
   async #githubApi(request: Request, url: URL): Promise<Response> {
     const api = classifyApi(url, request.method);
-    if (!api) return this.#refuse(request, url, "only reading the repository this task was started on is allowed on api.github.com");
-    const own = await this.#task.repository();
-    if (!own || ("repo" in api && api.repo.toLowerCase() !== own)) return this.#refuse(request, url, "only the repository this task was started on can be read on api.github.com");
+    if (!api) return this.#refuse(request, url, "only reading the repositories this task was given is allowed on api.github.com");
+    // Which of the repositories it was given: the one the path names; for a search, the one its query names with repo:
+    // (or the first). Each is read with its own credential.
+    const given = await this.#task.repositories();
+    const started = given[0];
+    const own = "repo" in api ? api.repo.toLowerCase() : (given.find((each) => namedIn(url.searchParams.get("q") ?? "", each)) ?? started);
+    if (!own || !given.includes(own)) return this.#refuse(request, url, "only the repositories this task was given can be read on api.github.com");
 
     const kind = "search" in api ? "search" : "other";
     const target = new URL(url);
@@ -224,8 +237,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // is not something that can be gone through here, and is read as a stranger would.)
       const described = (request.headers.get("accept") ?? "").split(",").map((each) => each.split(";")[0].trim().toLowerCase()).filter(Boolean).every((type) => /^(?:\*\/\*|application\/json|application\/vnd\.github(?:\.[\w.-]+)?\+json)$/.test(type));
       const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
-      token = await this.#task.githubReadToken();
-      if (token === undefined && open) {
+      token = await this.#task.githubReadToken(own);
+      if (token === undefined && open && own === started) {
         token = await this.#task.githubPublicToken();
         optional = token !== undefined;
       }

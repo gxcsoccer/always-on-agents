@@ -224,6 +224,25 @@ describe("git over the proxy", () => {
     expect(await pushAsks()).toBe(1);
   });
 
+  it("reads each of the repositories a task was given with that one's own credential, pushes to none but the first, and reads no other", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra", "acme/open"], otherTokens: { "acme/infra": "token-for-infra" } } as never);
+    await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
+    await send("https://github.com/acme/open.git/info/refs?service=git-upload-pack");
+    await send("https://github.com/acme/secret.git/info/refs?service=git-upload-pack");
+    expect(forwarded.map((each) => each.headers.get("authorization"))).toEqual([`Basic ${btoa("x-access-token:token-for-infra")}`, null, null]);
+    // Its API, with its own; another's, refused.
+    expect(await (await send("https://api.github.com/repos/acme/infra/issues/7")).text()).toBe("upstream ok");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    expect((await send("https://api.github.com/repos/acme/secret/issues/7")).status).toBe(403);
+    // A search held to the one its query names, if it is one of them; otherwise the first.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send("https://api.github.com/search/issues?q=repo:acme/infra+loop");
+    expect(new URL(forwarded.at(-1)!.url).searchParams.get("q")).toBe("repo:acme/infra loop");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    // A push to another of them: refused.
+    expect((await send("https://github.com/acme/infra.git/info/refs?service=git-receive-pack")).status).toBe(403);
+  });
+
   it("offers nothing on github.com except git", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     expect((await send("https://github.com/acme/demo/settings")).status).toBe(403);

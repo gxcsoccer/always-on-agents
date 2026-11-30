@@ -14,7 +14,7 @@ import type { Env } from "../env";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
-import { githubUnlinkChat, linkHolds, underHolds } from "./github-lend";
+import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
 import { githubRead } from "./github-read";
@@ -35,6 +35,7 @@ export const githubConnector: Connector = {
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
     if (under) return underHolds(env, scope, under[1], under[2]);
+    if (condition.startsWith("github|lent|")) return lentHolds(env, scope, condition);
     const link = /^github\|(link|unlink)\|([\w.-]+\/[\w.-]+)$/.exec(condition);
     return link ? linkHolds(env, scope, link[1] as "link" | "unlink", link[2]) : grantHolds(env, scope, condition, generation);
   },

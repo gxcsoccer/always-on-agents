@@ -135,17 +135,20 @@ export class FakeTask extends DurableObject {
     return true;
   }
   /** As the real task: what git reads the task's own repository with (cloning, fetching): asked for apart from what a push goes out under. The same by default; a test can say another, to tell the two apart. */
-  async githubFetchToken() {
+  async githubFetchToken(repo?: string) {
     this.ctx.storage.kv.put("fetch_asks", ((this.ctx.storage.kv.get("fetch_asks") as number | undefined) ?? 0) + 1);
     if (this.#endsWhileLending()) return undefined;
-    const policy = this.#policy() as { repository?: string; fetchToken?: string; fetchWithdrawn?: boolean };
+    const policy = this.#policy() as { repository?: string; fetchToken?: string; fetchWithdrawn?: boolean; otherTokens?: Record<string, string> };
+    if (repo !== undefined && repo !== policy.repository) return policy.otherTokens?.[repo];
     // (As the real task that was lent a person's authorisation which is no longer to be had: not "none", but "not to be read".)
     if (policy.fetchWithdrawn) return false;
     return (policy.repository ?? "") ? (policy.fetchToken ?? "test-github-token") : undefined;
   }
   /** As the real task: a credential that can only read, lent where the other is; none where the test says the task is not lent one. A test can have the lending fail, or the task end while it is asked. */
-  async githubReadToken() {
-    const policy = this.#policy() as { repository?: string; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean };
+  async githubReadToken(repo?: string) {
+    const policy = this.#policy() as { repository?: string; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; otherTokens?: Record<string, string> };
+    // (Another of its repositories: what the test lends for that one, as the real task asks for each apart.)
+    if (repo !== undefined && repo !== policy.repository) return policy.otherTokens?.[repo];
     if (policy.lendingFails) throw new Error("GitHub refused to issue a token: 500");
     if (policy.endsWhileLending) {
       this.ctx.storage.kv.put("policy", { ...policy, ended: true });
@@ -166,6 +169,11 @@ export class FakeTask extends DurableObject {
   }
   async repository() {
     return this.#policy().repository ?? "";
+  }
+  /** As the real task: the one it was started on, then the others it was given. */
+  async repositories() {
+    const policy = this.#policy() as { repository?: string; others?: string[] };
+    return [policy.repository ?? "", ...(policy.others ?? [])].filter((each) => each !== "");
   }
   async countModelCall() {
     const policy = this.#policy();

@@ -13,7 +13,8 @@ import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
-import { lendForStart, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { lendForStart, lentHolds, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
@@ -1579,7 +1580,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
         model.keep(before);
       }
     };
-    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then });
+    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, link_chat: true, then });
     model.replies([handed()], [say("")]);
     await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
     // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
@@ -1810,7 +1811,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const room = fresh();
     const hers = ann.at(room);
     const his = bob.at(room);
-    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null });
+    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null });
     model.replies([hand("甲的")], [say("")]);
     await hers.says(`看下 ${PRIVATE}`);
     model.replies([hand("乙的")], [say("")]);
@@ -1850,7 +1851,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const ann = someone();
     const room = fresh();
     const hers = ann.at(room);
-    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null })], [say("")]);
     await hers.says(`看下 ${PRIVATE}`);
     const id = linkOn(hers.cards()[0]).pathname.split("/").pop()!;
     // The chat is set up for it by other means while the page is open: found linked, nothing announced, and what waited goes on.
@@ -1979,7 +1980,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       admin(ann.account);
       const room = fresh();
       const hers = ann.at(room);
-      model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null })], [say("")]);
       await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
       const waited = toolOutputs()[0];
       expect(waited).toMatchObject({ waiting: true });
@@ -3800,6 +3801,88 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     await alone.settle();
   };
 
+  describe("in a group chat of the organisation's own (RFC #170)", () => {
+    const OTHER = "acme/infra";
+    const CHAT = "oc_lend_group";
+    beforeEach(() => void world.repos.set(OTHER, { id: 103, private: true, full_name: OTHER, members: [], installation: INSTALLED }));
+    /** The same work, asked in a group chat, naming the repositories given. */
+    const inGroup = (person: ReturnType<typeof someone>, repos: string[], chat = CHAT, extra: Record<string, unknown> = {}) =>
+      about(person, repos[0], { scope: { tenant: TENANT, kind: "chat", id: chat }, sessionKey: `chat:${chat}`, options: { repository: `https://github.com/${repos[0]}`, ...(repos.length > 1 ? { repositories: repos.slice(1).map((each) => `https://github.com/${each}`) } : {}), ...extra } }, { shared: true, said: [{ ref: 7, text: `确定运作的 Loop，给 ${repos.join(" 和 ")} 提 issue` }] });
+
+    it("lends the asker's own authorisation for the repositories they named, with no link and no card, one record for all of them", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const prepared = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE, OTHER]), call: "call_g1" });
+      expect(prepared.kind).toBe("bound");
+      const record = (prepared as { record: PersonLend; shared?: true }).record;
+      expect((prepared as { shared?: true }).shared).toBeUndefined();
+      expect(record).toMatchObject({ v: 2, kind: "github-person", person: ann.openId, repo: PRIVATE, repo_id: 102, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }), chat: CHAT, others: [{ repo: OTHER, repo_id: 103, installation: INSTALLED, ref: 7 }] });
+      // Nothing was asked of the chat (no link invitation).
+      expect(await registry().chatLinkInvited(TENANT, CHAT, PRIVATE, "link")).toBeFalsy();
+      // One anyone may read among them is read as ever, and needs nothing lent.
+      const mixed = await lendForStart(env as any, inGroup(ann, [PRIVATE, PUBLIC]));
+      expect((mixed as { record: PersonLend }).record.others).toBeUndefined();
+    });
+
+    it("asks the asker alone to authorise where they have not, and the work waits; never a link card unless a lasting one was asked for", async () => {
+      const ann = someone();
+      const prepared = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE]), call: "call_g2" });
+      expect(prepared).toMatchObject({ kind: "waiting", waiting: { on: "authorisation", privately: true } });
+      expect(await registry().chatLinkInvited(TENANT, CHAT, PRIVATE, "link")).toBeFalsy();
+      // Asked for lastingly: the way to a link, as before.
+      const linking = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE], CHAT, { link_chat: true }), call: "call_g3" });
+      expect(linking).toMatchObject({ kind: "waiting", waiting: { on: "link" } });
+    });
+
+    it("lends nothing in a chat with people from outside, and does not mix a chat's link into work on several repositories", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside");
+      const outside = await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside"));
+      expect(outside.kind).toBe("refused");
+      // Linked to one of them: one alone is worked on under the link; the two together are lent hers for each.
+      await registry().linkChatRepo(TENANT, "oc_lend_linked", PRIVATE);
+      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_linked"))).toMatchObject({ kind: "bound", shared: true, record: { kind: "github-chat" } });
+      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "bound", record: { kind: "github-person", others: [{ repo: OTHER }] } });
+    });
+
+    it("hands each repository its own token, only in that chat while it is the organisation's own with her in it, and says what the work came to only while all of that stands", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const brain = scopeName({ tenant: TENANT, kind: "chat", id: CHAT });
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      // Not for a repository it was not lent for, nor in another conversation.
+      expect(await lentToken(env as any, record, { ...work, repo: SECRET })).toBeUndefined();
+      expect(await lentToken(env as any, record, { ...work, brain: scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), repo: PRIVATE })).toBeUndefined();
+      // What the work comes to is said under a condition the connector answers for.
+      const guard = await sandboxWorker.guard!(env as any, record, { id: work.id });
+      expect(guard).toEqual({ connector: "github", condition: expect.stringMatching(/^github\|lent\|/) });
+      const scope = { tenant: TENANT, kind: "chat" as const, id: CHAT };
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "holds", since: 0 });
+      // She can no longer see one of them: gone. Back: holds.
+      world.strangers.add(ann.account);
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.strangers.delete(ann.account);
+      // She leaves the chat: no token, and gone.
+      world.gone.add(`${CHAT}:${ann.openId}`);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.gone.delete(`${CHAT}:${ann.openId}`);
+      // Someone from outside joins: the same.
+      world.external.add(CHAT);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.external.delete(CHAT);
+      // Her authorisation is given up: gone.
+      await (await ann.grant()).drop();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+    });
+  });
+
   it("binds the work to their authorisation where they named a repository of the tenant's that is not public and can read it, and says on the strength of what", async () => {
     const ann = someone();
     await authorised(ann);
@@ -3826,8 +3909,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     const ann = someone();
     await authorised(ann);
     const ordinary = async (over: Record<string, unknown>, actor: Record<string, unknown> = {}, repo = PRIVATE) => expect(await lendForStart(env as any, about(ann, repo, over, actor)), JSON.stringify([over, actor, repo])).toEqual({ kind: "ordinary" });
-    // Where several people talk, however it is told.
-    await ordinary({ scope: { tenant: TENANT, kind: "chat", id: "oc_team" } });
+    // Where several people talk, however it is told, in their own scope. (A group chat of the organisation's own lends it:
+    // see "in a group chat of the organisation's own".)
     await ordinary({}, { shared: true });
     await ordinary({ sessionKey: "chat:oc_team" });
     // A private conversation, but not the one of the origin they were verified through.
