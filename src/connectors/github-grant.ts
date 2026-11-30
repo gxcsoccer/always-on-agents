@@ -1042,6 +1042,31 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /**
+   * Reads, as the person, what is asked of one repository of theirs: only paths of that repository (by GitHub's
+   * number for it, asked first), and a search only within it. The token stays here; what GitHub answered goes back.
+   */
+  async read(repo: string, repoId: number, paths: string[]): Promise<{ status: number; body: unknown }[] | "unauthorised" | "later" | "no_access" | "unreachable"> {
+    const within = (path: string) => path.startsWith(`/repos/${repo}/`) || (path.startsWith("/search/issues?") && new URLSearchParams(path.slice("/search/issues?".length)).get("q")?.split(/\s+/).includes(`repo:${repo}`));
+    if (paths.length === 0 || !paths.every(within)) return "no_access";
+    const sees = await this.sees(repo, repoId);
+    if (typeof sees !== "object") return sees;
+    const held = await this.#token();
+    if (!held || held === "later") return held ?? "unauthorised";
+    const answers: { status: number; body: unknown }[] = [];
+    for (const path of paths) {
+      let answer: Response;
+      try {
+        answer = await github(held.token, path);
+      } catch {
+        return "unreachable";
+      }
+      if (answer.status === 401) return await this.#refused(held.version), "unauthorised";
+      answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
+    }
+    return answers;
+  }
+
+  /**
    * The person's token, for one request of a piece of work it was lent to: only while the
    * authorisation it was lent under is the one that stands (the same giving of it, by the same
    * account; a token renewed meanwhile is still that one, one authorised anew is not). Which work
@@ -1616,7 +1641,8 @@ export async function grantPressed(env: Env, source: string, by: Presser, press:
 export async function grantOffers(env: Env, event: InboundEvent): Promise<string[]> {
   const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
   if ((event.data?.direct !== true && event.data?.group !== true) || typeof appId !== "string" || !setUp(env)) return [];
-  return (await registry(env).feishuApp(appId)) ? [githubCreateIssue.name, githubComment.name, githubDisconnect.name] : [];
+  // (Reading a repository's issues and files too: see github-read.ts.)
+  return (await registry(env).feishuApp(appId)) ? ["github_read", githubCreateIssue.name, githubComment.name, githubDisconnect.name] : [];
 }
 
 export async function grantInvitation(env: Env, interaction: string): Promise<Invitation | null | undefined> {

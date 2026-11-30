@@ -17,6 +17,7 @@ import { githubTokenFor } from "./github-app";
 import { githubUnlinkChat, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
+import { githubRead } from "./github-read";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, grantCallback, grantConfirm, grantEnded, grantUnshown, grantHolds, grantInvitation, grantName, grantPressed, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -29,7 +30,7 @@ export const githubConnector: Connector = {
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubCreateIssue, githubComment, githubDisconnect, githubUnlinkChat],
+  tools: [githubRead, githubCreateIssue, githubComment, githubDisconnect, githubUnlinkChat],
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
