@@ -1240,3 +1240,43 @@ describe("after Codex's fifth review of #177", () => {
     expect(await offs()).toHaveLength(1);
   });
 });
+
+describe("after Codex's seventh review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("does not let a silent ending's late confirmation settle the off line a card heard back since owes (once, however often asked again)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_late_confirm", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"] });
+    // Turned on to post a card; the card is on its way.
+    await registry().enableChatAmbient("cli_late_confirm", "oc_late_confirm", "(operator)");
+    // The app is disallowed. Its Brain takes the ending silently; before its confirmation is written back,
+    // the card is heard back as gone out (and its Brain could not be told of that just then).
+    const real = (env as any).REGISTRY;
+    let fired = false;
+    const delayed = Object.defineProperty(Object.create(env as any), "REGISTRY", {
+      value: {
+        getByName: (name: string) =>
+          new Proxy(real.getByName(name), {
+            get(target, key) {
+              if (key !== "markAmbientCleared" || fired) return target[key];
+              return async (...args: unknown[]) => {
+                fired = true;
+                expect(await registry().markAmbientAnnouncedEnded("cli_late_confirm", "oc_late_confirm", 1)).not.toBeNull();
+                return target[key](...args);
+              };
+            },
+          }),
+      },
+    });
+    await feishuConnector.admin!({ method: "POST", path: ["feishu-apps", "cli_late_confirm", "ambient"], url: new URL("https://agent.test/"), body: async () => ({ allowed: false }) }, delayed);
+    expect(fired).toBe(true);
+    const offs = () => runInDurableObject((env as any).BRAIN.getByName("acme:chat:oc_late_confirm"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(await offs()).toHaveLength(0);
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: false });
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "chats", "oc_late_confirm", "ambient"], { on: false });
+    expect(await offs()).toHaveLength(1);
+  });
+});

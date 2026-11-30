@@ -416,7 +416,7 @@ export class BrainAgent extends DurableObject<Env> {
       const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true, gen);
       if (ended) {
         this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
-        await registry(this.env).markAmbientCleared(app, this.#store.scope().id, ended.gen);
+        await registry(this.env).markAmbientCleared(app, this.#store.scope().id, ended.gen, ended.announced_gen);
       }
     } catch {
       // Told again the next time something is passed on here.

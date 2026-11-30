@@ -541,8 +541,9 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** The chat's Brain confirmed it emptied what it kept, as told it was off under this generation. */
-  async markAmbientCleared(appId: string, chat: string, gen: number): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE chat_ambient SET cleared_gen = MAX(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 0", gen, appId, chat, gen);
+  async markAmbientCleared(appId: string, chat: string, gen: number, announcedGen?: number): Promise<void> {
+    // (`announcedGen`: as the Brain was told it; a card heard back since owes it word again, not settled by this.)
+    this.ctx.storage.sql.exec("UPDATE chat_ambient SET cleared_gen = MAX(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 0 AND (? IS NULL OR announced_gen = ?)", gen, appId, chat, gen, announcedGen ?? null, announcedGen ?? null);
   }
 
   /** Listening in one chat, as it stands; null where it was never turned on. */

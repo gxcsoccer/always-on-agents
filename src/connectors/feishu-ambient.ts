@@ -253,7 +253,7 @@ export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{
  */
 async function retellOff(env: Env, state: ChatAmbient): Promise<void> {
   await tellBrain(env, state);
-  await registry(env).markAmbientCleared(state.app_id, state.chat, state.gen);
+  await registry(env).markAmbientCleared(state.app_id, state.chat, state.gen, state.announced_gen);
 }
 
 export async function turnOff(env: Env, appId: string, chat: string, decided = true, gen?: number): Promise<ChatAmbient | null> {
@@ -267,7 +267,7 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
   }
   if (state) {
     await tellBrain(env, state);
-    await registry(env).markAmbientCleared(appId, chat, state.gen);
+    await registry(env).markAmbientCleared(appId, chat, state.gen, state.announced_gen);
   }
   return state;
 }
@@ -290,7 +290,7 @@ export async function allowListening(env: Env, appId: string, allowed: boolean, 
   let unreached = 0;
   for (const state of changed.ended)
     await tellBrain(env, state).then(
-      () => registry(env).markAmbientCleared(state.app_id, state.chat, state.gen),
+      () => registry(env).markAmbientCleared(state.app_id, state.chat, state.gen, state.announced_gen),
       () => (unreached += 1),
     );
   if (!changed.default_on) return { status: 200, body: { allowed, default_on: false, ended: changed.ended.length, ...(unreached ? { unreached } : {}) } };
