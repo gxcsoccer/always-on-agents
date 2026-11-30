@@ -46,6 +46,8 @@ const world = {
   locked: new Set<string>(),
   /** How GitHub answers when asked about an issue, where not as usual: by status. */
   looked: new Map<string, number>(),
+  /** How GitHub holds off a look at one issue (a rate limit), by issue. */
+  throttled: new Map<string, { status: number; headers: Record<string, string>; body: string }>(),
   /** Every creation asked of GitHub. */
   writes: [] as { repo: string; body: any; bearer: string }[],
   /** How many of the next creations GitHub takes without the answer coming back. */
@@ -274,6 +276,8 @@ function installWorld() {
       const where = world.repos.get(name);
       const issue = world.issues.find((each) => each.repo === name && each.number === number);
       if (!where || !issue || (!tenant && where.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+      const held = !one[3] ? world.throttled.get(`${name}#${number}`) : undefined;
+      if (held) return new Response(held.body, { status: held.status, headers: held.headers });
       if (!one[3] && world.looked.has(`${name}#${number}`)) return new Response(null, { status: world.looked.get(`${name}#${number}`)!, headers: { location: "https://api.github.com/repositories/1/issues/1" } });
       if (!one[3]) return Response.json({ number, title: issue.title, html_url: issue.html_url, locked: world.locked.has(`${name}#${number}`), ...((issue as { pull?: boolean }).pull ? { pull_request: { url: issue.html_url } } : {}) });
       if ((init?.method ?? "GET") === "GET") {
@@ -5252,6 +5256,28 @@ describe("confirming an issue whose repository the person did not write out whol
       await after(alone.stub);
       expect(alone.cards()).toHaveLength(before + 1);
       expect(part(alone.cards().at(-1), "评论在")).toContain("《第八个》");
+    });
+
+    it("waits, before it is put together again, as long as GitHub said to when it held the look off", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const alone = ann.at();
+      world.issues.push({ repo: REPO, number: 9, title: "第九个", html_url: `https://github.com/${REPO}/issues/9`, body: "", user: { id: 1 } } as any);
+      const reset = Math.ceil((Date.now() + 180_000) / 1_000);
+      const cases: [string, { status: number; headers: Record<string, string>; body: string }, number][] = [
+        ["secondary", { status: 403, headers: {}, body: JSON.stringify({ message: "You have exceeded a secondary rate limit." }) }, 60_000],
+        ["retry-after", { status: 429, headers: { "retry-after": "120" }, body: "{}" }, 120_000],
+        ["reset", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }, body: "{}" }, reset * 1_000 - Date.now() - 5_000],
+      ];
+      for (const [label, held, least] of cases) {
+        world.throttled.set(`${REPO}#9`, held);
+        const from = Date.now();
+        model.replies([call("github_comment", { repo: REPO, number: 9, body: `九 ${label}` })], [say("")]);
+        await alone.says(`去 ${REPO}#9 评论：九 ${label}`);
+        const [row] = await rowsOf(alone.stub, "SELECT next_at, attempts FROM outbox WHERE idem LIKE 'invite:github.confirm.%' AND status = 'pending'");
+        expect({ label, attempts: row.attempts, waits: row.next_at - from >= least }).toEqual({ label, attempts: 0, waits: true });
+        await rowsOf(alone.stub, "UPDATE outbox SET status = 'void' WHERE idem LIKE 'invite:github.confirm.%' AND status = 'pending'");
+      }
+      world.throttled.clear();
     });
 
     it("is one preview for one card: sent again once what it would show has changed, it is over and is asked for anew", async () => {

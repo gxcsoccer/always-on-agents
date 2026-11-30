@@ -21,7 +21,7 @@ import { chatFactsFor, personInChat } from "./feishu-api";
 import { MENTION, prose } from "./markdown";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
-import { inert } from "./github";
+import { inert, retryAt } from "./github";
 import { githubTokenFor, lentUnder } from "./github-app";
 import { type ConnectorTool, DeliveryDeferred, type Ended, type Holds, type Invitation, type Pressed, type Presser, type ToolContext, type Waiting } from "./types";
 
@@ -108,13 +108,10 @@ export interface Op {
 /** Why a draft, found as it was to be put before the person to be something that cannot be done, is over: then told by the tool (see GithubGrant.confirmed). */
 const SEEN_UNDOABLE = ["no_target", "no_comment", "no_access", "moved", "left", "revoked", "changed_since_shown"];
 
-/** Whether GitHub's answer says it was not answered for now (a limit on how often it is asked), whatever its status: then not a no. */
-async function limited(response: Response): Promise<boolean> {
-  if (response.status === 429) return true;
-  if (response.status !== 403) return false;
-  if (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")) return true;
-  // (A secondary rate limit says so only in what it answers, as the rest of the GitHub connector reads it.)
-  return /secondary rate limit|abuse detection/i.test(await response.clone().text().catch(() => ""));
+/** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
+async function limited(response: Response): Promise<number | undefined> {
+  if (response.status !== 403 && response.status !== 429) return undefined;
+  return retryAt(response, await response.clone().text().catch(() => ""));
 }
 
 /** Whether two drafts are of the same kind and, for comments, on the same one: one takes the other's place only then. */
@@ -646,7 +643,9 @@ export class GithubGrant extends DurableObject<Env> {
    * title and the whole of the body as they will be sent, and the two choices. Null once there is
    * nothing left to decide.
    */
-  async confirmCard(id: string): Promise<Invitation | null | "later"> {
+  async confirmCard(id: string): Promise<Invitation | null | { later: number }> {
+    // (Not to be shown yet: until when, by GitHub's word where it gave one.)
+    const later = (at?: number) => ({ later: at ?? Date.now() + 15_000 });
     const found = await this.#confirming("id", id);
     const stored = await this.#load();
     if (!found || !stored) return null;
@@ -655,7 +654,7 @@ export class GithubGrant extends DurableObject<Env> {
     // As whom, to whom, and on what: as their own token sees it now, and kept as what they were shown. Without a token
     // (taken away since) it is over; where GitHub cannot be asked just now, it is not shown yet.
     const held = await this.#token();
-    if (held === "later") return "later";
+    if (held === "later") return later();
     let repository: Response | undefined;
     // Ends it, for a reason found as it was to be shown: only where it is still as it was (undecided, in time, under the
     // same authorisation); anything else that has become of it meanwhile stands.
@@ -672,15 +671,16 @@ export class GithubGrant extends DurableObject<Env> {
     try {
       repository = await github(held.token, `/repos/${op.repo}`);
     } catch {
-      return "later";
+      return later();
     }
     // GitHub no longer takes their token (they took the authorisation away there): it is over, as wherever else that is found out.
     if (repository.status === 401) return await this.#refused(held.version), over("revoked");
-    if (await limited(repository)) return "later";
+    const held_off = await limited(repository);
+    if (held_off) return later(held_off);
     if (repository.status === 404 || repository.status === 403) return over("no_access");
     if (repository.status >= 300 && repository.status < 400) return over("moved");
     const seen = repository.ok ? ((await repository.json().catch(() => null)) as { id?: unknown; private?: unknown } | null) : null;
-    if (!seen || typeof seen.private !== "boolean") return "later";
+    if (!seen || typeof seen.private !== "boolean") return later();
     if (seen.id !== op.repo_id) return over("moved");
     let target: { title: string; url: string; pull: boolean } | undefined;
     if (op.kind === "comment") {
@@ -688,15 +688,16 @@ export class GithubGrant extends DurableObject<Env> {
       try {
         at = await github(held.token, `/repos/${op.repo}/issues/${op.number}`);
       } catch {
-        return "later";
+        return later();
       }
       if (at.status === 401) return await this.#refused(held.version), over("revoked");
       // (As where it is sent: not there, gone, or moved elsewhere, it is not this one; there and not theirs to see, they may not comment.)
       if (at.status === 404 || at.status === 410 || (at.status >= 300 && at.status < 400)) return over("no_target");
-      if (await limited(at)) return "later";
+      const off = await limited(at);
+      if (off) return later(off);
       if (at.status === 403) return over("no_comment");
       const it = at.ok ? ((await at.json().catch(() => null)) as { title?: unknown; html_url?: unknown; pull_request?: unknown } | null) : null;
-      if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return "later";
+      if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return later();
       target = { title: it.title, url: it.html_url, pull: it.pull_request != null };
     }
     // Asked for where several people talk: what it shows may have been made of what only those there could see. It is
@@ -708,7 +709,7 @@ export class GithubGrant extends DurableObject<Env> {
       const there = chat ? await personInChat(this.env, stored.who.chat_app_id, chat, stored.who.open_id) : "unknown";
       // (Not shown yet: said as that, so that it is tried again, and not taken for something that may have arrived. Said,
       // not thrown: what is thrown here reaches whoever asked as an error of no particular kind.)
-      if (there === "unknown") return "later";
+      if (there === "unknown") return later();
       if (!there) return over("left");
     }
     // Looked at again now that everything was asked: decided, replaced or run out meanwhile, it is not shown.
@@ -1649,7 +1650,7 @@ export async function grantInvitation(env: Env, interaction: string): Promise<In
   if (confirms) {
     const card = await env.GITHUB_GRANTS.getByName(confirms[1]).confirmCard(confirms[2]);
     // Nothing is sent now, and it is certain that nothing was: tried again later.
-    if (card === "later") throw new DeliveryDeferred("what the card is to show could not all be found out just now", Date.now() + 15_000, true);
+    if (card && "later" in card) throw new DeliveryDeferred("what the card is to show could not all be found out just now", card.later, true);
     return card;
   }
   const found = /^github\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/.exec(interaction);
