@@ -606,6 +606,18 @@ export class TaskSandbox extends DurableObject<Env> {
         if (still === "unknown" && input.material?.text === undefined) throw new StartLater();
         if (still !== "holds") throw new Error(still === "gone" ? MATERIAL_NOT_RUN : MATERIAL_NOT_KNOWN);
       }
+      // About to be launched: its put-off first start is used up now, written down before anything is run, so that
+      // whatever happens from here (the launch's answer lost, the object made anew) it is never launched from the
+      // beginning again; it is then as any start under way.
+      if (state.start_later !== undefined) {
+        delete state.start_later;
+        const now = this.#state();
+        if (now) {
+          delete now.start_later;
+          this.#save(now);
+        }
+        this.ctx.storage.kv.put("start_input", null);
+      }
       await this.#launch(state, input.seed ? "follow_up" : "first", input.material?.text);
       // Re-read: the agent is running now and may already have reported.
       const fresh = this.#state() ?? state;
@@ -1634,10 +1646,11 @@ export class TaskSandbox extends DurableObject<Env> {
         expired = true;
         state.error = "exceeded the maximum lifetime";
       } else if (later) {
+        state.starting_since = Date.now();
         this.#save(state);
         this.#bringingUp = true;
         try {
-          await this.#bringUp({ ...state, starting_since: Date.now() }, later);
+          await this.#bringUp(state, later);
         } finally {
           this.#bringingUp = false;
         }

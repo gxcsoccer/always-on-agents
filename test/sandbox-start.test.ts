@@ -102,7 +102,9 @@ function fixture() {
     setInactivityTimeout: ok,
     exec: async (_argv: string[]) => process,
   };
-  const ctx = { storage: { kv, setAlarm: ok }, container, waitUntil: (work: Promise<unknown>) => void background.push(work), id: { name: "fixture" }, exports: { Outbound: () => ({}), DirectoryBackupGateway: {} } };
+  // (As the runtime does: what an object does while being made is done before anything else reaches it.)
+  const attaching: Promise<unknown>[] = [];
+  const ctx = { storage: { kv, setAlarm: ok }, container, blockConcurrencyWhile: (work: () => Promise<unknown>) => (attaching.push(work()), attaching.at(-1)), waitUntil: (work: Promise<unknown>) => void background.push(work), id: { name: "fixture" }, exports: { Outbound: () => ({}), DirectoryBackupGateway: {} } };
   const bodies: any[] = [];
   const env = { BRAIN: { getByName: () => ({ taskEvent: async (_id: string, _seq: number, kind: string, body: unknown) => (bodies.push(body), void reported.push(kind)) }) } };
   restoring.now = undefined;
@@ -112,6 +114,8 @@ function fixture() {
     task: new TaskSandbox(ctx as never, env as never),
     /** The same task as an object made anew over what it keeps, as after its instance was restarted. */
     again: () => new TaskSandbox(ctx as never, env as never),
+    /** Once what objects made so far do while being made is done. */
+    attached: () => Promise.all(attaching),
     container,
     reported,
     bodies,
@@ -271,6 +275,39 @@ describe("a sandbox task that goes on from earlier work in a chat, when whether 
     standing.answers = ["gone"];
     expect(await sandboxWorker.start!(env, { id: "after", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
     expect(starts).toHaveLength(1);
+  });
+
+  it("is launched once where its launch from a put-off start is under way when the object is made anew", async () => {
+    const { task, container, again, attached } = fixture();
+    ended(container, { code: "0", events: DONE });
+    const launches: string[][] = [];
+    let release = () => {};
+    const given = container.exec;
+    // The agent's launch is taken by the container, and its answer has not come back.
+    container.exec = async (argv: string[]) => {
+      if (argv.join(" ").includes("--continue")) {
+        launches.push(argv);
+        await new Promise<void>((done) => (release = done));
+      }
+      return given(argv);
+    };
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["holds", "holds"];
+    const first = task.alarm();
+    for (let i = 0; i < 50 && launches.length === 0; i++) await new Promise((done) => setTimeout(done, 1));
+    expect(launches).toHaveLength(1);
+    // Made anew meanwhile, over what it keeps, with its container still running; its alarm comes.
+    // (Whether the chat may work on it is known by now, and it may, however often it is asked.)
+    standing.answers = ["holds", "holds", "holds", "holds"];
+    const made = again();
+    await attached();
+    await made.alarm();
+    expect(launches).toHaveLength(1);
+    release();
+    await first;
+    expect(launches).toHaveLength(1);
+    expect(backups.restored).toHaveLength(1);
   });
 
   it("stops, as before, once it is found out that the chat may no longer work on it", async () => {
