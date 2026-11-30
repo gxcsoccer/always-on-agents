@@ -296,16 +296,16 @@ export interface ConnectorTool {
    * does something there as the person (starts something, sends something). Once a run has read
    * outside text, reading again is the only thing a connector's tool may still do in it: an
    * "act" tool can no longer be used, so nothing that was read can have something done: unless it
-   * `confirms`.
+   * acts `asAsker`.
    */
   effect: "read" | "act";
   /**
-   * Set on an "act" tool whose every effect is first put before the person whole, on a card only
-   * they see, and done only once they press confirm on that very card (the tool itself sees to it,
-   * and refuses anything not so confirmed). Such a tool may be called whatever the run has read:
-   * what the model drafts from it is the person's to accept or not.
+   * Set on an "act" tool that acts only as the person who asked, with their own authorisation (given by them, and
+   * checked again as it is used), only for them and where they asked. Such a tool may be called whatever the run has
+   * read: what the model makes of it is done in their name without being put before them first, by the user's
+   * decision (RFC #170: "相信模型吧").
    */
-  confirms?: true;
+  asAsker?: true;
   /** Offered only where its connector said so for the very messages a run acts on (see `Connector.offers`): not there at all otherwise. */
   optional?: true;
   /**
@@ -452,6 +452,8 @@ export interface ToolContext {
    * is so.
    */
   waits?(interaction: string): boolean;
+  /** Whether a request of this conversation, by its id, still waits (or is being carried on): not called off, ended or run out. */
+  stillWaits?(request: string): boolean;
   /**
    * To be called by a tool that has read something, before it returns: the call that would read
    * the same thing again, in the tool's own canonical form, and a name for the very thing that

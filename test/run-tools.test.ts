@@ -83,6 +83,12 @@ function bench(state: DurableObjectState) {
       owed: async () => undefined,
       waitsOn: () => true,
       mayCancel: (_run, requestId, by, ask) => (calls.push(["mayCancel", requestId, by, ask]), { record: { id: requestId } as Continuation, choosing: 3 }),
+      mayReplaceAfterRead: (_run, requestId) => {
+        calls.push(["mayReplaceAfterRead", requestId]);
+        if (requestId !== "req_mine") throw new Error("does not single out that request");
+        return { record: { id: requestId, tool: "feishu_read_document" } as Continuation };
+      },
+      isWaiting: () => true,
       cancel: note("cancel"),
       basis: () => (settings.event ? [settings.event] : settings.basis.map((id) => ({ id }))) as never,
       endRequest: note("endRequest"),
@@ -727,15 +733,24 @@ describe("a run's tools", () => {
         });
       });
 
-      it("is refused, before anything is read, in a run that may no longer call things off", async () => {
-        await within(async ({ tools, tool, settings, of }) => {
+      it("in a run that has read outside text, replaces only what the person's own words single out, of a tool that acts as the person who asked, decided before anything is read; never by asking which", async () => {
+        await within(async ({ tools, tool, settings, of, read }) => {
           settings.mayUse = false;
-          await expect(tools().connectorTool("c1", "feishu_read_document", { url: "u", replaces: "req_0" })).rejects.toThrow(READ_OUTSIDE);
+          // Of a tool that does not act as the person who asked: never, after a read.
+          await expect(tools().connectorTool("c0", "feishu_read_document", { url: "u", replaces: "req_mine" })).rejects.toThrow("not one that waits for the person to authorise");
           expect(tool.given).toEqual([]);
+          (read as { asAsker?: true }).asAsker = true;
+          await expect(tools().connectorTool("c1", "feishu_read_document", { url: "u", replaces: "req_0" })).rejects.toThrow("does not single out");
+          expect(tool.given).toEqual([]);
+          expect(of("mayCancel")).toEqual([]);
+          // Hers alone to point at: ended in this one's place.
+          await tools().connectorTool("c3", "feishu_read_document", { url: "u", replaces: "req_mine" });
+          expect(of("cancel")).toEqual([[{ id: "req_mine", tool: "feishu_read_document" }, "c3", undefined]]);
           expect(of("mayCancel")).toEqual([]);
           // An empty one replaces nothing.
           await tools().connectorTool("c2", "feishu_read_document", { url: "u", replaces: "" });
-          expect(tool.given).toHaveLength(1);
+          expect(tool.given).toHaveLength(2);
+          expect(of("mayReplaceAfterRead")).toEqual([["req_mine"], ["req_0"], ["req_mine"]]);
         });
       });
     });

@@ -1152,12 +1152,12 @@ describe("the run loop, by itself", () => {
       });
     });
 
-    it("may still use, once it has read text from outside, a tool that does nothing until the person confirms the very thing, also while a call of it waits; not another that acts", async () => {
+    it("may still use, once it has read text from outside, a tool that acts only as the person who asked, also while a call of it waits; not another that acts", async () => {
       await within(async ({ runner, event, store, settings, outside }) => {
         settings.connectorTools = [
           { name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool,
           { name: "feishu_write", effect: "act", description: "", parameters: {} } as unknown as ConnectorTool,
-          { name: "github_create_issue", effect: "act", confirms: true, description: "", parameters: {} } as unknown as ConnectorTool,
+          { name: "github_create_issue", effect: "act", asAsker: true, description: "", parameters: {} } as unknown as ConnectorTool,
         ];
         event("hello");
         const id = (await runner.next())!;
@@ -1166,7 +1166,7 @@ describe("the run loop, by itself", () => {
         // Having read from outside.
         outside.add("c1");
         expect(may()).toEqual([true, true, false, true, false]);
-        // A call of it waits: replying, reading, and asking for another thing to be confirmed (two asked for at once are two cards).
+        // A call of it waits (for authorisation, say): replying, reading, and another thing in the person's name.
         store.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ?", id);
         expect(may()).toEqual([true, true, false, true, false]);
         outside.delete("c1");

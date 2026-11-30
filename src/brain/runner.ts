@@ -1653,8 +1653,8 @@ export class Runner {
 
   /**
    * Whether a tool may be used in this run now. Before the run has read outside text: any tool it
-   * has. After: the reply to the person, a connector's tools that only read, and those that do
-   * nothing until the person confirms the very thing (`confirms`), also while another call of it waits. That is a list of
+   * has. After: the reply to the person, a connector's tools that only read, and those that act only as the
+   * person who asked, with their own authorisation (`asAsker`), also while another call of it waits. That is a list of
    * what is allowed, not of what is forbidden, so a tool added later is refused until it is put on
    * it.
    */
@@ -1671,15 +1671,13 @@ export class Runner {
     // where an earlier read stopped, or with other words. Who may have it is decided where it is
     // carried out (see RunTools: this chat, recording on, one person's own run).
     if (name === "read_side_chat") return true;
-    // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
-    // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
-    // the piece of work whose result it brings.
+    // A tool that acts only as the person who asked, with their own authorisation (see ConnectorTool.asAsker), whatever
+    // the run has read: of the person the run acts for, or what was named to follow the piece of work whose result it brings.
     const acting = this.actingFor(runId);
-    // (Also in a run one of whose calls waits: each such call is a thing of its own, put before the person on its own, so
-    // two asked for at once are two cards.)
+    // (Also in a run one of whose calls waits, for authorisation say: each such call is a thing of its own.)
     const after = acting === undefined ? this.following(runId) : undefined;
     const tools = acting !== undefined ? toolsIn(acting, this.#b.toolsOf) : after ? toolsIn(after.acting, this.#b.toolsOf).filter((each) => after.tools.includes(each.name)) : [];
-    return tools.some((each) => each.name === name && (each.effect === "read" || each.confirms === true));
+    return tools.some((each) => each.name === name && (each.effect === "read" || each.asAsker === true));
   }
 
   /**
