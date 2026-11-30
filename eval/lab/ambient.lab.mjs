@@ -11,7 +11,7 @@
 //   4. Ann mentions the agent and asks what was just said: the model reads it back and answers
 //   4b. Bob replies to that answer without mentioning the agent: taken as addressed, and answered
 //   5. Bob takes his message back: its words are gone
-//   6. Ann says "关闭旁听": off in the registry and in the chat, answered in fixed words, no model called
+//   6. Ann says "关闭群聊记录": off in the registry and in the chat, answered in fixed words, no model called
 //   7. what Bob says after that is not kept
 import { spawn } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
@@ -139,7 +139,7 @@ try {
   step("turns listening on in the chat, having listed its members", on.status === 200 && on.body.gen === 1 && on.body.members === 2, on);
 
   // 2. The chat is told, in fixed words.
-  const told = await until("the chat to be told", async () => feishu.sent.find((each) => /stop listening|关闭旁听/.test(each.text ?? "")));
+  const told = await until("the chat to be told", async () => feishu.sent.find((each) => /stop recording|关闭群聊记录/.test(each.text ?? "")));
   step("tells the chat that listening is on, for how long, and how to turn it off", /24/.test(told.text), told);
 
   // 3. Bob says something without mentioning the agent: kept apart, nothing waits, no model is called.
@@ -172,8 +172,8 @@ try {
 
   // 6. Ann turns it off with the fixed words: no model.
   const callsBefore = model.calls;
-  await deliver("im.message.receive_v1", groupMessage("ou_ann", "关闭旁听", { mention: true }));
-  const off = await until("the off answer", async () => feishu.sent.find((each) => /旁听已关闭/.test(each.text ?? "")));
+  await deliver("im.message.receive_v1", groupMessage("ou_ann", "关闭群聊记录", { mention: true }));
+  const off = await until("the off answer", async () => feishu.sent.find((each) => /群聊记录已关闭/.test(each.text ?? "")));
   step("answers the fixed words in fixed words", Boolean(off));
   step("calls no model for them", model.calls === callsBefore, { calls: model.calls, before: callsBefore });
   const registered = await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`);

@@ -174,7 +174,7 @@ export class SideChat implements Wakes {
 }
 
 /** What listening is called in the system's own Chinese lines, and the words that turn it off or ask how it stands. */
-export const LISTENING_ZH = "旁听";
+export const LISTENING_ZH = "群聊记录";
 
 /**
  * The system's own lines about listening. `zh`: whether the chat speaks Chinese, as far as can be
@@ -186,12 +186,12 @@ export function listeningLine(which: "on" | "off" | "isOn" | "isOff", zh: boolea
   const term = LISTENING_ZH;
   const lines = {
     on: {
-      en: `From now on I read every message in this chat, not only those that mention me, so that when you mention me I can follow on from what was just said. I do not speak up on my own. What I read is kept for ${forHours}. Anyone here can turn this off at once by mentioning me with "stop listening" (or "关闭${term}"); what was kept is then deleted.`,
-      zh: `从现在起，我会读这个群里的所有消息，不只是 @ 我的，这样你们 @ 我时我能接上刚才的讨论。我不会主动插话。读到的内容保留 ${hours} 小时。任何人 @ 我说「关闭${term}」（或 stop listening）就会立即关闭，已存的内容随之清除。`,
+      en: `From now on I read every message in this chat, not only those that mention me, so that when you mention me I can follow on from what was just said. I do not speak up on my own. What I read is kept for ${forHours}. Anyone here can turn this off at once by mentioning me with "stop recording" (or "关闭${term}"); what was kept is then deleted.`,
+      zh: `从现在起，我会读这个群里的所有消息，不只是 @ 我的，这样你们 @ 我时我能接上刚才的讨论。我不会主动插话。读到的内容保留 ${hours} 小时。任何人 @ 我说「关闭${term}」（或 stop recording）就会立即关闭，已存的内容随之清除。`,
     },
-    off: { en: "Listening is off. What was kept of this chat's messages has been deleted.", zh: `${term}已关闭，之前存下的群消息已清除。` },
-    isOn: { en: `Listening is on: what I read here is kept for ${forHours}. Mention me with "stop listening" to turn it off.`, zh: `${term}开着：读到的内容保留 ${hours} 小时。@ 我说「关闭${term}」即可关闭。` },
-    isOff: { en: "Listening is not on in this chat.", zh: `这个群没有开启${term}。` },
+    off: { en: "Recording is off. What was kept of this chat's messages has been deleted.", zh: `${term}已关闭，之前存下的群消息已清除。` },
+    isOn: { en: `Recording is on: what I read here is kept for ${forHours}. Mention me with "stop recording" to turn it off.`, zh: `${term}开着：读到的内容保留 ${hours} 小时。@ 我说「关闭${term}」即可关闭。` },
+    isOff: { en: "Recording is not on in this chat.", zh: `这个群没有开启${term}。` },
   };
   return zh === undefined ? `${lines[which].zh}\n\n${lines[which].en}` : lines[which][zh ? "zh" : "en"];
 }
@@ -203,7 +203,7 @@ export function listeningLine(which: "on" | "off" | "isOn" | "isOff", zh: boolea
  */
 export function listeningCommand(text: string | undefined): "off" | "status" | undefined {
   const said = (text ?? "").trim().toLowerCase().replace(/[。.!！?？\s]+$/u, "");
-  if ([`关闭${LISTENING_ZH}`, `停止${LISTENING_ZH}`, "stop listening", "/ambient off"].includes(said)) return "off";
-  if ([`${LISTENING_ZH}状态`, "listening", "/ambient"].includes(said)) return "status";
+  if ([`关闭${LISTENING_ZH}`, `停止${LISTENING_ZH}`, "stop recording", "stop listening", "/ambient off"].includes(said)) return "off";
+  if ([`${LISTENING_ZH}状态`, "recording", "listening", "/ambient"].includes(said)) return "status";
   return undefined;
 }

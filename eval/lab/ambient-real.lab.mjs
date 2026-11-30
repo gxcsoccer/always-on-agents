@@ -117,11 +117,11 @@ try {
   const on = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: true, retention_hours: 1 });
   step("turns listening on: Feishu says the group is the organisation's own, the bot is in it, and lists its members", on.status === 200 && on.body.members > 0, on.body);
   if (on.status !== 200) throw new Error("listening could not be turned on; nothing further can be checked");
-  const announced = await until("the announcement in the group", async () => messages().find((each) => /关闭旁听|stop listening/.test(each.text)));
+  const announced = await until("the announcement in the group", async () => messages().find((each) => /关闭群聊记录|stop recording/.test(each.text)));
   step("the group is told, in fixed words", Boolean(announced));
 
   const before = (await scope()).heard?.with_words ?? 0;
-  const heardId = await say(`旁听验证 ${NONCE}：评审改到周四下午三点`);
+  const heardId = await say(`记录验证 ${NONCE}：评审改到周四下午三点`);
   const heard = await until("Feishu to deliver a message that does not mention the bot", async () => ((await scope()).heard?.with_words ?? 0) > before && (await scope()).heard);
   step("Feishu delivers a message that does not mention the bot, and it is kept apart", Boolean(heard) && (await scope()).inbox?.pending === 0, heard);
 
@@ -139,14 +139,14 @@ try {
   step("Feishu's recall event empties the message", Boolean(emptied), emptied);
 
   const calls = model.calls;
-  await mention("关闭旁听");
-  const off = await until("the off answer", async () => messages().find((each) => each.fromBot && each.text.includes("旁听已关闭")));
+  await mention("关闭群聊记录");
+  const off = await until("the off answer", async () => messages().find((each) => each.fromBot && each.text.includes("群聊记录已关闭")));
   step("the fixed words turn it off and are answered, with no model called", Boolean(off) && model.calls === calls, { calls: model.calls, before: calls });
   const registeredOff = await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`);
   step("off in the registry", registeredOff.body.on === false, registeredOff.body);
 
   const afterOff = (await scope()).heard;
-  await say(`旁听验证 ${NONCE}：关了之后的话`);
+  await say(`记录验证 ${NONCE}：关了之后的话`);
   await new Promise((resolve) => setTimeout(resolve, 10_000));
   step("keeps nothing said after it was turned off", (await scope()).heard?.heard === afterOff?.heard, { before: afterOff, after: (await scope()).heard });
   const linkAfter = (await admin("GET", `feishu-links/${APP}`)).body;

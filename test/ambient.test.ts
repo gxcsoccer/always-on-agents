@@ -50,7 +50,7 @@ describe("listening in a group, in the chat's Brain", () => {
   it("says so in the chat, in fixed words, as it is turned on and off, and how to turn it off", async () => {
     const { stub, gen } = await listening();
     const on = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen}:on`);
-    expect(String(on[0]?.text)).toMatch(/stop listening/);
+    expect(String(on[0]?.text)).toMatch(/stop recording/);
     expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("changed");
     expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`)).toHaveLength(1);
     // Word of the same state again, or of an earlier one, says nothing more.
@@ -61,8 +61,8 @@ describe("listening in a group, in the chat's Brain", () => {
   it("says it in both languages where nothing yet tells which the chat speaks, and in the right number of hours", async () => {
     const { stub, gen } = await listening();
     const [on] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen}:on`);
-    expect(String(on.text)).toMatch(/旁听/);
-    expect(String(on.text)).toMatch(/stop listening/);
+    expect(String(on.text)).toMatch(/群聊记录/);
+    expect(String(on.text)).toMatch(/stop recording/);
     await stub.ambient({ on: true, gen: gen + 1, retention_ms: 3_600_000, place: CONSOLE }, []);
     await stub.ambient({ on: false, gen: gen + 2, retention_ms: 3_600_000 }, []);
     await stub.ambient({ on: true, gen: gen + 3, retention_ms: 3_600_000, place: CONSOLE }, []);
@@ -129,7 +129,7 @@ describe("listening in a group, in the chat's Brain", () => {
   it("is turned off by a member's fixed words, without the model: in the registry, here, and with what was heard emptied", async () => {
     const { stub, app, chat, gen } = await listening();
     await stub.hear(heard("om_1", "something said", gen));
-    const off = message(" 关闭旁听 ", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" } } });
+    const off = message(" 关闭群聊记录 ", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" } } });
     await stub.ingest(off);
     await wake(stub);
     expect(modelCalls).toHaveLength(0);
@@ -137,16 +137,16 @@ describe("listening in a group, in the chat's Brain", () => {
     expect((await stub.inspect()).heard).toEqual({ heard: 1, with_words: 0 });
     expect(await stub.hear(heard("om_2", "after", gen))).toEqual({ heard: false });
     const [said] = await rows(stub, "SELECT text, status FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
-    expect(String(said.text)).toMatch(/旁听已关闭/);
+    expect(String(said.text)).toMatch(/群聊记录已关闭/);
     expect((await rows(stub, "SELECT status FROM inbox WHERE source_id = ?", off.source_id))[0].status).toBe("done");
   });
 
   it("answers its fixed words for how it stands, without the model", async () => {
     const { stub } = await listening();
-    await stub.ingest(message("旁听状态", { session_key: "chat", user: "ou_bob", data: { group: true } }));
+    await stub.ingest(message("群聊记录状态", { session_key: "chat", user: "ou_bob", data: { group: true } }));
     await wake(stub);
     expect(modelCalls).toHaveLength(0);
-    expect((await stub.inspect()).outbox.some((each: any) => /旁听开着/.test(each.text))).toBe(true);
+    expect((await stub.inspect()).outbox.some((each: any) => /群聊记录开着/.test(each.text))).toBe(true);
   });
 
   it("reads back what was heard only through read_side_chat, to the one person who asked, and from then on the run has read text from outside", async () => {
