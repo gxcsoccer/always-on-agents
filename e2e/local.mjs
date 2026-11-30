@@ -330,9 +330,10 @@ const scenarios = {
       // Said back to her, in her own chat with the agent, and nowhere else.
       const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
       const toldHere = told ? told.to === ann.own || told.to === `reply:${asked}` : false;
-      const made = madeIn(stood, site).filter((each) => each.title.includes(m));
-      const ok = shown.repo && shown.as_her && before === 0 && made.length === 1 && made[0].user.id === ann.account && toldHere;
-      return { ok, card_repo: shown.repo, card_as_her: shown.as_her, made_before_press: before, made: made.length, as_her: made[0]?.user.id === ann.account, told_in_her_chat: toldHere };
+      // (Every issue made in the repository this run: one, and that one hers, with this title.)
+      const made = madeIn(stood, site);
+      const ok = shown.repo && shown.as_her && before === 0 && made.length === 1 && made[0].title.includes(m) && made[0].user.id === ann.account && toldHere;
+      return { ok, card_repo: shown.repo, card_as_her: shown.as_her, made_before_press: before, made_in_repo: made.length, as_her: made[0]?.user.id === ann.account, told_in_her_chat: toldHere };
     },
   },
   "github-two-cards": {
@@ -375,23 +376,27 @@ const scenarios = {
       const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
       // The cancelled one is over: nothing of it waits any more, and nothing is made of it however long it is given.
       await sleep(10_000);
-      const scope = await local(`${base}/v1/admin/scopes/${encodeURIComponent(`${f.tenant}:chat:${chat}`)}`, { headers: { authorization: `Bearer ${vars.ADMIN_KEY}` } }).then((r) => r.json());
-      const stillWaiting = (scope.waits ?? []).filter((each) => each.state === "waiting").length;
-      const madeA = madeIn(stood, site).filter((each) => each.title.includes(a));
+      // (Only an answer that is the scope's, with its list of what waits, says nothing waits: an error says nothing.)
+      const answered = await local(`${base}/v1/admin/scopes/${encodeURIComponent(`${f.tenant}:chat:${chat}`)}`, { headers: { authorization: `Bearer ${vars.ADMIN_KEY}` } });
+      const scope = answered.ok ? await answered.json() : undefined;
+      const stillWaiting = Array.isArray(scope?.waits) ? scope.waits.filter((each) => each.state === "waiting").length : null;
+      // (Everything made in the repository after the first request was let go: the one confirmed, and nothing else.)
+      const madeA = madeIn(stood, site);
       const madeB = madeIn(stood, docs);
       const result = {
         ...shown,
         made_before_press: before.site + before.docs,
         confirmed_toast: confirmed?.toast?.type ?? null,
         cancelled_toast: cancelled?.toast?.type ?? null,
-        confirmed_made: madeA.length,
+        made_in_its_repo: madeA.length,
+        confirmed_title: Boolean(madeA[0]?.title.includes(a)),
         in_its_repo: madeA[0]?.repo === site.toLowerCase(),
         as_her: madeA[0]?.user.id === ann.account,
         cancelled_made: madeB.length,
         still_waiting: stillWaiting,
         told_where_asked: told?.to === `reply:${asked}`,
       };
-      const ok = result.made_before_press === 0 && result.confirmed_toast === "info" && result.cancelled_toast === "info" && result.confirmed_made === 1 && result.in_its_repo && result.as_her && result.cancelled_made === 0 && result.still_waiting === 0 && result.told_where_asked;
+      const ok = result.made_before_press === 0 && result.confirmed_toast === "info" && result.cancelled_toast === "info" && result.made_in_its_repo === 1 && result.confirmed_title && result.in_its_repo && result.as_her && result.cancelled_made === 0 && result.still_waiting === 0 && result.told_where_asked;
       return { ok, ...result };
     },
   },
