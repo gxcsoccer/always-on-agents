@@ -334,6 +334,7 @@ export class RunTools {
         // Which tool and for whom. Not its arguments: they can name what the person is reading.
         this.#s.audit(acting.person, "tool.used", { tool: name, call: key });
         let waits = false;
+        let outcome: string | undefined;
         try {
           const handsTo = found.hands_to;
           // How the tool says the piece of work stands: kept once it is known what became of the
@@ -342,7 +343,18 @@ export class RunTools {
           let standing: "open" | WorkEnd | undefined;
           const work = handsTo ? { work: (as: "open" | WorkEnd) => void (standing = as) } : {};
           await this.#b.requests.owed();
-          const result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+          // How it ended, for the operator: only in words the tool lists as its own; one that threw, as that alone.
+          const ended = (word: string) => {
+            if (found.outcomes?.test(word)) this.#s.audit(acting.person, "tool.ended", { tool: name, call: key, outcome: word });
+          };
+          let result: unknown;
+          try {
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+          } catch (err) {
+            ended("exception");
+            throw err;
+          }
+          if (outcome !== undefined) ended(outcome);
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
           if (typeof result === "object" && result !== null && "waiting" in result && !isWaiting(result)) return UNUSABLE;

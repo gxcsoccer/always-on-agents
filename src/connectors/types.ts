@@ -287,6 +287,11 @@ export interface ConnectorTool {
   name: string;
   description: string;
   /**
+   * The only words this tool may say of how a call ended (see ToolContext.outcome), whole: anything else it says is
+   * not kept. A tool that has none says nothing of it.
+   */
+  outcomes?: RegExp;
+  /**
    * What the tool does to the outside system. "read": it looks and changes nothing. "act": it
    * does something there as the person (starts something, sends something). Once a run has read
    * outside text, reading again is the only thing a connector's tool may still do in it: an
@@ -459,6 +464,12 @@ export interface ToolContext {
    * goes no further (to the model, to the channel) once that no longer holds.
    */
   identified?(request: Record<string, unknown>, identity: string, under: { condition: string; generation: number }): void;
+  /**
+   * How the call ended, in a few words from a fixed list of the tool's own (never anything of what was asked or read:
+   * no names, paths, queries or answers): kept in the operator's audit with the call, so that one ending can be told
+   * from another afterwards. Not given to the model.
+   */
+  outcome?(word: string): void;
   /**
    * For a tool that hands work to a worker (`hands_to`): to be called with how the piece of work
    * of this call stands, as far as the tool knows it, whenever it has taken the work or has

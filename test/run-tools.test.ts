@@ -417,6 +417,31 @@ describe("a run's tools", () => {
       });
     });
 
+    it("keeps how a call ended only in words the tool lists as its own, and that it threw, as that alone", async () => {
+      await within(async ({ tools, tool, store, read }) => {
+        const endings = () => store.rows<{ detail: string }>("SELECT detail FROM audit WHERE action = 'tool.ended' ORDER BY id").map((each) => JSON.parse(each.detail));
+        // A tool that lists none: nothing is kept, whatever it says.
+        tool.answer = async (context) => (context.outcome?.("read"), { text: "t" });
+        await tools().connectorTool("c1", "feishu_read_document", {});
+        expect(endings()).toEqual([]);
+        (read as { outcomes?: RegExp }).outcomes = /^(?:read|exception)$/;
+        // Words of its list are kept; anything else it says (here, words of what was asked) is not.
+        await tools().connectorTool("c2", "feishu_read_document", {});
+        tool.answer = async (context) => (context.outcome?.("what the person searched for"), { text: "t" });
+        await tools().connectorTool("c3", "feishu_read_document", {});
+        // One that threw: kept as that, with nothing of the error, and the error goes on as it would.
+        tool.answer = async () => {
+          throw new Error("secret words of the answer");
+        };
+        await expect(tools().connectorTool("c4", "feishu_read_document", {})).rejects.toThrow("secret words");
+        expect(endings()).toEqual([
+          { tool: "feishu_read_document", call: expect.any(String), outcome: "read" },
+          { tool: "feishu_read_document", call: expect.any(String), outcome: "exception" },
+        ]);
+        expect(JSON.stringify(endings())).not.toMatch(/searched|secret/);
+      });
+    });
+
     it("does the one thing a request named to follow its work: put off, it comes round again; done, it is not done again; and nothing else is done", async () => {
       await within(async ({ tools, tool, outside, store, settings, read }) => {
         // The run a task's result started: it acts for nobody, and may do this one thing for the person who asked.

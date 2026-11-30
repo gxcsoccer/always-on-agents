@@ -73,6 +73,8 @@ export const githubConnector: Connector = {
       if (method === "DELETE") await env.GITHUB_GRANTS.getByName(name).drop();
       return json(await env.GITHUB_GRANTS.getByName(name).status());
     }
+    // Which installations of the App are a tenant's: read only (registering one moves it, so it is no way to find out).
+    if (path[0] === "tenants" && path[2] === "github-installations" && path.length === 3 && method === "GET") return json({ installations: await registry(env).githubInstallations(path[1]) });
     if (path[0] !== "tenants" || method !== "POST") return undefined;
     if (path[2] === "github-installations") {
       await registry(env).linkGithubInstallation(String((await body()).installation_id ?? ""), path[1]);

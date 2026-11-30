@@ -39,6 +39,8 @@ const world = {
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
   messages: new Map<string, { chat: string; by: string; text: string }>(),
+  /** Files are answered without their text (as GitHub does of one too large). */
+  noInline: false,
   /** Whether a search answers with rows of another repository as well. */
   searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
@@ -109,6 +111,7 @@ function installWorld() {
   world.files.clear();
   world.messages.clear();
   world.searchLeaks = false;
+  world.noInline = false;
   world.sent.length = 0;
   world.closed.length = 0;
   world.codes.clear();
@@ -309,6 +312,7 @@ function installWorld() {
       const path = decodeURIComponent(file[2]);
       const text = world.files.get(`${file[1].toLowerCase()}:${path}`);
       if (!there || text === undefined || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (world.noInline) return Response.json({ path, size: text.length, encoding: "none", content: "" });
       return Response.json({ path, size: text.length, encoding: "base64", content: btoa(String.fromCharCode(...new TextEncoder().encode(text))) });
     }
     // One issue, and its comments.
@@ -5605,6 +5609,48 @@ describe("reading a repository's issues and files (github_read)", () => {
     log.mockRestore();
     expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
     expect(logged.filter((each) => each.includes("github_read_later")).map((each) => JSON.parse(each).step)).toEqual([expect.any(String)]);
+  });
+
+  it("keeps for the operator how each read ended, with the step where it was not known just now, and nothing of what was asked or read", async () => {
+    const endings = async (stub: any) => (await rowsOf(stub, "SELECT detail FROM audit WHERE action = 'tool.ended' ORDER BY id")).map((each) => JSON.parse(each.detail));
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PUBLIC, 3, "时区不对");
+    // Read; waiting on her authorisation; not named by her; and, authorised, GitHub not answering.
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有没有时区相关的 issue？`);
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says(`看看 ${PRIVATE}#7`);
+    const elsewhere = someone().at();
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("读不到"));
+    await elsewhere.says("有没有相关的 issue？");
+    const bob = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account, bob.account] });
+    world.reposDown = true;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("稍后再试"));
+    await bob.at().says(`${PRIVATE} 有没有相关的 issue？`);
+    world.reposDown = false;
+    const all = [...(await endings(alone.stub)), ...(await endings(elsewhere.stub)), ...(await endings(bob.at().stub))];
+    expect(all.map((each) => each.outcome)).toEqual(["read", "waiting: authorisation", "unreadable: not named", expect.stringMatching(/^later: /)]);
+    expect(all.every((each) => each.tool === "github_read" && typeof each.call === "string")).toBe(true);
+    // Nothing of the repository, the query or what was read; and the model was told none of it.
+    expect(JSON.stringify(all)).not.toMatch(/acme|时区|core|site/i);
+    expect(JSON.stringify(toolOutputs())).not.toContain("later: ");
+    // A file whose text GitHub did not give back: not said to have been read.
+    world.files.set(`${PUBLIC}:big.bin`, "x");
+    world.noInline = true;
+    model.replies([reads({ repo: PUBLIC, what: "file", path: "big.bin" })], ...done("读不到正文"));
+    await alone.says(`看下 ${PUBLIC} 的 big.bin`);
+    world.noInline = false;
+    expect((await endings(alone.stub)).at(-1).outcome).toBe("file content unavailable");
+  });
+
+  it("lists, read only, which installations of the App are a tenant's", async () => {
+    expect(await (await admin("POST", `tenants/${TENANT}/github-installations`, { installation_id: "4242" })).json()).toEqual({ ok: true });
+    const listed = await (await admin("GET", `tenants/${TENANT}/github-installations`)).json();
+    expect(listed.installations).toContain("4242");
+    expect((await (await admin("GET", "tenants/nobody-here/github-installations")).json()).installations).toEqual([]);
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
