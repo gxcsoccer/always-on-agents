@@ -5251,6 +5251,24 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["先一个", "再一个"]);
     });
 
+    it("tells the model, as a call waits, to say now what it found of the rest; and the run that carries it on, to answer only what that call did", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const here = ann.at("oc_rest_said_now");
+      model.replies([proposes(REPO, "这周的 todo", "一")], [say("另一个仓库已经有相关的 issue，跳过了。")]);
+      await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue，已有相关的就跳过`);
+      const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
+      expect(told[0]).toContain("say it now");
+      const card = only("oc_rest_said_now", ann).find((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
+      model.replies(...done("建好了"));
+      await press(card, "confirm", { ...ann, chat: "oc_rest_said_now" });
+      await after(here.stub);
+      // The run that carried it on was told which call it is about, and to say nothing of the rest of the message.
+      const opening = modelCalls.at(-1).input.find((item: any) => item.role === "user" && String(item.content).includes("can now be carried on"));
+      expect(String(opening.content)).toContain("github_create_issue");
+      expect(String(opening.content)).toContain("only what this one call did");
+      expect(String(opening.content)).toContain("do not say anything of the rest");
+    });
+
     it("is one card for one draft asked for twice in the same run, and one issue once she confirms", async () => {
       const ann = await (async (p) => (await authorised(p), p))(someone());
       const here = ann.at("oc_twice_in_a_run");
