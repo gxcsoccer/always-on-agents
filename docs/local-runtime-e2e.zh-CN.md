@@ -23,6 +23,18 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 
 另开终端运行 `curl -fsS http://127.0.0.1:8798/healthz`。用 README 的 Console 示例，把 `B` 改为这个地址，通过本地管理接口创建测试租户，保存此次返回的租户密钥。给任务加唯一标记，看见受理后继续用 Console 的 `after` 游标查询直至收到最终答复。测试结束时停止本次启动的 Wrangler 与隧道。状态目录中可能含授权和测试历史，按本次测试的保留需要处置。
 
+## 不需要外部应用的场景
+
+`pnpm e2e feishu-group-reply github-issue-card github-two-cards` 用本机的替身代替飞书和 GitHub（`e2e/standins.mjs`），只需要 `.dev.vars` 里的模型 key 和 `ADMIN_KEY`，不需要测试应用、隧道或 Docker。Worker 经 `e2e/entry.ts` 启动：生产入口不变，只是把发往 `open.feishu.cn`、`github.com`、`api.github.com` 的请求转给替身；Durable Objects、存储、webhook 的解密和验签、发件箱和模型都是真的。`PUBLIC_ORIGIN` 设为 `https://agent.e2e`，脚本扮演浏览器，把 GitHub 授权的回跳和确认表单交给本机的 Worker。
+
+| 场景 | 走过的路径 | 通过的证据 |
+| --- | --- | --- |
+| `feishu-group-reply` | 群里 @ 机器人，加密签名的 webhook，真实模型作答 | 答复回复在她那条消息下面，带着她给的标记 |
+| `github-issue-card` | 私聊里要以本人名义建 issue：授权卡片、GitHub 授权页（PKCE）、确认页、确认卡、按下确认 | 替身 GitHub 上以她的账号建了一条，只有一条；链接回到对话里 |
+| `github-two-cards` | 群里一句话要两个 issue（#166）：两张只给她看的确认卡，确认一张、取消一张 | 只建了确认的那条，取消的那条等 10 秒仍没有；链接回到她提问的那条消息下 |
+
+替身只回答 Worker 用到的接口，不验证飞书和 GitHub 自己的行为；那部分仍按下文接入真实平台。
+
 ## 接入真实平台
 
 **飞书。** 在测试应用后台将事件和回调都配置为长连接，订阅 `im.message.receive_v1` 与 `card.action.trigger`，发布后把应用加入测试群。用本地管理接口登记到测试租户，并查询长连接状态。一个应用有多个在线客户端时，事件可能分给其中任何一个；每轮使用只连接本次测试实例的应用。只有测试个人文档授权时才需要另外登记 HTTPS 回调 `/v1/feishu/oauth/callback`。[飞书接入步骤](connectors.zh-CN.md#接入方式长连接推荐)
