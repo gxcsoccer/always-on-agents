@@ -39,6 +39,8 @@ const world = {
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
   messages: new Map<string, { chat: string; by: string; text: string }>(),
+  /** Files are answered without their text (as GitHub does of one too large). */
+  noInline: false,
   /** Whether a search answers with rows of another repository as well. */
   searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
@@ -109,6 +111,7 @@ function installWorld() {
   world.files.clear();
   world.messages.clear();
   world.searchLeaks = false;
+  world.noInline = false;
   world.sent.length = 0;
   world.closed.length = 0;
   world.codes.clear();
@@ -309,6 +312,7 @@ function installWorld() {
       const path = decodeURIComponent(file[2]);
       const text = world.files.get(`${file[1].toLowerCase()}:${path}`);
       if (!there || text === undefined || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (world.noInline) return Response.json({ path, size: text.length, encoding: "none", content: "" });
       return Response.json({ path, size: text.length, encoding: "base64", content: btoa(String.fromCharCode(...new TextEncoder().encode(text))) });
     }
     // One issue, and its comments.
@@ -5633,6 +5637,13 @@ describe("reading a repository's issues and files (github_read)", () => {
     // Nothing of the repository, the query or what was read; and the model was told none of it.
     expect(JSON.stringify(all)).not.toMatch(/acme|时区|core|site/i);
     expect(JSON.stringify(toolOutputs())).not.toContain("later: ");
+    // A file whose text GitHub did not give back: not said to have been read.
+    world.files.set(`${PUBLIC}:big.bin`, "x");
+    world.noInline = true;
+    model.replies([reads({ repo: PUBLIC, what: "file", path: "big.bin" })], ...done("读不到正文"));
+    await alone.says(`看下 ${PUBLIC} 的 big.bin`);
+    world.noInline = false;
+    expect((await endings(alone.stub)).at(-1).outcome).toBe("file content unavailable");
   });
 
   it("lists, read only, which installations of the App are a tenant's", async () => {

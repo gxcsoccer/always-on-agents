@@ -287,6 +287,11 @@ export interface ConnectorTool {
   name: string;
   description: string;
   /**
+   * The only words this tool may say of how a call ended (see ToolContext.outcome), whole: anything else it says is
+   * not kept. A tool that has none says nothing of it.
+   */
+  outcomes?: RegExp;
+  /**
    * What the tool does to the outside system. "read": it looks and changes nothing. "act": it
    * does something there as the person (starts something, sends something). Once a run has read
    * outside text, reading again is the only thing a connector's tool may still do in it: an

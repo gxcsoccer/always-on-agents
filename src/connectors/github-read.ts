@@ -33,6 +33,10 @@ const clip = (text: unknown) => {
 const ok = (status: number) => status >= 200 && status < 300;
 /** How a read ended, in a word of a fixed few, for the operator's audit (see `outcome`): kept off what the model is given. */
 const ENDED = Symbol("ended");
+/** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
+const OUTCOMES = new RegExp(
+  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)))$`,
+);
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
  * that one "not just now" can be told from another; the model is told only what it was told before, since a step
@@ -86,7 +90,7 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
     return { repo, path: (asked as { path: string }).path, entries, ...(body.length > MAX_ENTRIES ? { note: `only the first ${MAX_ENTRIES} of ${body.length} entries are given` } : {}) };
   }
   const inline = body?.encoding === "base64" && typeof body.content === "string" && (body.content !== "" || body.size === 0);
-  if (!inline) return { repo, path: body?.path, size: body?.size, text_error: "this file's text was not given back (it may be too large to read this way); nothing of it was read" };
+  if (!inline) return { repo, path: body?.path, size: body?.size, text_error: "this file's text was not given back (it may be too large to read this way); nothing of it was read", [ENDED]: "file content unavailable" };
   const text = new TextDecoder().decode(Uint8Array.from(atob(body.content.replace(/\s/g, "")), (c) => c.charCodeAt(0)));
   return { repo, path: body.path, size: body.size, text: clip(text) };
 }
@@ -241,6 +245,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 
 export const githubRead: ConnectorTool = {
   name: "github_read",
+  outcomes: OUTCOMES,
   description:
     "Reads a GitHub repository's issues, pull requests and files: `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
