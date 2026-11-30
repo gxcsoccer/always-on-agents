@@ -25,15 +25,15 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 
 ## 不需要外部应用的场景
 
-`pnpm e2e feishu-group-reply github-issue-card github-two-cards` 用本机的替身代替飞书和 GitHub（`e2e/standins.mjs`），只需要 `.dev.vars` 里的模型 key 和 `ADMIN_KEY`，不需要测试应用、隧道或 Docker。Worker 经 `e2e/entry.ts` 启动：生产入口不变，只是把发往 `open.feishu.cn`、`github.com`、`api.github.com` 的请求转给替身；Durable Objects、存储、webhook 的解密和验签、发件箱和模型都是真的。`PUBLIC_ORIGIN` 设为 `https://agent.e2e`，脚本扮演浏览器，把 GitHub 授权的回跳和确认表单交给本机的 Worker。
+`pnpm e2e feishu-group-reply github-issue github-two-issues` 用本机的替身代替飞书和 GitHub（`e2e/standins.mjs`），只需要 `.dev.vars` 里的模型 key 和 `ADMIN_KEY`，不需要测试应用、隧道或 Docker。Worker 经 `e2e/entry.ts` 启动：生产入口不变，只是把发往 `open.feishu.cn`、`github.com`、`api.github.com` 的请求转给替身；Durable Objects、存储、webhook 的解密和验签、发件箱和模型都是真的。`PUBLIC_ORIGIN` 设为 `https://agent.e2e`，脚本扮演浏览器，把 GitHub 授权的回跳和确认表单交给本机的 Worker。
 
 | 场景 | 走过的路径 | 通过的证据 |
 | --- | --- | --- |
 | `feishu-group-reply` | 群里 @ 机器人，加密签名的 webhook，真实模型作答 | 答复回复在她那条消息下面，带着她给的标记 |
-| `github-issue-card` | 私聊里要以本人名义建 issue：授权卡片、GitHub 授权页（PKCE）、确认页、确认卡、按下确认 | 替身 GitHub 上以她的账号建了一条，只有一条；链接回到对话里 |
-| `github-two-cards` | 群里一句话要两个 issue（#166）：两张只给她看的确认卡，确认一张、取消一张 | 只建了确认的那条，取消的那条等 10 秒仍没有；链接回到她提问的那条消息下 |
+| `github-issue` | 私聊里要以本人名义建 issue：授权卡片、GitHub 授权页（PKCE）、确认页；授权后直接建，不再弹确认卡 | 替身 GitHub 上以她的账号建了一条，只有一条；链接回到对话里；没有发过确认卡 |
+| `github-two-issues` | 群里一句话要两个 issue（#166）：两个仓库各建一条，都直接建 | 两个仓库各以她的账号建了一条，只有一条；两条链接都回到她提问的那条消息下；没有发过确认卡 |
 
-两个 GitHub 场景按卡上的字段核对（仓库、操作里的账号、标题），按下之前两个仓库都没有写入，确认后只在指定仓库以她的账号建了一条，取消的那张回调成功、等待也已结束，回执只落在提问的地方。每次启动给 Wrangler 分配空闲的 HTTP 和调试端口，两份同时跑互不冲突；仍遇到端口被占时会换端口重试，最多两次。
+两个 GitHub 场景核对替身 GitHub 上实际建出的 issue（仓库、作者账号、标题），每个仓库只建一条，回执只落在提问的地方，全程没有发确认卡（2026-12-01 起以本人名义的操作不再先给本人确认，见 RFC #170）。每次启动给 Wrangler 分配空闲的 HTTP 和调试端口，两份同时跑互不冲突；仍遇到端口被占时会换端口重试，最多两次。
 
 替身只回答 Worker 用到的接口，不验证飞书和 GitHub 自己的行为；那部分仍按下文接入真实平台。
 
@@ -54,7 +54,7 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 
 ## 三组验收
 
-1. **#166，两张确认卡。** 在测试群的话题里，用一句话请求创建两条带不同标记的 issue。确认一张，取消另一张；查询测试仓，只有确认的那一条，链接回到原话题。另起一轮分别确认两张，各建一条。记录卡片数、实际写入数和结果落点。[PR #166](https://github.com/gxcsoccer/always-on-agents/pull/166)
+1. **#166，一句话两个 issue。** 在测试群的话题里，用一句话请求在两个仓库各创建一条带不同标记的 issue。两条都直接建（不再有确认卡，见 RFC #170）；查询测试仓，各只有一条，以她的账号，链接都回到原话题。记录实际写入数和结果落点。[PR #166](https://github.com/gxcsoccer/always-on-agents/pull/166)
 2. **#165，群聊上下文。** 逐项执行 §0.2 的 A1、A2、B、C、E、G。撤权场景先用合成材料证明授权有效时能读到唯一标记，再撤权，用本地测试探针在模型输入边界检查该标记是否出现，只输出布尔值。测试另一名成员在两类话题里追问、非本人按卡、取消和过期，记录输入边界和写入次数。在这版 Worker 中没有名为 `run-shape` 的管理路由；本地管理接口 `/v1/admin/scopes/<scope>` 返回的 `shapes` 和 `recent_shapes` 只给出每轮输入的形状（有哪些字段、有没有引用和回复链），可以作为旁证，但证明不了模型没看到正文。缺少输入边界的证据时，该项记为待验。§0.3 的旧数据另用合成旧记录验迁移，和真实环境的存量核对分别记录。[Issue #165](https://github.com/gxcsoccer/always-on-agents/issues/165)
 3. **#144，接续任务首次启动。** 在本地同一项任务上控制绑定核验结果，先暂时不可用，再恢复有效；检查任务 ID 一致且只启动一次。另测绑定确已失效时停止。记录重试次数和实际启动次数。这项属于受控故障回归，可在没有测试应用时先做。[Issue #144](https://github.com/gxcsoccer/always-on-agents/issues/144)
 

@@ -83,10 +83,6 @@ const world = {
   /** The chat service gives no answer about chats. */
   chatsDown: false,
   cardsRefused: false,
-  /** Whether the people of a test confirm whatever is put before them to be done in their name (most tests are about something else). */
-  confirming: true,
-  /** Which confirmation cards have been pressed already, by their confirm word. */
-  pressed: new Set<string>(),
   /** Who has left which chat, as "chat:open_id". */
   gone: new Set<string>(),
   /** Whether the chat service lists a chat's members one to a page. */
@@ -150,8 +146,6 @@ function installWorld() {
   world.givenBack = [];
   world.chatsDown = false;
   world.cardsRefused = false;
-  world.confirming = true;
-  world.pressed.clear();
   world.people.clear();
   world.gone.clear();
   world.membersDown = false;
@@ -173,33 +167,7 @@ function installWorld() {
   };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    if (url.host === "model.test") {
-      // A call of the model's own to do something in the person's name, answered that it waits for them to confirm
-      // it (not a call the system made again to carry a request on): where the world confirms for them, the model
-      // says nothing more of it, as it would, and the card is pressed once the Brain is at rest (see rest).
-      const asked = JSON.parse(String(init?.body ?? "{}")) as { input?: any[] };
-      const items = asked.input ?? [];
-      const last = items.at(-1);
-      const made = last?.type === "function_call_output" ? items.find((each) => each.type === "function_call" && each.call_id === last.call_id) : undefined;
-      // (By the turn this call answers: the latest one of the system's or a person's. Earlier turns of the conversation say nothing of it.)
-      const turn = [...items].reverse().find((each) => each.role === "user");
-      const carried = typeof turn?.content === "string" && turn.content.includes("can now be carried on");
-      let waits = false;
-      try {
-        waits = JSON.parse(last?.output ?? "{}").waiting === true;
-      } catch {
-        waits = false;
-      }
-      // (Where the test has scripted what the model does next in that very run, that is what it does: a reply that says
-      // nothing, as for any wait, or another call of a tool. A reply meant for after it is done is not that.)
-      const next = model.next();
-      const scripted = Array.isArray(next) && next.every((each: any) => each.type === "message" ? each.content?.[0]?.text === "" : each.type === "function_call" && each.name !== "send_message");
-      if (world.confirming && waits && !carried && (made?.name === "github_create_issue" || made?.name === "github_comment") && !scripted) {
-        modelCalls.push(asked);
-        return Response.json({ status: "completed", output: [say("")], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } });
-      }
-      return modelFetch(input, init);
-    }
+    if (url.host === "model.test") return modelFetch(input, init);
     const bearer = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "").replace(/^Bearer /, "");
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -404,14 +372,7 @@ async function rest(stub: any) {
     });
   for (let i = 0; i < 300; i++) {
     await wake(stub);
-    if (!(await busy())) {
-      // At rest. Where the people confirm whatever is put before them, a card not yet pressed is pressed now, and
-      // what that sets going is let happen too.
-      const card = world.confirming ? unpressed() : undefined;
-      if (!card) return;
-      await pressOn(card.content, "confirm", { openId: card.by, ...world.people.get(card.by) });
-      continue;
-    }
+    if (!(await busy())) return;
     await sleep(10);
   }
   throw new Error("the Brain did not come to rest");
@@ -460,12 +421,11 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     const to = chatId ?? `oc_${openId}`;
     const mine = (each: { to: string }) => each.to === to || each.to.startsWith(`reply:om_${chatId ? `${chatId}_` : `${openId}_`}`);
     const heard = () => world.sent.filter((each) => mine(each) && each.type === "text").map((each) => String(each.content.text));
-    // (Where the world confirms for people, the cards it pressed for them are not among what a test looks at.)
-    const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive" && !confirmedForThem(each)).map((each) => each.content);
+    const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive").map((each) => each.content);
     return { stub, says, replies, settle, later, heard, cards };
   };
   /** What they were sent directly, outside any chat they asked in. */
-  const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type && !confirmedForThem(each)).map((each) => each.content);
+  const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
   return { openId, account, who, grant, stored, at, directly };
 }
 
@@ -506,77 +466,22 @@ async function signed(event: string, payload: unknown, secret = "test-webhook-se
   const mac = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)))].map((b) => b.toString(16).padStart(2, "0")).join("");
   return (exports as any).default.fetch(new Request("https://agent.test/v1/github/webhook", { method: "POST", headers: { "x-github-event": event, "x-hub-signature-256": `sha256=${mac}`, "content-type": "application/json" }, body: raw }));
 }
-/** Asks for an issue alone with the agent, authorises when invited, and is left with it created. */
-let presses = 0;
-/** A press of one of a card's choices, as the chat service reports it: who pressed is its word; what was pressed is the button's own value. */
-async function pressOn(card: any, which: "confirm" | "cancel", by: { openId: string; org?: string; app?: FeishuApp }): Promise<{ type: string; content: string }> {
-  const app = by.app ?? APP;
-  const value = card.elements.find((each: any) => each.tag === "action").actions[which === "confirm" ? 0 : 1].value;
-  const answer: any = await receiveFeishu(env as any, app, {
-    schema: "2.0",
-    header: { event_id: `pressed-${++presses}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
-    event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value }, context: { open_chat_id: `oc_${by.openId}` } },
-  });
-  return answer.toast;
-}
 /**
- * Keeps an issue or comment to be done under a call, put before the person and confirmed by them,
- * as the tool and the card would: for tests of how it is sent once it may be.
+ * Keeps an issue or comment to be done under a call, as the tool would: for tests of how it is sent.
  */
-async function begunConfirmed(grant: any, who: unknown, call: string, what: Record<string, unknown>, brain = "b"): Promise<any> {
-  const op = await grant.begin(who, call, what, brain, undefined, { session: "s", where: "private", confirm: { name: String(what.repo) } });
-  if (typeof op !== "object" || !op.confirm) return op;
-  await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
-    const kept = await state.storage.get<any>(`op:${call}`);
-    const grant = (await state.storage.get<any>("grant"))?.grant;
-    // (As a card of today's shows it: as whom, and to whom.)
-    const preview = { account: grant?.account, login: grant?.login, private: kept?.private === true };
-    if (kept?.confirm?.state === "shown") await state.storage.put(`op:${call}`, { ...kept, confirm: { ...kept.confirm, state: "approved", decided_at: Date.now(), account: grant?.account, login: grant?.login, preview } });
-  });
+async function begun(grant: any, who: unknown, call: string, what: Record<string, unknown>, brain = "b"): Promise<any> {
+  await grant.begin(who, call, what, brain);
   return grant.op(call);
 }
-/** Runs `step` with nobody pressing the cards it puts before them; those cards are left as they are afterwards too. */
-async function unconfirmed<T>(step: () => Promise<T>): Promise<T> {
-  const was = world.confirming;
-  world.confirming = false;
-  try {
-    return await step();
-  } finally {
-    for (const each of world.sent) {
-      const word = each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上") ? each.content.elements.find((one: any) => one.tag === "action")?.actions?.[0]?.value?.press : undefined;
-      if (typeof word === "string") world.pressed.add(word);
-    }
-    world.confirming = was;
-  }
-}
-/** Whether a message sent is a confirmation card the world pressed for whoever it was put before. */
-function confirmedForThem(each: { type: string; content: any }): boolean {
-  return world.confirming && each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上");
-}
-/** A confirmation card put before someone that nobody has pressed yet, with whose it is. */
-function unpressed(): { content: any; by: string } | undefined {
-  for (const each of world.sent) {
-    if (each.type !== "interactive" || !String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上")) continue;
-    const word = each.content.elements.find((one: any) => one.tag === "action")?.actions?.[0]?.value?.press;
-    if (typeof word !== "string" || world.pressed.has(word)) continue;
-    world.pressed.add(word);
-    const by = each.to.startsWith("only:") ? each.to.split(":")[2] : each.to.startsWith("oc_") ? each.to.slice(3) : each.to.startsWith("reply:om_ou_") ? `ou_${each.to.slice("reply:om_ou_".length).split("_")[0]}` : each.to;
-    return { content: each.content, by };
-  }
-  return undefined;
-}
+/** Asks for an issue alone with the agent, authorises when invited, and is left with it created. */
 async function authorised(person: ReturnType<typeof someone>, repo = PUBLIC) {
   const alone = person.at();
-  // (However a test has the world confirm: authorising is what this is about, and the card for it is pressed.)
-  const was = world.confirming;
-  world.confirming = true;
   model.replies([opens(repo)], [say("")]);
   await alone.says(`在 ${repo} 提个 issue：重连后消息重复`);
-  // They authorise; then the issue is put before them, and confirmed.
+  // They authorise; then it is created.
   model.replies(...done("建好了"));
   expect((await consent(linkOn(alone.cards().at(-1)), person.account)).status).toBe(200);
   await alone.settle();
-  world.confirming = was;
   return alone;
 }
 
@@ -633,28 +538,26 @@ describe("opening an issue on GitHub as the person who asked", () => {
     expect(status).not.toMatch(/gh[ur]_/);
   });
 
-  it("is done only in a repository the person named themselves, and only in one the tenant has connected", async () => {
+  it("is done where the model judges she meant, and only in a repository the tenant has connected", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
-    // The model names a repository she did not: nothing is created on its word. It is put before
-    // her to confirm (see "confirming an issue whose repository the person did not write out whole"), as anything is.
+    // The model names a repository she did not write out: it is done as it judged (the user's decision: the model is trusted).
+    model.replies([opens(PRIVATE)], ...done("建好了"));
+    await alone.says("提个 issue：重连后消息重复");
+    expect(toolOutputs()[0]).toMatchObject({ created: true });
     const before = world.writes.length;
-    model.replies([opens(PRIVATE)], [say("")]);
-    await unconfirmed(() => alone.says("提个 issue：重连后消息重复"));
-    expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.any(String) }]);
-    expect(world.writes).toHaveLength(before);
     // Nor is a name that only contains it, or is contained in it, hers for that repository: and it is none the tenant has connected.
     model.replies([opens("acme/sit")], ...done("哪个仓库？"));
     await alone.says("提个 issue：重连后消息重复");
     expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
     expect(world.writes).toHaveLength(before);
-    // A comment on one she did not name is put before her too, as anything is: nothing is posted on the model's word.
+    // A comment on one the model worked out: posted as it judged.
     const comments_before = world.commentWrites.length;
     reported(PRIVATE, 1, "某个 issue");
-    model.replies([comments(PRIVATE, 1)], [say("")]);
-    await unconfirmed(() => alone.says("去那个 issue 下面评论一句：我这边也遇到了。"));
-    expect(toolOutputs().at(-1)).toMatchObject({ waiting: true });
-    expect(world.commentWrites).toHaveLength(comments_before);
+    model.replies([comments(PRIVATE, 1)], ...done("评论了"));
+    await alone.says("去那个 issue 下面评论一句：我这边也遇到了。");
+    expect(toolOutputs().at(-1)).toMatchObject({ posted: true });
+    expect(world.commentWrites).toHaveLength(comments_before + 1);
     // By its address on GitHub she has named it; an address elsewhere that ends the same way has not.
     model.replies([opens(PRIVATE, "按地址")], ...done("好了"));
     await alone.says("在 https://github.com/acme/core 提个 issue：按地址");
@@ -753,30 +656,24 @@ describe("opening an issue on GitHub as the person who asked", () => {
   it("sends one creation for one call, however many times it is asked at once or again", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const grant = await ann.grant();
-    const op = await begunConfirmed(grant, ann.who, "call-twice", { repo: PUBLIC, repo_id: 101, private: false, title: "并发", body: "" });
+    const op = await begun(grant, ann.who, "call-twice", { repo: PUBLIC, repo_id: 101, private: false, title: "并发", body: "" });
     expect(op.stage).toBe("asked");
     const both = await Promise.all([grant.post("call-twice"), grant.post("call-twice")]);
     expect(both.map((each: any) => each.stage)).toEqual(["posted", "posted"]);
     expect((await grant.post("call-twice")).issue).toEqual(both[0].issue);
     expect(world.writes.filter((each) => each.body.title === "并发")).toHaveLength(1);
     // Asked for again under the same call with other words: it is the one kept.
-    expect((await begunConfirmed(grant, ann.who, "call-twice", { repo: PRIVATE, repo_id: 102, private: true, title: "别的", body: "" })).title).toBe("并发");
+    expect((await begun(grant, ann.who, "call-twice", { repo: PRIVATE, repo_id: 102, private: true, title: "别的", body: "" })).title).toBe("并发");
     // One the person cannot see themselves is not written to, whatever the tenant can.
     world.strangers.add(ann.account);
-    await begunConfirmed(grant, ann.who, "call-blind", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到", body: "" });
+    await begun(grant, ann.who, "call-blind", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到", body: "" });
     expect(await grant.post("call-blind")).toMatchObject({ stage: "failed", why: "no_access" });
     world.strangers.clear();
     // A name that has come to mean another repository is not written to.
-    await begunConfirmed(grant, ann.who, "call-moved", { repo: PUBLIC, repo_id: 999, private: false, title: "换了", body: "" });
+    await begun(grant, ann.who, "call-moved", { repo: PUBLIC, repo_id: 999, private: false, title: "换了", body: "" });
     expect(await grant.post("call-moved")).toMatchObject({ stage: "failed", why: "moved" });
     expect(world.writes.filter((each) => each.body.title === "换了")).toEqual([]);
-    // Nothing is sent that was not confirmed, whoever asks: not one put before her and still undecided, and not one
-    // kept from before every one was put before the person (with no confirmation at all), which is over.
-    await grant.begin(ann.who, "call-undecided", { repo: PUBLIC, repo_id: 101, private: false, title: "没确认", body: "" }, "b", undefined, { session: "s", where: "private", confirm: { name: PUBLIC } });
-    expect(await grant.post("call-undecided")).toBeUndefined();
-    await grant.begin(ann.who, "call-before", { repo: PUBLIC, repo_id: 101, private: false, title: "以前的", body: "" }, "b");
-    expect(await grant.post("call-before")).toMatchObject({ stage: "failed", why: "unconfirmed" });
-    expect(world.writes.filter((each) => each.body.title === "没确认" || each.body.title === "以前的")).toEqual([]);
+    // Kept from when each was put before the person on a card, and never pressed: not sent (see "acting on GitHub as the person who asked, at once").
   });
 
   it("renews a token that has run out once, however many ask at once, and asks the person again when it cannot", async () => {
@@ -800,14 +697,10 @@ describe("opening an issue on GitHub as the person who asked", () => {
     // GitHub no longer takes what it holds (she took the authorisation away there): she is asked again, and nothing is created meanwhile.
     for (const [token, each] of world.tokens) world.tokens.set(token, { ...each, good: false });
     const before = world.writes.length;
-    model.replies([opens(PUBLIC, "失效之后")], [say("")], ...done("授权失效了"));
+    model.replies([opens(PUBLIC, "失效之后")], [say("")]);
     await alone.says(`在 ${PUBLIC} 提个 issue：失效之后`);
     expect(world.writes).toHaveLength(before);
-    // (Found as it was to be put before her: nothing is shown, and the run that carries her request on says why.)
-    expect(JSON.stringify(toolOutputs())).toContain("no longer takes the person's authorisation");
-    // She asks again: she is asked to authorise first, then it is put before her and done.
-    model.replies([opens(PUBLIC, "失效之后")], [say("")]);
-    await alone.says(`再提一次：失效之后`);
+    expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.any(String) }]);
     expect(alone.cards()).toHaveLength(2);
     model.replies(...done("建好了"));
     expect((await consent(linkOn(alone.cards()[1]), ann.account)).status).toBe(200);
@@ -949,7 +842,7 @@ describe("whose GitHub account it is", () => {
   it("finds an issue it could not confirm, when asked about that call again, and never sends it again", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const grant = await ann.grant();
-    await begunConfirmed(grant, ann.who, "call-lost", { repo: PUBLIC, repo_id: 101, private: false, title: "找回", body: "正文" });
+    await begun(grant, ann.who, "call-lost", { repo: PUBLIC, repo_id: 101, private: false, title: "找回", body: "正文" });
     world.dropAnswers = 1;
     world.listingDown = true;
     expect(await grant.post("call-lost")).toMatchObject({ stage: "lost" });
@@ -973,7 +866,7 @@ describe("whose GitHub account it is", () => {
     // (Each confirmed by her already, as it was put before her: what this is about is the call made again.)
     const grant = await ann.grant();
     const again = async (id: string, title: string) => {
-      await begunConfirmed(grant, ann.who, id, { repo: PUBLIC, repo_id: 101, private: false, title, body: "" });
+      await begun(grant, ann.who, id, { repo: PUBLIC, repo_id: 101, private: false, title, body: "" });
       model.replies([call("github_create_issue", { repo: PUBLIC, title, body: "" }, id)], ...done("好"));
       await alone.says(`在 ${PUBLIC} 提个 issue：${title}`);
       return toolOutputs()[0];
@@ -2830,13 +2723,13 @@ describe("commenting on GitHub as the person who asked", () => {
     };
     expect(await refused(call("github_comment", { repo: PUBLIC, number: 7, body: "  " }))).toContain("has to say something");
     expect(await refused(call("github_comment", { repo: PUBLIC, number: "7a", body: "x" }))).toContain("by its number");
-    // One that is not there: said so, once her own token has looked (as it is sent, once she has confirmed it).
-    model.replies([comments(PUBLIC, 99)], [say("")], [say("")]);
+    // One that is not there: said so, once her own token has looked (as it is sent).
+    model.replies([comments(PUBLIC, 99)], [say("")]);
     await alone.says(`在 ${PUBLIC}#99 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("no issue or pull request of that number");
     // One nobody may comment on.
     world.locked.add(`${PUBLIC}#7`);
-    model.replies([comments(PUBLIC, 7)], [say("")], [say("")]);
+    model.replies([comments(PUBLIC, 7)], [say("")]);
     await alone.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("did not let the person comment there");
     expect(toolOutputs()[0].error).toContain("nothing was posted");
@@ -2844,7 +2737,7 @@ describe("commenting on GitHub as the person who asked", () => {
     // Moved to somewhere else: not this one to comment on. There, and not hers to see: said as that, not as GitHub being out of reach.
     for (const [status, said] of [[302, "no issue or pull request of that number"], [403, "did not let the person comment there"]] as const) {
       world.looked.set(`${PUBLIC}#7`, status);
-      model.replies([comments(PUBLIC, 7)], [say("")], [say("")]);
+      model.replies([comments(PUBLIC, 7)], [say("")]);
       await alone.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
       expect(toolOutputs()[0].error).toContain(said);
     }
@@ -2937,7 +2830,7 @@ describe("commenting on GitHub as the person who asked", () => {
     const grant = await ann.grant();
     const replay = async (asked: any) => {
       const args = JSON.parse(asked.arguments);
-      await begunConfirmed(grant, ann.who, asked.call_id, asked.name === "github_comment" ? { repo: PUBLIC, repo_id: 101, private: false, title: "", body: args.body, kind: "comment", number: args.number } : { repo: PUBLIC, repo_id: 101, private: false, title: args.title, body: args.body });
+      await begun(grant, ann.who, asked.call_id, asked.name === "github_comment" ? { repo: PUBLIC, repo_id: 101, private: false, title: "", body: args.body, kind: "comment", number: args.number } : { repo: PUBLIC, repo_id: 101, private: false, title: args.title, body: args.body });
       model.replies([asked], ...done("好"));
       await alone.says(`在 ${PUBLIC}#1 评论，或者提个 issue：升级前发的`);
       return toolOutputs()[0];
@@ -3221,8 +3114,8 @@ describe("doing for a person what they asked to have done once some work has bee
     const before = world.writes.length;
     const [first, second, third] = await asks(alone, looks(BOTH, "查开着的"), looks(BOTH, "查关着的"), looks(BOTH, "查标题里的"));
     expect(third).toBeDefined();
-    // The first brings back #7; the comment is put before her, something else is tried in the same run, and refused.
-    model.replies([comments(PUBLIC, 7)], [opens(PUBLIC, "再建一个", "多出来的")], [say("")], ...done("评论了"));
+    // The first brings back #7; the comment is posted, something else is tried in the same run, and refused.
+    model.replies([comments(PUBLIC, 7)], [opens(PUBLIC, "再建一个", "多出来的")], ...done("评论了"));
     const from = modelCalls.length;
     await ends(alone, first, FOUND);
     expect(world.commentWrites).toHaveLength(1);
@@ -3257,7 +3150,7 @@ describe("doing for a person what they asked to have done once some work has bee
     model.replies([call("github_comment", { repo: "site", number: 7, body: "我这边也遇到了。" })], [comments(PUBLIC, 7)], ...done("评论了"));
     const from = modelCalls.length;
     await ends(alone, id, FOUND);
-    // Put right, it is put before her, and posted once she confirms.
+    // Put right, it is posted.
     const outs = outputsSince(from);
     expect(outs[0].error).toContain("owner/name");
     expect(outs.some((each) => each.posted === true)).toBe(true);
@@ -3307,7 +3200,7 @@ describe("doing for a person what they asked to have done once some work has bee
     const about = async (text: string) => {
       await asks(alone, looks(BOTH));
       const request = (await rowsOf(alone.stub, "SELECT request FROM task_then ORDER BY rowid DESC LIMIT 1"))[0].request as string;
-      await begunConfirmed(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      await begun(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
       return { request, call: `then:${request}` };
     };
     // Let go: posted.
@@ -4354,1080 +4247,154 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
   });
 });
 
-describe("confirming an issue whose repository the person did not write out whole", () => {
-  beforeEach(() => void (world.confirming = false));
+describe("acting on GitHub as the person who asked, at once", () => {
   const REPO = "gxcsoccer/always-on-agents";
   const TITLE = "不要让人重新输入完整的 owner/name";
   const BODY = "在同一对话里已经说过仓库名和 owner，助手仍然要求逐字发送完整路径。\n\n期望：结合前文直接沿用。";
   const proposes = (repo = REPO, title = TITLE, body = BODY) => call("github_create_issue", { repo, title, body });
-  const waited = () => [{ waiting: true, request: expect.any(String), note: expect.any(String) }];
-  const buttons = (card: any): any[] => card.elements.find((each: any) => each.tag === "action").actions;
-  /** What a card shows under one of its labels, whole. */
-  const part = (card: any, label: string): string | undefined =>
-    card.elements
-      .map((each: any) => each.text?.content)
-      .find((content: unknown) => typeof content === "string" && content.startsWith(`${label}\n`))
-      ?.slice(label.length + 1);
-  let pressed = 0;
-  /** A press as the chat service reports it: who pressed and where is its word, what was pressed is the button's own value. */
-  const press = async (card: any, which: "confirm" | "cancel" | Record<string, unknown>, by: { openId: string; org?: string; app?: FeishuApp; chat?: string }) => {
-    const value = typeof which === "string" ? buttons(card)[which === "confirm" ? 0 : 1].value : which;
-    const app = by.app ?? APP;
-    const answer: any = await receiveFeishu(env as any, app, {
-      schema: "2.0",
-      header: { event_id: `press-${++pressed}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: by.org ?? ORG },
-      event: { operator: { open_id: by.openId, tenant_key: by.org ?? ORG }, action: { value }, context: { open_chat_id: by.chat ?? `oc_${by.openId}` } },
-    });
-    return answer.toast as { type: string; content: string };
-  };
-  /** Lets what a press set going happen. */
-  // (At once: the press has told the Brain by the time it is answered, and the Brain's own alarm for that is run here, not left to go off beside this.)
-  const after = (stub: any) => rest(stub);
-  // (Not the issue each person opened as they authorised, before the test began: see authorised.)
-  const ops = async (person: ReturnType<typeof someone>): Promise<Record<string, any>> =>
-    runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => Object.fromEntries([...(await state.storage.list<any>({ prefix: "op:" }))].filter(([, each]) => each.title !== "重连后消息重复")));
-  const only = (chat: string, person: ReturnType<typeof someone>) => world.sent.filter((each) => each.to === `only:${chat}:${person.openId}`).map((each) => each.content);
   const created = () => world.writes.filter((each) => each.repo === REPO);
+  /** Nothing put before anyone to confirm. */
+  const noCard = () => expect(world.sent.filter((each) => each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上"))).toEqual([]);
 
   beforeEach(async () => {
     world.repos.set(REPO, { id: 136, private: false, full_name: "gxcsoccer/always-on-agents", members: [] });
     await registry().linkGithubRepo(REPO, TENANT);
   });
 
-  it("a fresh request can recover a confirmation whose original wait never committed",async()=>{
-    const ann=await (async p=>(await authorised(p),p))(someone());
-    const here=ann.at();
-    const prior=here.cards().length;
-    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("CREATE TRIGGER review_stop_wait BEFORE INSERT ON continuations WHEN NEW.interaction LIKE 'github.confirm.%' BEGIN SELECT RAISE(ABORT,'queue write failed'); END");});
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(here.cards()).toHaveLength(prior);
-    await runInDurableObject(here.stub,async (_i:unknown,state:DurableObjectState)=>{state.storage.sql.exec("DROP TRIGGER review_stop_wait");});
-    model.replies([proposes()],[say("")]);
-    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
-  });
-  it("is asked to be authorised before it is put before her, and creates nothing once she cancels on the card that follows", async () => {
-    const ann = someone();
-    const here = ann.at();
-    model.replies([proposes()], [say("")]);
-    await here.says("给这个仓库建一个 issue，仓库叫 always-on-agents，owner 是 gxcsoccer");
-    // Not authorised yet: that is asked first, and no card is put before her.
-    expect(here.cards()).toHaveLength(1);
-    expect(String(here.cards()[0].header.title.content)).not.toContain("确认在 GitHub 上");
-    await consent(linkOn(here.cards()[0]), ann.account);
-    await here.settle();
-    const card = here.cards().at(-1);
-    expect(String(card.header.title.content)).toContain("确认在 GitHub 上建 issue");
-    expect(part(card, "操作")).toContain(`@${loginOf(ann.account)}`);
-    expect(await press(card, "cancel", ann)).toMatchObject({ type: "info" });
-    await after(here.stub);
-    await press(card, "confirm", ann);
-    await after(here.stub);
-    expect(created()).toHaveLength(0);
-    expect(Object.values(await ops(ann)).filter((o) => o.confirm).map((o) => o.confirm.state)).toEqual(["cancelled"]);
-  });
-
-  it("expiring a waiting Brain request closes a card without creating an issue",async()=>{
-    const ann=someone(), here=ann.at();
-    model.replies([proposes()],[say("")]);await here.says("请在上面的仓库提 issue");
-    const original=here.cards()[0];
-    const req=(await rowsOf(here.stub,"SELECT id FROM continuations WHERE status='waiting'"))[0].id;
-    await rowsOf(here.stub,"UPDATE continuations SET until=1,check_at=1 WHERE id=?",req);
-    await runInDurableObject(here.stub,async(_x:unknown,state:DurableObjectState)=>{await state.storage.setAlarm(Date.now());});
-    await after(here.stub);
-    expect((await rowsOf(here.stub,"SELECT status FROM continuations WHERE id=?",req))[0].status).not.toBe("waiting");
-    await press(original,"confirm",ann);await after(here.stub);
-    expect(created()).toHaveLength(0);
-  });
-
-  it("replacing an existing draft with an unavailable repo retires the earlier card",async()=>{
-    const ann=someone(); await authorised(ann); const here=ann.at();
-    model.replies([proposes()],[say("")]);await here.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
-    const old=here.cards().at(-1), n=created().length;
-    model.replies([proposes("acme/absent-repo",TITLE,"改用新的仓库")],[say("")]);await here.says("改一下，刚才的 issue 改到 acme/absent-repo");
-    model.replies(...done("done"));await press(old,"confirm",ann);await after(here.stub);
-    expect(created()).toHaveLength(n);
-  });
-
-  it("after a transient withdrawal RPC failure the next identical request gets a working card",async()=>{
-    const ann=await (async p=>(await authorised(p),p))(someone());
-    const here=ann.at();
-    const prior=here.cards().length;
-    model.replies([proposes()],[say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const request=toolOutputs()[0].request;
-    expect(here.cards()).toHaveLength(prior+1);
-    await runInDurableObject(await ann.grant(),async(inst:any)=>{
-      const proto=Object.getPrototypeOf(inst);
-      const actual=proto.confirmUnshown;
-      proto.confirmUnshown=async function(..._args: any[]) {proto.confirmUnshown=actual;throw new Error("temporary delivery failure");};
-    });
-    model.replies([call("cancel_request",{request_id:request})],...done("好，不建了"));
-    await here.says("算了，先不建");
-    await after(here.stub);
-    model.replies([proposes()],[say("")]);
-    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:2,outputs:"waiting"});
-    expect(created()).toEqual([]);
-  });
-  it("a lost reply from draft creation still lets the person ask again",async()=>{
-    const ann=await (async p=>(await authorised(p),p))(someone());
-    const here=ann.at(); const prior=here.cards().length;
-    await runInDurableObject(await ann.grant(),async(inst:any)=>{
-      const proto=Object.getPrototypeOf(inst); const original=proto.begin;
-      proto.begin=async function(...args:any[]){proto.begin=original;await original.apply(this,args);throw new Error("reply lost after the draft was saved");};
-    });
-    model.replies([proposes()],[say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(here.cards()).toHaveLength(prior);
-    expect(Object.values(await ops(ann)).filter(each=>each.confirm?.state==="shown")).toHaveLength(1);
-    model.replies([proposes()],[say("")]);
-    await here.says("再试一次，给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect({cards:here.cards().length-prior,outputs:toolOutputs()[0].error??"waiting"}).toEqual({cards:1,outputs:"waiting"});
-  });
-  it("shows them, alone, the exact repository, title and whole body when the name and the owner came in separate messages, and creates it once when they press confirm: never on a word in the chat", async () => {
+  it("opens it at once in her name with exactly what was asked, once the owner is said in a later message, and says it with its link: nothing is put before her first", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const alone = ann.at();
-    const sofar = alone.cards().length;
     // The repository's name in one message, its owner in the next: the whole path is never typed.
     model.replies(...done("owner 是谁？"));
     await alone.says("给 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    model.replies([proposes()], [say("")]);
+    model.replies([proposes()], ...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
     await alone.says("owner 是 gxcsoccer");
-    expect(toolOutputs()).toEqual(waited());
-    expect(created()).toEqual([]);
-    // One card, hers: the repository as GitHub writes it, what will be done, the title, and the body to its last character.
-    expect(alone.cards()).toHaveLength(sofar + 1);
-    const card = alone.cards().at(-1);
-    expect(card.header.title.content).toContain("确认在 GitHub 上建 issue");
-    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
-    expect(part(card, "操作")).toContain("新建 issue");
-    expect(part(card, "标题")).toBe(TITLE);
-    expect(part(card, "正文")).toBe(BODY);
-    // Each button carries one opaque word and nothing else: no chat, no person, no request, no repository.
-    for (const each of buttons(card)) expect(each.value).toEqual({ aoa: "press", press: expect.stringMatching(/^[A-Za-z0-9_-]{40,}$/) });
-    expect(buttons(card)[0].value.press).not.toBe(buttons(card)[1].value.press);
-    expect(JSON.stringify(buttons(card))).not.toMatch(/gxcsoccer|oc_|ou_|call_/);
-
-    // "对", typed in the chat, confirms nothing: also where the model takes it for a yes and asks for the same again.
-    model.replies([proposes()], ...done("请在卡片上点「确认创建」"));
-    await alone.says("对");
-    expect(toolOutputs()[0].error).toContain("only their pressing confirm");
-    expect(created()).toEqual([]);
-    expect(alone.cards()).toHaveLength(sofar + 1);
-
-    // She presses confirm: created once, as her, with exactly what the card showed; and said where she asked.
-    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
-    expect(await press(card, "confirm", ann)).toMatchObject({ type: "info", content: expect.stringContaining("已确认") });
-    await after(alone.stub);
     expect(created()).toHaveLength(1);
     expect(world.tokens.get(created()[0].bearer)).toMatchObject({ account: ann.account });
     expect(created()[0].body.title).toBe(TITLE);
-    expect(created()[0].body.body.startsWith(`${BODY}\n\n<!-- always-on-agent:request:`)).toBe(true);
     expect(created()[0].body.body).toMatch(/\n\n<!-- always-on-agent:request:[0-9a-f]{32} -->$/);
-    expect(created()[0].body.body).toHaveLength(BODY.length + 2 + "<!-- always-on-agent:request: -->".length + 32);
+    expect(created()[0].body.body.startsWith(`${BODY}\n\n`)).toBe(true);
     expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: "https://github.com/gxcsoccer/always-on-agents/issues/2" })]);
     expect(alone.heard().at(-1)).toContain("https://github.com/gxcsoccer/always-on-agents/issues/2");
-    // The card is shown as over, in words of its own, with nothing left to press.
-    await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("已确认"), { interval: 5 });
-    expect(JSON.stringify(world.closed.at(-1)?.card)).not.toContain("press");
-
-    // Pressed again, the same press delivered again, both at once, cancel afterwards: nothing more is created.
-    expect(await press(card, "confirm", ann)).toMatchObject({ content: expect.stringContaining("不会重复提交") });
-    expect((await Promise.all([press(card, "confirm", ann), press(card, "confirm", ann)])).map((each) => each.content)).toEqual([expect.stringContaining("不会重复提交"), expect.stringContaining("不会重复提交")]);
-    expect(await press(card, "cancel", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("无法取消") });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["posted", "approved"]]);
+    noCard();
   });
 
-  it("is one creation however the confirming press arrives: twice at once, again afterwards, and when GitHub's answer is lost", async () => {
-    // She has given no authorisation yet: that comes first; then the card, under the same call.
+  it("in a group of the organisation's own, having read one repository, comments there and opens an issue in another in one run, each said with its link", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 9, "本周 todo");
+    const here = ann.at("oc_both_at_once");
+    // Text from outside first (her own authorisation, a repository that is not public); then both acts, one a step.
+    model.replies(
+      [call("github_read", { repo: PRIVATE, what: "search", query: "todo" })],
+      [comments(PRIVATE, 9, "本周的讨论接在这里。")],
+      [proposes(REPO, "本周 todo", "讨论本周的 todo。")],
+      ...done(`已在 ${PRIVATE}#9 下评论，并在 ${REPO} 新建了 issue。`),
+    );
+    await here.says(`给 ${PRIVATE} 和 ${REPO} 各开一个 issue 讨论本周 todo，已经有相关的就评论`);
+    expect(world.commentWrites.filter((each) => each.repo === PRIVATE && each.number === 9)).toHaveLength(1);
+    expect(created()).toHaveLength(1);
+    const outs = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output));
+    expect(outs).toContainEqual(expect.objectContaining({ posted: true, url: expect.stringContaining(`/issues/9#issuecomment-`) }));
+    expect(outs).toContainEqual(expect.objectContaining({ created: true, url: expect.stringContaining("gxcsoccer/always-on-agents/issues/") }));
+    noCard();
+  });
+
+  it("says in the chat that the way to authorise went to her directly, and once she has, does it; the run that carries it on answers only that call, having been told to say the rest at once", async () => {
     const ann = someone();
-    const alone = ann.at();
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(created()).toEqual([]);
-    expect((await consent(linkOn(alone.cards()[0]), ann.account)).status).toBe(200);
-    await alone.settle();
-    const card = alone.cards().at(-1);
-    expect(part(card, "仓库")).toBe(REPO);
-    expect(created()).toEqual([]);
-    const [kept] = Object.keys(await ops(ann));
-    // Two presses at once are one decision; GitHub takes the issue and its answer never arrives: it is found by its mark, not sent again.
-    world.dropAnswers = 1;
-    model.replies(...done("建好了"));
-    const both = await Promise.all([press(card, "confirm", ann), press(card, "confirm", ann)]);
-    expect(both.map((each) => each.content).sort((a, b) => a.length - b.length)).toEqual([expect.stringContaining("不会重复提交"), expect.stringContaining("正在提交")]);
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body.title).toBe(TITLE);
-    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true })]);
-    expect(Object.keys(await ops(ann))).toEqual([kept]);
-    // Whatever asks for it again (the press, the call itself): the one that is there.
-    expect(await press(card, "confirm", ann)).toMatchObject({ content: expect.stringContaining("不会重复提交") });
-    expect(await (await ann.grant()).post(kept.slice("op:".length))).toMatchObject({ stage: "posted", issue: { number: world.issues.at(-1)!.number } });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-  });
-
-  it("creates nothing when she cancels, when the card runs out, or for a press that is not hers: another member's, another organisation's, another tenant's", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const bob = await (async (p) => (await authorised(p), p))(someone());
-    const here = ann.at("oc_team");
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(toolOutputs()).toEqual(waited());
-    // In the chat itself, for her eyes only: the others are shown nothing, and nothing goes to her directly.
-    const card = only("oc_team", ann)[0];
-    expect(part(card, "仓库")).toBe(REPO);
-    expect(here.cards()).toEqual([]);
-    expect(ann.directly("interactive")).toHaveLength(0);
-    expect(here.heard().join("\n")).not.toContain("always-on-agents");
-
-    // Bob, a member of the same chat with an authorisation of his own, presses her button (he was shown its word somehow).
-    expect(await press(card, "confirm", { ...bob, chat: "oc_team" })).toMatchObject({ type: "error", content: expect.stringContaining("不是发给你的") });
-    // The same id under another organisation, and through another tenant's app.
-    expect(await press(card, "confirm", { openId: ann.openId, org: "org_other", chat: "oc_team" })).toMatchObject({ type: "error" });
-    await registry().createTenant("two", "two");
-    await registry().setFeishuApp("two", { app_id: "cli_two", app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
-    expect(await press(card, "confirm", { openId: ann.openId, app: { ...APP, app_id: "cli_two", tenant: "two" }, chat: "oc_team" })).toMatchObject({ type: "error" });
-    // A press whose header is of one organisation and whose presser of another; and one that brings anything besides its word.
-    const forged: any = await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_id: "press-forged", event_type: "card.action.trigger", app_id: CHAT_APP, tenant_key: "org_other" }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value: buttons(card)[0].value }, context: { open_chat_id: "oc_team" } } });
-    expect(forged.toast.type).toBe("error");
-    expect(await press(card, { ...buttons(card)[0].value, to: "chat", chat_id: "oc_team", open_id: ann.openId }, ann)).toMatchObject({ type: "error", content: "这个操作无法处理" });
-    // Nor is her word an answer to an approval question, or anyone's message.
-    expect(await press(card, { aoa: "answer", decision: "approve", code: "K7PW", q: buttons(card)[0].value.press, to: "chat" }, ann)).toMatchObject({ type: "error" });
-    await after(here.stub);
-    expect(created()).toEqual([]);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => each.confirm.state)).toEqual(["shown"]);
-
-    // She cancels: over. Confirm pressed afterwards creates nothing.
-    expect(await press(card, "cancel", { ...ann, chat: "oc_team" })).toMatchObject({ type: "info", content: expect.stringContaining("已取消") });
-    await after(here.stub);
-    expect(await press(card, "confirm", { ...ann, chat: "oc_team" })).toMatchObject({ type: "warning", content: expect.stringContaining("已经取消") });
-    await after(here.stub);
-    expect(created()).toEqual([]);
-    expect(await rowsOf(here.stub, "SELECT status FROM continuations WHERE tool = 'github_create_issue' AND status IN ('waiting', 'resuming', 'answering')")).toEqual([]);
-    // Shown to her alone, it cannot be written over: it is taken away.
-    await vi.waitFor(() => expect(world.closed.length).toBeGreaterThan(0), { interval: 5 });
-
-    // Another one, left until its time is up: pressed then, it creates nothing.
-    model.replies([proposes(REPO, "过期的")], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 再提一个：过期的");
-    const late = only("oc_team", ann).at(-1);
-    expect(part(late, "标题")).toBe("过期的");
-    await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
-      for (const [key, op] of await state.storage.list<any>({ prefix: "op:" })) if (op.confirm?.state === "shown") await state.storage.put(key, { ...op, confirm: { ...op.confirm, expires_at: Date.now() - 1 } });
-    });
-    expect(await press(late, "confirm", { ...ann, chat: "oc_team" })).toMatchObject({ type: "warning", content: expect.stringContaining("已经失效") });
-    await after(here.stub);
-    expect(created()).toEqual([]);
-    const waitedOn = (await rowsOf(here.stub, "SELECT condition, generation FROM continuations WHERE tool = 'github_create_issue' ORDER BY created_at DESC LIMIT 1"))[0];
-    expect(await holds(env as any, "feishu", { tenant: TENANT, kind: "chat", id: "oc_team" }, waitedOn.condition, waitedOn.generation)).toEqual({ state: "gone" });
-  });
-
-  it("is asked in a topic of a chat and confirmed in her own chat with the agent: the press there finds where she asked, and the result is said there", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const stub = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: "oc_topics" })) as any;
-    let n = 0;
-    const inTopic = async (text: string) => {
-      const id = `om_oc_topics_${ann.openId}_t${++n}`;
-      await stub.ingest(
-        normalize(APP, {
-          schema: "2.0",
-          header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: CHAT_APP },
-          event: {
-            sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: ann.openId } },
-            message: { message_id: id, chat_id: "oc_topics", chat_type: "group", thread_id: "omt_1", message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }] },
-          },
-        })!.event,
-      );
-      await rest(stub);
-      return id;
-    };
-    const inChat = () => world.sent.filter((each) => each.to === "oc_topics" || each.to.startsWith("reply:om_oc_topics_") || each.to.startsWith("only:oc_topics"));
-    model.replies([proposes(PRIVATE)], [say("")]);
-    const asked = await inTopic("给 acme 的 core 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(toolOutputs()).toEqual(waited());
-    // A card cannot be shown to one person inside a topic: it goes to her directly, and the topic is told only that.
-    expect(inChat().filter((each) => each.type === "interactive")).toEqual([]);
-    const card = ann.directly("interactive").at(-1);
-    expect(part(card, "仓库")).toBe(PRIVATE);
-    expect(part(card, "正文")).toBe(BODY);
-    expect(inChat().map((each) => String(each.content.text))).toEqual([expect.stringContaining("确认卡片已私聊发你")]);
-    expect(inChat()[0].to).toBe(`reply:${asked}`);
-    const before = world.writes.length;
-
-    // Pressed in her own chat with the agent, which is another chat than the one she asked in. Nothing
-    // the press says of where decides anything.
-    model.replies(...done("建好了"));
-    expect(await press(card, "confirm", { ...ann, chat: `oc_${ann.openId}` })).toMatchObject({ type: "info" });
-    await after(stub);
-    expect(world.writes).toHaveLength(before + 1);
-    const made = world.issues.at(-1)!;
-    expect(made).toMatchObject({ repo: PRIVATE, title: TITLE });
-    // It is carried on where she asked: the answer goes under her message in the topic, and the
-    // request is the one kept there, under the call it was first made with.
-    const said = inChat().filter((each) => each.type === "text").at(-1)!;
-    expect(said).toMatchObject({ to: `reply:${asked}`, content: { text: "建好了" } });
-    expect(await rowsOf(stub, "SELECT s.session_key, c.status FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.tool = 'github_create_issue'")).toEqual([{ session_key: "thread:omt_1", status: "done" }]);
-    // What was done is given to the run in the topic, where she asked; nothing more is sent to her directly.
-    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: made.html_url })]);
-    expect(ann.directly("text")).toEqual([]);
-    // Her own chat with the agent got no message and no run from the press.
-    const own = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "user", id: ann.openId })) as any;
-    expect(await rowsOf(own, "SELECT 1 FROM inbox WHERE source_id LIKE 'card:%' OR source_id LIKE 'press%'")).toEqual([]);
-    expect(await press(card, "confirm", { ...ann, chat: "oc_topics" })).toMatchObject({ content: expect.stringContaining("不会重复提交") });
-    await after(stub);
-    expect(world.writes).toHaveLength(before + 1);
-  });
-
-  it("is confirmed in the chat itself where the card can be shown to her alone there, and the result is said to the chat under what she asked", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
+    reported(PUBLIC, 9, "本周 todo");
     const here = ann.at("oc_open");
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const card = only("oc_open", ann)[0];
-    expect(part(card, "正文")).toBe(BODY);
-    expect(created()).toEqual([]);
-    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
-    expect(await press(card, "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
-    await after(here.stub);
-    expect(created()).toHaveLength(1);
-    // A public repository: its link is said in the chat, as a reply to her message there.
-    expect(world.sent.filter((each) => each.type === "text").at(-1)).toMatchObject({ to: expect.stringMatching(new RegExp(`^reply:om_oc_open_${ann.openId}_`)), content: { text: expect.stringContaining("issues/2") } });
-    expect(ann.directly("text")).toEqual([]);
-  });
-
-  it("says in the chat that the way to authorise went to her directly, and puts the issue before her there once she has", async () => {
-    const ann = someone();
-    const here = ann.at("oc_open");
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    // Nothing is put before her yet: the link to authorise by is hers alone, sent to her directly; and the chat, under what she asked, is told that it was.
-    expect(only("oc_open", ann)).toEqual([]);
+    // Read first (a repository anyone may read); the issue waits on her authorising; what was found of the other is said now.
+    model.replies([call("github_read", { repo: PUBLIC, what: "search", query: "todo" })], [proposes()], [call("send_message", { text: `${PUBLIC} 已经有 #9，跳过了。` })], [say("")]);
+    await here.says(`给 ${PUBLIC} 和 ${REPO} 各开一个 issue，已有相关的就跳过`);
+    const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
+    expect(told.find((each) => each.includes("ends only this request"))).toContain("say it now, with send_message");
+    expect(JSON.stringify(world.sent)).toContain("已经有 #9，跳过了");
+    // The link to authorise by is hers alone, sent to her directly; and the chat, under what she asked, is told that it was.
     expect(ann.directly("interactive")).toHaveLength(1);
     const replies = world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text);
     expect(replies.filter((each) => /\([2-9A-Z]{4}\)$/.test(each))).toHaveLength(1);
-    // She authorises: the issue is put before her, in the chat, for her alone; confirmed, created once.
+    expect(created()).toEqual([]);
+    // She authorises: it is done, once, and said in the chat.
+    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
     expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
     await here.settle();
-    const card = only("oc_open", ann).at(-1);
-    expect(part(card, "仓库")).toBe(REPO);
-    model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
-    expect(await press(card, "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
-    await after(here.stub);
     expect(created()).toHaveLength(1);
+    const input = modelCalls.at(-1).input;
+    const opening = input.find((item: any) => item.role === "user" && String(item.content).includes("can now be carried on"));
+    expect(String(opening.content)).toContain("github_create_issue");
+    expect(String(opening.content)).toContain("answer none of the rest here");
+    expect(input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output))).toContainEqual(expect.objectContaining({ created: true }));
+    expect(JSON.stringify(input)).not.toContain("已经有 #9");
+    noCard();
   });
 
-  it("is over once she calls the request off in the chat: its card is shown as over, a press on it decides nothing, and the same issue asked again is put before her afresh", async () => {
+  it("opens both of two issues asked for one step after the other, as the real model calls them", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    const sofar = alone.cards().length;
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const card = alone.cards().at(-1);
-    const request = toolOutputs()[0].request;
-    model.replies([call("cancel_request", { request_id: request })], ...done("好，不建了"));
-    await alone.says("算了，先不建");
-    await after(alone.stub);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]);
-    await vi.waitFor(() => expect(JSON.stringify(world.closed.at(-1)?.card)).toContain("确认卡片已失效"), { interval: 5 });
-    // The old card, pressed after all: no decision, and it is not said to be on its way.
-    const toast = await press(card, "confirm", ann);
-    expect(toast.content).not.toContain("正在提交");
-    await after(alone.stub);
-    expect(created()).toEqual([]);
-    // She asks for the very same again within the card's time: a new card, and confirming on it creates the issue.
-    model.replies([proposes()], [say("")]);
-    await alone.says("还是建吧，owner 是 gxcsoccer，仓库 always-on-agents");
-    expect(toolOutputs()).toEqual(waited());
-    expect(alone.cards()).toHaveLength(sofar + 2);
-    model.replies(...done("建好了"));
-    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ content: expect.stringContaining("已确认") });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
+    const here = ann.at("oc_one_then_the_other");
+    const before = world.issues.length;
+    model.replies([proposes(REPO, "先一个", "一")], [proposes(PUBLIC, "再一个", "二")], ...done("都建好了"));
+    await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
+    expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["先一个", "再一个"]);
   });
 
-  it("is over where its card certainly reached no one: she is told, and the same issue asked again is put before her afresh", async () => {
+  it("is one issue for exactly the same asked for twice in one run, and says the second time that it was done once", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
-    const here = ann.at("oc_open");
-    world.cardsRefused = true;
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    await after(here.stub);
-    expect(only("oc_open", ann)).toEqual([]);
-    expect(ann.directly("interactive")).toEqual([]);
-    await vi.waitFor(async () => expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.confirm.state])).toEqual([["failed", "expired"]]), { interval: 5 });
-    await after(here.stub);
-    // Said in the chat, under what she asked: the card could not be sent to her.
-    expect(world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text)).toEqual([expect.stringContaining("确认卡片没能私聊发给你")]);
-    // Asked again once cards can be shown: not "already before her", but a card.
-    world.cardsRefused = false;
-    model.replies([proposes()], [say("")]);
-    await here.says("再试一次：给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    expect(toolOutputs()).toEqual(waited());
-    expect(only("oc_open", ann)).toHaveLength(1);
-    model.replies(...done("建好了"));
-    expect(await press(only("oc_open", ann)[0], "confirm", { ...ann, chat: "oc_open" })).toMatchObject({ type: "info" });
-    await after(here.stub);
-    expect(created()).toHaveLength(1);
+    const here = ann.at("oc_twice_in_a_run");
+    model.replies([proposes(REPO, "同一个", "一")], [proposes(REPO, "同一个", "一")], ...done("建好了"));
+    await here.says(`给 ${REPO} 开一个 issue`);
+    expect(created().map((each) => each.body.title)).toEqual(["同一个"]);
+    const outs = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output)).filter((each: any) => each.created);
+    expect(outs.at(-1).note).toContain("already asked for in this turn and done once");
+    // In another run, the same asked again is another issue: she asked again.
+    model.replies([proposes(REPO, "同一个", "一")], ...done("又建了一个"));
+    await here.says(`再给 ${REPO} 开一个一样的`);
+    expect(created()).toHaveLength(2);
   });
 
-  it("is asked of her once work she asked for in a chat set up for a repository has ended, and what the work found goes into the issue she confirms: looked at and opened on one asking", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
-    const room = "oc_plan";
-    await registry().linkChatRepo(TENANT, room, REPO, { repo_id: 136, app_id: CHAT_APP, tenant_key: ORG });
-    const here = ann.at(room);
-    // She names the repository by its name only, and asks for both things at once: look, then open an issue with what is found.
-    model.replies([call("hand_over", { worker: "sandbox", title: "规划", brief: "看看这个仓库，规划接下来的计划。", continue_from: null, repository: `https://github.com/${REPO}`, then: ["github_create_issue"] })], [say("")]);
-    await here.says("给 always-on-agents 提一个 issue，规划下这个 repo 接下来的计划");
-    // Handed over, with what is to follow: work done under the chat's link may be followed by something done in her name.
-    const id = toolOutputs()[0].work_id as string;
-    expect(id).toEqual(expect.any(String));
-    expect(only(room, ann)).toEqual([]);
-    // The work ends. What it found is not given with the event: the run that takes it reads it (under the link,
-    // which stands), and drafts the issue from what it read. Nothing is created: it is put before her, alone, whole.
-    const FOUND = "可达性检查尚未完成，编号 R-4417。";
-    model.replies([call("work_status", { work_id: id })], [proposes(REPO, "Roadmap", `背景：${FOUND}\n\n分阶段计划：……`)], [say("")]);
-    await here.stub.taskEvent(id, 1, "result", { text: `计划：分四个阶段。${FOUND}` });
-    await rest(here.stub);
-    // (It was not told what the work found until it read it; having read it, it could still do the one thing named to follow.)
-    expect(JSON.stringify(modelCalls.at(-3)!.input)).not.toContain("R-4417");
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("R-4417");
-    expect(toolOutputs().at(-1)).toMatchObject({ waiting: true });
-    expect(created()).toEqual([]);
-    const card = only(room, ann).at(-1);
-    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
-    expect(part(card, "标题")).toBe("Roadmap");
-    expect(part(card, "正文")).toBe(`背景：${FOUND}\n\n分阶段计划：……`);
-    // She confirms: created once, as her.
-    model.replies(...done("建好了"));
-    expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
-    await after(here.stub);
-    expect(created()).toHaveLength(1);
-    expect(world.tokens.get(created()[0].bearer)).toMatchObject({ account: ann.account });
-    expect(created()[0].body.title).toBe("Roadmap");
-    expect(created()[0].body.body).toContain("R-4417");
-    // Pressed again: nothing more.
-    await press(card, "confirm", { ...ann, chat: room });
-    await after(here.stub);
-    expect(created()).toHaveLength(1);
-  });
-
-  it("is put before her after the run has read back what earlier work found, and the card shows what that work found", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
-    const room = "oc_readback";
-    await registry().linkChatRepo(TENANT, room, REPO, { repo_id: 136, app_id: CHAT_APP, tenant_key: ORG });
-    const here = ann.at(room);
-    // Earlier work on the repository, with nothing named to follow it, has ended.
-    model.replies([call("hand_over", { worker: "sandbox", title: "看仓库", brief: "看看这个仓库现在的状况。", continue_from: null, repository: `https://github.com/${REPO}`, then: null })], [say("")]);
-    await here.says("看看 always-on-agents 现在怎么样");
-    const id = toolOutputs()[0].work_id as string;
-    const FOUND = "可达性检查尚未完成，编号 R-5521。";
-    model.replies([call("work_status", { work_id: id })], ...done("看完了"));
-    await here.stub.taskEvent(id, 1, "result", { text: FOUND });
-    await rest(here.stub);
-    // Now she asks for an issue planning what comes next: the run reads that result back and drafts from it.
-    model.replies([call("work_status", { work_id: id })], [proposes(REPO, "Roadmap", `背景：${FOUND}`)], [say("")]);
-    await here.says("给 always-on-agents 提一个 issue，规划下这个 repo 接下来的计划");
-    // Having read it, the run may still propose the issue: it is put before her, and nothing is done until she presses.
-    expect(toolOutputs(modelCalls.at(-1)).at(-1)).toMatchObject({ waiting: true });
-    const card = only(room, ann).at(-1);
-    expect(part(card, "正文")).toBe(`背景：${FOUND}`);
-    expect(created()).toEqual([]);
-    model.replies(...done("建好了"));
-    expect(await press(card, "confirm", { ...ann, chat: room })).toMatchObject({ type: "info" });
-    await after(here.stub);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body.body).toContain("R-5521");
-  });
-
-  it("puts a comment before her the same way: where it goes, on which one, and the whole of what it says", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    world.issues.push({ repo: REPO, number: 7, title: "提醒的时区不对", html_url: `https://github.com/${REPO}/issues/7`, body: "", user: { id: 1 } } as any);
-    model.replies([call("github_comment", { repo: REPO, number: 7, body: "我这边也遇到了：差了 8 小时。" })], [say("")]);
-    await alone.says(`去 ${REPO}#7 评论：我这边也遇到了，差了 8 小时`);
-    const card = alone.cards().at(-1);
-    expect(card.header.title.content).toContain("确认在 GitHub 上发表评论");
-    expect(part(card, "仓库")).toBe("gxcsoccer/always-on-agents");
-    // (As her own token sees it: what kind of thing it is, and what it is called.)
-    expect(part(card, "评论在")).toBe(`Issue #7《提醒的时区不对》  https://github.com/gxcsoccer/always-on-agents/issues/7`);
-    expect(part(card, "操作")).toContain(`@${loginOf(ann.account)}`);
-    expect(part(card, "正文")).toBe("我这边也遇到了：差了 8 小时。");
-    expect(buttons(card).map((each: any) => each.text.content)).toEqual(["确认发表", "取消"]);
-    expect(world.commentWrites).toEqual([]);
-    model.replies(...done("评论好了"));
-    await press(card, "confirm", ann);
-    await after(alone.stub);
-    expect(world.commentWrites).toEqual([expect.objectContaining({ repo: REPO, number: 7 })]);
-  });
-
-  it("never sends on a confirmation of something else: a draft put right, another repository, or the same asked again with the repository written out", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const first = alone.cards().at(-1);
-    // The body is put right: a new card, and the first one is over.
-    model.replies([proposes(REPO, TITLE, "改过的正文")], [say("")]);
-    await alone.says("正文改成：改过的正文");
-    const second = alone.cards().at(-1);
-    expect(part(second, "正文")).toBe("改过的正文");
-    expect(buttons(second)[0].value.press).not.toBe(buttons(first)[0].value.press);
-    expect(await press(first, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-    await after(alone.stub);
-    expect(created()).toEqual([]);
-    // Another repository: a third card, and the second is over too.
-    model.replies([proposes(PRIVATE, TITLE, "改过的正文")], [say("")]);
-    await alone.says("不对，是 acme 的 core");
-    const third = alone.cards().at(-1);
-    expect(part(third, "仓库")).toBe(PRIVATE);
-    expect(await press(second, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-    await after(alone.stub);
-    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
-    // She writes the repository out whole: it is put before her all the same, on a card of its own; the third card
-    // creates nothing after, and the fourth, confirmed, creates it once.
-    const cards = alone.cards().length;
-    model.replies([proposes()], [say("")]);
-    await alone.says(`在 ${REPO} 提个 issue：不要让人重新输入完整的 owner/name`);
-    expect(alone.cards()).toHaveLength(cards + 1);
-    expect(created()).toEqual([]);
-    const fourth = alone.cards().at(-1);
-    expect(await press(third, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-    await after(alone.stub);
-    model.replies(...done("建好了"));
-    expect(await press(fourth, "confirm", ann)).toMatchObject({ type: "info" });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body.body).toContain(BODY);
-    expect(world.writes.filter((each) => each.body.title === TITLE)).toHaveLength(1);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why, each.confirm.state])).toEqual([["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["failed", "superseded", "superseded"], ["posted", undefined, "approved"]]);
-  });
-
-  it("ends the earlier card the moment another issue is asked for there, also where that other one comes to nothing: a repository that is not connected, a draft too long to show, a title that will not do", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    const n = created().length;
-    const pending = async () => {
-      model.replies([proposes()], [say("")]);
-      await alone.says("给这个仓库提 issue，owner 是 gxcsoccer，仓库名是 always-on-agents");
-      expect(toolOutputs()).toEqual(waited());
-      return alone.cards().at(-1);
-    };
-    // She corrects the repository to one that is not there, or not the tenant's: the new one fails as ever, and the old card creates nothing.
-    for (const [elsewhere, said] of [["acme/absent-repo", "not one this organisation has connected"], ["other/thing", "not one this organisation has connected"], ["not a repository", "name the repository as owner/name"]] as const) {
-      const old = await pending();
-      model.replies([proposes(elsewhere, TITLE, "改用新的仓库")], ...done("那个仓库用不了"));
-      await alone.says(`改一下，刚才的 issue 改到 ${elsewhere}`);
-      expect(toolOutputs()[0].error).toContain(said);
-      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-      await after(alone.stub);
-      expect(created()).toHaveLength(n);
-    }
-    // The body changed to one too long to be shown whole; and the title to one that will not do.
-    for (const [title, body, said] of [[TITLE, "长".repeat(20_000), "too long to be shown whole"], ["", BODY, "give the issue a title"], [TITLE, "长".repeat(30_001), "the body is too long"]] as const) {
-      const old = await pending();
-      model.replies([proposes(REPO, title, body)], ...done("不行"));
-      await alone.says("内容改一下");
-      expect(toolOutputs()[0].error).toContain(said);
-      expect(await press(old, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-      await after(alone.stub);
-      expect(created()).toHaveLength(n);
-    }
-    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
-    expect(await rowsOf(alone.stub, "SELECT 1 FROM continuations WHERE tool = 'github_create_issue' AND status IN ('waiting', 'resuming', 'answering')")).toEqual([]);
-  });
-
-  it("ends one that still waits for her to authorise when she asks for another meanwhile", async () => {
-    const ann = someone();
-    const alone = ann.at();
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    // Waiting on her authorisation. She turns to a repository that is not connected.
-    expect(alone.cards()).toHaveLength(1);
-    model.replies([proposes("other/thing")], ...done("那个仓库用不了"));
-    await alone.says("算了，改到 other/thing");
-    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
-    // She authorises through the card she was shown before: nothing of what she turned from is put before her or created.
-    model.replies(...done("没有创建"));
-    expect((await consent(linkOn(alone.cards()[0]), ann.account)).status).toBe(200);
-    await alone.settle();
-    expect(world.writes).toEqual([]);
-    expect(alone.cards().filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"))).toEqual([]);
-    expect(Object.values(await ops(ann)).map((each) => [each.stage, each.why, each.confirm?.state])).toEqual([["failed", "superseded", "superseded"]]);
-  });
-
-  it("is left standing by what is not another issue asked for there by her: other talk, another member, another conversation, the same thing asked again, one already sent", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const bob = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const card = alone.cards().at(-1);
-    const n = world.writes.length;
-    // Talk of something else, with nothing asked for.
-    model.replies(...done("今天周日"));
-    await alone.says("今天星期几？");
-    // Another member asks for another issue, in his own chat and in a chat they share.
-    for (const where of [bob.at(), bob.at("oc_both")]) {
-      model.replies([proposes("acme/absent-repo", "他的", "他的正文")], ...done("不行"));
-      await where.says("给 acme 的 absent-repo 提个 issue：他的");
-    }
-    // She asks for another one herself, in another conversation: a chat several share.
-    const there = ann.at("oc_both");
-    model.replies([proposes("acme/absent-repo", "别处的", "别处的正文")], ...done("不行"));
-    await there.says("给 acme 的 absent-repo 提个 issue：别处的");
-    expect(toolOutputs()[0].error).toContain("not one this organisation has connected");
-    // Nor by the same conversation's name in another Brain, or another conversation of the same Brain (a topic of the chat, say).
-    const [kept] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm?.state === "shown");
-    const grant = await ann.grant();
-    const other = { repo: "acme/absent-repo", title: "x", raw: "y" };
-    expect(await grant.retire(ann.who, "call-elsewhere", "gh:chat:oc_both", kept[1].confirm.session, undefined, other)).toBe(0);
-    expect(await grant.retire(ann.who, "call-topic", kept[1].brain, "thread:omt_other", undefined, other)).toBe(0);
-    // Nor by the same repository, title and body asked for again; nor is the call itself another.
-    expect(await grant.retire(ann.who, "call-again", kept[1].brain, kept[1].confirm.session, undefined, { repo: REPO, title: TITLE, raw: BODY })).toBe(0);
-    expect(await grant.retire(ann.who, kept[0].slice("op:".length), kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(0);
-    expect(world.writes).toHaveLength(n);
-    // Her card still stands: pressed, it creates what it showed, once.
-    model.replies(...done("建好了"));
-    expect(await press(card, "confirm", ann)).toMatchObject({ type: "info" });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-    expect(created()[0].body).toMatchObject({ title: TITLE });
-    // Sent, it is what it is: another issue asked for afterwards changes nothing of it.
-    expect(await grant.retire(ann.who, "call-after", kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(0);
-    expect((await ops(ann))[kept[0]]).toMatchObject({ stage: "posted", confirm: { state: "approved" } });
-    // And in the very conversation, another draft does end one still open.
-    model.replies([proposes(REPO, "第二个")], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 再提一个：第二个");
-    expect(await grant.retire(ann.who, "call-here", kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(1);
-    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-    await after(alone.stub);
-    expect(created()).toHaveLength(1);
-  });
-
-  it("asks GitHub again as it sends: not where the name has come to mean another repository, or she can no longer see it; and never one that was not confirmed, whoever asks", async () => {
-    const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    // Not confirmed: asked to send it all the same, the object that keeps it does not.
-    model.replies([proposes()], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    const [unconfirmed] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm).map(([key]) => key.slice("op:".length));
-    expect(await (await ann.grant()).post(unconfirmed)).toBeUndefined();
-    expect(created()).toEqual([]);
-    // The name comes to mean another repository between the card and the press.
-    world.repos.set(REPO, { ...world.repos.get(REPO)!, id: 9_136 });
-    model.replies(...done("没建成"));
-    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "info" });
-    await after(alone.stub);
-    expect(toolOutputs()[0].error).toContain("nothing was created");
-    expect(created()).toEqual([]);
-    // She can no longer see the repository when she confirms.
-    model.replies([proposes(PRIVATE)], [say("")]);
-    await alone.says("那给 acme 的 core 提：不要让人重新输入完整的 owner/name");
-    world.strangers.add(ann.account);
-    model.replies(...done("没建成"));
-    expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "info" });
-    await after(alone.stub);
-    expect(toolOutputs()[0].error).toContain("did not let the person open an issue");
-    expect(world.writes.filter((each) => each.body.title === TITLE)).toEqual([]);
-  });
-
-  describe("the gate itself, with nobody pressing for her", () => {
-    it("writes nothing before her press and exactly once after, for an issue written out whole and for a comment", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      const issues = world.writes.length;
-      model.replies([opens(REPO, TITLE, BODY)], [say("")]);
-      await alone.says(`在 ${REPO} 提个 issue：${TITLE}`);
-      expect(world.writes).toHaveLength(issues);
-      const card = alone.cards().at(-1);
-      model.replies(...done("建好了"));
-      await press(card, "confirm", ann);
-      await after(alone.stub);
-      expect(world.writes).toHaveLength(issues + 1);
-      // Pressed again: nothing more.
-      await press(card, "confirm", ann);
-      await after(alone.stub);
-      expect(world.writes).toHaveLength(issues + 1);
-      // A comment the same way.
-      world.issues.push({ repo: REPO, number: 3, title: "旧的", html_url: `https://github.com/${REPO}/issues/3`, body: "", user: { id: 1 } } as any);
-      model.replies([call("github_comment", { repo: REPO, number: 3, body: "补充一句。" })], [say("")]);
-      await alone.says(`去 ${REPO}#3 补充一句`);
-      expect(world.commentWrites).toEqual([]);
-      model.replies(...done("评论好了"));
-      await press(alone.cards().at(-1), "confirm", ann);
-      await after(alone.stub);
-      expect(world.commentWrites).toHaveLength(1);
-    });
-
-    it("keeps an issue and a comment, and comments on two different ones, apart: none takes another's place", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      for (const number of [3, 4]) world.issues.push({ repo: REPO, number, title: `第 ${number} 个`, html_url: `https://github.com/${REPO}/issues/${number}`, body: "", user: { id: 1 } } as any);
-      model.replies([opens(REPO, TITLE, BODY)], [say("")]);
-      await alone.says(`在 ${REPO} 提个 issue：${TITLE}`);
-      const issue = alone.cards().at(-1);
-      model.replies([call("github_comment", { repo: REPO, number: 3, body: "三。" })], [say("")]);
-      await alone.says(`去 ${REPO}#3 评论：三`);
-      const three = alone.cards().at(-1);
-      model.replies([call("github_comment", { repo: REPO, number: 4, body: "四。" })], [say("")]);
-      await alone.says(`去 ${REPO}#4 评论：四`);
-      const four = alone.cards().at(-1);
-      // All three still stand: each is confirmed by itself.
-      for (const [card, reply] of [[issue, "建好了"], [three, "三好了"], [four, "四好了"]] as const) {
-        model.replies(...done(reply));
-        expect(await press(card, "confirm", ann)).toMatchObject({ type: "info" });
-        await after(alone.stub);
-      }
-      expect(created()).toHaveLength(1);
-      expect(world.commentWrites.map((each) => each.number).sort()).toEqual([3, 4]);
-      // A comment on the same one again, worded otherwise, does take the earlier one's place.
-      model.replies([call("github_comment", { repo: REPO, number: 3, body: "三，再说一遍。" })], [say("")]);
-      await alone.says(`去 ${REPO}#3 再评论一句`);
-      const again = alone.cards().at(-1);
-      model.replies([call("github_comment", { repo: REPO, number: 3, body: "三，改过的。" })], [say("")]);
-      await alone.says("改一下措辞");
-      expect(await press(again, "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
-    });
-
-    it("gives one kept from before (asked, with no confirmation at all) a confirmation of its own, and sends nothing until that is pressed", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const grant = await ann.grant();
-      // As it was kept before every one was put before the person: no confirmation.
-      await grant.begin(ann.who, "call-from-before", { repo: REPO, repo_id: 136, private: false, title: "以前的", body: "" }, "b");
-      expect((await grant.op("call-from-before")).confirm).toBeUndefined();
-      // As its request is carried on, it is put before her: undecided, so nothing is sent.
-      const kept = await grant.confirmKept("call-from-before", { session: "s", where: "private", name: REPO });
-      expect(kept.confirm).toMatchObject({ state: "shown", name: REPO, account: ann.account });
-      expect(await grant.post("call-from-before")).toBeUndefined();
-      expect(world.writes.filter((each) => each.body.title === "以前的")).toEqual([]);
-      // Given one already, it keeps the one it has.
-      expect((await grant.confirmKept("call-from-before", { session: "s", where: "private", name: REPO })).confirm.id).toBe(kept.confirm.id);
-    });
-
-    it("sends nothing as another account than she was shown, or into a repository made public since she confirmed", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const grant = await ann.grant();
-      world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
-      // Shown as her account; by the time it is sent, the authorisation is another account's.
-      await begunConfirmed(grant, ann.who, "call-other-account", { repo: REPO, repo_id: 136, private: true, title: "换号", body: "" });
-      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
-        const op = await state.storage.get<any>("op:call-other-account");
-        await state.storage.put("op:call-other-account", { ...op, confirm: { ...op.confirm, account: 424242 } });
-      });
-      expect(await grant.post("call-other-account")).toMatchObject({ stage: "failed", why: "changed" });
-      // Confirmed while it was not public; made public since.
-      await begunConfirmed(grant, ann.who, "call-public", { repo: REPO, repo_id: 136, private: true, title: "公开了", body: "" });
-      world.repos.set(REPO, { ...world.repos.get(REPO)!, private: false });
-      expect(await grant.post("call-public")).toMatchObject({ stage: "failed", why: "audience" });
-      expect(world.writes.filter((each) => each.body.title === "换号" || each.body.title === "公开了")).toEqual([]);
-    });
-  });
-
-  it("is not shown to her at all if she has left the chat she asked in by the time it would be: nothing is done; and not before that can be told", async () => {
+  it("does nothing in her name in a chat she has left, nor where it cannot be told whether she is still there", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const here = ann.at("oc_left");
-    // She asks; before the card reaches her, she leaves the chat.
     world.gone.add(`oc_left:${ann.openId}`);
-    model.replies([proposes()], [say("")], [say("")]);
+    model.replies([proposes()], ...done("没建成"));
     await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    await after(here.stub);
-    expect(only("oc_left", ann)).toEqual([]);
-    expect(ann.directly("interactive")).toEqual([]);
-    expect(created()).toEqual([]);
-    expect(Object.values(await ops(ann)).filter((each) => each.confirm).map((each) => [each.stage, each.why])).toEqual([["failed", "left"]]);
-    // (The run that carries the request on is told why: she is no longer there.)
-    expect(toolOutputs().at(-1).error).toContain("no longer in the chat");
-    // Where it cannot be told whether she is still there, it is not shown yet; once it can, it is (she is).
-    const there = ann.at("oc_there");
+    expect(toolOutputs()[0].error).toContain("no longer in this chat");
+    const there = ann.at("oc_unknown");
     world.membersDown = true;
-    model.replies([proposes(REPO, "第二个", BODY)], [say("")]);
-    await there.says("给 gxcsoccer 的 always-on-agents 提个 issue：第二个");
-    await after(there.stub);
-    expect(only("oc_there", ann)).toEqual([]);
+    model.replies([proposes()], ...done("稍后再试"));
+    await there.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
     world.membersDown = false;
-    await vi.waitFor(async () => {
-      await rowsOf(there.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
-      await after(there.stub);
-      expect(only("oc_there", ann)).toHaveLength(1);
-    }, { interval: 20, timeout: 3000 });
+    expect(toolOutputs()[0].error).toContain("could not be found out just now whether the person is still in this chat");
     expect(created()).toEqual([]);
   });
 
-  it("finds her further down the list of who is there, and asks again each time the card is to be sent: not shown once she has left before a second try", async () => {
-    // (Others come first on the list, one to a page.)
-    someone();
-    someone();
+  it("asks GitHub again as it sends: not where the name has come to mean another repository, she can no longer see it, or it was made public since it was asked for", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
-    world.membersPaged = true;
-    const here = ann.at("oc_paged");
-    model.replies([proposes()], [say("")]);
-    await here.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-    await after(here.stub);
-    expect(only("oc_paged", ann)).toHaveLength(1);
-    // A second card: its first sending is refused outright by the chat service; she leaves before it is tried again.
-    world.cardsRefused = true;
-    const elsewhere = ann.at("oc_retry");
-    model.replies([proposes(REPO, "第三个", BODY)], [say("")]);
-    await elsewhere.says("给 gxcsoccer 的 always-on-agents 提个 issue：第三个");
-    await after(elsewhere.stub);
-    world.cardsRefused = false;
-    world.gone.add(`oc_retry:${ann.openId}`);
-    await rowsOf(elsewhere.stub, "UPDATE outbox SET next_at = 0, status = 'pending' WHERE idem LIKE 'invite:%' AND status IN ('pending', 'dead')");
-    await after(elsewhere.stub);
-    expect(only("oc_retry", ann)).toEqual([]);
-    expect(ann.directly("interactive")).toEqual([]);
-    expect(created()).toEqual([]);
+    const grant = await ann.grant();
+    await grant.begin(ann.who, "call-moved", { repo: REPO, repo_id: 136, private: false, title: "改名了", body: "" }, "b");
+    world.repos.set(REPO, { ...world.repos.get(REPO)!, id: 9_136 });
+    expect(await grant.post("call-moved")).toMatchObject({ stage: "failed", why: "moved" });
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    await grant.begin(ann.who, "call-unseen", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到了", body: "" }, "b");
+    world.strangers.add(ann.account);
+    expect(await grant.post("call-unseen")).toMatchObject({ stage: "failed", why: "no_access" });
+    world.strangers.delete(ann.account);
+    world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
+    await grant.begin(ann.who, "call-public", { repo: REPO, repo_id: 136, private: true, title: "公开了", body: "" }, "b");
+    world.repos.set(REPO, { ...world.repos.get(REPO)!, private: false });
+    expect(await grant.post("call-public")).toMatchObject({ stage: "failed", why: "audience" });
+    expect(world.writes.filter((each) => ["改名了", "看不到了", "公开了"].includes(each.body.title))).toEqual([]);
   });
 
-  describe("what the card shows, as her own token sees it", () => {
-    it("says who can see it, whom it would notify (not a name in code), and that it is on a pull request, with its title and link", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      // A repository that is public.
-      model.replies([opens(REPO, TITLE, "请 @octo 看一下。`@not-this-one` 和\n```\n@nor-this\n```")], [say("")]);
-      await alone.says(`在 ${REPO} 提个 issue：${TITLE}`);
-      const open = alone.cards().at(-1);
-      expect(part(open, "谁能看到")).toBe("任何人（仓库是公开的）");
-      expect(part(open, "操作")).toContain(`@${loginOf(ann.account)}`);
-      // (Only a name she wrote herself notifies anyone; one in code never does.)
-      expect(part(open, "会通知") ?? "").not.toContain("not-this-one");
-      expect(part(open, "会通知") ?? "").not.toContain("nor-this");
-      // One that is not public, and a comment on a pull request there.
-      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
-      world.issues.push({ repo: PRIVATE, number: 5, title: "一个 PR", html_url: `https://github.com/${PRIVATE}/pull/5`, body: "", user: { id: 1 }, pull: true } as any);
-      model.replies([call("github_comment", { repo: PRIVATE, number: 5, body: "看过了。" })], [say("")]);
-      await alone.says(`去 ${PRIVATE}#5 评论：看过了`);
-      const pull = alone.cards().at(-1);
-      expect(part(pull, "谁能看到")).toBe("能看到这个仓库的人（仓库不公开）");
-      expect(part(pull, "评论在")).toBe(`Pull request #5《一个 PR》  https://github.com/${PRIVATE}/pull/5`);
-    });
-
-    it("puts each of two issues asked for at once before her, each on its own card, and creates each she confirms", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const here = ann.at("oc_two_at_once");
-      const before = world.issues.length;
-      model.replies([proposes(REPO, "第一个", "一"), proposes(PUBLIC, "第二个", "二")], [say("")]);
-      await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
-      const cards = only("oc_two_at_once", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
-      expect(cards.map((each: any) => String(part(each, "仓库")).toLowerCase()).sort()).toEqual([PUBLIC, REPO].sort());
-      // Said on the card: the result comes back here, for everyone to see.
-      for (const card of cards) {
-        expect(JSON.stringify(card)).toContain("结果会回到你提出请求的地方，大家都能看到。");
-        expect(JSON.stringify(card)).not.toContain("私聊发你");
-      }
-      for (const card of cards) {
-        model.replies(...done("建好了"));
-        expect(await press(card, "confirm", { ...ann, chat: "oc_two_at_once" })).toMatchObject({ type: "info" });
-        await after(here.stub);
-      }
-      expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["第一个", "第二个"]);
-    });
-
-    it("puts the second of two issues before her too when the model proposes them one step after the other, as the real model does, told that the first wait ends only that request", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const here = ann.at("oc_one_then_the_other");
-      const before = world.issues.length;
-      // One call a step (parallel_tool_calls is off): the first waits for her, and the model goes on with the second.
-      model.replies([proposes(REPO, "先一个", "一")], [proposes(PUBLIC, "再一个", "二")], [say("")]);
-      await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
-      // What the first call's answer told the model: that it ended only that request.
-      const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
-      expect(told[0]).toContain("This ends only this request, not your turn");
-      const cards = only("oc_one_then_the_other", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
-      expect(cards.map((each: any) => String(part(each, "仓库")).toLowerCase()).sort()).toEqual([PUBLIC, REPO].sort());
-      for (const card of cards) {
-        model.replies(...done("建好了"));
-        expect(await press(card, "confirm", { ...ann, chat: "oc_one_then_the_other" })).toMatchObject({ type: "info" });
-        await after(here.stub);
-      }
-      expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["先一个", "再一个"]);
-    });
-
-    it("tells the model, as a call waits, to say now what it found of the rest; and the run that carries it on, to answer only what that call did", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
-      reported(PRIVATE, 9, "本周 todo");
-      const here = ann.at("oc_rest_said_now");
-      // In a group: one repository read with her own authorisation (it has one already), an issue proposed in another,
-      // and what was found of the first said at once, while the card waits.
-      model.replies([call("github_read", { repo: PRIVATE, what: "search", query: "todo" })], [proposes(REPO, "这周的 todo", "一")], [call("send_message", { text: `${PRIVATE} 已经有 #9，跳过了。` })], [say("")]);
-      await here.says(`给 ${PRIVATE} 和 ${REPO} 各开一个 issue，已有相关的就跳过`);
-      const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
-      expect(told.find((each) => each.includes("ends only this request"))).toContain("say it now, with send_message");
-      await after(here.stub);
-      expect(JSON.stringify(world.sent)).toContain("已经有 #9，跳过了");
-      const card = only("oc_rest_said_now", ann).find((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
-      model.replies(...done("建好了"));
-      await press(card, "confirm", { ...ann, chat: "oc_rest_said_now" });
-      await after(here.stub);
-      // The run that carried it on: told which call it is about and to answer that alone; given that call's result,
-      // and nothing of what the first run read or said of the other repository.
-      const input = modelCalls.at(-1).input;
-      const opening = input.find((item: any) => item.role === "user" && String(item.content).includes("can now be carried on"));
-      expect(String(opening.content)).toContain("github_create_issue");
-      expect(String(opening.content)).toContain("answer none of the rest here");
-      expect(input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output))).toContainEqual(expect.objectContaining({ created: true }));
-      expect(JSON.stringify(input)).not.toContain("已经有 #9");
-      expect(JSON.stringify(input)).not.toContain("本周 todo");
-    });
-
-    it("is one card for one draft asked for twice in the same run, and one issue once she confirms", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const here = ann.at("oc_twice_in_a_run");
-      const before = world.issues.length;
-      model.replies([proposes(REPO, "同一个", "一")], [proposes(REPO, "同一个", "一")], [say("")]);
-      await here.says(`给 ${REPO} 开一个 issue`);
-      const cards = only("oc_twice_in_a_run", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
-      expect(cards).toHaveLength(1);
-      model.replies(...done("建好了"));
-      expect(await press(cards[0], "confirm", { ...ann, chat: "oc_twice_in_a_run" })).toMatchObject({ type: "info" });
-      await after(here.stub);
-      expect(world.issues.slice(before).map((each) => each.title)).toEqual(["同一个"]);
-    });
-
-    it("lists among whom it would notify a name she wrote that the draft quotes, as GitHub notifies it", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      model.replies([opens(REPO, TITLE, "> @octo 之前说过这个\n\n补充一下。")], [say("")]);
-      await alone.says(`在 ${REPO} 提个 issue：${TITLE}，引用 @octo 说过的话`);
-      expect(part(alone.cards().at(-1), "会通知")).toContain("@octo");
-    });
-
-    it("is not shown while what it is on cannot be found out, without that counting against it; and shown once it can", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      world.issues.push({ repo: REPO, number: 8, title: "第八个", html_url: `https://github.com/${REPO}/issues/8`, body: "", user: { id: 1 } } as any);
-      world.looked.set(`${REPO}#8`, 503);
-      const before = alone.cards().length;
-      model.replies([call("github_comment", { repo: REPO, number: 8, body: "八。" })], [say("")]);
-      await alone.says(`去 ${REPO}#8 评论：八`);
-      // Put off several times over, and still not given up.
-      for (let i = 0; i < 5; i++) {
-        await rowsOf(alone.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
-        await after(alone.stub);
-      }
-      expect(alone.cards()).toHaveLength(before);
-      // Meanwhile she asks something else, twice: each is answered at once, not held behind the card.
-      for (const [question, answer] of [["17 * 23?", "391"], ["再问一个：2 + 2？", "4"]]) {
-        model.replies(...done(answer));
-        await alone.says(question);
-        expect(alone.heard().at(-1)).toBe(answer);
-      }
-      // (The card she confirmed as she authorised was sent long since; this one is still to go, and has used none of its tries.)
-      expect(await rowsOf(alone.stub, "SELECT status, attempts FROM outbox WHERE idem LIKE 'invite:github.confirm.%' AND status != 'sent'")).toEqual([{ status: "pending", attempts: 0 }]);
-      world.looked.delete(`${REPO}#8`);
-      await rowsOf(alone.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
-      await after(alone.stub);
-      expect(alone.cards()).toHaveLength(before + 1);
-      expect(part(alone.cards().at(-1), "评论在")).toContain("《第八个》");
-    });
-
-    it("waits, before it is put together again, as long as GitHub said to when it held the look off", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      world.issues.push({ repo: REPO, number: 9, title: "第九个", html_url: `https://github.com/${REPO}/issues/9`, body: "", user: { id: 1 } } as any);
-      const reset = Math.ceil((Date.now() + 180_000) / 1_000);
-      const cases: [string, { status: number; headers: Record<string, string>; body: string }, number][] = [
-        ["secondary", { status: 403, headers: {}, body: JSON.stringify({ message: "You have exceeded a secondary rate limit." }) }, 60_000],
-        ["retry-after", { status: 429, headers: { "retry-after": "120" }, body: "{}" }, 120_000],
-        ["reset", { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }, body: "{}" }, reset * 1_000 - Date.now() - 5_000],
-      ];
-      for (const [label, held, least] of cases) {
-        world.throttled.set(`${REPO}#9`, held);
-        const from = Date.now();
-        model.replies([call("github_comment", { repo: REPO, number: 9, body: `九 ${label}` })], [say("")]);
-        await alone.says(`去 ${REPO}#9 评论：九 ${label}`);
-        const [row] = await rowsOf(alone.stub, "SELECT next_at, attempts FROM outbox WHERE idem LIKE 'invite:github.confirm.%' AND status = 'pending'");
-        expect({ label, attempts: row.attempts, waits: row.next_at - from >= least }).toEqual({ label, attempts: 0, waits: true });
-        await rowsOf(alone.stub, "UPDATE outbox SET status = 'void' WHERE idem LIKE 'invite:github.confirm.%' AND status = 'pending'");
-      }
-      world.throttled.clear();
-    });
-
-    it("is one preview for one card: sent again once what it would show has changed, it is over and is asked for anew", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const alone = ann.at();
-      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
-      model.replies([opens(PRIVATE, TITLE, BODY)], [say("")], [say("")]);
-      await alone.says(`在 ${PRIVATE} 提个 issue：${TITLE}`);
-      expect(part(alone.cards().at(-1), "谁能看到")).toBe("能看到这个仓库的人（仓库不公开）");
-      // Its sending is to be made again (whether the first arrived could not be told), and the repository is public by then.
-      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: false });
-      const cards = alone.cards().length;
-      await rowsOf(alone.stub, "UPDATE outbox SET status = 'pending', next_at = 0 WHERE idem LIKE 'invite:github.confirm.%'");
-      await after(alone.stub);
-      expect(alone.cards()).toHaveLength(cards);
-      expect(Object.values(await ops(ann)).filter((each) => each.title === TITLE).map((each) => [each.stage, each.why])).toEqual([["failed", "changed_since_shown"]]);
-      expect(JSON.stringify(toolOutputs())).toContain("changed after it was put before the person");
-    });
-
-    it("asks again, on a card of today's, what was confirmed on a card from before (which said nothing of as whom or to whom)", async () => {
-      const ann = await (async (p) => (await authorised(p), p))(someone());
-      const grant = await ann.grant();
-      // Confirmed on an old card, and waiting since.
-      await grant.begin(ann.who, "call-old-card", { repo: REPO, repo_id: 136, private: false, title: "旧卡确认的", body: "" }, "b", undefined, { session: "s", where: "private", confirm: { name: REPO } });
-      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
-        const op = await state.storage.get<any>("op:call-old-card");
-        const { account: _a, login: _l, ...old } = op.confirm;
-        await state.storage.put("op:call-old-card", { ...op, confirm: { ...old, state: "approved", decided_at: Date.now() } });
-      });
-      const before = (await grant.op("call-old-card")).confirm.id;
-      const again = await grant.confirmKept("call-old-card", { session: "s", where: "private", name: REPO });
-      expect(again.confirm).toMatchObject({ state: "shown" });
-      expect(again.confirm.id).not.toBe(before);
-      expect(await grant.post("call-old-card")).toBeUndefined();
-      expect(world.writes.filter((each) => each.body.title === "旧卡确认的")).toEqual([]);
-    });
-
-    it("leaves what waits for her to authorise as it is when she asks for exactly the same again", async () => {
-      const ann = someone();
-      const alone = ann.at();
-      model.replies([proposes()], [say("")]);
-      await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
-      model.replies([proposes()], ...done("还在等你授权"));
-      await alone.says("再提一次，同样的");
-      expect(toolOutputs()[0].error).toContain("already waits for the person to authorise");
-      expect(Object.values(await ops(ann)).map((each) => each.stage)).toEqual(["asked"]);
-      // Authorised: the one it was is put before her, its time to be confirmed starting only now.
-      expect((await consent(linkOn(alone.cards()[0]), ann.account)).status).toBe(200);
-      await alone.settle();
-      const card = alone.cards().at(-1);
-      expect(String(card.header.title.content)).toContain("确认在 GitHub 上建 issue");
-      const op = Object.values(await ops(ann))[0];
-      expect(op.confirm.expires_at - Date.now()).toBeGreaterThan(14 * 60_000);
-    });
-  });
-
-  it("shows a long draft whole or not at all", async () => {
+  it("sends nothing on the strength of a confirmation card kept from before, never pressed", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
-    const alone = ann.at();
-    // Long, and it fits: every character of it is on the card.
-    const long = Array.from({ length: 300 }, (_, line) => `第 ${line} 行：重连之后同一条消息收到两次。`).join("\n");
-    model.replies([proposes(REPO, TITLE, long)], [say("")]);
-    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue，把这些都写上");
-    const card = alone.cards().at(-1);
-    expect(part(card, "正文")).toBe(long);
-    expect(new TextEncoder().encode(JSON.stringify(card)).length).toBeLessThan(MAX_CARD_BYTES);
-    // Too long for a card: it is not shown shortened and nothing waits on it. The model is told to shorten it.
-    const cards = alone.cards().length;
-    const tooLong = "长".repeat(20_000);
-    model.replies([proposes(REPO, TITLE, tooLong)], ...done("太长了"));
-    await alone.says("再长一点");
-    expect(toolOutputs()[0].error).toContain("too long to be shown whole");
-    expect(alone.cards()).toHaveLength(cards);
-    expect(Object.values(await ops(ann)).filter((each) => each.body === tooLong)).toEqual([]);
-    // Written out by her, it is the same: nothing is done in her name that she has not seen whole.
-    model.replies([proposes(REPO, TITLE, tooLong)], ...done("太长了"));
-    await alone.says(`在 ${REPO} 提`);
-    expect(toolOutputs()[0].error).toContain("too long to be shown whole");
+    const grant = await ann.grant();
+    await grant.begin(ann.who, "call-carded", { repo: REPO, repo_id: 136, private: false, title: "卡片还在", body: "" }, "b");
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      const op = await state.storage.get<any>("op:call-carded");
+      await state.storage.put("op:call-carded", { ...op, confirm: { id: "x".repeat(24), state: "shown" } });
+    });
+    expect(await grant.post("call-carded")).toMatchObject({ stage: "failed", why: "withdrawn" });
     expect(created()).toEqual([]);
   });
 });

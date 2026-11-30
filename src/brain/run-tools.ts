@@ -206,7 +206,7 @@ export class RunTools {
      * text from outside: only while the condition holds, asked now; from here on the run is one
      * that read such text (the condition is asked about again before each thing the model is
      * given and each message that goes out, and none of it is kept when the run is over). Nothing
-     * may be done on the strength of it but what the person confirms themselves (see
+     * may be done on the strength of it but what acts only as the person who asked (see
      * Runner.mayUse).
      */
     const read = async (callId: string, taskId: string): Promise<unknown> => {
