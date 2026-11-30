@@ -140,3 +140,73 @@ export async function personInChat(env: Env, appId: string, chatId: string, open
     return "unknown";
   }
 }
+
+/**
+ * Everyone in a chat (by open_id), as Feishu lists the chat's members to the app: for counting each
+ * of them as there from the moment listening is turned on (see SideChat). "unknown" where the whole
+ * list could not be had (Feishu did not answer whole, or it is longer than is looked through): then
+ * listening is not turned on, since nobody could be told apart from someone who came in later.
+ */
+export async function chatMembers(env: Env, appId: string, chatId: string, again = true): Promise<string[] | "unknown"> {
+  const LAPSED = 99991663;
+  try {
+    const token = await tenantAccessToken(env, appId);
+    const people: string[] = [];
+    let page = "";
+    for (let pages = 0; pages < 50; pages++) {
+      const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+      const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), chatMembers(env, appId, chatId, false));
+      if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+      for (const each of body.data.items) if (typeof each.member_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(each.member_id)) people.push(each.member_id);
+      if (body.data.has_more === false) return people;
+      if (body.data.has_more !== true || typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
+      page = body.data.page_token;
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * Sends one card from the bot to a chat. `idem` names the message: Feishu drops a repeat of the same
+ * one within an hour, so this is safe to call twice. Throws where it was not sent.
+ */
+export async function sendCardToChat(env: Env, appId: string, chatId: string, idem: string, card: unknown, again = true): Promise<void> {
+  const LAPSED = 99991663;
+  const token = await tenantAccessToken(env, appId);
+  const response = await fetch(`${API}/im/v1/messages?receive_id_type=chat_id`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+    body: JSON.stringify({ receive_id: chatId, msg_type: "interactive", content: JSON.stringify(card), uuid: (await hex(idem)).slice(0, 40) }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const result = (await response.json().catch(() => ({}))) as { code?: number };
+  // A token Feishu says has lapsed before its time: forgotten, and sent once more with a fresh one (the same uuid: never twice).
+  if (result.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), sendCardToChat(env, appId, chatId, idem, card, false));
+  if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}`);
+}
+
+/**
+ * One page of the groups the app's bot is in, as Feishu lists them to the app, from `cursor` (Feishu's
+ * own page token; none for the first page): its chats, and where the next page starts (null where this
+ * was the last). "unknown" where Feishu did not answer whole.
+ */
+export async function botChatsPage(env: Env, appId: string, cursor: string | undefined, size = 50, again = true): Promise<{ chats: string[]; next: string | null } | "unknown"> {
+  const LAPSED = 99991663;
+  try {
+    const token = await tenantAccessToken(env, appId);
+    const response = await fetch(`${API}/im/v1/chats?${new URLSearchParams({ page_size: String(size), ...(cursor ? { page_token: cursor } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { chat_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+    if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), botChatsPage(env, appId, cursor, size, false));
+    if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+    const chats = body.data.items.flatMap((each) => (typeof each.chat_id === "string" && /^oc_[A-Za-z0-9_-]{1,100}$/.test(each.chat_id) ? [each.chat_id] : []));
+    // (Only a list said to be whole, or to go on from a page token, is taken: one that does not say is not known.)
+    if (body.data.has_more === false) return { chats, next: null };
+    if (body.data.has_more !== true || typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
+    return { chats, next: body.data.page_token };
+  } catch {
+    return "unknown";
+  }
+}

@@ -144,6 +144,7 @@ function bench(state: DurableObjectState) {
       },
     } as unknown as RunnerHost["outbox"],
     tools: { for: (run: RunRow) => (log.push(["toolsFor", run.id]), toolHost) },
+    listening: () => false,
   };
   const runner = new Runner(store, host);
   let made = 0;

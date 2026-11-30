@@ -93,7 +93,7 @@ Ask in a comment on the pull request: `@your-bot-handle review this`. The agent 
 
 ## Feishu / Lark
 
-The agent is a bot in direct chats and group chats. A direct chat is one scope per user (`tenant:user:<open_id>`); a group is one scope (`tenant:chat:<chat_id>`). In a group it hears only messages that mention it. A topic thread is a conversation of its own; an ordinary reply is not.
+The agent is a bot in direct chats and group chats. A direct chat is one scope per user (`tenant:user:<open_id>`); a group is one scope (`tenant:chat:<chat_id>`). In a group it hears only messages that mention it, unless recording is on there (see below). A topic thread is a conversation of its own; an ordinary reply is not.
 
 Approval questions are sent as a card with buttons. See [Approvals](approvals.md).
 
@@ -218,6 +218,37 @@ With it on, when someone in a group mentions the bot with a document link (or re
 - Known limits: someone who asked, was then removed from the group and still authorised within the ten minutes has the answer posted to a group they are no longer in. An answer already posted can still be quoted by the bot after the chat later becomes external; that is left for later.
 
 To see what Feishu says about one chat (to check the permissions, say): `GET /v1/admin/feishu-apps/<app_id>/chats/<chat_id>` returns only whether it is external, whose it is, its mode, whether the bot is in it, and Feishu's status codes.
+
+### Recording a group: messages that do not mention the agent
+
+Turned on for a group, the agent receives **every** message there, not only those that mention it. This step only keeps them and reads them back when asked; it **does not speak up on its own**. Answering without being mentioned ("主动回复", speaking up) is a separate mode for later (design: [#165](https://github.com/gxcsoccer/always-on-agents/issues/165)):
+
+- A message that does not mention it never enters the inbox. It is kept apart, starts no run, and is never taken as a request, an answer or an approval; nothing of its pictures, links or mentions is kept.
+- When someone mentions the agent and asks what was just decided, the model can call `read_side_chat` to read back what was kept in that conversation: only what was written after the person who asked came into the chat (by the time Feishu says it was written, not when the bot received it; nothing whose writing time is unknown), within the retention, and not taken back. From then on the run counts as having read text from outside (it can only reply, read again, and propose what the person confirms on a card), and what it read is not kept after the run.
+- A reply, without a mention, made directly to one of the agent's ordinary answers in that conversation (outside a topic) is taken as addressed to it, but **never approves anything**: approving in a group still takes a mention, a card button or the question's code. A reply to an approval card, an announcement or someone else's message is only kept. Inside a topic this is not told: there every message points at the topic's first.
+- What is kept stays 24 hours by default (1 to 168 can be set), then its words are emptied; a message taken back is emptied at once; turning recording off empties everything.
+
+**Turning it on**, after allowing it for the app, is done either way:
+
+- **Per group**: an operator turns it on for a group.
+- **By default** (`default_on`): it turns on by itself when the bot is added to a group of the organisation's own; and, the moment this is set, in every such group the bot is already in that nobody has decided for (it was never on, nor turned off). A group where a person turned it off (the fixed words, the button, an operator) is never turned on again by itself, whatever late or repeated word of the bot being added arrives; one where it ended only because the bot was taken out or the group disbanded turns on again as the bot is added back.
+
+Either way three things are checked first: the chat is the organisation's own, the bot is in it, and all its members can be listed (they count from now; anyone who joins later counts from when they join). If any fails, it is not turned on. The group is then shown a card, in Chinese and English, saying that everything is now read and for how long, with a **"Stop recording" button any member can press**; nothing is passed on or kept until the card has gone out; if it cannot be sent, recording is not left on. Turning on or off cut short is finished by doing it again: the same card is sent again (Feishu drops the repeat), or the Brain is told again to empty what it kept, until it confirms.
+
+```bash
+# Allow it, and make it the default (without default_on it is only allowed, and turned on per group)
+curl -X POST $B/v1/admin/feishu-apps/cli_xxx/ambient -H "authorization: Bearer $ADMIN_KEY" \
+  -H 'content-type: application/json' -d '{"allowed":true,"default_on":true}'
+# Per group, on or off
+curl -X POST $B/v1/admin/feishu-apps/cli_xxx/chats/oc_xxx/ambient -H "authorization: Bearer $ADMIN_KEY" \
+  -H 'content-type: application/json' -d '{"on":true,"retention_hours":24}'
+```
+
+**Turning it off** (each takes effect at once and empties what was kept): the card's button, which any member can press (checked to be in the group as they press); any member mentions the bot with "stop recording" (or 「关闭群聊记录」), handled by the system without the model, so it works even when the day's usage is spent; an operator sends `{"on":false}`; `{"allowed":false}` for the app ends it in every chat of the app; it ends by itself when the bot is removed, the chat is disbanded, or it becomes an external chat. Mentioning the bot with "recording" gets a fixed answer on how it stands.
+
+**In the Feishu developer console**: the permission to receive every group message (`im:message.group_msg`, a sensitive one that needs review), and permission to read a chat's members (`im:chat.members:read`, or any of `im:chat:readonly` and the like: without it Feishu refuses both asking whether the bot is in the chat and listing the members, so recording cannot be turned on); subscribe to `im.chat.member.bot.added_v1` (needed for the default), `im.message.recalled_v1`, `im.chat.member.user.added_v1` / `deleted_v1` / `withdrawn_v1`, `im.chat.member.bot.deleted_v1`, `im.chat.disbanded_v1` and `im.chat.updated_v1`. The permission applies to the whole app: once granted, Feishu sends messages from **every** group the bot is in. A message that does not mention the agent, in a chat not recorded, is dropped as it arrives: nothing kept, nothing logged, no slot of the long connection taken. The connector asks the registry which chats are recorded at most once a minute per app, so for up to a minute after turning off a few messages may still arrive; the Brain drops them by generation.
+
+This has been walked through once against real Feishu (a test app, a test group, the long connection): see [Status](status.md). The whole path can be walked locally with no keys: `node eval/lab/ambient.lab.mjs`.
 
 ### How messages look
 

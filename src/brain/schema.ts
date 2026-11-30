@@ -484,6 +484,24 @@ export const MIGRATIONS: string[] = [
   // it is, whatever else of the conversation is under way (see Runner.owed).
   `CREATE TABLE IF NOT EXISTS task_run (task_id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
    CREATE INDEX IF NOT EXISTS task_run_by_run ON task_run(run_id);`,
+  // 51: what was heard in a group where listening is on (see SideChat): messages that did not
+  // mention the agent. Kept apart from the inbox, which they never enter: nothing that goes by the
+  // inbox (runs, approvals, replies, pictures, what a person said lately) can take them up. Their
+  // words are emptied when taken back, when kept for longer than the chat's retention, and at once
+  // when listening is turned off. And since when each member is known to be in the chat, as far as
+  // it is known: what was heard before someone was there is not read back to them.
+  `CREATE TABLE IF NOT EXISTS side_chat (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_id TEXT NOT NULL, session_key TEXT NOT NULL,
+     person TEXT NOT NULL, text TEXT, written_at INTEGER, received_at INTEGER NOT NULL, recalled INTEGER NOT NULL DEFAULT 0,
+     gen INTEGER NOT NULL, UNIQUE (source, source_id));
+   CREATE INDEX IF NOT EXISTS side_chat_by_session ON side_chat (session_key, received_at);
+   CREATE TABLE IF NOT EXISTS side_chat_members (person TEXT PRIMARY KEY, joined_at INTEGER NOT NULL);`,
+  // 52: when a member was last said to have left (see SideChat.left): word of them coming in that is not
+  // later than that is word from before they left, come late, and counts them in from nothing.
+  // (The column is added just before, where it is not there yet: see BEFORE.)
+  `SELECT 1;`,
+  // 53: the same again, for a database that ran step 52 in an earlier form of it (without guessed_at).
+  `SELECT 1;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -531,7 +549,17 @@ function repairAnswers(sql: SqlStorage): void {
 }
 
 /** Steps that are more than their SQL: what is done, in the same step, before it. */
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers };
+/**
+ * Adds when a member last left, and since when someone not known to be there was taken to be (step 52),
+ * where the table does not have them yet.
+ */
+function memberLeftAt(sql: SqlStorage): void {
+  const has = new Set((sql.exec("SELECT name FROM pragma_table_info('side_chat_members')").toArray() as { name: string }[]).map((each) => each.name));
+  if (!has.has("left_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN left_at INTEGER");
+  if (!has.has("guessed_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN guessed_at INTEGER");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

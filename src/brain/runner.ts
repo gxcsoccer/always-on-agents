@@ -25,7 +25,7 @@ import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
-import { READ_HISTORY, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { READ_HISTORY, READ_SIDE_CHAT, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
@@ -72,6 +72,8 @@ const FOLLOWS_WITHIN_MS = 60 * 60_000;
 
 export interface RunnerHost {
   readonly env: Env;
+  /** Whether listening is on here (see SideChat). */
+  listening(): boolean;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
   /** Whether this person's word counts here. */
@@ -1599,6 +1601,24 @@ export class Runner {
     this.#s.sql.exec("DELETE FROM meta WHERE key LIKE 'shape:%' AND key NOT IN (SELECT 'shape:' || id FROM runs ORDER BY started_at DESC LIMIT 5)");
   }
 
+  /**
+   * The one person whose own ordinary messages, and nothing else, started this run: every event it
+   * took up is a message of theirs that counts here (see isDecider), none of them a button, an
+   * answer to a question or brought from elsewhere. Undefined for any other run (a timer's, work's,
+   * several people's). What was heard here is read back to such a person alone (see SideChat.read).
+   */
+  soleAsker(runId: string): string | undefined {
+    const events = this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId);
+    const people = new Set<string>();
+    for (const event of events) {
+      const principal = JSON.parse(event.principal) as Principal;
+      const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
+      if (event.kind !== "message" || !this.#b.isDecider(principal, event.source) || !plain(data)) return undefined;
+      people.add(principal.id);
+    }
+    return people.size === 1 ? [...people][0] : undefined;
+  }
+
   #sessionKeyOf(runId: string): string {
     return this.#s.rows<{ session_key: string }>("SELECT s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0]?.session_key ?? "";
   }
@@ -1618,7 +1638,9 @@ export class Runner {
     const handing = workTools(workers.map((each) => ({ name: each.name, description: each.description, acts_as: each.acts_as, options: each.options, continues: each.tool !== undefined || each.goes_on === true, tells: each.tell !== undefined, attaches: each.tool === undefined && each.takes_material === true })), carrying.size > 0 ? REPLACES : undefined, follows ? thenable(acting, this.#b.toolsOf) : [], means, readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)));
     // In a person's own conversation, what stands further back in it can be read: everything there is theirs.
     // (Where several people talk, what one person had read for them is in what was said there: see docs/design/history-on-demand.zh-CN.md.)
-    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...handing];
+    // What was heard here, where listening is on: only for the one person whose own words started the run.
+    const side = this.#s.scope().kind === "chat" && this.#b.listening() && this.soleAsker(runId) !== undefined ? [READ_SIDE_CHAT] : [];
+    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOf).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it
@@ -1645,6 +1667,10 @@ export class Runner {
     // A run with a call that has to wait is held to the same as one that has read.
     if (!this.sawOutside(runId) && closed !== "waited") return true;
     if (name === "send_message") return true;
+    // Reading again what was heard here is reading, as a connector's tool that only reads is: on from
+    // where an earlier read stopped, or with other words. Who may have it is decided where it is
+    // carried out (see RunTools: this chat, recording on, one person's own run).
+    if (name === "read_side_chat") return true;
     // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
     // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
     // the piece of work whose result it brings.

@@ -50,11 +50,23 @@ describe("the steps a Brain's database is brought up to date by", () => {
     });
   });
 
+  it("bring a database that ran an earlier form of step 52 (without guessed_at) up to date (#172)", async () => {
+    await within((store, state) => {
+      store.sql.exec("ALTER TABLE side_chat_members DROP COLUMN guessed_at");
+      store.setMeta("schema_version", "52");
+      migrate(state.storage);
+      expect(store.rows("SELECT name FROM pragma_table_info('side_chat_members')").map((each: any) => each.name)).toContain("guessed_at");
+      expect(store.meta("schema_version")).toBe(String(MIGRATIONS.length));
+    });
+  });
+
   it("are only ever added at the end: a database that had the earlier ones gets the new one, and none again", async () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(50);
+    expect(MIGRATIONS).toHaveLength(53);
+    expect(MIGRATIONS[51]).toBe("SELECT 1;");
+    expect(MIGRATIONS[50]).toContain("CREATE TABLE IF NOT EXISTS side_chat ");
     expect(MIGRATIONS[49]).toContain("CREATE TABLE IF NOT EXISTS task_run ");
     expect(MIGRATIONS[48]).toBe("SELECT 1;");
     expect(MIGRATIONS[47]).toContain("CREATE TABLE IF NOT EXISTS task_material ");
@@ -74,7 +86,9 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (4, 'old_topic', ?, '', 'sent', 1, 1)", legacyTopic);
       store.setMeta("schema_version", "43");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("50");
+      expect(store.meta("schema_version")).toBe("53");
+      // What is heard where listening is on: a table of its own, empty in a database from before.
+      expect(store.rows("SELECT * FROM side_chat")).toEqual([]);
       expect(store.rows("SELECT run_id FROM run_place UNION ALL SELECT task_id FROM task_where UNION ALL SELECT timer_id FROM timer_where")).toEqual([]);
       // What is attached to tasks is kept from here on: tasks from before have nothing kept, and are as they were.
       expect(store.rows("SELECT task_id FROM task_material")).toEqual([]);

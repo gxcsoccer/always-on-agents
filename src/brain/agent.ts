@@ -32,6 +32,7 @@ import { Revisions } from "./revisions";
 import { quotes } from "./approval";
 import { Tasks } from "./tasks";
 import { Marks } from "./marks";
+import { type Listening, SideChat, listeningCommand, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { type Continuation, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
@@ -73,12 +74,15 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #tools: RunTools;
   /** The run loop. */
   readonly #runner: Runner;
+  /** What was heard here where listening is on. */
+  readonly #side: SideChat;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
+    this.#side = new SideChat(this.#store);
     this.#timers = new Timers(this.#store);
     this.#reminders = new Reminders(this.#store, {
       basis: (runId) => this.#requests.basis(runId),
@@ -128,6 +132,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       outside: this.#outside,
+      listening: () => this.#side.listening(),
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
       reminders: this.#reminders,
@@ -165,6 +170,8 @@ export class BrainAgent extends DurableObject<Env> {
       reminders: this.#reminders,
       history: new History(this.#store, { stillStands: (event) => this.#revisions.stillStands(event) }),
       instructionEditors: (runId) => this.#instructionEditors(runId),
+      soleAsker: (runId) => this.#runner.soleAsker(runId),
+      sideChat: this.#side,
       toolsOf,
       direct,
       workers,
@@ -210,7 +217,7 @@ export class BrainAgent extends DurableObject<Env> {
       unshown: (interaction) => unshown(this.env, interaction),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -295,6 +302,13 @@ export class BrainAgent extends DurableObject<Env> {
     const subject = event.data?.subject;
     if (typeof subject === "string") this.#revisions.revise(subject, Number(event.data?.revision ?? 0), false, String(event.data?.holder ?? ""));
     const inserted = this.#store.insertEvent(event);
+    // The fixed words about listening, from a member here: taken at once and without the model, and
+    // done with as they are taken, so that no run takes them up (see #listeningSaid).
+    const command = inserted ? this.#listeningCommandIn(event) : undefined;
+    if (command) {
+      this.#store.sql.exec("UPDATE inbox SET status = 'done' WHERE source = ? AND source_id = ? AND status = 'pending'", event.source, event.source_id);
+      await this.#listeningSaid(command, event);
+    }
     // A person who addressed the agent is shown at once, on their own message, that it arrived.
     // Only that: nothing waits for it, nothing depends on it, and it is not a message.
     const principal = event.principal;
@@ -325,6 +339,167 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
 
+  // ------------------------------------------------------------------ listening in a group
+
+  /**
+   * What the chat's connector says of listening here: on or off, under which generation, kept for
+   * how long, and where the chat itself is answered. Word of an earlier generation than is known
+   * changes nothing. Where it is turned off, the chat is told in the system's own words that what
+   * was kept is gone.
+   * `members`: who the connector found in the chat as it was turned on.
+   */
+  async ambient(next: Listening, members: string[] = [], options: { quiet?: boolean } = {}): Promise<"changed" | "same" | "late"> {
+    if (typeof next?.on !== "boolean" || !Number.isInteger(next.gen) || next.gen < 0 || !Number.isInteger(next.retention_ms) || next.retention_ms <= 0 || (next.conf !== undefined && !Number.isInteger(next.conf))) throw new Error("not a state of listening");
+    if (next.place !== undefined && (typeof next.place?.connector !== "string" || typeof next.place.address !== "object")) throw new Error("not a place");
+    if (!Array.isArray(members) || members.length > 10_000 || members.some((each) => typeof each !== "string" || each === "")) throw new Error("members are a list of ids");
+    const before = this.#side.state();
+    // (The language is told before anything kept is emptied.)
+    const zh = this.#speaksChinese();
+    const result = this.#side.set(next, members);
+    // (How long it keeps what is heard may have been shortened: its clearing is brought forward to match.)
+    if (result === "same") {
+      const clear = this.#side.nextWakeAt();
+      if (clear !== null) await this.#wakeBy(clear);
+    }
+    if (result !== "changed") return result;
+    // (Turning on is announced by the connector, on a card with a button to turn it off, before
+    // anything is heard: see feishu-ambient.ts. Turning off is said here, where the chat is answered.)
+    const place = next.place ?? before?.place;
+    // (Not where turning on is undone because the group could not be told: it was never told it was on.)
+    if (place && !next.on && before?.on && !options.quiet) this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
+    await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  /**
+   * A message written in the chat that does not mention the agent, as the connector heard it where
+   * listening is on, under the generation it was on under then. One that replies to one of the
+   * agent's own answers here (and not to a question card or anything else the system sent) is taken
+   * as addressed: with what the connector found of it as such, as the person's own message, but
+   * never by a question's code, and never as an approval (see approval.ts). Anything else is kept
+   * apart, where it starts nothing (see SideChat).
+   */
+  async hear(event: InboundEvent): Promise<{ heard: boolean } | { addressed: true; accepted: true; duplicate: boolean }> {
+    if (!event?.source || !event.source_id || !event.session_key || event.principal?.kind !== "human" || typeof event.principal.id !== "string") throw new Error("not a message that was heard");
+    const gen = Number(event.data?.ambient_gen);
+    if (!Number.isInteger(gen) || !this.#side.listening(gen)) {
+      await this.#registryOffToo(gen, event);
+      return { heard: false };
+    }
+    const parent = event.data?.parent_subject;
+    const full = event.data?.if_addressed;
+    if (typeof parent === "string" && typeof full === "object" && full !== null && !Array.isArray(full) && this.#answeredHere(parent, event.session_key)) {
+      const { route_by_code: _code, ambient: _ambient, ambient_gen: _gen, parent_subject: _parent, if_addressed: _full, replied_to_agent: _replied, ...data } = full as Record<string, unknown>;
+      return { addressed: true, ...(await this.ingest({ ...event, principal: { ...event.principal, explicit: true }, data: { ...data, replied_to_agent: true } })) };
+    }
+    if (this.#side.keep({ ...event, principal: { ...event.principal, explicit: false } }, gen)) await this.#wakeBy(this.#side.nextWakeAt() ?? Date.now());
+    return { heard: true };
+  }
+
+  /**
+   * Where recording was turned off here (a member's fixed words) and the registry could not be told
+   * then, the connector, going by the registry, still passes on what it hears under that generation:
+   * that is the sign to tell the registry again. At most once a minute; and here it stays off whatever
+   * the registry answers (see SideChat.set: never back on under a generation it was off under).
+   */
+  async #registryOffToo(gen: number, event: InboundEvent): Promise<void> {
+    const state = this.#side.state();
+    const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
+    if (!state || state.on || gen !== state.gen || typeof app !== "string") return;
+    const now = Date.now();
+    if (now - Number(this.#store.meta("listening_off_retried") ?? 0) < 60_000) return;
+    this.#store.setMeta("listening_off_retried", String(now));
+    try {
+      // (Only the generation it was turned off under here: one turned on since is not this one's to end.)
+      const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true, gen);
+      if (ended) {
+        this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
+        await registry(this.env).markAmbientCleared(app, this.#store.scope().id, ended.gen);
+      }
+    } catch {
+      // Told again the next time something is passed on here.
+    }
+  }
+
+  /** A message heard here was taken back where it was written: its words go. */
+  async heardRecalled(source: string, sourceId: string): Promise<boolean> {
+    return this.#side.recalled(String(source), String(sourceId));
+  }
+
+  /** People came into the chat, or left it, as its connector heard. */
+  async heardMembers(change: { joined?: string[]; left?: string[]; at?: number }): Promise<void> {
+    const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter((each): each is string => typeof each === "string" && each !== "").slice(0, 1_000) : []);
+    const at = Number.isFinite(change?.at) && Number(change.at) > 0 ? Number(change.at) : Date.now();
+    this.#side.left(ids(change?.left), at);
+    this.#side.joined(ids(change?.joined), at);
+  }
+
+  /** Whether a message names one of the agent's own answers in this conversation, as delivered here, and not a question the system put. */
+  #answeredHere(subject: string, sessionKey: string): boolean {
+    const answered = this.#store.rows("SELECT 1 FROM said a JOIN sessions s ON s.id = a.session_id WHERE s.session_key = ? AND a.receipt_subject = ? LIMIT 1", sessionKey, subject).length > 0;
+    const asked = this.#store.rows("SELECT 1 FROM outbox WHERE ask IS NOT NULL AND json_extract(receipt, '$.subject') = ? LIMIT 1", subject).length > 0;
+    return answered && !asked;
+  }
+
+  /** Which of the fixed words about listening a message is, where it counts as such: a member's own ordinary message, in a chat that was ever told of listening. */
+  #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
+    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
+    const data = event.data ?? {};
+    // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
+    if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
+    return listeningCommand(event.text);
+  }
+
+  /**
+   * Turns listening off, or says how it stands, in answer to a member's fixed words. Off is made so
+   * in the registry first, where the connector reads it; and here whatever the registry answered,
+   * since off is the direction that is never wrong to go. The answer is the system's own words.
+   */
+  async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
+    const state = this.#side.state()!;
+    const zh = this.#speaksChinese();
+    const answerAt = event.reply_to ?? state.place;
+    if (command === "status" || !state.on) {
+      if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(state.on ? "isOn" : "isOff", zh, state.retention_ms));
+      await this.#wakeBy(Date.now());
+      return;
+    }
+    const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
+    let gen = state.gen;
+    // Off here first, before the registry is asked: cut short while it is, it is off all the same, and the
+    // registry is told again by what is heard next (#registryOffToo).
+    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
+    if (typeof app === "string") {
+      try {
+        const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true);
+        if (ended && ended.gen > gen) gen = ended.gen;
+      } catch {
+        // Off here all the same: the connector stops passing on what it hears once the registry is told.
+        this.#store.log("listening_off_unregistered", {});
+      }
+    }
+    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
+    this.#store.audit(event.principal.id, "listening.off", { gen });
+    // (Emptied here, as the registry is told: so that turning off is not asked of this Brain again.)
+    if (typeof app === "string") await registry(this.env).markAmbientCleared(app, this.#store.scope().id, gen).catch(() => undefined);
+    if (answerAt) this.#sayFixed(`listening:${gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
+    await this.#wakeBy(Date.now());
+  }
+
+  /** One of the system's own lines, kept to be sent where it is to go, once. */
+  #sayFixed(idem: string, target: Target, text: string): void {
+    const now = Date.now();
+    this.#store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", idem, JSON.stringify(target), text, now, now);
+  }
+
+  /** Whether the latest words written here, to the agent or among people, are Chinese; undefined where nothing written here tells yet (the system's own lines are then said in both). */
+  #speaksChinese(): boolean | undefined {
+    const latest = this.#store.rows<{ text: string }>(
+      "SELECT text FROM (SELECT text, received_at AS at FROM inbox WHERE kind = 'message' AND text IS NOT NULL UNION ALL SELECT text, received_at AS at FROM side_chat WHERE text IS NOT NULL) ORDER BY at DESC LIMIT 1",
+    )[0]?.text;
+    return latest === undefined ? undefined : /[\u4e00-\u9fff]/.test(latest);
+  }
+
   // ------------------------------------------------------------------ the wake cycle
 
   async alarm(): Promise<void> {
@@ -335,6 +510,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
       this.#housekeeping(Date.now());
+      this.#side.purge(Date.now());
       await this.#outbox.flush();
       await this.#tasks.settle();
       // A few runs per wake-up at most, so one busy scope cannot hold an invocation forever.
@@ -732,6 +908,9 @@ export class BrainAgent extends DurableObject<Env> {
       // (`timer`: for what a timer put in line, the timer's name: what it is cancelled or let go of by.)
       waiting: this.#store.rows("SELECT session_key, source, kind, COUNT(*) AS events, SUM(COALESCE(json_extract(principal, '$.explicit'), 0) != 1) AS not_addressed, MAX(id) AS up_to, CASE WHEN source = 'timer' THEN json_extract(principal, '$.id') END AS timer FROM inbox WHERE status = 'pending' GROUP BY session_key, source, kind, timer ORDER BY events DESC LIMIT 500"),
       recent_events: this.#store.rows("SELECT id, source, kind, session_key, status, substr(text, 1, 160) AS text FROM inbox ORDER BY id DESC LIMIT 15"),
+      // What was heard where listening is on: whether it is, and how much is kept. Counts only, never words.
+      listening: this.#side.state() ? { on: this.#side.state()!.on, gen: this.#side.state()!.gen, retention_ms: this.#side.state()!.retention_ms } : null,
+      heard: this.#side.counts(),
       // What each recent message carries besides its words, by name only; and, where it was written as a reply, how much of what it replies to was found.
       recent_shapes: this.#store.rows(
         "SELECT id, run_id, (SELECT group_concat(key) FROM json_each(inbox.data)) AS data_keys, json_type(data, '$.quoted') AS quoted, json_type(data, '$.quoted.text') AS quoted_text, json_type(data, '$.quoted.replies_to') AS quoted_above, json_array_length(data, '$.chain') AS chain FROM inbox WHERE kind = 'message' ORDER BY id DESC LIMIT 8",
