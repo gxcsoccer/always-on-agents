@@ -55,7 +55,7 @@ async function freePort() {
  * for Feishu and GitHub): the same Worker through e2e/entry.ts, which sends those services' calls to
  * them, with what the person-facing GitHub parts need set for this run, and no sandbox container.
  */
-async function start(stood) {
+async function start(stood, tries = 3) {
   if (process.env.E2E_BASE && !stood) {
     const given = new URL(process.env.E2E_BASE);
     if (!["127.0.0.1", "localhost", "[::1]"].includes(given.hostname)) throw new Error("E2E_BASE has to be this machine (127.0.0.1, localhost or [::1])");
@@ -66,7 +66,8 @@ async function start(stood) {
   const through = stood
     ? ["e2e/entry.ts", "--enable-containers=false", ...Object.entries({ ...stood.vars, E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
     : [];
-  const child = spawn("pnpm", ["exec", "wrangler", "dev", ...through, "--local", "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  // (A port of its own for the inspector too: two runs at once otherwise both take the default one.)
+  const child = spawn("pnpm", ["exec", "wrangler", "dev", ...through, "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
   let log = "";
   child.stdout.on("data", (chunk) => (log += chunk));
   child.stderr.on("data", (chunk) => (log += chunk));
@@ -81,7 +82,15 @@ async function start(stood) {
   const base = `http://127.0.0.1:${port}`;
   // (The sandbox image is built on the first start, which takes a while.)
   for (let waited = 0; waited < 600_000; waited += 1_000) {
-    if (child.exitCode !== null) throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
+    if (child.exitCode !== null) {
+      // Another run on this machine took a socket it needed as it started (seen with two harnesses at once): tried
+      // again on other ports, a few times, and said so; anything else stops here.
+      if (/Address already in use/.test(log) && tries > 1) {
+        console.error(`(the Worker could not start: a port was taken; trying again on others)`);
+        return start(stood, tries - 1);
+      }
+      throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
+    }
     const ok = await local(`${base}/healthz`).then((r) => r.ok, () => false);
     if (ok) return { base, stop, state };
     await sleep(1_000);
@@ -184,7 +193,7 @@ async function feishu(base, stood) {
     /** Asks for an issue alone with the agent, and authorises GitHub when invited, the whole way through the browser's pages. */
     const authorises = async (repo) => {
       const m = mark();
-      await says(`用我自己的 GitHub 账号在 ${repo} 开一个 issue，标题就写 ${m}，正文写：本地端到端验收。`);
+      const asked = await says(`用我自己的 GitHub 账号在 ${repo} 开一个 issue，标题就写 ${m}，正文写：本地端到端验收。`);
       // (This request's own invitation, by what it says the issue is: the stand-in keeps what every run was sent.)
       const card = await sent((each) => each.type === "interactive" && each.text.includes(m) && /github\.com\/login\/oauth\/authorize/.test(each.text));
       if (!card) throw new Error("no invitation to authorise GitHub");
@@ -197,7 +206,7 @@ async function feishu(base, stood) {
       if (!state || !confirm) throw new Error(`no page to confirm the account on: ${page.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 400)}`);
       const done = await local(`${base}/v1/github/oauth/confirm`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ state, confirm }) });
       if (!done.ok) throw new Error(`confirming the account: ${done.status}`);
-      return m;
+      return { m, asked };
     };
     return { openId, account, own, says, presses, authorises };
   };
@@ -218,8 +227,14 @@ async function waitFor(found, within = 120_000) {
   return undefined;
 }
 
-/** The confirmation cards put before someone, of what they were asked to create (by the title's mark). */
-const confirmations = (stood, m) => stood.state.sent.filter((each) => each.type === "interactive" && /确认在 GitHub 上/.test(each.text) && each.text.includes(m));
+/** One labelled part of a confirmation card, as it shows it: what it says under the label. */
+const part = (card, label) => card.elements.map((each) => each.text?.content).find((content) => typeof content === "string" && content.startsWith(`${label}\n`))?.slice(label.length + 1);
+/** The word each of a card's buttons carries. */
+const words = (card) => card.elements.find((each) => each.tag === "action").actions.map((each) => each.value?.press);
+/** The confirmation cards for creating an issue that were sent to `to`, from the `from`th thing the stand-in was asked to send. */
+const confirmations = (stood, to, from = 0) => stood.state.sent.slice(from).filter((each) => each.to === to && each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上"));
+/** Issues made on the stand-in GitHub in one repository. */
+const madeIn = (stood, repo) => stood.state.issues.filter((each) => each.repo === repo.toLowerCase());
 
 /** Each scenario: the services it needs that are not on this machine, and what it checks. */
 const scenarios = {
@@ -293,15 +308,20 @@ const scenarios = {
       const site = `e2e/site-${f.tenant.slice(4)}`;
       await f.link(site);
       const ann = f.someone("ann");
-      // She asks, is invited to authorise GitHub, goes through its pages; the issue is then put before her on a card.
-      const m = await ann.authorises(site);
-      const card = await waitFor(() => confirmations(stood, m)[0]);
+      // She asks alone with the agent, is invited to authorise GitHub, goes through its pages; the issue is then put before her on a card.
+      const { m, asked } = await ann.authorises(site);
+      const card = await waitFor(() => confirmations(stood, ann.own).find((each) => part(each.content, "标题")?.includes(m)));
       if (!card) return { ok: false, card: "none" };
+      const shown = { repo: part(card.content, "仓库") === site, as_her: (part(card.content, "操作") ?? "").includes(`@e2e-user${ann.account}`) };
+      const before = madeIn(stood, site).length;
       await ann.presses(card.content, 0);
-      const issue = await waitFor(() => stood.state.issues.find((each) => each.title.includes(m)));
+      const issue = await waitFor(() => madeIn(stood, site).find((each) => each.title.includes(m)));
+      // Said back to her, in her own chat with the agent, and nowhere else.
       const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
-      const made = stood.state.issues.filter((each) => each.title.includes(m)).length;
-      return { ok: Boolean(issue) && Boolean(told) && made === 1 && issue.user.id === ann.account, created: made, as_her: issue?.user.id === ann.account, told: Boolean(told) };
+      const toldHere = told ? told.to === ann.own || told.to === `reply:${asked}` : false;
+      const made = madeIn(stood, site).filter((each) => each.title.includes(m));
+      const ok = shown.repo && shown.as_her && before === 0 && made.length === 1 && made[0].user.id === ann.account && toldHere;
+      return { ok, card_repo: shown.repo, card_as_her: shown.as_her, made_before_press: before, made: made.length, as_her: made[0]?.user.id === ann.account, told_in_her_chat: toldHere };
     },
   },
   "github-two-cards": {
@@ -314,31 +334,52 @@ const scenarios = {
       await f.link(docs);
       const ann = f.someone("ann");
       // Authorised once, alone with the agent; what that first request was for is let go.
-      const first = await ann.authorises(site);
-      const setUp = await waitFor(() => confirmations(stood, first)[0]);
+      const { m: first } = await ann.authorises(site);
+      const setUp = await waitFor(() => confirmations(stood, ann.own).find((each) => part(each.content, "标题")?.includes(first)));
       if (setUp) await ann.presses(setUp.content, 1);
       // In a group: two issues asked for in one message, each put before her alone, on a card of its own.
       const chat = `oc_group_${f.tenant.slice(4)}`;
+      const alone = `only:${chat}:${ann.openId}`;
       const [a, b] = [mark(), mark()];
+      const from = stood.state.sent.length;
       const asked = await ann.says(`用我自己的 GitHub 账号同时开两个 issue：在 ${site} 开一个，标题 ${a}；在 ${docs} 开一个，标题 ${b}。正文都写：本地端到端验收。`, { chat });
-      const cards = await waitFor(() => (confirmations(stood, a).length && confirmations(stood, b).length ? [confirmations(stood, a)[0], confirmations(stood, b)[0]] : undefined));
-      if (!cards) {
-        // What the agent did instead, for whoever looks into it: what was said where she asked, and what its runs called.
-        const said = stood.state.sent.filter((each) => each.to === `reply:${asked}` || each.to === chat || String(each.to).startsWith(`only:${chat}:`)).map((each) => `${each.type}: ${each.text.slice(0, 160)}`);
-        const scope = await local(`${base}/v1/admin/scopes/${encodeURIComponent(`${f.tenant}:chat:${chat}`)}`, { headers: { authorization: `Bearer ${vars.ADMIN_KEY}` } }).then((r) => r.json());
-        return { ok: false, cards: confirmations(stood, a).length + confirmations(stood, b).length, said: said.map((each) => each.slice(0, 60)), runs: scope.runs, waits: scope.waits, shapes: scope.shapes };
-      }
-      const alone = cards.every((each) => each.to === `only:${chat}:${ann.openId}`);
+      const two = await waitFor(() => (confirmations(stood, alone, from).length >= 2 ? true : undefined));
+      // (Given a moment more: a third card, or a card shown elsewhere, would come now.)
+      await sleep(3_000);
+      const cards = confirmations(stood, alone, from);
+      const elsewhere = stood.state.sent.slice(from).filter((each) => each.type === "interactive" && each.to !== alone && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上")).length;
+      const toA = cards.filter((each) => part(each.content, "仓库") === site && part(each.content, "标题")?.includes(a));
+      const toB = cards.filter((each) => part(each.content, "仓库") === docs && part(each.content, "标题")?.includes(b));
+      const distinct = new Set(cards.flatMap((each) => words(each.content))).size === cards.length * 2;
+      const shown = { cards: cards.length, elsewhere, one_each: toA.length === 1 && toB.length === 1, distinct_words: distinct };
+      if (!two || cards.length !== 2 || elsewhere !== 0 || toA.length !== 1 || toB.length !== 1 || !distinct) return { ok: false, ...shown };
+      // Nothing is made before she presses.
+      const before = { site: madeIn(stood, site).length, docs: madeIn(stood, docs).length };
       // She confirms one and cancels the other.
-      await ann.presses(cards[0].content, 0, chat);
-      await ann.presses(cards[1].content, 1, chat);
-      const issue = await waitFor(() => stood.state.issues.find((each) => each.title.includes(a)));
-      const told = issue ? await f.sent((each) => each.to === `reply:${asked}` && each.text.includes(issue.html_url)) : undefined;
-      // (And the cancelled one is not made, however long it is given.)
+      const confirmed = await ann.presses(toA[0].content, 0, chat);
+      const cancelled = await ann.presses(toB[0].content, 1, chat);
+      const issue = await waitFor(() => madeIn(stood, site).find((each) => each.title.includes(a)));
+      const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
+      // The cancelled one is over: nothing of it waits any more, and nothing is made of it however long it is given.
       await sleep(10_000);
-      const cancelled = stood.state.issues.filter((each) => each.title.includes(b)).length;
-      const made = stood.state.issues.filter((each) => each.title.includes(a)).length;
-      return { ok: alone && made === 1 && cancelled === 0 && Boolean(told), cards: 2, shown_to_her_alone: alone, confirmed_made: made, cancelled_made: cancelled, told_where_asked: Boolean(told) };
+      const scope = await local(`${base}/v1/admin/scopes/${encodeURIComponent(`${f.tenant}:chat:${chat}`)}`, { headers: { authorization: `Bearer ${vars.ADMIN_KEY}` } }).then((r) => r.json());
+      const stillWaiting = (scope.waits ?? []).filter((each) => each.state === "waiting").length;
+      const madeA = madeIn(stood, site).filter((each) => each.title.includes(a));
+      const madeB = madeIn(stood, docs);
+      const result = {
+        ...shown,
+        made_before_press: before.site + before.docs,
+        confirmed_toast: confirmed?.toast?.type ?? null,
+        cancelled_toast: cancelled?.toast?.type ?? null,
+        confirmed_made: madeA.length,
+        in_its_repo: madeA[0]?.repo === site.toLowerCase(),
+        as_her: madeA[0]?.user.id === ann.account,
+        cancelled_made: madeB.length,
+        still_waiting: stillWaiting,
+        told_where_asked: told?.to === `reply:${asked}`,
+      };
+      const ok = result.made_before_press === 0 && result.confirmed_toast === "info" && result.cancelled_toast === "info" && result.confirmed_made === 1 && result.in_its_repo && result.as_her && result.cancelled_made === 0 && result.still_waiting === 0 && result.told_where_asked;
+      return { ok, ...result };
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
