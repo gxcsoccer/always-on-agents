@@ -1042,18 +1042,17 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /**
-   * Reads, as the person, what is asked of one repository of theirs: only paths of that repository (by GitHub's
-   * number for it, asked first), and a search only within it. The token stays here; what GitHub answered goes back.
+   * Reads, as the person, one thing of one repository (see github-read.ts): the paths are made here from what is
+   * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
+   * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, paths: string[]): Promise<{ status: number; body: unknown }[] | "unauthorised" | "later" | "no_access" | "unreachable"> {
-    const within = (path: string) => path.startsWith(`/repos/${repo}/`) || (path.startsWith("/search/issues?") && new URLSearchParams(path.slice("/search/issues?".length)).get("q")?.split(/\s+/).includes(`repo:${repo}`));
-    if (paths.length === 0 || !paths.every(within)) return "no_access";
+  async read(repo: string, repoId: number, asked: ReadAsked): Promise<{ answers: { status: number; body: unknown }[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const sees = await this.sees(repo, repoId);
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     const answers: { status: number; body: unknown }[] = [];
-    for (const path of paths) {
+    for (const path of readPaths(repo, asked)) {
       let answer: Response;
       try {
         answer = await github(held.token, path);
@@ -1063,7 +1062,15 @@ export class GithubGrant extends DurableObject<Env> {
       if (answer.status === 401) return await this.#refused(held.version), "unauthorised";
       answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
     }
-    return answers;
+    // Read under the giving it was asked under: one taken away or replaced meanwhile, and nothing of it is given back.
+    const stored = await this.#load();
+    if (!stored?.grant || stored.grant.version !== held.version || stored.grant.account !== sees.account || stored.generation !== sees.generation) return "later";
+    return { answers, ...sees };
+  }
+
+  /** Whose this record is: for asking, of something read as them where several people talk, whether they are still there. */
+  async whose(): Promise<Who | undefined> {
+    return (await this.#load())?.who;
   }
 
   /**
@@ -1420,6 +1427,17 @@ function unsearched(reads: unknown): string | undefined {
   return undefined;
 }
 
+/** One thing read of a repository (see github-read.ts). */
+export type ReadAsked = { what: "search"; query: string } | { what: "issue"; number: number } | { what: "file"; path: string; ref?: string };
+export const READ_COMMENTS = 30;
+
+/** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
+export function readPaths(repo: string, asked: ReadAsked): string[] {
+  if (asked.what === "search") return [`/search/issues?${new URLSearchParams({ q: `repo:${repo} ${asked.query}`.trim(), per_page: "20" })}`];
+  if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];
+  return [`/repos/${repo}/contents/${asked.path.split("/").map(encodeURIComponent).join("/")}${asked.ref ? `?${new URLSearchParams({ ref: asked.ref })}` : ""}`];
+}
+
 /** Every repository a text names whole: by its address on GitHub (the first two parts of the path), or as owner/name standing by itself, never part of some other address or path. In lower case. */
 export function reposIn(text: string): string[] {
   const addresses = [...text.matchAll(/https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)/gi)].map((found) => found[1]);
@@ -1592,10 +1610,42 @@ export const githubDisconnect: ConnectorTool = {
 export async function grantHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds | undefined> {
   const part = condition.split("|");
   if (part[0] !== "github") return undefined;
+  if (part[1] === "read") return readHolds(env, scope, condition, generation);
   if ((scope.kind !== "user" && scope.kind !== "chat") || (part[1] !== "auth" && part[1] !== "confirm") || part.length !== 4 || !/^[0-9a-f]{64}$/.test(part[2])) return { state: "gone" };
   // (That the person has confirmed an issue put before them: see Confirm.)
   if (part[1] === "confirm") return env.GITHUB_GRANTS.getByName(part[2]).confirmed(generation, part[3]);
   return env.GITHUB_GRANTS.getByName(part[2]).covers(generation, part[3]);
+}
+
+/**
+ * Whether what was read as a person (github_read) may still be said: under the same giving of their authorisation,
+ * of the repository of that number as one of this organisation's, and, where several people talk, in a chat that is
+ * the organisation's own with them still in it. Asked afresh each time. Throws where that cannot be found out.
+ */
+export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string): string {
+  return `github|read|${grant}|${repo}|${repoId}|${account}|${mark}`;
+}
+
+async function readHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds> {
+  const found = /^github\|read\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)$/.exec(condition);
+  if (!found || (scope.kind !== "user" && scope.kind !== "chat")) return { state: "gone" };
+  const [, name, repo, repoId, account, mark] = found;
+  const grant = env.GITHUB_GRANTS.getByName(name);
+  if (!(await grant.holds({ generation, mark, account: Number(account) }))) return { state: "gone" };
+  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
+  if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
+  if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
+  if (scope.kind === "chat") {
+    const who = await grant.whose();
+    if (!who) return { state: "gone" };
+    const is = chatIs(await chatFactsFor(env, who.chat_app_id, scope.id), who.tenant_key);
+    if (is === "unknown") throw new Error("whether this chat is still the organisation's own could not be found out just now");
+    if (is !== "internal") return { state: "gone" };
+    const there = await personInChat(env, who.chat_app_id, scope.id, who.open_id);
+    if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
+    if (!there) return { state: "gone" };
+  }
+  return { state: "holds", since: 0 };
 }
 
 const CONFIRMS = /^github\.confirm\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/;
