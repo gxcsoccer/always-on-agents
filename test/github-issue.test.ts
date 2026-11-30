@@ -12,7 +12,7 @@ import { MAX_CARD_BYTES, normalize, receiveFeishu } from "../src/connectors/feis
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
-import { grantName, grantStillIs, grantWrites, hex } from "../src/connectors/github-grant";
+import { grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -35,6 +35,10 @@ const world = {
   tokens: new Map<string, { account: number; good: boolean }>(),
   refreshes: new Map<string, number>(),
   repos: new Map<string, { id: number; private: boolean; full_name: string; members: number[]; installation?: string }>(),
+  /** Files in repositories, by "owner/name:path". */
+  files: new Map<string, string>(),
+  /** Whether a search answers with rows of another repository as well. */
+  searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
   gitDown: false,
   appDown: false,
@@ -100,6 +104,8 @@ const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 
 
 function installWorld() {
+  world.files.clear();
+  world.searchLeaks = false;
   world.sent.length = 0;
   world.closed.length = 0;
   world.codes.clear();
@@ -262,13 +268,39 @@ function installWorld() {
       if (world.tokens.has(back)) world.tokens.set(back, { ...world.tokens.get(back)!, good: false });
       return new Response(null, { status: 204 });
     }
-    // The tenant's own credential for its repositories, or a person's token.
-    const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_");
+    // Asked as anyone, with no token: only what anyone may read is there.
+    if (!bearer) {
+      const named = (/^\/repos\/([^/]+\/[^/]+)/.exec(url.pathname)?.[1] ?? /repo:(\S+)/.exec(url.searchParams.get("q") ?? "")?.[1] ?? "").toLowerCase();
+      if (world.repos.get(named)?.private !== false) return Response.json({ message: "Not Found" }, { status: 404 });
+    }
+    // The tenant's own credential for its repositories, or a person's token (or none, for what anyone may read).
+    const tenant = bearer === "test-github-token" || bearer.startsWith("ghs_") || bearer === "";
     const user = world.tokens.get(bearer);
     if (!tenant && !user?.good) return Response.json({ message: "Bad credentials" }, { status: 401 });
     if (url.pathname === "/user" && world.userDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (url.pathname === "/user") return Response.json({ id: user!.account, login: loginOf(user!.account) });
     if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
+    // A search of one repository's issues and pull requests, by words in their titles.
+    if (url.pathname === "/search/issues") {
+      const q = url.searchParams.get("q") ?? "";
+      const name = (/repo:(\S+)/.exec(q)?.[1] ?? "").toLowerCase();
+      const there = world.repos.get(name);
+      if (!there || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Validation Failed" }, { status: 422 });
+      const words = q.replace(/repo:\S+/, "").trim().toLowerCase();
+      const items = world.issues.filter((each) => each.repo === name && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}` }));
+      // (As GitHub can: rows of another repository too, where a test says.)
+      const others = world.searchLeaks ? [{ number: 99, title: "别处的", state: "open", html_url: "https://github.com/other/thing/issues/99", repository_url: "https://api.github.com/repos/other/thing" }] : [];
+      return Response.json({ total_count: items.length + others.length, incomplete_results: false, items: [...items, ...others] });
+    }
+    // A file of a repository.
+    const file = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname);
+    if (file) {
+      const there = world.repos.get(file[1].toLowerCase());
+      const path = decodeURIComponent(file[2]);
+      const text = world.files.get(`${file[1].toLowerCase()}:${path}`);
+      if (!there || text === undefined || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json({ path, size: text.length, encoding: "base64", content: btoa(String.fromCharCode(...new TextEncoder().encode(text))) });
+    }
     // One issue, and its comments.
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments)?$/.exec(url.pathname);
     if (one) {
@@ -300,6 +332,9 @@ function installWorld() {
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
     if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
+    // (A person's look at a repository held off by the rate limit, where a test says.)
+    const limit = !at[2] && !tenant ? world.throttled.get(`repo:${at[1].toLowerCase()}`) : undefined;
+    if (limit) return new Response(limit.body, { status: limit.status, headers: limit.headers });
     // (Where there is an App, a person's token of it sees nothing that is not public and that the App is not installed over.)
     if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
@@ -5314,5 +5349,138 @@ describe("confirming an issue whose repository the person did not write out whol
     await alone.says(`在 ${REPO} 提`);
     expect(toolOutputs()[0].error).toContain("too long to be shown whole");
     expect(created()).toEqual([]);
+  });
+});
+
+describe("reading a repository's issues and files (github_read)", () => {
+  const reads = (args: Record<string, unknown>) => call("github_read", args);
+
+  it("reads one that anyone may read as anyone, asking nobody to authorise", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    reported(PUBLIC, 3, "时区不对");
+    world.files.set(`${PUBLIC}:README.md`, "# site\n说明");
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有没有时区相关的 issue？`);
+    expect(toolOutputs()[0]).toMatchObject({ repo: PUBLIC, total: 1, items: [{ number: 3, title: expect.stringContaining("时区") }] });
+    model.replies([reads({ repo: PUBLIC, what: "file", path: "README.md" })], ...done("读了"));
+    await alone.says(`看下 ${PUBLIC} 的 README.md`);
+    expect(toolOutputs()[0]).toMatchObject({ path: "README.md", text: "# site\n说明" });
+    expect(alone.cards()).toEqual([]);
+  });
+
+  it("reads one of the organisation's that is not public with the asker's own authorisation, asking for it first, in their private chat and in a group of the organisation's own", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "只有里面的人知道的事");
+    // Not authorised yet: asked to, and the reading is done once they have.
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says(`看看 ${PRIVATE}#7 说了什么`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    model.replies(...done("读到了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(toolOutputs()[0]).toMatchObject({ number: 7, title: "只有里面的人知道的事" });
+    // In a group of the organisation's own, not set up for it: the same, said in the group.
+    const group = ann.at("oc_read_team");
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "知道" })], ...done("有"));
+    await group.says(`${PRIVATE} 里有没有相关的 issue？`);
+    expect(toolOutputs()[0]).toMatchObject({ total: 1, items: [{ number: 7 }] });
+    // Not where the chat takes in people from outside; nor a repository they did not name.
+    world.external.add("oc_read_guests");
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "知道" })], ...done("不行"));
+    await ann.at("oc_read_guests").says(`${PRIVATE} 里有没有相关的 issue？`);
+    expect(JSON.stringify(toolOutputs()[0])).toContain("from outside the organisation");
+    // (A repository she has not named, in this group or lately: not read with her authorisation.)
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "知道" })], ...done("不行"));
+    await ann.at("oc_read_other").says("那个仓库里有没有相关的 issue？");
+    expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
+  });
+
+  it("gives only rows of that repository, and says the search was not read whole where GitHub answered with others too", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    reported(PUBLIC, 3, "时区不对");
+    // (Whatever repository the query names, it is of this one.)
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "repo:other/thing org:other 时区" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有没有时区相关的？`);
+    expect(toolOutputs()[0]).toMatchObject({ complete: true, items: [{ number: 3 }] });
+    world.searchLeaks = true;
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有哪些 issue？`);
+    const said = toolOutputs()[0];
+    expect(said.items.map((each: any) => each.number)).toEqual([3]);
+    expect(said).toMatchObject({ complete: false });
+    expect(said).not.toHaveProperty("total");
+  });
+
+  it("goes on reading once she has authorised, where the repository was named in an earlier message of hers", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "第七个");
+    model.replies(...done("好的"));
+    await alone.says(`我们在看 ${PRIVATE}`);
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says("请看这个仓库的第 7 个 issue");
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    model.replies(...done("读到了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(toolOutputs()[0]).toMatchObject({ number: 7, title: "第七个" });
+  });
+
+  it("ties what was read as her, in a group, to her authorisation, the repository, the chat being the organisation's own and her being in it", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "第七个");
+    await authorised(ann);
+    const group = ann.at("oc_read_tied");
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
+    await group.says(`看看 ${PRIVATE}#7`);
+    expect(toolOutputs()[0]).toMatchObject({ number: 7 });
+    const kept = (await rowsOf(group.stub, "SELECT key, value FROM meta WHERE key LIKE 'sources:%'")).flatMap((row: any) => JSON.parse(row.value));
+    // (What it was read under, as the tool tied it: worked out here the same way, from her record.)
+    const grant = await ann.grant();
+    const stored = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.get<any>("grant"));
+    const name = await grantName(ann.who);
+    const source = { condition: readCondition(name, PRIVATE, world.repos.get(PRIVATE)!.id, stored.grant.account, stored.grant.mark), generation: stored.generation };
+    const scope = { tenant: TENANT, kind: "chat" as const, id: "oc_read_tied" };
+    const holds = () => grantHolds(env as any, scope, source.condition, source.generation);
+    expect(await holds()).toMatchObject({ state: "holds" });
+    // She leaves the chat: what was read as her is no longer to be said there.
+    world.gone.add(`oc_read_tied:${ann.openId}`);
+    expect(await holds()).toEqual({ state: "gone" });
+    world.gone.clear();
+    // The chat takes in people from outside.
+    world.external.add("oc_read_tied");
+    expect(await holds()).toEqual({ state: "gone" });
+    world.external.delete("oc_read_tied");
+    // GitHub holds the look off for a while (its rate limit): not known, which is not a no.
+    world.throttled.set(`repo:${PRIVATE}`, { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 60) }, body: "{}" });
+    await expect(holds()).rejects.toThrow();
+    world.throttled.clear();
+    // She can no longer read the repository herself (the organisation still can).
+    world.strangers.add(ann.account);
+    expect(await holds()).toEqual({ state: "gone" });
+    world.strangers.delete(ann.account);
+    expect(await holds()).toMatchObject({ state: "holds" });
+    // She takes her authorisation away.
+    model.replies([call("github_disconnect", {})], ...done("已取消"));
+    await ann.at().says("取消 GitHub 授权");
+    expect(await holds()).toEqual({ state: "gone" });
+  });
+
+  it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    world.strangers.add(ann.account);
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("读不到"));
+    await alone.says(`${PRIVATE} 里有没有相关的 issue？`);
+    const said = toolOutputs()[0].error;
+    model.replies([reads({ repo: "acme/nothing", what: "search", query: "x" })], ...done("读不到"));
+    await alone.says("acme/nothing 里有没有相关的 issue？");
+    expect(toolOutputs()[0].error).toBe(said);
   });
 });
