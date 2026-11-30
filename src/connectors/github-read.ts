@@ -177,10 +177,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // it: replying to it is pointing at it).
   const own = [...context.said, ...context.recent];
   const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-  const pointedAt = named < 0 && (context.pointed ?? []).some((text) => reposIn(text).includes(repo));
+  const pointedAt = named < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
   if (named < 0 && !pointedAt) return { error: UNREADABLE };
-  if (named >= 0 && named < context.said.length) context.relied?.("said", named);
-  else if (named >= 0) context.relied?.("recent", named - context.said.length);
+  if (pointedAt) context.relied?.("said", pointedAt.from);
+  else if (named < context.said.length) context.relied?.("said", named);
+  else context.relied?.("recent", named - context.said.length);
   if (scope.kind === "chat") {
     let is: ReturnType<typeof chatIs> = "unknown";
     try {

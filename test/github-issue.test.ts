@@ -37,6 +37,8 @@ const world = {
   repos: new Map<string, { id: number; private: boolean; full_name: string; members: number[]; installation?: string }>(),
   /** Files in repositories, by "owner/name:path". */
   files: new Map<string, string>(),
+  /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
+  messages: new Map<string, { chat: string; by: string; text: string }>(),
   /** Whether a search answers with rows of another repository as well. */
   searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
@@ -105,6 +107,7 @@ const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 
 function installWorld() {
   world.files.clear();
+  world.messages.clear();
   world.searchLeaks = false;
   world.sent.length = 0;
   world.closed.length = 0;
@@ -189,6 +192,13 @@ function installWorld() {
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: String(body.app_id).startsWith("cli_says_") ? `t-${body.app_id}` : "t-app", expire: 7200 });
+      // One message, asked for by id (a message replied to that the agent was not sent): as the test wrote it.
+      const asked = (init?.method ?? "GET") === "GET" ? /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
+      if (asked) {
+        const kept = world.messages.get(asked[1]);
+        if (!kept) return Response.json({ code: 230011, msg: "not found" });
+        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG } }] } });
+      }
       // Who is in a chat: everyone the test has not had leave it, on as many pages as the test says.
       const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
       if (members) {
@@ -5509,30 +5519,57 @@ describe("reading a repository's issues and files (github_read)", () => {
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
     await ann.at("oc_read_reply_other").says("那个仓库里有没有相关的 issue？");
     expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
-    // Not from inside a topic, where a message's "reply" is only where the topic began.
+    // Not where the message only names where an exchange began (no reply of its own to anything).
     const stub = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: "oc_read_reply" })) as any;
-    await stub.ingest(
-      normalize(APP, {
-        schema: "2.0",
-        header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: CHAT_APP },
-        event: {
-          sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: ann.openId } },
-          message: { message_id: `om_oc_read_reply_topic_${Math.random()}`, chat_id: "oc_read_reply", chat_type: "group", thread_id: "omt_r", parent_id: reminder, root_id: reminder, message_type: "text", content: JSON.stringify({ text: "@_user_1 这个仓库里有没有相关的 issue？" }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }] },
-        },
-      })!.event,
-    );
+    const plain = (fields: Record<string, unknown>) =>
+      stub.ingest(
+        normalize(APP, {
+          schema: "2.0",
+          header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: CHAT_APP },
+          event: {
+            sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: ann.openId } },
+            message: { message_id: `om_oc_read_reply_x_${Math.random()}`, chat_id: "oc_read_reply", chat_type: "group", message_type: "text", content: JSON.stringify({ text: "@_user_1 这个仓库里有没有相关的 issue？" }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }], ...fields },
+          },
+        })!.event,
+      );
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
+    await plain({ root_id: reminder });
     await rest(stub);
     expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
-    // Nor from another member's words as they are kept here (they may have been changed or taken back since): only as fetched.
-    const bob = someone();
-    const bobs = bob.at("oc_read_reply");
-    model.replies(...done("好的"));
-    await bobs.says(`大家看下 https://github.com/${PRIVATE}`);
-    const his = `om_oc_read_reply_${bob.openId}_1`;
+    // Nor an answer of the agent's that may no longer be shown here as it was (only that one was delivered).
+    await rowsOf(group.stub, "UPDATE said SET restricted = 1 WHERE receipt_subject = ?", `feishu:message:${reminder}`);
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
-    await group.replies(his, "这个仓库里有没有相关的 issue？");
+    await group.replies(reminder, "这个仓库里有没有相关的 issue？");
     expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
+    // Another member's message the agent was not sent: as the chat service gives it when she replies, and not otherwise.
+    world.messages.set("om_colleague", { chat: "oc_read_reply", by: "ou_colleague", text: `大家看下 https://github.com/${PRIVATE}` });
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("有"));
+    await group.replies("om_colleague", "这个仓库里有没有相关的 issue？");
+    expect(toolOutputs()[0]).toMatchObject({ items: [{ number: 7 }] });
+    // Changed since to name nothing: what it says now is what counts.
+    world.messages.set("om_colleague_2", { chat: "oc_read_reply", by: "ou_colleague", text: "大家看下（链接已删）" });
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
+    await group.replies("om_colleague_2", "这个仓库里有没有相关的 issue？");
+    expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
+  });
+
+  it("rests a request made by replying on that reply: asked to authorise, it waits on it, and the read is carried on", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "初始化");
+    const group = ann.at("oc_read_reply_wait");
+    model.replies(...done(`提醒：请初始化仓库 https://github.com/${PRIVATE}`));
+    await group.says("下午提醒大家");
+    const reminder = `om_sent_${world.sent.length}`;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], [say("")]);
+    await group.replies(reminder, "这个仓库里有没有相关的 issue？");
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    model.replies(...done("有一条"));
+    expect((await consent(linkOn(ann.directly("interactive").at(-1)), ann.account)).status).toBe(200);
+    await group.settle();
+    expect(toolOutputs()[0]).toMatchObject({ items: [{ number: 7 }] });
+    const bound = (await rowsOf(group.stub, "SELECT events FROM continuations")).map((each: any) => JSON.parse(each.events).bound);
+    expect(bound.every((each: unknown[]) => each.length > 0)).toBe(true);
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
