@@ -175,13 +175,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return { error: UNREADABLE };
   // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
   // it: replying to it is pointing at it).
-  const own = [...context.said, ...context.recent];
-  const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-  const pointedAt = named < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
-  if (named < 0 && !pointedAt) return { error: UNREADABLE };
-  if (pointedAt) context.relied?.("said", pointedAt.from);
-  else if (named < context.said.length) context.relied?.("said", named);
-  else context.relied?.("recent", named - context.said.length);
+  // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
+  const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
+  const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
+  const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
+  if (inSaid >= 0) context.relied?.("said", inSaid);
+  else if (pointedAt) context.relied?.("said", pointedAt.from);
+  else if (inRecent >= 0) context.relied?.("recent", inRecent);
+  else return { error: UNREADABLE };
   if (scope.kind === "chat") {
     let is: ReturnType<typeof chatIs> = "unknown";
     try {

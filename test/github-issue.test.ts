@@ -5572,6 +5572,26 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(bound.every((each: unknown[]) => each.length > 0)).toBe(true);
   });
 
+  it("is called off by a reply to the message that asked, also where she named the repository earlier too", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const group = ann.at("oc_read_cancel");
+    model.replies(...done("好的"));
+    await group.says(`我们在看 ${PRIVATE}`);
+    model.replies(...done(`提醒：请初始化仓库 https://github.com/${PRIVATE}`));
+    await group.says("下午提醒大家");
+    const reminder = `om_sent_${world.sent.length}`;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], [say("")]);
+    const asked = await group.replies(reminder, "这个仓库里有没有相关的 issue？");
+    const request = toolOutputs()[0].request;
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    // (Rests on the very message that asked, which replied to the reminder: not on what she said before.)
+    model.replies([call("cancel_request", { request_id: request })], ...done("好，不查了"));
+    // (The message that asked, as the chat names a group's messages.)
+    await group.replies(`om_oc_read_cancel_${asked.slice("om_".length)}`, "取消");
+    expect(await rowsOf(group.stub, "SELECT status FROM continuations WHERE id = ?", request)).toEqual([{ status: "cancelled" }]);
+  });
+
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
     const ann = someone();
     const alone = await authorised(ann);
