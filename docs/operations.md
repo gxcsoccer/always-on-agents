@@ -77,6 +77,8 @@ Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key
 | `POST /v1/admin/tasks/:id/kill-container` | Destroys the container, to exercise recovery. |
 | `GET /v1/admin/feishu-links/:app_id` | The state of a Feishu long connection. |
 | `POST /v1/admin/feishu-apps/:app_id/oauth` | How that app's authorisations are obtained: `{"token_endpoint":"v2"}` or `"v3"` (the default) for which of Feishu's token endpoints is used; `{"offline_access":true}` to ask people for leave to renew, so an authorisation lasts. Either or both. See [Connectors](connectors.md). |
+| `POST /v1/admin/feishu-apps/:app_id/ambient` | `{"allowed":true}` lets this app's groups be listened to; `false` ends listening in all of them at once. See [Connectors](connectors.md). |
+| `GET`, `POST /v1/admin/feishu-apps/:app_id/chats/:chat_id/ambient` | Listening in one group: `GET` says whether it is on, its generation, who turned it on and when, and the retention; `POST {"on":true,"retention_hours":24}` turns it on (after checking the chat is the organisation's own, the bot is in it, and all members can be listed; 409 with the reason otherwise); `{"on":false}` turns it off and empties what was kept. |
 | `GET`, `DELETE /v1/admin/feishu-grants/:app_id/:tenant_key/:open_id` | Whether one person's authorisation to read their documents stands; `DELETE` takes it away. Never returns a token. |
 
 ### Other endpoints

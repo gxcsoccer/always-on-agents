@@ -77,6 +77,8 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 | `POST /v1/admin/tasks/:id/kill-container` | 销毁容器，用来演练恢复 |
 | `GET /v1/admin/feishu-links/:app_id` | 一条飞书长连接的状态 |
 | `POST /v1/admin/feishu-apps/:app_id/oauth` | 该应用的授权如何取得：`{"token_endpoint":"v2"}` 或 `"v3"`（默认）决定用飞书的哪个接口换令牌；`{"offline_access":true}` 表示请用户允许续期，让授权长期有效。可以只给其中一项。见 [Connector](connectors.zh-CN.md) |
+| `POST /v1/admin/feishu-apps/:app_id/ambient` | `{"allowed":true}` 允许这个应用的群开启旁听；`false` 立即关掉它所有群的旁听。见 [Connector](connectors.zh-CN.md) |
+| `GET`、`POST /v1/admin/feishu-apps/:app_id/chats/:chat_id/ambient` | 一个群的旁听：`GET` 返回是否开着、代际号、谁在什么时候开的、保留多久；`POST {"on":true,"retention_hours":24}` 开启（先核实内部群、机器人在群里、能列出全部成员，不满足时返回 409 和原因），`{"on":false}` 关闭并清除已存内容 |
 | `GET`、`DELETE /v1/admin/feishu-grants/:app_id/:tenant_key/:open_id` | 某个人读取文档的授权是否还在；`DELETE` 收回它。不会返回令牌 |
 
 ### 其他接口
