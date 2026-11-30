@@ -58,6 +58,19 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(await stub.ambient({ on: true, gen, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("late");
   });
 
+  it("says it in both languages where nothing yet tells which the chat speaks, and in the right number of hours", async () => {
+    const { stub, gen } = await listening();
+    const [on] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen}:on`);
+    expect(String(on.text)).toMatch(/旁听/);
+    expect(String(on.text)).toMatch(/stop listening/);
+    await stub.ambient({ on: true, gen: gen + 1, retention_ms: 3_600_000, place: CONSOLE }, []);
+    await stub.ambient({ on: false, gen: gen + 2, retention_ms: 3_600_000 }, []);
+    await stub.ambient({ on: true, gen: gen + 3, retention_ms: 3_600_000, place: CONSOLE }, []);
+    const [hour] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 3}:on`);
+    expect(String(hour.text)).toMatch(/kept for 1 hour\b/);
+    expect(String(hour.text)).not.toMatch(/1 hours/);
+  });
+
   it("keeps what it hears apart from the inbox, and starts no run for it", async () => {
     const { stub, gen } = await listening();
     expect(await stub.hear(heard("om_1", "the release slips to Friday", gen))).toEqual({ heard: true });

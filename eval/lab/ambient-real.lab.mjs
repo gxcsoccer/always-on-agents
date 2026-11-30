@@ -27,7 +27,10 @@ for (const name of ["FEISHU_TEST_APP_ID", "FEISHU_TEST_APP_SECRET", "FEISHU_TEST
 const APP = vars.FEISHU_TEST_APP_ID;
 const BOT = vars.FEISHU_TEST_BOT_OPEN_ID;
 const CHAT = vars.FEISHU_TEST_CHAT_ID;
-const NONCE = randomBytes(3).toString("hex");
+const NONCE = process.env.LAB_MARK ?? randomBytes(3).toString("hex");
+// Where an organisation does not let a user's messages be sent through the API (im:message.send_as_user is
+// restricted), LAB_MANUAL=1: the person writes each message in the group by hand, as told, and this waits.
+const MANUAL = process.env.LAB_MANUAL === "1";
 
 // ---- lark-cli, as the person in the group ----
 const lark = (...args) => {
@@ -37,9 +40,15 @@ const lark = (...args) => {
   return parsed;
 };
 const idOf = (value) => JSON.stringify(value).match(/"message_id":"(om_[A-Za-z0-9_-]+)"/)?.[1];
-const say = (text) => idOf(lark("im", "+messages-send", "--chat-id", CHAT, "--text", text));
-const mention = (text) => idOf(lark("im", "+messages-send", "--chat-id", CHAT, "--content", JSON.stringify({ text: `<at user_id="${BOT}"></at> ${text}` })));
-const reply = (to, text) => idOf(lark("im", "+messages-reply", "--message-id", to, "--text", text));
+/** In the manual mode: says what to write, and waits until it is there, by the person, in the group. */
+async function byHand(instruction, text) {
+  console.log(`  → 请在测试群里${instruction}：「${text}」`);
+  const written = await until(`the message 「${text}」 to be written`, async () => messages().find((each) => !each.fromBot && each.text.includes(text)), 15 * 60_000);
+  return written.id;
+}
+const say = (text) => (MANUAL ? byHand("发一条消息，不要 @ 机器人", text) : idOf(lark("im", "+messages-send", "--chat-id", CHAT, "--text", text)));
+const mention = (text) => (MANUAL ? byHand("@ 机器人发", text) : idOf(lark("im", "+messages-send", "--chat-id", CHAT, "--content", JSON.stringify({ text: `<at user_id="${BOT}"></at> ${text}` }))));
+const reply = (to, text) => (MANUAL ? byHand("对机器人刚才那条答复点「回复」（不要开话题，也不要 @），写", text) : idOf(lark("im", "+messages-reply", "--message-id", to, "--text", text)));
 const recall = (id) => lark("im", "messages", "delete", "--message-id", id, "--yes");
 function messages() {
   const found = [];
@@ -112,15 +121,15 @@ try {
   step("the group is told, in fixed words", Boolean(announced));
 
   const before = (await scope()).heard?.with_words ?? 0;
-  const heardId = say(`旁听验证 ${NONCE}：评审改到周四下午三点`);
+  const heardId = await say(`旁听验证 ${NONCE}：评审改到周四下午三点`);
   const heard = await until("Feishu to deliver a message that does not mention the bot", async () => ((await scope()).heard?.with_words ?? 0) > before && (await scope()).heard);
   step("Feishu delivers a message that does not mention the bot, and it is kept apart", Boolean(heard) && (await scope()).inbox?.pending === 0, heard);
 
-  mention("刚才评审改到什么时候了？");
+  await mention("刚才评审改到什么时候了？");
   const answer = await until("the answer", async () => messages().find((each) => each.fromBot && each.text.includes("刚才说的是") && each.text.includes(NONCE)));
   step("reads back what was heard and answers from it", Boolean(answer), answer);
 
-  reply(answer.id, "不对，改到周五了");
+  await reply(answer.id, "不对，改到周五了");
   const followed = await until("the answer to a reply without a mention", async () => messages().find((each) => each.fromBot && each.text.includes(`改到周五（${NONCE}）`)));
   step("takes a reply to its answer, without a mention, as addressed", Boolean(followed));
 
@@ -130,14 +139,14 @@ try {
   step("Feishu's recall event empties the message", Boolean(emptied), emptied);
 
   const calls = model.calls;
-  mention("关闭旁听");
+  await mention("关闭旁听");
   const off = await until("the off answer", async () => messages().find((each) => each.fromBot && each.text.includes("旁听已关闭")));
   step("the fixed words turn it off and are answered, with no model called", Boolean(off) && model.calls === calls, { calls: model.calls, before: calls });
   const registeredOff = await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`);
   step("off in the registry", registeredOff.body.on === false, registeredOff.body);
 
   const afterOff = (await scope()).heard;
-  say(`旁听验证 ${NONCE}：关了之后的话`);
+  await say(`旁听验证 ${NONCE}：关了之后的话`);
   await new Promise((resolve) => setTimeout(resolve, 10_000));
   step("keeps nothing said after it was turned off", (await scope()).heard?.heard === afterOff?.heard, { before: afterOff, after: (await scope()).heard });
   const linkAfter = (await admin("GET", `feishu-links/${APP}`)).body;

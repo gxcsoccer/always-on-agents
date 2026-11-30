@@ -449,12 +449,12 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.sql.exec("INSERT OR IGNORE INTO outbox (idem, run_id, target, text, next_at, created_at) VALUES (?, NULL, ?, ?, ?, ?)", idem, JSON.stringify(target), text, now, now);
   }
 
-  /** Whether the latest words written here, to the agent or among people, are Chinese: the system's own lines are said in that language, English otherwise. */
-  #speaksChinese(): boolean {
+  /** Whether the latest words written here, to the agent or among people, are Chinese; undefined where nothing written here tells yet (the system's own lines are then said in both). */
+  #speaksChinese(): boolean | undefined {
     const latest = this.#store.rows<{ text: string }>(
       "SELECT text FROM (SELECT text, received_at AS at FROM inbox WHERE kind = 'message' AND text IS NOT NULL UNION ALL SELECT text, received_at AS at FROM side_chat WHERE text IS NOT NULL) ORDER BY at DESC LIMIT 1",
     )[0]?.text;
-    return /[\u4e00-\u9fff]/.test(latest ?? "");
+    return latest === undefined ? undefined : /[\u4e00-\u9fff]/.test(latest);
   }
 
   // ------------------------------------------------------------------ the wake cycle
