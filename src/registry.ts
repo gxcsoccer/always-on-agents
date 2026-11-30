@@ -52,7 +52,35 @@ export interface FeishuApp {
   group_documents?: number;
   /** Counts every change of `group_documents`: what was read while it was on one time is not let out under another. */
   group_documents_gen?: number;
+  /**
+   * 1 if listening in a group (taking messages that do not mention the agent) may be turned on for
+   * one of this app's chats. Off unless an operator turns it on: the app must hold Feishu's
+   * permission to receive every message of a group first. Turning it off ends it in every chat.
+   */
+  ambient?: number;
 }
+
+/**
+ * Listening in one chat: whether it is on, and its generation, which goes up with every turning on
+ * and off. Messages taken under an earlier generation are not taken any more: the chat's Brain
+ * goes by the latest it was told.
+ */
+export interface ChatAmbient {
+  app_id: string;
+  chat: string;
+  tenant: string;
+  on: boolean;
+  gen: number;
+  /** Who turned it on (a person's id, or "(operator)"), and when. */
+  by: string | null;
+  at: number | null;
+  /** How long what was heard is kept, in ms. */
+  retention_ms: number;
+}
+
+/** How long what is heard in a chat is kept, unless whoever turns it on says otherwise; and the longest that may be said. */
+export const AMBIENT_RETENTION_MS = 24 * 3_600_000;
+export const AMBIENT_RETENTION_MAX_MS = 7 * 24 * 3_600_000;
 
 export interface Tenant {
   id: string;
@@ -183,6 +211,12 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("feishu_apps", "oauth_offline INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents_gen INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("feishu_apps", "ambient INTEGER NOT NULL DEFAULT 0");
+    // Listening in a chat. A row stays once made, with its generation, so that one turned off and on
+    // again never comes back under a generation it had before.
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS chat_ambient (
+      app_id TEXT NOT NULL, chat TEXT NOT NULL, tenant TEXT NOT NULL, on_ INTEGER NOT NULL, gen INTEGER NOT NULL,
+      by_ TEXT, at INTEGER, retention_ms INTEGER NOT NULL, PRIMARY KEY (app_id, chat))`);
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. */
@@ -307,6 +341,68 @@ export class Registry extends DurableObject<Env> {
   async feishuApp(appId: string): Promise<FeishuApp | null> {
     const row = this.ctx.storage.sql.exec("SELECT * FROM feishu_apps WHERE app_id = ?", appId).toArray()[0] as unknown as FeishuApp | undefined;
     return row ? { ...row } : null;
+  }
+
+  /**
+   * Whether listening may be turned on in this app's chats. Turned off, it is ended in every chat
+   * of the app at once: those are returned, each with its new generation, for their Brains to be
+   * told. Null for an app that is not known.
+   */
+  async setFeishuAmbient(appId: string, allowed: boolean): Promise<{ allowed: boolean; ended: ChatAmbient[] } | null> {
+    if (typeof allowed !== "boolean") throw new Error("allowed must be true or false");
+    if (!(await this.feishuApp(appId))) return null;
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ? WHERE app_id = ?", allowed ? 1 : 0, appId);
+      const ended = allowed ? [] : this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray().map(ambientOf);
+      return { allowed, ended };
+    });
+  }
+
+  /**
+   * Turns listening on in one chat, for an app that may. A chat where it is on already keeps its
+   * generation (and its retention, unless another is given): asking twice is not a change.
+   */
+  async enableChatAmbient(appId: string, chat: string, by: string, retentionMs = AMBIENT_RETENTION_MS): Promise<ChatAmbient | "not_allowed" | "bad_retention" | null> {
+    // (Said as an answer, not thrown: an operator's slip is theirs to be told of, and nothing is wrong here.)
+    if (!Number.isInteger(retentionMs) || retentionMs < 3_600_000 || retentionMs > AMBIENT_RETENTION_MAX_MS) return "bad_retention";
+    const app = await this.feishuApp(appId);
+    if (!app) return null;
+    if (!app.ambient) return "not_allowed";
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec(
+          `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms) VALUES (?, ?, ?, 1, 1, ?, ?, ?)
+           ON CONFLICT(app_id, chat) DO UPDATE SET retention_ms = excluded.retention_ms,
+             gen = CASE WHEN on_ = 1 THEN gen ELSE gen + 1 END, by_ = CASE WHEN on_ = 1 THEN by_ ELSE excluded.by_ END,
+             at = CASE WHEN on_ = 1 THEN at ELSE excluded.at END, on_ = 1
+           RETURNING *`,
+          appId,
+          chat,
+          app.tenant,
+          by,
+          Date.now(),
+          retentionMs,
+        )
+        .toArray()[0];
+      return ambientOf(row);
+    });
+  }
+
+  /** Turns listening off in one chat. The chat as it stands now, with its new generation; null where it was not on. */
+  async disableChatAmbient(appId: string, chat: string): Promise<ChatAmbient | null> {
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND chat = ? AND on_ = 1 RETURNING *", appId, chat).toArray()[0];
+    return row ? ambientOf(row) : null;
+  }
+
+  /** Listening in one chat, as it stands; null where it was never turned on. */
+  async chatAmbient(appId: string, chat: string): Promise<ChatAmbient | null> {
+    const row = this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
+    return row ? ambientOf(row) : null;
+  }
+
+  /** The chats of one app where listening is on, each with its generation: none while the app may not listen. */
+  async ambientChats(appId: string): Promise<{ chat: string; gen: number }[]> {
+    return this.ctx.storage.sql.exec<{ chat: string; gen: number }>("SELECT c.chat, c.gen FROM chat_ambient c JOIN feishu_apps a ON a.app_id = c.app_id WHERE c.app_id = ? AND c.on_ = 1 AND a.ambient = 1", appId).toArray();
   }
 
   /** Which Doubao app the people of one chat app are served with, if the operator set one. */
@@ -1006,4 +1102,8 @@ export type ChatRepoLink = {
 
 export function registry(env: Env) {
   return env.REGISTRY.getByName("global");
+}
+
+function ambientOf(row: Record<string, unknown>): ChatAmbient {
+  return { app_id: String(row.app_id), chat: String(row.chat), tenant: String(row.tenant), on: row.on_ === 1, gen: Number(row.gen), by: (row.by_ as string | null) ?? null, at: (row.at as number | null) ?? null, retention_ms: Number(row.retention_ms) };
 }

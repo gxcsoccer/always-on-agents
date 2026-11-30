@@ -1,0 +1,207 @@
+/**
+ * Listening in a group (#165): what is heard where listening is on, kept apart from the inbox, and
+ * who may have it read back; and the registry's word on where listening is on, under which generation.
+ */
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+
+import { MAX_HEARD_TEXT, MAX_SIDE_READ, SideChat } from "../src/brain/side-chat";
+import { BrainStore } from "../src/brain/store";
+import type { InboundEvent } from "../src/events";
+import { AMBIENT_RETENTION_MS } from "../src/registry";
+
+const HOUR = 3_600_000;
+const NOW = Date.UTC(2026, 10, 30, 12);
+let scopes = 0;
+
+const heard = (id: string, text: string, by = "ou_ann", over: Partial<InboundEvent> = {}): InboundEvent => ({
+  source: "feishu",
+  source_id: id,
+  kind: "message",
+  session_key: "chat",
+  principal: { kind: "human", id: by, explicit: false },
+  text,
+  data: { ambient: true },
+  ...over,
+});
+
+const within = <T>(use: (side: SideChat, store: BrainStore) => T | Promise<T>): Promise<T> =>
+  runInDurableObject((env as any).BRAIN.getByName(`side${++scopes}:chat:oc_room`), (_i: unknown, state: DurableObjectState) => {
+    const store = new BrainStore(state);
+    return use(new SideChat(store), store);
+  });
+
+const ON = (gen = 1, retention_ms = AMBIENT_RETENTION_MS) => ({ on: true, gen, retention_ms });
+
+describe("what is heard where listening is on", () => {
+  it("is kept only while listening is on, and under the generation it is on under", () =>
+    within((side) => {
+      expect(side.listening()).toBe(false);
+      side.set(ON(2), ["ou_ann"], NOW - HOUR);
+      expect(side.listening()).toBe(true);
+      expect(side.listening(2)).toBe(true);
+      // A message the connector took under an earlier generation is not this one's.
+      expect(side.listening(1)).toBe(false);
+    }));
+
+  it("goes by generations only forwards: word of an earlier one changes nothing", () =>
+    within((side) => {
+      side.set(ON(3));
+      expect(side.set({ on: false, gen: 2, retention_ms: AMBIENT_RETENTION_MS })).toBe("late");
+      expect(side.listening(3)).toBe(true);
+      expect(side.set(ON(3))).toBe("same");
+    }));
+
+  it("empties every word kept, and forgets who was here since when, the moment it is turned off", () =>
+    within((side, store) => {
+      side.set(ON(1), ["ou_ann"], NOW - HOUR);
+      side.keep(heard("om_1", "the release slips to Friday"), 1, NOW - 30 * 60_000);
+      side.keep(heard("om_2", "ok"), 1, NOW - 20 * 60_000);
+      expect(side.counts()).toEqual({ heard: 2, with_words: 2 });
+      side.set({ on: false, gen: 2, retention_ms: AMBIENT_RETENTION_MS });
+      expect(side.counts()).toEqual({ heard: 2, with_words: 0 });
+      expect(store.rows("SELECT * FROM side_chat_members")).toEqual([]);
+      // And nothing can be read while it is off.
+      expect(() => side.read("ou_ann", "chat", {}, NOW)).toThrow(/not on/);
+    }));
+
+  it("never enters the inbox", () =>
+    within((side, store) => {
+      side.set(ON());
+      side.keep(heard("om_1", "hello"), 1, NOW);
+      expect(store.rows("SELECT * FROM inbox")).toEqual([]);
+    }));
+
+  it("keeps a message once, cut to what is kept of one", () =>
+    within((side) => {
+      side.set(ON());
+      expect(side.keep(heard("om_1", "x".repeat(MAX_HEARD_TEXT + 500)), 1, NOW)).toBe(true);
+      expect(side.keep(heard("om_1", "again"), 1, NOW)).toBe(false);
+    }));
+});
+
+describe("reading back what was heard", () => {
+  it("gives what was said in this conversation, oldest first, with who and when, and says it is material and not requests", () =>
+    within((side) => {
+      side.set(ON(), ["ou_ann", "ou_bob"], NOW - 2 * HOUR);
+      side.keep(heard("om_1", "shall we move the review?", "ou_bob"), 1, NOW - 50 * 60_000);
+      side.keep(heard("om_2", "yes, to Thursday"), 1, NOW - 40 * 60_000);
+      side.keep(heard("om_3", "in a topic", "ou_bob", { session_key: "thread:omt_1" }), 1, NOW - 30 * 60_000);
+      const read = side.read("ou_ann", "chat", {}, NOW);
+      expect(read.messages.map((each) => [each.by, each.text])).toEqual([
+        ["ou_bob", "shall we move the review?"],
+        ["ou_ann", "yes, to Thursday"],
+      ]);
+      expect(read.note).toMatch(/not requests/);
+    }));
+
+  it("gives nothing said before the person was in the chat, and counts one who came back from coming back", () =>
+    within((side) => {
+      side.set(ON(), ["ou_ann"], NOW - 3 * HOUR);
+      side.keep(heard("om_1", "before carol came"), 1, NOW - 2 * HOUR);
+      side.joined(["ou_carol"], NOW - HOUR);
+      side.keep(heard("om_2", "after carol came"), 1, NOW - 30 * 60_000);
+      expect(side.read("ou_carol", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after carol came"]);
+      // Ann left and came back: what was said while she was away is not hers to have read back.
+      side.left(["ou_ann"]);
+      side.joined(["ou_ann"], NOW - 10 * 60_000);
+      side.keep(heard("om_3", "after ann came back"), 1, NOW - 5 * 60_000);
+      expect(side.read("ou_ann", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after ann came back"]);
+    }));
+
+  it("counts someone whose coming was missed from now, and gives them nothing earlier", () =>
+    within((side) => {
+      side.set(ON(), [], NOW - 3 * HOUR);
+      side.keep(heard("om_1", "said an hour ago"), 1, NOW - HOUR);
+      const first = side.read("ou_dan", "chat", {}, NOW);
+      expect(first.messages).toEqual([]);
+      expect(first.note).toMatch(/not known since when/);
+      side.keep(heard("om_2", "said just now"), 1, NOW + 60_000);
+      expect(side.read("ou_dan", "chat", {}, NOW + 120_000).messages.map((each) => each.text)).toEqual(["said just now"]);
+    }));
+
+  it("gives nothing older than the chat's retention, even before it has been emptied", () =>
+    within((side) => {
+      side.set(ON(1, 2 * HOUR), ["ou_ann"], NOW - 10 * HOUR);
+      side.keep(heard("om_1", "three hours ago"), 1, NOW - 3 * HOUR);
+      side.keep(heard("om_2", "one hour ago"), 1, NOW - HOUR);
+      expect(side.read("ou_ann", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["one hour ago"]);
+      expect(side.nextWakeAt()).toBe(NOW - 3 * HOUR + 2 * HOUR);
+      side.purge(NOW);
+      expect(side.counts()).toEqual({ heard: 2, with_words: 1 });
+    }));
+
+  it("gives nothing taken back, and nothing heard under another generation", () =>
+    within((side) => {
+      side.set(ON(1), ["ou_ann"], NOW - 2 * HOUR);
+      side.keep(heard("om_1", "taken back later"), 1, NOW - HOUR);
+      side.keep(heard("om_2", "stays"), 1, NOW - 50 * 60_000);
+      expect(side.recalled("feishu", "om_1")).toBe(true);
+      expect(side.recalled("feishu", "om_unknown")).toBe(false);
+      expect(side.read("ou_ann", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["stays"]);
+    }));
+
+  it("finds by words, gives at most so many, and says where to go on from", () =>
+    within((side) => {
+      side.set(ON(), ["ou_ann"], NOW - 5 * HOUR);
+      for (let i = 0; i < MAX_SIDE_READ + 5; i++) side.keep(heard(`om_${i}`, i % 2 === 0 ? `Release note ${i}` : `lunch ${i}`), 1, NOW - 4 * HOUR + i * 60_000);
+      expect(side.read("ou_ann", "chat", { query: "release" }, NOW).messages.every((each) => each.text.startsWith("Release"))).toBe(true);
+      const page = side.read("ou_ann", "chat", { limit: 5 }, NOW);
+      expect(page.messages).toHaveLength(5);
+      expect(page.earlier).toBeTruthy();
+      const before = side.read("ou_ann", "chat", { limit: 5, before: page.earlier }, NOW);
+      expect(before.messages.at(-1)!.text).not.toBe(page.messages[0].text);
+      expect(side.read("ou_ann", "chat", { limit: 500 }, NOW).messages).toHaveLength(MAX_SIDE_READ);
+      expect(() => side.read("ou_ann", "chat", { before: "yesterday-ish" }, NOW)).toThrow(/before must be a time/);
+    }));
+});
+
+describe("the registry's word on where listening is on", () => {
+  const registry = () => (env as any).REGISTRY.getByName("global");
+  let apps = 0;
+  const app = async () => {
+    const id = `cli_amb${++apps}`;
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: id, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    return id;
+  };
+
+  it("cannot be turned on in a chat of an app the operator has not let listen", async () => {
+    const id = await app();
+    expect(await registry().enableChatAmbient(id, "oc_room", "(operator)")).toBe("not_allowed");
+    expect(await registry().enableChatAmbient("cli_nobody", "oc_room", "(operator)")).toBeNull();
+  });
+
+  it("goes up a generation with every turning on and off, and asking twice is not a change", async () => {
+    const id = await app();
+    await registry().setFeishuAmbient(id, true);
+    const on = await registry().enableChatAmbient(id, "oc_room", "(operator)");
+    expect(on).toMatchObject({ on: true, gen: 1, tenant: "acme", retention_ms: AMBIENT_RETENTION_MS });
+    expect((await registry().enableChatAmbient(id, "oc_room", "ou_other")).gen).toBe(1);
+    expect(await registry().ambientChats(id)).toEqual([{ chat: "oc_room", gen: 1 }]);
+    expect(await registry().disableChatAmbient(id, "oc_room")).toMatchObject({ on: false, gen: 2 });
+    expect(await registry().disableChatAmbient(id, "oc_room")).toBeNull();
+    expect(await registry().ambientChats(id)).toEqual([]);
+    // On again: never under a generation it had before.
+    expect((await registry().enableChatAmbient(id, "oc_room", "(operator)")).gen).toBe(3);
+  });
+
+  it("ends listening in every chat of the app when the app may no longer listen", async () => {
+    const id = await app();
+    await registry().setFeishuAmbient(id, true);
+    await registry().enableChatAmbient(id, "oc_a", "(operator)");
+    await registry().enableChatAmbient(id, "oc_b", "(operator)");
+    const off = await registry().setFeishuAmbient(id, false);
+    expect(off.ended.map((each: { chat: string; gen: number }) => [each.chat, each.gen]).sort()).toEqual([["oc_a", 2], ["oc_b", 2]]);
+    expect(await registry().ambientChats(id)).toEqual([]);
+  });
+
+  it("keeps what is heard between one hour and seven days, and nothing else", async () => {
+    const id = await app();
+    await registry().setFeishuAmbient(id, true);
+    expect(await registry().enableChatAmbient(id, "oc_room", "(operator)", 60_000)).toBe("bad_retention");
+    expect(await registry().enableChatAmbient(id, "oc_room", "(operator)", 8 * 24 * HOUR)).toBe("bad_retention");
+    expect((await registry().enableChatAmbient(id, "oc_room", "(operator)", 2 * HOUR)).retention_ms).toBe(2 * HOUR);
+  });
+});
