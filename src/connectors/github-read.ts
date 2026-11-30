@@ -173,11 +173,16 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (!setUp(env) || !redirectUri(env)) return { error: UNREADABLE };
   const app = await registry(env).feishuApp(origin.app_id ?? "");
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return { error: UNREADABLE };
-  const own = [...context.said, ...context.recent];
-  const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-  if (named < 0) return { error: UNREADABLE };
-  if (named < context.said.length) context.relied?.("said", named);
-  else context.relied?.("recent", named - context.said.length);
+  // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
+  // it: replying to it is pointing at it).
+  // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
+  const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
+  const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
+  const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
+  if (inSaid >= 0) context.relied?.("said", inSaid);
+  else if (pointedAt) context.relied?.("said", pointedAt.from);
+  else if (inRecent >= 0) context.relied?.("recent", inRecent);
+  else return { error: UNREADABLE };
   if (scope.kind === "chat") {
     let is: ReturnType<typeof chatIs> = "unknown";
     try {
@@ -226,7 +231,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 export const githubRead: ConnectorTool = {
   name: "github_read",
   description:
-    "Reads a GitHub repository's issues, pull requests and files: `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves (they are asked to authorise first if they have not; the reading is then done by itself). What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files: `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.

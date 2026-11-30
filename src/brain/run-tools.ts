@@ -135,6 +135,23 @@ export class RunTools {
    * handed over in. Told from what is kept of it on either side: a request kept before there
    * was an index has its row made now; one that never waited has only its row.
    */
+  /**
+   * The words of the messages the request's own messages are a direct reply to (see ToolContext.pointed), each with
+   * which of those messages (by its place in `said`) points at it: the agent's own answer delivered here, as it may be
+   * shown now; or another member's, only as the chat connector fetched it when the message arrived. Nothing for a
+   * message written in a topic, or one whose only link is to where an exchange began.
+   */
+  #pointed(events: InboxRow[]): { text: string; from: number }[] {
+    const words: { text: string; from: number }[] = [];
+    events.forEach((event, from) => {
+      const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted?: { text?: unknown } };
+      if (typeof data.replies_to !== "string" || data.replied_directly !== true) return;
+      const answer = this.#s.rows<{ text: string | null }>(`SELECT a.text FROM ${this.#s.answers} a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.session_key = ? ORDER BY a.outbox_id DESC LIMIT 1`, data.replies_to, event.session_key)[0]?.text;
+      for (const text of [answer, data.quoted?.text]) if (typeof text === "string" && text !== "") words.push({ text, from });
+    });
+    return words;
+  }
+
   async #work(run: RunRow, sessionKey: string, id: string): Promise<{ task: true } | { task: false; worker: string; state: string; standing: string; waits?: "authorisation" | "result"; handed: boolean }> {
     // A task is its conversation's: one of another conversation in the same scope is not there to be asked about or stopped from here.
     const task = this.#s.rows<{ session_key: string }>("SELECT session_key FROM tasks WHERE id = ?", id)[0];
@@ -320,7 +337,7 @@ export class RunTools {
           let standing: "open" | WorkEnd | undefined;
           const work = handsTo ? { work: (as: "open" | WorkEnd) => void (standing = as) } : {};
           await this.#b.requests.owed();
-          const result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+          const result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
           if (typeof result === "object" && result !== null && "waiting" in result && !isWaiting(result)) return UNUSABLE;
