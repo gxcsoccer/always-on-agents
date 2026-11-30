@@ -1436,10 +1436,14 @@ export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
 /**
- * Whether a search may name a kind of thing (issue or pull request), either way, its value quoted or not. Taken
- * broadly: one that only seems to (words in quotes that read so) is asked once as it is, which at worst GitHub turns down.
+ * Whether a search names a kind of thing (issue or pull request), either way, its value quoted or not: as a term of
+ * its own, the qualifier at the term's start. Text in quotes is part of the term it is in, so words being looked
+ * for (or a label's name) that read like one do not count.
  */
-const namesKind = (query: string) => /(?:^|[^\w:])-?(?:is|type):"?(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(query);
+function namesKind(query: string): boolean {
+  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
+  return terms.some((term) => /^-?(?:is|type):"?(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(term));
+}
 
 export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean } = {}): string[] {
   // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)

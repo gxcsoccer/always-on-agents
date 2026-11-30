@@ -5740,6 +5740,13 @@ describe("reading a repository's issues and files (github_read)", () => {
     model.replies([reads({ repo: PRIVATE, what: "search", query: 'todo is:"pull-request"' })], ...done("一条"));
     await alone.says(`${PRIVATE} 的 todo PR`);
     expect(world.searches).toEqual([expect.stringContaining('is:"pull-request"')]);
+    // Words looked for, or a label's name, that read like a kind: no kind named, so asked as two.
+    for (const query of ['"text is:issue literal"', 'todo label:"needs is:issue documentation"']) {
+      world.searches.length = 0;
+      model.replies([reads({ repo: PRIVATE, what: "search", query })], ...done("没有"));
+      await alone.says(`${PRIVATE} 查一下`);
+      expect(world.searches).toHaveLength(2);
+    }
     // A half whose count is not a whole number: not said to be whole, and no count given.
     world.searchHalf = (kind) => (kind === "pull" ? Response.json({ total_count: null, incomplete_results: false, items: [] }) : undefined);
     model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("一条"));
