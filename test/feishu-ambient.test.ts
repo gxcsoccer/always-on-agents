@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { feishuConnector, normalize, receiveFeishu } from "../src/connectors/feishu";
 import { forgetListened, ignorable, listenedChats, turnOn } from "../src/connectors/feishu-ambient";
 import type { FeishuApp } from "../src/registry";
+import { message } from "./helpers";
 
 const APP: FeishuApp = { app_id: "cli_test", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
 const LISTENED = new Map([["oc_room", 3]]);
@@ -1143,4 +1144,50 @@ describe("turning off says nothing in a group that was not told on a card that r
         expect(await offLines(chat)).toHaveLength(announce ? 1 : 0);
       }
     });
+});
+
+describe("after Codex's third review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const offLines = (chat: string) => runInDurableObject(brainOf(chat), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+
+  it("takes a member's fixed words to turn it off that come before its Brain was told it is on: off in the registry, and turning on ends there (P1)", async () => {
+    const a = await app("cli_words_early", false);
+    feishuFake({ members: ["ou_alice"] });
+    const meanwhile = racing("markAmbientAnnounced", () =>
+      brainOf("oc_words_early").ingest(message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: a.app_id, tenant_key: "t" } } })),
+    );
+    expect((await turnOn(meanwhile, a.app_id, "oc_words_early", "(operator)")).status).toBe(409);
+    expect(await registry().chatAmbient(a.app_id, "oc_words_early")).toMatchObject({ on: false, decided: true });
+    expect((await brainOf("oc_words_early").inspect()).listening).toMatchObject({ on: false });
+  });
+
+  it("says it is off where the card went out, though its Brain was not yet told it was on, and once only (P2a)", async () => {
+    const a = await app("cli_card_then_off", true);
+    feishuFake({ members: ["ou_alice"] });
+    const meanwhile = racing("markAmbientAnnounced", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false }));
+    expect((await turnOn(meanwhile, a.app_id, "oc_card_then_off", "(operator)")).status).toBe(409);
+    expect(await offLines("oc_card_then_off")).toHaveLength(1);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offLines("oc_card_then_off")).toHaveLength(1);
+  });
+
+  it("says nothing where the generation ending sent no card, whatever its Brain still has of one before (P2b)", async () => {
+    const a = await app("cli_no_card_sent", false);
+    feishuFake({ members: ["ou_alice"] });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_no_card_sent", "ambient"], { on: true })).status).toBe(200);
+    // Off in the registry, its Brain not told; then on again under a generation that is to post a card, cut short before it did.
+    await registry().disableChatAmbient(a.app_id, "oc_no_card_sent", true);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true });
+    await registry().enableChatAmbient(a.app_id, "oc_no_card_sent", "(operator)");
+    expect((await brainOf("oc_no_card_sent").inspect()).listening).toMatchObject({ on: true });
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offLines("oc_no_card_sent")).toHaveLength(0);
+  });
 });

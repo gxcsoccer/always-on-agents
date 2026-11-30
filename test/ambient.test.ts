@@ -48,10 +48,10 @@ const heard = (id: string, text: string, gen: number, over: { by?: string; data?
 const rows = (stub: any, query: string, ...args: unknown[]) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
 
 describe("listening in a group, in the chat's Brain", () => {
-  it("says in the chat, in fixed words, that it was turned off; turning on is announced by the connector, on a card", async () => {
+  it("says in the chat, in fixed words, that it was turned off, where the connector says the group was told it was on; turning on is announced by the connector", async () => {
     const { stub, gen } = await listening();
     expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem = ?", `listening:${gen}:on`)).toEqual([]);
-    expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("changed");
+    expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [], { told: true })).toBe("changed");
     const [off] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
     expect(String(off.text)).toMatch(/群聊记录已关闭/);
     expect(String(off.text)).toMatch(/Recording is off/);
@@ -191,14 +191,14 @@ describe("after review of #172, in the chat's Brain", () => {
 
   it("says nothing in the chat where turning on is undone because the group could not be told (#3)", async () => {
     const { stub, gen } = await listening();
-    expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [], { quiet: true })).toBe("changed");
+    expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("changed");
     expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem LIKE 'listening:%'")).toEqual([]);
   });
 
   it("brings the registry round to off where a member turned it off and the registry could not be told then (#4)", async () => {
     const { stub, app, chat, gen } = await listening();
     // Off here, under the same generation, as when the registry could not be reached.
-    await stub.ambient({ on: false, gen, retention_ms: AMBIENT_RETENTION_MS }, [], { quiet: true });
+    await stub.ambient({ on: false, gen, retention_ms: AMBIENT_RETENTION_MS }, []);
     expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: true, gen });
     // The connector, going by the registry, still passes on what it hears: that is the sign.
     expect(await stub.hear(heard("om_x", "still coming", gen, { data: { origin: { app_id: app, tenant_key: "t" } } }))).toEqual({ heard: false });
