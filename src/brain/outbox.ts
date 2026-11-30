@@ -8,7 +8,7 @@
  */
 import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
 import { type Target, isPrivateSession } from "../events";
-import type { Continuation, Requests } from "./requests";
+import { type Continuation, type Requests, toldOf } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
@@ -102,8 +102,16 @@ export class Outbox implements Wakes {
   /** When the queue's oldest message is due, or a closed question is next looked for. */
   nextWakeAt(_now: number): number | null {
     const candidates: number[] = [];
-    const outbox = this.#s.rows<{ next_at: number }>("SELECT next_at FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1")[0]?.next_at;
-    if (outbox != null) candidates.push(outbox);
+    // As flush goes through the queue: a way in steps aside (its own time counts, and what is said of it waits with it);
+    // the first other message holds everything after it.
+    const aside = new Set<string>();
+    for (const row of this.#s.rows<{ next_at: number; interaction: string | null; idem: string }>("SELECT next_at, interaction, idem FROM outbox WHERE status = 'pending' ORDER BY id")) {
+      const about = row.interaction ?? toldOf(String(row.idem))?.interaction;
+      if (about != null && aside.has(about)) continue;
+      candidates.push(row.next_at);
+      if (row.interaction == null) break;
+      aside.add(row.interaction);
+    }
     const reconciling = this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM outbox WHERE status = 'reconciling'")[0]?.next_at;
     if (reconciling != null) candidates.push(reconciling);
     return candidates.length > 0 ? Math.min(...candidates) : null;
@@ -221,10 +229,20 @@ export class Outbox implements Wakes {
 
   /** Delivers strictly in order: the oldest undelivered message goes first, even while it is backing off. */
   async flush(): Promise<void> {
+    // Ways in that are still waited on and are backing off: they step aside for this flush, with whatever is said of
+    // them (see below), so that what has nothing to do with them is not held behind them.
+    const aside = new Set<number>();
+    const asideOf = new Set<string>();
     try {
       for (;;) {
-        const row = this.#s.rows<Row>("SELECT * FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1")[0];
+        const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
+        // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
+        const about = typeof row.interaction === "string" ? row.interaction : toldOf(String(row.idem))?.interaction;
+        if (about !== undefined && asideOf.has(about)) {
+          aside.add(Number(row.id));
+          continue;
+        }
         // A closed question leaves the ordered queue at once, whatever back-off it is in, so it
         // never holds up the messages behind it. If no attempt to send it was ever begun, nobody
         // has seen it and it is simply not sent. If one was begun, it may have reached people
@@ -236,8 +254,14 @@ export class Outbox implements Wakes {
         if (row.next_at > Date.now()) {
           // Still backing off. A way in that nobody waits on any more is not waited for, though:
           // it is set aside now, so what follows is not held behind it. One that someone still
-          // waits on keeps its time.
-          if (!row.interaction || (await this.#b.requests.gate(row)) !== "void") return;
+          // waits on keeps its time, and steps aside meanwhile: it is put before one person, and
+          // what else is said here is not theirs alone to wait for.
+          if (!row.interaction) return;
+          if ((await this.#b.requests.gate(row)) !== "void") {
+            aside.add(Number(row.id));
+            asideOf.add(String(row.interaction));
+            continue;
+          }
           this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", row.uncertain ? "unverified" : "void", row.id);
           continue;
         }
@@ -281,7 +305,12 @@ export class Outbox implements Wakes {
         if (await this.#attempt(row, "pending")) continue;
         // Not delivered. One that is still to be tried holds the queue; one that has left it
         // (nothing to send, or given up) does not keep the messages behind it waiting.
-        if (this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "pending") return;
+        if (this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE id = ?", row.id)[0]?.status === "pending") {
+          // (A way in put off just now steps aside, as one already backing off does.)
+          if (!row.interaction) return;
+          aside.add(Number(row.id));
+          asideOf.add(String(row.interaction));
+        }
       }
     } finally {
       // However a message ended (sent, void, given up, unverified), what tied it to something
@@ -373,7 +402,8 @@ export class Outbox implements Wakes {
       // Whether this attempt can have reached anyone. Only the outside system saying no, or
       // saying not yet, settles that it did not.
       const uncertain = Boolean(row.uncertain) || !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred);
-      const attempts = row.attempts + 1;
+      // (A sending only put off, for something about it to be found out, is not a try that failed: not counted.)
+      const attempts = err instanceof DeliveryDeferred && err.uncounted ? row.attempts : row.attempts + 1;
       // The outside system may have said not to try again before a certain time. That time is
       // kept exactly: the message is not sent sooner. One too far off to wait for, in a queue
       // that delivers in order, ends here as undeliverable instead, and is not sent again.

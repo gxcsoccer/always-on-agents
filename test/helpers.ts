@@ -38,6 +38,8 @@ export const model = {
     script.push({ status, body });
   },
   remaining: () => script.length,
+  /** What the next call of the model will be answered with, if anything is scripted. */
+  next: () => script[0],
   /** Takes back what was scripted beyond the first so many: for a reply offered to a run that never came. */
   keep: (count: number) => void (script.length = Math.min(script.length, count)),
 };

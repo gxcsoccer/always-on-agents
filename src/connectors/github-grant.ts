@@ -15,14 +15,15 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../env";
-import { chainLevels, type InboundEvent, type Scope, scopeName } from "../events";
+import { type InboundEvent, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
-import { chatFactsFor } from "./feishu-api";
+import { chatFactsFor, personInChat } from "./feishu-api";
+import { MENTION, prose } from "./markdown";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
-import { inert } from "./github";
+import { inert, retryAt } from "./github";
 import { githubTokenFor, lentUnder } from "./github-app";
-import type { ConnectorTool, Ended, Holds, Invitation, Pressed, Presser, ToolContext, Waiting } from "./types";
+import { type ConnectorTool, DeliveryDeferred, type Ended, type Holds, type Invitation, type Pressed, type Presser, type ToolContext, type Waiting } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -104,6 +105,22 @@ export interface Op {
  * in the same conversation since (a draft put right, another repository), which this one's
  * confirmation is never taken for.
  */
+/** Why a draft, found as it was to be put before the person to be something that cannot be done, is over: then told by the tool (see GithubGrant.confirmed). */
+const SEEN_UNDOABLE = ["no_target", "no_comment", "no_access", "moved", "left", "revoked", "changed_since_shown"];
+
+/** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
+async function limited(response: Response): Promise<number | undefined> {
+  if (response.status !== 403 && response.status !== 429) return undefined;
+  return retryAt(response, await response.clone().text().catch(() => ""));
+}
+
+/** Whether two drafts are of the same kind and, for comments, on the same one: one takes the other's place only then. */
+function sameKind(a: { kind?: "comment"; repo?: string; repo_id?: number; number?: number }, b: { kind?: "comment"; repo?: string; repo_id?: number; number?: number }): boolean {
+  if ((a.kind ?? "issue") !== (b.kind ?? "issue")) return false;
+  if (a.kind !== "comment") return true;
+  return a.number === b.number && (a.repo_id !== undefined && b.repo_id !== undefined ? a.repo_id === b.repo_id : a.repo === b.repo);
+}
+
 export interface Confirm {
   id: string;
   approve: string;
@@ -118,6 +135,11 @@ export interface Confirm {
   where: "private" | "chat";
   /** The body as the call that asked for it gave it, before anything was made of it: by this the same call made again is told from another draft (see `retire`). */
   raw?: string;
+  /** What its card showed, as it was first put together for sending: any later sending of the same card shows exactly this or nothing. */
+  preview?: { account: number; login: string; private: boolean; target?: { title: string; url: string; pull: boolean } };
+  /** The GitHub account it was shown as being done as, by number, where the person had authorised one by then: it is done as that one, or not at all. */
+  account?: number;
+  login?: string;
 }
 /** How long a confirmation card can be pressed. */
 const CONFIRM_TTL_MS = 15 * 60_000;
@@ -409,6 +431,34 @@ export class GithubGrant extends DurableObject<Env> {
     return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: me.login };
   }
 
+  /**
+   * An issue or comment kept from before everything was put before the person (asked, with no
+   * confirmation at all, never sent): it is put before them now, as anything is, under a
+   * confirmation of its own. Anything else is left as it is.
+   */
+  async confirmKept(call: string, place: { session: string; where: "private" | "chat"; name: string }): Promise<Op | undefined> {
+    const op = await this.op(call);
+    const stored = await this.#load();
+    // (Also one confirmed on a card from before cards said as whom and to whom: that confirmation is not taken. Those
+    // cards showed no account; every card since does.)
+    const before = op?.confirm?.state === "approved" && op.confirm.preview === undefined;
+    if (!op || !stored || op.stage !== "asked" || (op.confirm && !before)) return op;
+    const now = Date.now();
+    const confirm: Confirm = { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, op.deadline), name: place.name, session: place.session, where: place.where, ...(stored.grant ? { account: stored.grant.account, login: stored.grant.login } : {}) };
+    const next: Op = { ...op, confirm };
+    await this.ctx.storage.put(`op:${call}`, next);
+    return next;
+  }
+
+  /** Starts a confirmation's time from now, where nothing has been put before the person under it yet: its time is for confirming, not for authorising first. */
+  async confirmFrom(call: string): Promise<Op | undefined> {
+    const op = await this.op(call);
+    if (!op?.confirm || op.stage !== "asked" || op.confirm.state !== "shown" || op.confirm.preview) return op;
+    const next: Op = { ...op, confirm: { ...op.confirm, expires_at: Math.min(Date.now() + CONFIRM_TTL_MS, op.deadline) } };
+    await this.ctx.storage.put(`op:${call}`, next);
+    return next;
+  }
+
   /** For the operator: whether there is a grant and for which account. Never a token, nor what was asked. */
   async status(): Promise<{ authorised: boolean; account?: number; login?: string; pending: number; issues: Record<string, number> }> {
     const stored = await this.#load();
@@ -433,16 +483,17 @@ export class GithubGrant extends DurableObject<Env> {
    * another repository, the same thing asked again with its repository named whole: none of them
    * is ever sent on a confirmation given to, or still open for, an earlier one.
    */
-  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | { same: string }> {
+  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number" | "target">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | { same: string }> {
     const stored = (await this.#load()) ?? { who, generation: 1, pending: [] };
     if (!same(stored.who, who)) throw new Error("this record belongs to someone else");
     const before = await this.op(call);
     if (before) return before;
     const now = Date.now();
     const kept = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].sort(([, a], [, b]) => a.created_at - b.created_at);
-    if (place && what.kind === undefined) {
+    if (place) {
       // (Also one they have confirmed that is not sent yet, as it waits for them to authorise: what they ask for now is what they want.)
-      const open = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session);
+      // Of the same kind and, for a comment, on the same one: an issue does not take a comment's place, nor a comment on one another's.
+      const open = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session && sameKind(each, what));
       // (Which confirmation that is, is said with it: whoever asks knows whether anything of theirs waits on it.)
       const shown = place.confirm && open.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
       if (shown) return { same: shown[1].confirm!.id };
@@ -462,7 +513,7 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
-    const confirm: Confirm | undefined = place?.confirm && what.kind === undefined ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}) } : undefined;
+    const confirm: Confirm | undefined = place?.confirm ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}), ...(stored.grant ? { account: stored.grant.account, login: stored.grant.login } : {}) } : undefined;
     const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, ...(confirm ? { confirm } : {}) };
     void this.ctx.storage.put("grant", stored);
     void this.ctx.storage.put(`op:${call}`, op);
@@ -481,14 +532,14 @@ export class GithubGrant extends DurableObject<Env> {
    * only where what is asked now is another thing: the same repository, title and body asked
    * again leaves it as it is. One being sent, or sent, is not touched. Says how many it ended.
    */
-  async retire(who: Who, call: string, brain: string, session: string, draft: { repo: string; title: string; raw: string }): Promise<number> {
+  async retire(who: Who, call: string, brain: string, session: string, draft: { repo: string; title: string; raw: string; kind?: "comment"; number?: number }): Promise<number> {
     const stored = await this.#load();
     if (!stored || !same(stored.who, who)) return 0;
     const now = Date.now();
     const open = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].filter(
       ([key, each]) =>
         key !== `op:${call}` &&
-        each.kind === undefined &&
+        sameKind(each, draft) &&
         each.stage === "asked" &&
         (each.confirm?.state === "shown" || each.confirm?.state === "approved") &&
         each.brain === brain &&
@@ -580,6 +631,10 @@ export class GithubGrant extends DurableObject<Env> {
     if (!found || !stored || stored.generation !== generation || found.op.generation !== generation) return { state: "gone" };
     const { op } = found;
     if (op.confirm.state === "approved") return { state: "holds", since: op.confirm.decided_at ?? op.created_at };
+    // Found, as it was to be put before them, to be something that cannot be done (see confirmCard): the request is
+    // carried on all the same, so that the tool says why, in the way it says it (to the person alone where that tells
+    // of a repository others may not see).
+    if (op.stage === "failed" && SEEN_UNDOABLE.includes(op.why ?? "")) return { state: "holds", since: op.confirm.decided_at ?? op.created_at };
     return op.confirm.state === "shown" && op.stage === "asked" && Date.now() < op.confirm.expires_at ? { state: "not_yet" } : { state: "gone" };
   }
 
@@ -588,37 +643,132 @@ export class GithubGrant extends DurableObject<Env> {
    * title and the whole of the body as they will be sent, and the two choices. Null once there is
    * nothing left to decide.
    */
-  async confirmCard(id: string): Promise<Invitation | null> {
+  async confirmCard(id: string): Promise<Invitation | null | { later: number }> {
+    // (Not to be shown yet: until when, by GitHub's word where it gave one.)
+    const later = (at?: number) => ({ later: at ?? Date.now() + 15_000 });
     const found = await this.#confirming("id", id);
     const stored = await this.#load();
     if (!found || !stored) return null;
     const { op } = found;
     if (op.stage !== "asked" || op.confirm.state !== "shown" || Date.now() >= op.confirm.expires_at || stored.generation !== op.generation) return null;
+    // As whom, to whom, and on what: as their own token sees it now, and kept as what they were shown. Without a token
+    // (taken away since) it is over; where GitHub cannot be asked just now, it is not shown yet.
+    const held = await this.#token();
+    if (held === "later") return later();
+    let repository: Response | undefined;
+    // Ends it, for a reason found as it was to be shown: only where it is still as it was (undecided, in time, under the
+    // same authorisation); anything else that has become of it meanwhile stands.
+    const over = async (reason: string) => {
+      const latest = (await this.#confirming("id", id))?.op;
+      const now = await this.#load();
+      if (!latest || latest.stage !== "asked" || latest.confirm.state !== "shown" || now?.generation !== op.generation) return null;
+      await this.ctx.storage.put(found.key, { ...latest, stage: "failed", why: reason, confirm: { ...latest.confirm, state: "expired", decided_at: Date.now() } } satisfies Op);
+      if (op.brain) await this.#confirmReported(stored.who, op.brain, `${id}:${reason}`).catch(() => undefined);
+      return null;
+    };
+    // No token any more (taken away, or run out with nothing to renew it): over, and the request is told.
+    if (!held) return over("revoked");
+    try {
+      repository = await github(held.token, `/repos/${op.repo}`);
+    } catch {
+      return later();
+    }
+    // GitHub no longer takes their token (they took the authorisation away there): it is over, as wherever else that is found out.
+    if (repository.status === 401) return await this.#refused(held.version), over("revoked");
+    const held_off = await limited(repository);
+    if (held_off) return later(held_off);
+    if (repository.status === 404 || repository.status === 403) return over("no_access");
+    if (repository.status >= 300 && repository.status < 400) return over("moved");
+    const seen = repository.ok ? ((await repository.json().catch(() => null)) as { id?: unknown; private?: unknown } | null) : null;
+    if (!seen || typeof seen.private !== "boolean") return later();
+    if (seen.id !== op.repo_id) return over("moved");
+    let target: { title: string; url: string; pull: boolean } | undefined;
+    if (op.kind === "comment") {
+      let at: Response;
+      try {
+        at = await github(held.token, `/repos/${op.repo}/issues/${op.number}`);
+      } catch {
+        return later();
+      }
+      if (at.status === 401) return await this.#refused(held.version), over("revoked");
+      // (As where it is sent: not there, gone, or moved elsewhere, it is not this one; there and not theirs to see, they may not comment.)
+      if (at.status === 404 || at.status === 410 || (at.status >= 300 && at.status < 400)) return over("no_target");
+      const off = await limited(at);
+      if (off) return later(off);
+      if (at.status === 403) return over("no_comment");
+      const it = at.ok ? ((await at.json().catch(() => null)) as { title?: unknown; html_url?: unknown; pull_request?: unknown } | null) : null;
+      if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return later();
+      target = { title: it.title, url: it.html_url, pull: it.pull_request != null };
+    }
+    // Asked for where several people talk: what it shows may have been made of what only those there could see. It is
+    // shown only to someone who is still there, asked each time it is to be sent (a sending tried again, or sent to them
+    // directly instead, is asked about again). Not there: it is over, and nothing is done. Not known just now: not shown
+    // yet, and tried again later.
+    if (op.confirm.where === "chat") {
+      const chat = op.brain?.split(":").slice(2).join(":");
+      const there = chat ? await personInChat(this.env, stored.who.chat_app_id, chat, stored.who.open_id) : "unknown";
+      // (Not shown yet: said as that, so that it is tried again, and not taken for something that may have arrived. Said,
+      // not thrown: what is thrown here reaches whoever asked as an error of no particular kind.)
+      if (there === "unknown") return later();
+      if (!there) return over("left");
+    }
+    // Looked at again now that everything was asked: decided, replaced or run out meanwhile, it is not shown.
+    const latest = (await this.#confirming("id", id))?.op;
+    const now = await this.#load();
+    if (!latest || latest.stage !== "asked" || latest.confirm.state !== "shown" || Date.now() >= latest.confirm.expires_at) return null;
+    if (now?.generation !== op.generation || now.grant?.version !== held.version) return null;
+    // One card, one preview: once it has been put together for sending, the same buttons never stand for anything else.
+    // Sent again (its first sending may or may not have arrived), it is the same preview or none: where what it would
+    // show now differs (another account, another audience, another title), it is over and is to be asked for again.
+    const preview = { account: held.account, login: held.login, private: seen.private, ...(target ? { target } : {}) };
+    if (latest.confirm.preview && JSON.stringify(latest.confirm.preview) !== JSON.stringify(preview)) return over("changed_since_shown");
+    // Kept as what they were shown: it is sent as that account, to no wider audience, on that one, or not at all.
+    const shown: Op = { ...latest, private: seen.private, ...(target ? { target } : {}), confirm: { ...latest.confirm, account: held.account, login: held.login, preview } };
+    await this.ctx.storage.put(found.key, shown);
+    op.private = seen.private;
+    if (target) op.target = target;
+    op.confirm.login = held.login;
+    // (Read as GitHub reads it: not in code; in a quotation it still notifies.)
+    const names = new Set<string>();
+    prose(op.body, (passage) => passage.replace(MENTION, (match, span, name) => (span ? match : (names.add(String(name).toLowerCase()), match))));
+    const mentions = [...names].map((each) => `@${each}`);
+    const comment = op.kind === "comment";
     return {
-      title: "确认在 GitHub 上建 issue",
-      text: `我准备以你的名义在下面这个仓库新建一个 issue。仓库不是你完整写出来的，是我根据对话推断的，请核对仓库、标题和正文。只有你在这张卡片上点「确认创建」才会提交；在聊天里回复文字不算确认。`,
-      parts: [
-        { label: "仓库", text: op.confirm.name },
-        { label: "操作", text: "新建 issue（以你自己的 GitHub 身份）" },
-        { label: "标题", text: op.title },
-        { label: "正文", text: op.body === "" ? "（没有正文）" : op.body },
-      ],
+      title: comment ? "确认在 GitHub 上发表评论" : "确认在 GitHub 上建 issue",
+      text: `我准备以你的名义${comment ? "发表下面这条评论" : "在下面这个仓库新建一个 issue"}。请核对${comment ? "仓库、评论的对象和正文" : "仓库、标题和正文"}。只有你在这张卡片上点「确认」才会提交；在聊天里回复文字不算确认。`,
+      parts: comment
+        ? [
+            { label: "仓库", text: op.confirm.name },
+            { label: "谁能看到", text: op.private ? "能看到这个仓库的人（仓库不公开）" : "任何人（仓库是公开的）" },
+            { label: "操作", text: `发表评论（以你自己的 GitHub 账号 @${op.confirm.login}）` },
+            { label: "评论在", text: op.target ? `${(op.target as { pull?: boolean }).pull ? "Pull request" : "Issue"} #${op.number}《${op.target.title}》  ${op.target.url}` : `#${op.number}  https://github.com/${op.confirm.name}/issues/${op.number}` },
+            { label: "正文", text: op.body },
+            ...(mentions.length > 0 ? [{ label: "会通知", text: mentions.join(" ") }] : []),
+          ]
+        : [
+            { label: "仓库", text: op.confirm.name },
+            { label: "谁能看到", text: op.private ? "能看到这个仓库的人（仓库不公开）" : "任何人（仓库是公开的）" },
+            { label: "操作", text: `新建 issue（以你自己的 GitHub 账号 @${op.confirm.login}）` },
+            { label: "标题", text: op.title },
+            { label: "正文", text: op.body === "" ? "（没有正文）" : op.body },
+            ...(mentions.length > 0 ? [{ label: "会通知", text: mentions.join(" ") }] : []),
+          ],
       choices: [
-        { label: "确认创建", press: op.confirm.approve, kind: "go" },
+        { label: comment ? "确认发表" : "确认创建", press: op.confirm.approve, kind: "go" },
         { label: "取消", press: op.confirm.cancel, kind: "stop" },
       ],
-      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的标题和正文，末尾另附一行页面上不显示的标记，用来避免重复创建。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}还没有 GitHub 授权的话，确认后会再请你授权。要改仓库或内容，请点取消后重新告诉我。`,
+      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复提交。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}要改仓库或内容，请点取消后重新告诉我。`,
     };
   }
 
   /** How a confirmation that is over ended, in fixed words, for where its card is shown. */
   async confirmEnded(id: string): Promise<Ended | undefined> {
     const found = await this.#confirming("id", id);
-    if (!found) return { title: "确认卡片已失效", text: "没有创建 issue。需要的话请重新提出。", tone: "off" };
+    if (!found) return { title: "确认卡片已失效", text: "没有提交任何内容。需要的话请重新提出。", tone: "off" };
     const state = found.op.confirm.state;
     if (state === "approved") return { title: "已确认", text: "不需要再操作。结果会回到你提出请求的地方。", tone: "done" };
-    if (state === "cancelled") return { title: "已取消", text: "没有创建 issue。", tone: "off" };
-    return { title: "确认卡片已失效", text: "没有创建 issue。需要的话请重新提出。", tone: "off" };
+    if (state === "cancelled") return { title: "已取消", text: "没有提交任何内容。", tone: "off" };
+    return { title: "确认卡片已失效", text: "没有提交任何内容。需要的话请重新提出。", tone: "off" };
   }
 
   /**
@@ -638,13 +788,16 @@ export class GithubGrant extends DurableObject<Env> {
   async #post(call: string): Promise<Op | "unauthorised" | "later" | "held" | undefined> {
     const op = await this.op(call);
     if (!op || op.stage === "posted" || op.stage === "failed") return op;
-    // One that was put before the person to confirm is sent only once they have: whoever asks.
-    if (op.confirm && op.confirm.state !== "approved") return undefined;
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
       const now: Op = { ...op, ...more, stage };
       await this.ctx.storage.put(`op:${call}`, now);
       return now;
     };
+    // Nothing is sent that the person has not confirmed, whoever asks. One kept from before every one was put before
+    // them (with no confirmation at all) is not sent either: it is over, and they can ask again. (One that was
+    // being sent, or may have been, is looked for below as ever: never sent again.)
+    // (Approved on a card that showed what would be done: one approved on a card from before is asked again first, see confirmKept.)
+    if (op.stage === "asked" && (op.confirm?.state !== "approved" || op.confirm.preview === undefined)) return op.confirm ? undefined : end("failed", { why: "unconfirmed" });
     const stands = async () => (await this.#load())?.generation === op.generation;
     const comment = op.kind === "comment";
     const mark = await markOf(this.ctx.id.toString(), call, op.kind);
@@ -673,6 +826,10 @@ export class GithubGrant extends DurableObject<Env> {
     const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
     if (!repository) return end("failed", { why: seen.status === 404 || seen.status === 403 ? "no_access" : seen.status >= 300 && seen.status < 400 ? "moved" : "unreachable" });
     if (repository.id !== op.repo_id) return end("failed", { why: "moved" });
+    // As it was put before them: as the account they were shown (where one was), and to no wider audience (a repository
+    // that was not public then is not public now). Otherwise it is to be put before them again.
+    if (op.confirm?.account !== undefined && op.confirm.account !== held.account) return end("failed", { why: "changed" });
+    if (op.private && (repository as { private?: unknown }).private === false) return end("failed", { why: "audience" });
     // What is commented on: that it is there, and what it is called, as the person themselves can
     // see it. Asked with their token and only now, so that nothing of a repository is told to
     // someone before they have shown they can read it.
@@ -1089,9 +1246,13 @@ const why = (kind: Kind, reason: string): string | undefined =>
     not_accepted: `GitHub did not accept the ${kind} as written; ${NONE[kind]}`,
     no_target: "there is no issue or pull request of that number in that repository that the person can see; nothing was posted",
     withdrawn: `the person took this back, or what it waited as has ended; ${NONE[kind]}`,
-    cancelled: "the person pressed cancel on the confirmation card; nothing was created",
-    unconfirmed: "the confirmation card ran out before the person confirmed on it; nothing was created. They can ask again",
-    superseded: "another issue was asked for in this conversation before this one was sent, and took its place; nothing was created of this one",
+    cancelled: `the person pressed cancel on the confirmation card; ${NONE[kind]}`,
+    unconfirmed: `it was not confirmed by the person on its card in time (or it was kept from before such cards); ${NONE[kind]}. They can ask again`,
+    revoked: `GitHub no longer takes the person's authorisation (it may have been taken away on GitHub); ${NONE[kind]}. If they ask again, they are asked to authorise anew first`,
+    changed_since_shown: `what would be done changed after it was put before the person (another account, another audience, or what it is on); ${NONE[kind]}. Call this again to put it before them as it is now`,
+    left: `the person is no longer in the chat this was asked in, so it was not put before them; ${NONE[kind]}`,
+    audience: `the repository was made public after the person confirmed, so more people would see this than they were shown; ${NONE[kind]}. Call this again to put it before them as it is now`,
+    superseded: `another ${kind} on the same thing was asked for in this conversation before this one was sent, and took its place; ${NONE[kind]}`,
     no_comment: "GitHub did not let the person comment there (the conversation may be locked, or they may not be allowed to); nothing was posted",
   })[reason];
 
@@ -1148,8 +1309,9 @@ export const memberKey = (person: string) => `connected:${person}`;
 export const githubCreateIssue: ConnectorTool = {
   name: "github_create_issue",
   description:
-    "Opens an issue on GitHub as the person who asked, in their own name. Only when they ask for one outright. `repo` is the whole owner/name. Where they wrote it whole themselves (owner/name, or its address on GitHub), it is created at once: nothing is asked of them but to authorise the first time, so do not ask them to confirm. Where they did not write it whole (the name in one message and the owner in another, a name this conversation makes plain, a yes to your own question), work out the one repository they mean and call this with it: do not ask them to type owner/name out. The system then puts the exact repository, title and body before them on a card only they see, and it is created only when they press confirm there; nothing they write in the chat confirms it (not \"yes\", not \"对\"), so do not ask them to confirm in words, and if they answer in words while the card is open, tell them to press it. To change the repository or the text, call this again with it as it should be: the earlier card stops working. If more than one repository could be meant, ask which first. Write `title` and `body` from what the person asked to have written, and from nothing else in this conversation. Where they point at a discussion here (as in: the discussion just now), that is what was said in it as ordinary messages, by them and by the others who took part in it. Where they point at something of their own (as in: the problem I mentioned), it is only what they themselves said: no one else's words or names. Either way nothing from other topics, nothing read from documents, and nothing from an answer that was given here under a condition (shown to you only as a note that one was delivered). Where it follows a piece of work they asked for, also from what that work found for this request. If it is not plain which matter they mean, ask which.",
+    "Opens an issue on GitHub as the person who asked, in their own name. Only when they ask for one. `repo` is the whole owner/name: work out the one repository they mean from the conversation and call this with it, without asking them to type owner/name out; if more than one could be meant, ask which first. Nothing is done until the person has seen it: the system puts exactly what would be done (the repository, the title, and the whole of the text) before them on a card only they see, and it is done only when they press confirm there. Nothing they write in the chat confirms it (not \"yes\", not \"对\"), so do not ask them to confirm in words; if they answer in words while the card is open, tell them to press it. To change anything, call this again as it should be: the earlier card stops working. The first time, they are also asked to authorise. Write `title` and `body` for what they asked for, from whatever they want it made of: what was said here, what you read for them, or what a piece of work found. If it is not plain which matter they mean, ask which.",
   effect: "act",
+  confirms: true,
   optional: true,
   // Also where several people talk: for the one who asked, as them.
   shared: true,
@@ -1163,8 +1325,9 @@ export const githubCreateIssue: ConnectorTool = {
 export const githubComment: ConnectorTool = {
   name: "github_comment",
   description:
-    "Posts a comment on an issue or a pull request on GitHub as the person who asked, in their own name (not a review of lines of code). Only when they ask for that outright, in a repository they named themselves (`repo`, as owner/name) and on the one they named (`number`). They are asked to authorise the first time; nothing else is asked of them before it is posted, so do not ask them to confirm. Write `body` from what the person asked to have written, and from nothing else in this conversation: where they point at a discussion here, what was said in it as ordinary messages, by them and by the others who took part; where they point at something of their own, only what they themselves said, and no one else's words or names. Either way nothing from other topics, and nothing from an answer that was given here under a condition. Where it follows a piece of work they asked for, which was to find the one to comment on, `number` is the one that work found, and `body` may draw on what it found for this request. A mention (@name) notifies that person only if the person who asked wrote it so themselves; any other is shown and notifies no one.",
+    "Posts a comment on an issue or a pull request on GitHub as the person who asked, in their own name (not a review of lines of code). Only when they ask for one. `repo` is the whole owner/name and `number` the issue or pull request: the one they mean, worked out from the conversation (or the one a piece of work they asked for found); if more than one could be meant, ask which first. Nothing is done until the person has seen it: the system puts exactly what would be done (the repository, which one it is on, and the whole of the text) before them on a card only they see, and it is done only when they press confirm there. Nothing they write in the chat confirms it (not \"yes\", not \"对\"), so do not ask them to confirm in words; if they answer in words while the card is open, tell them to press it. To change anything, call this again as it should be: the earlier card stops working. The first time, they are also asked to authorise. Write `body` for what they asked for, from whatever they want it made of. A mention (@name) notifies that person only if the person who asked wrote it so themselves; any other is shown and notifies no one.",
   effect: "act",
+  confirms: true,
   optional: true,
   shared: true,
   follows: true,
@@ -1242,19 +1405,6 @@ export function reposIn(text: string): string[] {
   return [...addresses, ...bare].map((found) => found.replace(/(\.git|[.\/])+$/i, "").toLowerCase());
 }
 
-/**
- * The issues and pull requests a text points at. With their repository: by address
- * (…/issues/12, …/pull/12) or as owner/name#12. Or by number alone (#12), which says nothing of
- * where.
- */
-function targetsIn(text: string): { whole: { repo: string; number: number }[]; bare: number[] } {
-  const addressed = [...text.matchAll(/https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)(?!\d)/gi)];
-  const rest = text.replace(/https?:\/\/\S+/gi, " ");
-  const short = [...rest.matchAll(/(?<![\w.\/-])([\w.-]+\/[\w.-]+)#(\d+)(?!\d)/g)];
-  const alone = [...rest.replace(/[\w.-]+\/[\w.-]+#\d+/g, " ").matchAll(/(?<![\w\/])#(\d+)(?!\d)/g)];
-  return { whole: [...addressed, ...short].map((found) => ({ repo: found[1].toLowerCase(), number: Number(found[2]) })), bare: alone.map((found) => Number(found[1])) };
-}
-
 async function attempt(kind: Kind, context: ToolContext, args: Record<string, unknown>, seen: { op?: () => Promise<Op | undefined> }): Promise<unknown> {
   const { env, origin, scope } = context;
   const none = NONE[kind];
@@ -1276,14 +1426,13 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   // (A call's number is one kind of thing's: what was kept under it as the other is not this.)
   if (kept && (kept.kind ?? "issue") !== kind) return changed(kind);
   const repo = kept?.repo ?? String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/+$/, "").toLowerCase();
-  let fresh: (Pick<Op, "title" | "body"> & Pick<Op, "kind" | "number">) | undefined;
-  let proposed = false;
+  let fresh: (Pick<Op, "title" | "body"> & Pick<Op, "kind" | "number" | "target">) | undefined;
   if (!kept) {
     // A new issue asked for here: whatever other one is still before the person to confirm in
     // this conversation (or confirmed and not sent) is over now, before anything about this one
     // is looked into. So it is over also where this one comes to nothing: named wrongly, too
     // long, in a repository that is not connected, or kept waiting on something else.
-    if (kind === "issue") await grant.retire(who, context.callId, scopeName(scope), context.sessionKey ?? "", { repo, title: String(args.title ?? "").trim(), raw: String(args.body ?? "").trim() });
+    await grant.retire(who, context.callId, scopeName(scope), context.sessionKey ?? "", { repo, title: String(args.title ?? "").trim(), raw: String(args.body ?? "").trim(), ...(kind === "comment" ? { kind, number: Number(args.number) } : {}) });
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
     const title = kind === "issue" ? String(args.title ?? "").trim() : "";
     const written = String(args.body ?? "").trim();
@@ -1300,14 +1449,10 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       if (index < context.said.length) context.relied?.("said", index);
       else context.relied?.("recent", index - context.said.length);
     };
-    // Which repository is the person's to say, not the model's: named whole in their own words (owner/name, or its address on GitHub).
+    // Whatever is asked for is put before the person whole and done only on their press (see Confirm): which
+    // repository it goes to is that card's to settle. Where they have named it whole themselves, the request
+    // rests on that message too.
     const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-    // Not named whole by them. For an issue they asked for in their own messages (at once, or to
-    // follow a piece of work), the repository the call names is then a proposal: it is put before
-    // them, with what would be sent, and nothing is created unless they confirm that very thing
-    // (see Confirm). For a comment it stays theirs to name.
-    proposed = named < 0 && kind === "issue" && context.said.length > 0;
-    if (named < 0 && !proposed) return { error: `the person has not named that repository themselves; ${none}. Ask them which repository they mean (as owner/name)` };
     if (context.after) {
       // After a piece of work: in the repository that work was given to look into, and no other
       // the person has spoken of.
@@ -1322,59 +1467,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
         if (short) return { error: `the work ${short}, so it has not shown that there is no such issue; nothing was created. Tell the person what it did find and that it could not be found out whether there is one already; they can ask again` };
       }
     }
-    if (kind === "issue" && proposed) {
-      // Nothing of theirs names it: the request rests on what they asked just now.
-    } else if (kind === "issue") relied(named);
-    // After a piece of work they asked for, which was to find which one: that is the work's to
-    // say, in the repository they named. (Whether it is there is seen with their own token.)
-    else if (context.after) relied(named);
-    else {
-      // So with which one is commented on, and the two go together: the one they pointed at in
-      // that repository (its address, or owner/name#12). A number by itself (#12) is of the
-      // repository only where they have named no other; never one repository's name with a
-      // number they wrote of another.
-      // Which repository a number by itself is of: the one the same message names, if it names
-      // one; if it names none, the only one they have named at all.
-      const everywhere = [...new Set(own.flatMap((each) => reposIn(each.text)))];
-      const of = (text: string) => {
-        const here = [...new Set(reposIn(text))];
-        return here.length === 1 ? here[0] : here.length === 0 && everywhere.length === 1 ? everywhere[0] : undefined;
-      };
-      // What they point at now, worked out from their words before the call is looked at: if they
-      // point at anything this time, it is that and nothing they pointed at before (they may have
-      // changed their mind, to another number or another repository). Only where what they say
-      // now points at nothing is what they said shortly before taken, by the same reading.
-      const pointsOf = (from: number, to: number) =>
-        own.slice(from, to).flatMap((each, at) => {
-          const found = targetsIn(each.text);
-          return [...found.whole.map((one) => ({ ...one, index: from + at, plain: true })), ...found.bare.map((bare) => ({ repo: of(each.text), number: bare, index: from + at, plain: false }))];
-        });
-      const now = pointsOf(0, context.said.length);
-      // Going on from before: within the repository they name now, if they name one; and it is
-      // the one they pointed at last, in the latest of their earlier messages that points at
-      // anything there. Not whichever of the things they spoke of the call happens to name.
-      const here = new Set(context.said.flatMap((each) => reposIn(each.text)));
-      const within = (found: ReturnType<typeof pointsOf>) => found.filter((each) => here.size === 0 || (each.repo !== undefined && here.has(each.repo)));
-      // Written as a reply: what they replied to says which, before anything else they said. The
-      // message of their own nearest up the chain of replies; if that points at nothing (or it
-      // was not theirs, or is not here), it is not guessed at from what else was said.
-      const replied = context.said.flatMap((each) => [each.data.replies_to, ...chainLevels(each.data).map((level) => level.subject)]).filter((subject): subject is string => typeof subject === "string");
-      const parent = replied.map((subject) => own.findIndex((each, index) => index >= context.said.length && typeof each.data.message_id === "string" && subject.endsWith(`:message:${each.data.message_id}`))).find((index) => index >= 0);
-      const before = within(pointsOf(context.said.length, own.length));
-      const last = replied.length > 0 ? (parent === undefined ? [] : within(pointsOf(parent, parent + 1))) : before.filter((each) => each.index === Math.max(...before.map((one) => one.index)));
-      const points = now.length > 0 ? now : last;
-      const meant = points.find((each) => each.repo === repo && each.number === number);
-      // (Several at once, in that message, and it is not plain which of them is gone on with.)
-      const several = now.length === 0 && new Set(last.map((each) => `${each.repo}#${each.number}`)).size > 1;
-      if (!meant || several) {
-        if (points.some((each) => each.number === number && each.repo === undefined)) return { error: `the person named more than one repository, and it is not plain which of them #${number} is in; nothing was posted. Ask them which one they mean (as owner/name#${number}, or by its address)` };
-        if (several) return { error: "the person pointed at more than one issue or pull request before, and it is not plain which of them they mean now; nothing was posted. Ask them which one (as owner/name#number, or by its address)" };
-        if (now.length === 0 && replied.length > 0 && last.length === 0) return { error: "the person wrote this as a reply, and what they replied to does not say which issue or pull request; nothing was posted. Ask them which one they mean (as owner/name#number, or by its address)" };
-        return { error: `that is not the issue or pull request the person pointed at ${now.length > 0 ? "this time" : replied.length > 0 ? "in what they replied to" : "last"} (they say which as owner/name#${number}, or by its address); nothing was posted. Ask them which one they mean` };
-      }
-      relied(meant.index);
-      if (!meant.plain) relied(named);
-    }
+    if (named >= 0) relied(named);
     // In their name, a mention notifies someone only where they typed it so themselves: in what
     // they asked this time, or in an earlier message of theirs that this rests on. Which names
     // those are is what the chat connector noted of each message as it arrived, while it still
@@ -1404,30 +1497,37 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (repository === "not_connected" || (kept && kept.repo_id !== repository.id)) return { error: `that repository is not one this organisation has connected here (the GitHub App is not installed for it), so nothing is done there; ${none}` };
 
   // What is put before them to confirm is put there whole: one too long for a card is not shortened, and not sent on the strength of part of it.
-  if (!kept && proposed && !confirmable(repository.name, fresh!.title, fresh!.body)) {
-    return { error: `the person has not written that repository out whole themselves, so the issue has to be shown to them to confirm first, and this one is too long to be shown whole on a card; ${none}. Make the body shorter and call this again; or, if they write the repository out themselves (as owner/name), it needs no card` };
+  if (!kept && !confirmable(repository.name, fresh!.title, fresh!.body)) {
+    return { error: `what is done in the person's name is shown to them whole to confirm first, and this is too long to be shown whole on a card; ${none}. Make it shorter and call this again` };
   }
   const place = { session: context.sessionKey ?? "", where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
-  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, kind === "issue" ? { ...place, ...(proposed ? { confirm: { name: repository.name, raw: String(args.body ?? "").trim() } } : {}) } : undefined);
-  let op = kept ?? (await begin());
+  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { ...place, confirm: { name: repository.name, raw: String(args.body ?? "").trim() } });
+  let op = kept ? ((await grant.confirmKept(context.callId, { ...place, name: repository.name })) ?? kept) : await begin();
   // Exactly this is kept as before the person on a card. That is so only while a request here waits on that card:
   // one kept there whose wait was never kept here (the answer to keeping it was lost, say) is before nobody. It is
   // over, and this is put before them afresh.
-  if (typeof op === "object" && "same" in op && context.waits && !context.waits(`github.confirm.${name}.${op.same}`)) {
+  if (typeof op === "object" && "same" in op && standing.authorised === true && context.waits && !context.waits(`github.confirm.${name}.${op.same}`)) {
     await grant.confirmUnshown(op.same);
     op = await begin();
   }
   if (op === "full") return { error: `too many issues and comments were asked for and are still being kept track of for this person; ${none}. Try again later` };
-  if ("same" in op) return { error: "exactly this issue is already before the person on a confirmation card, and only their pressing confirm on it has it created; nothing was created and no new card was sent. Nothing they write in the chat confirms it: tell them to press 「确认创建」 (or 「取消」) on that card" };
+  // (Exactly this already waits for them to authorise: nothing new is begun, and they are shown nothing more.)
+  if ("same" in op && standing.authorised !== true) return { error: `exactly this ${kind} already waits for the person to authorise on GitHub, by the link they were sent; ${NONE[kind]} and nothing new was started` };
+  if ("same" in op) return { error: `exactly this ${kind} is already before the person on a confirmation card, and only their pressing confirm on it has it done; ${NONE[kind]} and no new card was sent. Nothing they write in the chat confirms it: tell them to press 「${kind === "comment" ? "确认发表" : "确认创建"}」 (or 「取消」) on that card` };
   if (op.generation !== standing.generation) return changed(kind);
   // Put before the person to confirm, and not confirmed (yet): nothing is sent. While it is
   // before them the request waits on that, as it would on their authorisation: the card goes to
   // them alone (where they asked if it can be shown to them alone there, directly otherwise), and
   // once they have pressed confirm this same call is made again and goes on from here.
-  if (op.confirm && op.confirm.state !== "approved") {
-    if (op.stage === "failed") return { error: why(kind, op.why ?? "") ?? "the issue was not created" };
-    if (op.confirm.state !== "shown" || Date.now() >= Math.min(op.confirm.expires_at, op.deadline)) return { error: why(kind, "unconfirmed") };
-    return { waiting: { on: "confirmation", subject: name, condition: `github|confirm|${name}|${op.confirm.id}`, generation: op.generation, until: Math.min(op.confirm.expires_at, op.deadline), interaction: `github.confirm.${name}.${op.confirm.id}`, ...(scope.kind === "chat" ? { privately: "here" as const } : {}), request: { repo: op.repo, title: op.title } } } satisfies Waiting;
+  // (Only once they have authorised: the card says as whom, to whom and on what, as their own token sees it. Before
+  // that, they are asked to authorise, below; once they have, this same call is made again and the card is shown.)
+  if (op.confirm && op.confirm.state !== "approved" && op.stage !== "failed" && standing.authorised === true) {
+    // (Its time to be confirmed in starts now that it can be put before them: not while they were authorising.)
+    const from = await grant.confirmFrom(context.callId);
+    if (from?.confirm) op = from;
+    const confirm = op.confirm!;
+    if (confirm.state !== "shown" || Date.now() >= Math.min(confirm.expires_at, op.deadline)) return { error: why(kind, "unconfirmed") };
+    return { waiting: { on: "confirmation", subject: name, condition: `github|confirm|${name}|${confirm.id}`, generation: op.generation, until: Math.min(confirm.expires_at, op.deadline), interaction: `github.confirm.${name}.${confirm.id}`, ...(scope.kind === "chat" ? { privately: "here" as const } : {}), request: op.kind === "comment" ? { repo: op.repo, number: op.number } : { repo: op.repo, title: op.title } } } satisfies Waiting;
   }
   // (One left as not known is looked for again, where there is a token to look with.)
   const done = op.stage === "posted" || op.stage === "failed" ? op : standing.authorised === "later" ? "later" : standing.authorised || op.stage === "lost" ? await grant.post(context.callId) : "unauthorised";
@@ -1532,10 +1632,10 @@ export async function grantPressed(env: Env, source: string, by: Presser, press:
   if (!decided) return undefined;
   const { state, first } = decided;
   if (state === "approved") return { ok: true, say: first ? "已确认，正在提交。结果会回到你提出请求的地方" : "已经确认过了，不会重复提交" };
-  if (state === "cancelled") return first ? { ok: true, say: "已取消，不会创建 issue" } : { ok: false, say: "这张卡片已经取消，不会创建 issue。需要的话请重新提出" };
+  if (state === "cancelled") return first ? { ok: true, say: "已取消，不会提交" } : { ok: false, say: "这张卡片已经取消，没有提交。需要的话请重新提出" };
   if (state === "sent") return { ok: false, say: "已经提交了，无法取消" };
-  if (state === "superseded") return { ok: false, say: "这份草稿已经被之后的请求取代，这张卡片不再有效，没有创建 issue" };
-  return { ok: false, say: "这张卡片已经失效，没有创建 issue。需要的话请重新提出" };
+  if (state === "superseded") return { ok: false, say: "这份草稿已经被之后的请求取代，这张卡片不再有效，没有提交" };
+  return { ok: false, say: "这张卡片已经失效，没有提交。需要的话请重新提出" };
 }
 
 /** Whether the tool is for whoever wrote this message: written to the agent, through a chat app of a tenant, on a deployment where this is set up. */
@@ -1547,7 +1647,12 @@ export async function grantOffers(env: Env, event: InboundEvent): Promise<string
 
 export async function grantInvitation(env: Env, interaction: string): Promise<Invitation | null | undefined> {
   const confirms = CONFIRMS.exec(interaction);
-  if (confirms) return env.GITHUB_GRANTS.getByName(confirms[1]).confirmCard(confirms[2]);
+  if (confirms) {
+    const card = await env.GITHUB_GRANTS.getByName(confirms[1]).confirmCard(confirms[2]);
+    // Nothing is sent now, and it is certain that nothing was: tried again later.
+    if (card && "later" in card) throw new DeliveryDeferred("what the card is to show could not all be found out just now", card.later, true);
+    return card;
+  }
   const found = /^github\.([0-9a-f]{64})\.([A-Za-z0-9_-]{20,100})$/.exec(interaction);
   return found ? env.GITHUB_GRANTS.getByName(found[1]).card(found[1], found[2]) : undefined;
 }

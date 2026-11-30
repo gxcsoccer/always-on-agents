@@ -100,7 +100,7 @@ export interface RunnerHost {
   quoted(connector: string, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
   /** Pictures people sent, fetched through the connector they came by: null for each that cannot be had. Never throws. */
   pictures(connector: string, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]>;
-  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "readOnlyWork" | "record" | "indexed" | "promised" | "told">;
+  readonly requests: Pick<Requests, "continuationOf" | "draft" | "mayNotDisclose" | "endRequest" | "guards" | "over" | "basis" | "resumed" | "cancellable" | "askedFor" | "resume" | "readsOf" | "record" | "indexed" | "promised" | "told">;
   readonly outbox: Pick<Outbox, "notify" | "notice" | "scrub" | "whereTo" | "names" | "fixedLine">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
@@ -1631,8 +1631,8 @@ export class Runner {
 
   /**
    * Whether a tool may be used in this run now. Before the run has read outside text: any tool it
-   * has. After: the reply to the person, a connector's tools that only read, and, in a run that
-   * follows a piece of work and has read only that work's words, what was named to follow it. That is a list of
+   * has. After: the reply to the person, a connector's tools that only read, and those that do
+   * nothing until the person confirms the very thing (`confirms`). That is a list of
    * what is allowed, not of what is forbidden, so a tool added later is refused until it is put on
    * it.
    */
@@ -1645,16 +1645,13 @@ export class Runner {
     // A run with a call that has to wait is held to the same as one that has read.
     if (!this.sawOutside(runId) && closed !== "waited") return true;
     if (name === "send_message") return true;
-    // What the person named to follow a piece of work is done with what that work found: a run that brings its
-    // result, and whose every noted read from outside is shown to be that work's own words, may still use those tools.
-    // (Not one that also read something else, or something that cannot be told to be that; nor one held because a call
-    // of it has to wait.)
-    if (closed !== "waited") {
-      const after = this.following(runId);
-      if (after?.tools.includes(name) && this.#b.requests.readOnlyWork(runId, after.task)) return true;
-    }
+    // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
+    // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
+    // the piece of work whose result it brings. (Not in a run held because a call of it has to wait.)
     const acting = this.actingFor(runId);
-    return acting !== undefined && toolsIn(acting, this.#b.toolsOf).some((each) => each.name === name && each.effect === "read");
+    const after = acting === undefined && closed !== "waited" ? this.following(runId) : undefined;
+    const tools = acting !== undefined ? toolsIn(acting, this.#b.toolsOf) : after ? toolsIn(after.acting, this.#b.toolsOf).filter((each) => after.tools.includes(each.name)) : [];
+    return tools.some((each) => each.name === name && (each.effect === "read" || (each.confirms === true && closed !== "waited")));
   }
 
   /**

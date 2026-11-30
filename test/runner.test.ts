@@ -124,7 +124,6 @@ function bench(state: DurableObjectState) {
       told: () => true,
       resume: async (event: InboxRow) => (log.push(["resume", event.source_id]), undefined),
       // As the requests part has it: what the run noted it read, each thing once.
-      readOnlyWork: (runId: string, task: string) => ((noted) => noted.length > 0 && noted.every((each) => each.work === task && each.tool === undefined))(JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { work?: string; tool?: string }[]),
       readsOf: (runId: string) => [...new Map((JSON.parse(store.meta(`sources:${runId}`) ?? "[]") as { connector: string; tool: string; args: string; identity: string }[]).map((each) => [each.identity, { connector: each.connector, tool: each.tool, args: each.args, identity: each.identity }])).values()],
     } as unknown as RunnerHost["requests"],
     reminders: { claim: (_run: unknown, asked: string[], target: unknown) => (log.push(["claim", asked, target]), []) } as never,
@@ -1149,6 +1148,28 @@ describe("the run loop, by itself", () => {
         expect(["send_message", "feishu_read_document", "feishu_write", "dispatch_task", "memory_write"].map((name) => runner.mayUse(id, name))).toEqual([true, true, false, false, false]);
         store.sql.exec("UPDATE runs SET closed = 'settled' WHERE id = ?", id);
         expect(["send_message", "feishu_read_document", "dispatch_task"].map((name) => runner.mayUse(id, name))).toEqual([false, false, false]);
+      });
+    });
+
+    it("may still use, once it has read text from outside, a tool that does nothing until the person confirms the very thing; not another that acts, and neither while a call of it waits", async () => {
+      await within(async ({ runner, event, store, settings, outside }) => {
+        settings.connectorTools = [
+          { name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool,
+          { name: "feishu_write", effect: "act", description: "", parameters: {} } as unknown as ConnectorTool,
+          { name: "github_create_issue", effect: "act", confirms: true, description: "", parameters: {} } as unknown as ConnectorTool,
+        ];
+        event("hello");
+        const id = (await runner.next())!;
+        const may = () => ["send_message", "feishu_read_document", "feishu_write", "github_create_issue", "dispatch_task"].map((name) => runner.mayUse(id, name));
+        expect(may()).toEqual([true, true, true, true, true]);
+        // Having read from outside.
+        outside.add("c1");
+        expect(may()).toEqual([true, true, false, true, false]);
+        // A call of it waits: only replying and reading.
+        store.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ?", id);
+        expect(may()).toEqual([true, true, false, false, false]);
+        outside.delete("c1");
+        expect(may()).toEqual([true, true, false, false, false]);
       });
     });
 

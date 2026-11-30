@@ -978,22 +978,6 @@ export class Requests implements Wakes {
     return [...new Map(whole.map((each) => [each.identity, { connector: each.connector, tool: each.tool, args: each.args, identity: each.identity }])).values()];
   }
 
-  /**
-   * Whether everything this run is noted to have read from outside is the words of one piece of
-   * work, read under its condition (see RunTools' reading of a task): shown of each thing noted,
-   * and of at least one. Anything noted otherwise (a connector's read, one noted before it was
-   * kept which work a read was of, something that cannot be told) and it is not so.
-   */
-  readOnlyWork(runId: string, task: string): boolean {
-    let noted: unknown;
-    try {
-      noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]");
-    } catch {
-      return false;
-    }
-    return Array.isArray(noted) && noted.length > 0 && noted.every((each) => each !== null && typeof each === "object" && (each as { work?: unknown }).work === task && (each as { tool?: unknown }).tool === undefined);
-  }
-
   /** What this run's reads were made under. */
   guards(runId: string): Guard[] {
     const noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]") as (Source & { until?: unknown })[];
@@ -1053,7 +1037,7 @@ function told(waiting: Continuation): string {
 }
 
 /** Which request and way in such a message is about, from its name. */
-function toldOf(idem: string): { interaction: string; request: string } | undefined {
+export function toldOf(idem: string): { interaction: string; request: string } | undefined {
   if (!idem.startsWith("invited:")) return undefined;
   try {
     const [interaction, request] = JSON.parse(idem.slice("invited:".length)) as unknown[];

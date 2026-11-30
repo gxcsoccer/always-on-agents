@@ -199,15 +199,20 @@ export function isOurs(found: { body?: string; user?: { login?: string } }, mark
 async function refused(response: Response, doing: string): Promise<never> {
   const text = await response.text().catch(() => "");
   const said = `GitHub returned ${response.status} ${doing}: ${text.slice(0, 200)}`;
+  const notBefore = retryAt(response, text);
+  throw notBefore ? new DeliveryDeferred(said, notBefore) : new Error(said);
+}
+
+/** When GitHub says it may be asked again, for an answer that held it off (a rate limit), from that answer and what it said; undefined for any other answer. */
+export function retryAt(response: Response, text: string): number | undefined {
+  if (response.ok) return undefined;
   const after = Number(response.headers.get("retry-after"));
   const reset = response.headers.get("x-ratelimit-remaining") === "0" ? Number(response.headers.get("x-ratelimit-reset")) * 1_000 : NaN;
   // GitHub's own time where it gives one. Throttled without one (a secondary rate limit), its
   // guidance is to wait at least a minute. An ordinary refusal, such as a missing permission, is
   // not slowed down.
   const throttled = response.status === 429 || (response.status === 403 && /secondary rate limit|abuse detection/i.test(text));
-  const notBefore =
-    Number.isFinite(after) && after > 0 ? Date.now() + after * 1_000 : Number.isFinite(reset) && reset > Date.now() ? reset : throttled ? Date.now() + SECONDARY_LIMIT_WAIT_MS : undefined;
-  throw notBefore ? new DeliveryDeferred(said, notBefore) : new Error(said);
+  return Number.isFinite(after) && after > 0 ? Date.now() + after * 1_000 : Number.isFinite(reset) && reset > Date.now() ? reset : throttled ? Date.now() + SECONDARY_LIMIT_WAIT_MS : undefined;
 }
 
 /** Whether GitHub asked for the next request to wait. */

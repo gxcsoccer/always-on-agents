@@ -267,16 +267,19 @@ describe("the outbox, by itself", () => {
       await within(async ({ outbox, row, set, gates }) => {
         outbox.enqueue("i", SESSION, null, "authorise", undefined, undefined, { interaction: "int:1" });
         outbox.enqueue("after", SESSION, null, "next in line");
-        // Told to come back in ten minutes; while someone still waits on it, that is kept, and what follows waits its turn.
+        // Said of it (that it went, or did not): kept behind it.
+        outbox.enqueue(`invited:${JSON.stringify(["int:1", "r1"])}`, SESSION, null, "it was sent to you");
+        // Told to come back in ten minutes; while someone still waits on it, that is kept, and it steps aside meanwhile:
+        // what has nothing to do with it goes out; what is said of it waits behind it.
         set("i", { started: 1, attempts: 1, next_at: Date.now() + 600_000 });
         await outbox.flush();
         expect(row("i").status).toBe("pending");
-        expect(row("after").status).toBe("pending");
-        // The last one waiting on it has gone: it is set aside now, and the queue moves on.
+        expect(row("after").status).toBe("sent");
+        expect(row(`invited:${JSON.stringify(["int:1", "r1"])}`).status).toBe("pending");
+        // The last one waiting on it has gone: it is set aside for good.
         gates.i = "void";
         await outbox.flush();
         expect(row("i").status).toBe("void");
-        expect(row("after").status).toBe("sent");
       });
     });
 
@@ -306,6 +309,23 @@ describe("the outbox, by itself", () => {
           expect(delivered).toEqual([]);
           expect(row("i")).toMatchObject({ status: "unverified" });
           expect(shown).toEqual([["i", "unknown"]]);
+        });
+      });
+
+      it("steps aside the moment it is put off, so that one flush (an alarm, with nobody writing) sends what does not concern it", async () => {
+        await within(async ({ outbox, row, channel }) => {
+          const told = `invited:${JSON.stringify(["int:1", "r1"])}`;
+          outbox.enqueue("i", SESSION, null, "confirm", undefined, undefined, { interaction: "int:1", target: ONCE });
+          outbox.enqueue(told, SESSION, null, "it was sent to you");
+          outbox.enqueue("notice", SESSION, null, "an announcement");
+          const later = Date.now() + 60_000;
+          channel.i = fails(new DeliveryDeferred("not yet", later, true));
+          await outbox.flush();
+          expect(row("i")).toMatchObject({ status: "pending", attempts: 0 });
+          expect(row("notice").status).toBe("sent");
+          expect(row(told).status).toBe("pending");
+          // Woken next for the card, not at once for what waits behind it.
+          expect(outbox.nextWakeAt(Date.now())).toBe(later);
         });
       });
 
@@ -797,6 +817,20 @@ describe("the outbox, by itself", () => {
         set("m1", { next_at: 9_000 });
         set("m2", { next_at: 1_000 });
         expect(outbox.nextWakeAt(0)).toBe(9_000);
+      });
+    });
+
+    it("goes by what can go out: a way in counts by its own time, and what is said of it waits with it", async () => {
+      await within(({ outbox, set }) => {
+        outbox.enqueue("i", SESSION, null, "confirm", undefined, undefined, { interaction: "int:1" });
+        outbox.enqueue(`invited:${JSON.stringify(["int:1", "r1"])}`, SESSION, null, "told");
+        outbox.enqueue("m1", SESSION, null, "one");
+        outbox.enqueue("m2", SESSION, null, "two");
+        set("i", { next_at: 9_000 });
+        set(`invited:${JSON.stringify(["int:1", "r1"])}`, { next_at: 0 });
+        set("m1", { next_at: 4_000 });
+        set("m2", { next_at: 1_000 });
+        expect(outbox.nextWakeAt(0)).toBe(4_000);
       });
     });
 
