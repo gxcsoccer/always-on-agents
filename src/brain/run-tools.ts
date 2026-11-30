@@ -56,7 +56,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice">;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
@@ -287,11 +287,12 @@ export class RunTools {
         }
         const given = carried ? (JSON.parse(carried.args) as Record<string, unknown>) : asked;
         // In place of a request that still waits: that one ends in the same step this one is kept
-        // or done. Ending a request changes something, so it needs what calling one off needs,
-        // decided here and before anything is read: a run that has read outside text may not.
+        // or done. Ending a request changes something, so it needs what calling one off needs. In a
+        // run that has read outside text, only one the person's own words single out (see
+        // Requests.mayReplaceAfterRead): ending it only narrows what is done in their name.
         const replacing = !carried && typeof replaces === "string" && replaces !== "";
-        if (replacing && !this.#b.mayUse(run.id, "cancel_request")) throw new Error(READ_OUTSIDE);
-        const replaced = replacing ? this.#b.requests.mayCancel(run, replaces as string, callId) : undefined;
+        const afterRead = replacing && !this.#b.mayUse(run.id, "cancel_request");
+        const replaced = replacing ? (afterRead ? this.#b.requests.mayReplaceAfterRead(run, replaces as string) : this.#b.requests.mayCancel(run, replaces as string, callId)) : undefined;
         // Which earlier messages of the person the tool acted on, as it says itself.
         const relied = new Set<number>();
         const named = new Set<number>();
@@ -349,7 +350,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;

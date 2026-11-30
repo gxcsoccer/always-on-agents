@@ -4407,6 +4407,76 @@ describe("acting on GitHub as the person who asked, at once", () => {
     expect(world.writes).toEqual([]);
   });
 
+  it("withdraws what waits on her authorising when, having read something first, she has another thing done in its place", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    reported(PUBLIC, 3, "别的仓库里的");
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request = toolOutputs()[0].request;
+    // Text from outside is read first in this run; then the other in its place, naming the one that waits.
+    model.replies(
+      [call("github_read", { repo: PUBLIC, what: "search", query: "别的" })],
+      [call("github_create_issue", { repo: "nobody/unlinked", title: TITLE, body: BODY, replaces: request })],
+      ...done("那个仓库没接入，原来的也不提了"),
+    );
+    await alone.says("原来那个仓库不要提了，改到 nobody/unlinked，先看看 acme/site 里有没有类似的");
+    const outs = modelCalls.at(-1).input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output));
+    expect(JSON.stringify(outs)).toContain("not one this organisation has connected");
+    expect((await rowsOf(alone.stub, "SELECT status FROM continuations WHERE id = ?", request))[0].status).toBe("cancelled");
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(world.writes).toEqual([]);
+  });
+
+  it("does not, having read something first, end one of two that wait in another's place where her words do not say which", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    reported(PUBLIC, 3, "别的仓库里的");
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const first = toolOutputs()[0].request;
+    model.replies([proposes(PUBLIC, "第二个", "也要")], [say("")]);
+    await alone.says(`另外在 ${PUBLIC} 也提一个：第二个`);
+    model.replies([call("github_read", { repo: PUBLIC, what: "search", query: "别的" })], [call("github_create_issue", { repo: "nobody/unlinked", title: TITLE, body: BODY, replaces: first })], ...done("没办成"));
+    await alone.says("改到 nobody/unlinked，先看看 acme/site 里有没有类似的");
+    const outs = modelCalls.at(-1).input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output));
+    expect(JSON.stringify(outs)).toContain("does not single out that request");
+    expect((await rowsOf(alone.stub, "SELECT status FROM continuations WHERE id = ?", first))[0].status).toBe("waiting");
+  });
+
+  it("does each of two things she asks for one after the other while the first waits on her authorising", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    model.replies([proposes(PUBLIC, "另一个仓库的", "也要")], [say("")]);
+    await alone.says(`另外在 ${PUBLIC} 也提一个：另一个仓库的`);
+    model.replies(...done("都建好了"), ...done("都建好了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(world.writes.map((each) => each.body.title).sort()).toEqual(["另一个仓库的", TITLE].sort());
+  });
+
+  it("asks anew for one she called off while it waited and then asked for again, the same", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request = toolOutputs()[0].request;
+    model.replies([call("cancel_request", { request_id: request })], ...done("好，不提了"));
+    await alone.says("算了，不提了");
+    expect((await rowsOf(alone.stub, "SELECT status FROM continuations WHERE id = ?", request))[0].status).toBe("cancelled");
+    // The same again: a request of its own that waits, and done once she authorises.
+    model.replies([proposes()], [say("")]);
+    await alone.says("还是提吧，就刚才那条");
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    model.replies(...done("建好了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(created().map((each) => each.body.title)).toEqual([TITLE]);
+  });
+
   it("is one issue for the same one asked for again while it waits on her authorising; another one, or the same once the first is done, is its own", async () => {
     const ann = someone();
     const alone = ann.at();
@@ -4447,6 +4517,24 @@ describe("acting on GitHub as the person who asked, at once", () => {
     expect(JSON.stringify(again)).not.toContain("issuecomment");
     expect(again).toMatchObject({ done: true });
     expect(world.commentWrites).toHaveLength(1);
+  });
+
+  it("says of one made again under the same call only that it was done, once she can no longer see the repository", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const grant = await ann.grant();
+    const alone = ann.at();
+    await begun(grant, ann.who, "call_hidden_1", { repo: PRIVATE, repo_id: 102, private: true, title: "私有的标题", body: "" });
+    model.replies([call("github_create_issue", { repo: PRIVATE, title: "私有的标题", body: "" }, "call_hidden_1")], ...done("好"));
+    await alone.says(`在 ${PRIVATE} 提个 issue：私有的标题`);
+    expect(toolOutputs()[0]).toMatchObject({ created: true });
+    // The same call again, once she can no longer see it (the organisation still can).
+    world.strangers.add(ann.account);
+    model.replies([call("github_create_issue", { repo: PRIVATE, title: "私有的标题", body: "" }, "call_hidden_1")], ...done("好"));
+    await alone.says(`在 ${PRIVATE} 提个 issue：私有的标题`);
+    expect(toolOutputs()[0]).toMatchObject({ done: true });
+    expect(JSON.stringify(toolOutputs()[0])).not.toContain("acme/core/issues/");
+    expect(world.writes.filter((each) => each.body.title === "私有的标题")).toHaveLength(1);
   });
 
   it("checks her authorisation again before saying of the same one asked twice in a run what it is", async () => {

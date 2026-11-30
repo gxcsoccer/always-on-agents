@@ -383,6 +383,12 @@ export class GithubGrant extends DurableObject<Env> {
     return { repo_id: seen.repo_id, ...(seen.installation ? { installation: seen.installation } : {}), login: me.login };
   }
 
+  /** Ends one not sent yet, whose request no longer waits for it (called off, ended or run out): it is never sent after this. */
+  async withdraw(call: string): Promise<void> {
+    const op = await this.op(call);
+    if (op?.stage === "asked") await this.ctx.storage.put(`op:${call}`, { ...op, stage: "failed", why: "withdrawn" } satisfies Op);
+  }
+
   /** For the operator: whether there is a grant and for which account. Never a token, nor what was asked. */
   async status(): Promise<{ authorised: boolean; account?: number; login?: string; pending: number; issues: Record<string, number> }> {
     const stored = await this.#load();
@@ -1209,7 +1215,25 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
 
   // Done in their name once they have asked for it: the model's judgement of what they asked is trusted, and nothing
   // is put before them on a card first (the user's decision, RFC #170). What it is checked against is checked when it is sent.
-  const begun = kept ?? (await grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { run: context.run, session: context.sessionKey }));
+  const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { run: context.run, session: context.sessionKey });
+  let begun = kept ?? (await begin());
+  // The same, asked for in an earlier turn and not sent: that one only while the request it was asked under still
+  // waits. One whose request was called off, ended or ran out is over (never sent after this), and this is its own.
+  if (typeof begun === "object" && "same" in begun && context.stillWaits) {
+    const earlier = await grant.op(begun.same);
+    if (earlier?.stage === "asked" && earlier.run !== context.run && !context.stillWaits(begun.same)) {
+      await grant.withdraw(begun.same);
+      begun = await begin();
+    }
+  }
+  // What was done before is said of as it is (its title, its link) only under the authorisation that stands and to
+  // someone who can see it now; otherwise only that it was done. Every receipt kept from before goes through this.
+  const disclosed = async (earlier: Op, note?: string) => {
+    const seeing = standing.authorised === true && earlier.generation === standing.generation ? await grant.sees(earlier.repo, earlier.repo_id).catch(() => "unreachable" as const) : undefined;
+    const made = typeof seeing === "object" ? receipt(earlier, repository.name) : undefined;
+    if (!made) return doneUnsaid(kind, "it could not be told just now that the person may still see it here");
+    return note ? { ...made, note: `${note} ${made.note}` } : made;
+  };
   if (begun === "full") return { error: `too many issues and comments were asked for and are still being kept track of for this person; ${none}. Try again later` };
   // Exactly this was asked for already (in this run, or earlier in this conversation and not done yet): that one, and
   // nothing new is begun. It is sent, where it is not yet and may be now, under its own call; what it is is said only
@@ -1222,14 +1246,14 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       if (typeof sent === "object") earlier = sent;
     }
     if (earlier?.stage !== "posted") return { error: `exactly this ${kind} was already asked for; nothing new was started. ${earlier?.stage === "failed" ? `It was not done: ${why(kind, earlier.why ?? "") ?? NONE[kind]}` : "Whether it was done is not known yet"}` };
-    const seeing = standing.authorised === true && earlier.generation === standing.generation ? await grant.sees(earlier.repo, earlier.repo_id).catch(() => "unreachable" as const) : undefined;
-    const made = typeof seeing === "object" ? receipt(earlier, repository.name) : undefined;
-    return made ? { ...made, note: `Exactly this was already asked for and done once; nothing more was sent. ${made.note}` } : doneUnsaid(kind, "it could not be told just now that the person may still see it here");
+    return disclosed(earlier, "Exactly this was already asked for and done once; nothing more was sent.");
   }
   const op = begun;
+  // Done already under this very call (made again: a request carried on, say): said of as above, never sent again.
+  if (op.stage === "posted") return disclosed(op);
   if (op.generation !== standing.generation) return changed(kind);
   // (One left as not known is looked for again, where there is a token to look with.)
-  const done = op.stage === "posted" || op.stage === "failed" ? op : standing.authorised === "later" ? "later" : standing.authorised || op.stage === "lost" ? await grant.post(context.callId) : "unauthorised";
+  const done = op.stage === "failed" ? op : standing.authorised === "later" ? "later" : standing.authorised || op.stage === "lost" ? await grant.post(context.callId) : "unauthorised";
   if (done === undefined) return changed(kind);
   // Once it was sent, or may have been, nothing that fails afterwards says that it was not created.
   if ((op.stage === "posting" || op.stage === "lost") && typeof done === "string") return { error: uncertain(kind) };

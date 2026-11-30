@@ -452,6 +452,8 @@ export interface ToolContext {
    * is so.
    */
   waits?(interaction: string): boolean;
+  /** Whether a request of this conversation, by its id, still waits (or is being carried on): not called off, ended or run out. */
+  stillWaits?(request: string): boolean;
   /**
    * To be called by a tool that has read something, before it returns: the call that would read
    * the same thing again, in the tool's own canonical form, and a name for the very thing that
