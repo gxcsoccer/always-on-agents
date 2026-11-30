@@ -31,12 +31,17 @@ const clip = (text: unknown) => {
   return whole.length > MAX_TEXT ? `${whole.slice(0, MAX_TEXT)}\n…(cut; ${whole.length - MAX_TEXT} more characters)` : whole;
 };
 const ok = (status: number) => status >= 200 && status < 300;
+/**
+ * Not known just now, with which step it was (no words of what was asked or read): said to the model, and logged for
+ * whoever operates this, so that "not just now" can be told apart from step to step.
+ */
+const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, step });
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
 function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[]): Record<string, unknown> {
   const [first, second] = answers;
   if (first.status === 404 || first.status === 410) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
-  if (!ok(first.status)) return { error: LATER };
+  if (!ok(first.status)) return later(`answer ${first.status}`);
   const body = first.body as Record<string, any> | null;
   if (asked.what === "search") {
     const rows = Array.isArray(body?.items) ? (body!.items as any[]) : undefined;
@@ -136,7 +141,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
   const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-  if (repository === "unknown") return { error: LATER };
+  if (repository === "unknown") return later("repository");
   // One anyone may read: read as anyone, whoever asks, wherever.
   const open =
     repository !== "not_connected"
@@ -148,21 +153,21 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
           if (answer.status === 200) return (answer.body as { private?: unknown } | null)?.private === false;
           return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
         })();
-  if (open === "later") return { error: LATER };
+  if (open === "later") return later("public probe");
   if (open) {
     const answers = await readWith(undefined, paths);
-    return answers === "unreachable" ? { error: LATER } : bounded(shaped(repo, asked, answers));
+    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers));
   }
   // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
   if (scope.kind === "chat" && repository !== "not_connected") {
     const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-    if (link === "unknown") return { error: LATER };
+    if (link === "unknown") return later("chat link");
     if (link === "no") return { error: UNREADABLE };
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
-      if (!token) return { error: LATER };
+      if (!token) return later("installation token");
       const answers = await readWith(token.token, paths);
-      if (answers === "unreachable") return { error: LATER };
+      if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
       return bounded(shaped(repo, asked, answers));
     }
@@ -190,7 +195,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     } catch {
       // Not known.
     }
-    if (is !== "internal") return { error: is === "external" ? "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" : LATER };
+    if (is !== "internal") return { error: is === "external" ? "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" : LATER, ...(is === "external" ? {} : later("chat")) };
   }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
   const name = await grantName(who);
@@ -198,12 +203,12 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // Whether they have authorised is asked of every such name alike, before anything of which repository it is: so
   // that being asked to authorise tells nothing of whether there is one, or whether it is the organisation's.
   const standing = await grant.standing().catch(() => undefined);
-  if (!standing || standing.authorised === "later") return { error: LATER };
+  if (!standing || standing.authorised === "later") return later("authorisation");
   if (standing.authorised === false) {
     const invitation = await grant
       .invite(who, redirectUri(env)!, standing.generation, { brain: scopeName(scope), call: context.callId, text: context.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repo, where: scope.kind === "chat" ? "chat" : "private", action: `读取 ${repo}` })
       .catch(() => undefined);
-    if (!invitation || invitation === "superseded" || invitation === "full") return { error: LATER };
+    if (!invitation || invitation === "superseded" || invitation === "full") return later("invitation");
     return {
       waiting: {
         on: "authorisation",
@@ -220,7 +225,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (repository === "not_connected") return { error: UNREADABLE };
   // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
-  if (done === "later" || done === "unreachable") return { error: LATER };
+  if (done === "later" || done === "unreachable") return later(`grant ${done}`);
   if (done === "no_access" || done === "unauthorised") return { error: UNREADABLE };
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
