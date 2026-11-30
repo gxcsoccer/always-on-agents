@@ -9,6 +9,7 @@
 //   2. the chat is told, in fixed words; Bob says something there without mentioning the agent
 //   3. it is kept apart: nothing waits in the inbox, no model is called
 //   4. Ann mentions the agent and asks what was just said: the model reads it back and answers
+//   4b. Bob replies to that answer without mentioning the agent: taken as addressed, and answered
 //   5. Bob takes his message back: its words are gone
 //   6. Ann says "关闭旁听": off in the registry and in the chat, answered in fixed words, no model called
 //   7. what Bob says after that is not kept
@@ -67,6 +68,7 @@ const modelServer = createServer(async (req, res) => {
   let output;
   if (sentAlready) output = [say("")];
   else if (read) output = [call("send_message", { text: `刚才说的是：${read.messages.map((each) => each.text).join(" / ")}`, notify: null })];
+  else if (userText.includes("改到周五")) output = [call("send_message", { text: "好的，记下了：改到周五", notify: null })];
   else if (userText.includes("刚才") && asked.tools.some((tool) => tool.name === "read_side_chat")) output = [call("read_side_chat", { query: null, before: null, limit: null })];
   else output = [say("")];
   json(res, { status: "completed", output, usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } });
@@ -88,9 +90,9 @@ async function deliver(type, event) {
   return { status: response.status, body: await response.json().catch(() => ({})) };
 }
 let messageCount = 0;
-const groupMessage = (from, text, { mention = false, id = `om_lab_${++messageCount}` } = {}) => ({
+const groupMessage = (from, text, { mention = false, id = `om_lab_${++messageCount}`, parent } = {}) => ({
   sender: { sender_type: "user", tenant_key: "tk", sender_id: { open_id: from } },
-  message: { message_id: id, chat_id: CHAT, chat_type: "group", message_type: "text", create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_lab_bot" }, name: "Agent", mentioned_type: "bot" }] : [] },
+  message: { message_id: id, chat_id: CHAT, chat_type: "group", message_type: "text", ...(parent ? { parent_id: parent, root_id: parent } : {}), create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_lab_bot" }, name: "Agent", mentioned_type: "bot" }] : [] },
 });
 
 const admin = async (method, path, payload) => {
@@ -153,9 +155,20 @@ try {
   const items = JSON.stringify(await scope());
   step("keeps nothing of what was read once the run is over (as shown to an operator)", !items.includes("周四下午三点"), undefined);
 
+  // 4b. Bob replies to that answer without mentioning the agent: it is one of its own answers, so the reply is for it.
+  const answerId = `om_sent_${feishu.sent.indexOf(answer) + 1}`;
+  const replied = await deliver("im.message.receive_v1", groupMessage("ou_bob", "不对，改到周五了", { parent: answerId }));
+  step("takes a reply to one of its answers as addressed", replied.body.addressed === true, replied.body);
+  const followed = await until("the answer to the reply", async () => feishu.sent.find((each) => /改到周五/.test(each.text ?? "")));
+  step("answers it, as a reply to that message", /\/reply$/.test(followed.path), followed);
+  // A reply to someone else's message, without a mention, is only heard.
+  const aside = await deliver("im.message.receive_v1", groupMessage("ou_ann", "好", { parent: "om_bob_1" }));
+  step("only hears a reply to someone else's message", aside.body.heard === true, aside.body);
+
   // 5. Bob takes his message back.
   await deliver("im.message.recalled_v1", { message_id: "om_bob_1", chat_id: CHAT, recall_time: String(Date.now()), recall_type: "message_owner" });
-  step("empties a message that was taken back", (await scope()).heard?.with_words === 0, (await scope()).heard);
+  // (Ann's "好" stays: only Bob's own message was taken back.)
+  step("empties a message that was taken back, and only that one", (await scope()).heard?.with_words === 1, (await scope()).heard);
 
   // 6. Ann turns it off with the fixed words: no model.
   const callsBefore = model.calls;
@@ -169,7 +182,7 @@ try {
   // 7. What Bob says after that is not kept.
   const later = await deliver("im.message.receive_v1", groupMessage("ou_bob", "那就这么定了"));
   const afterOff = await scope();
-  step("keeps nothing said after it was turned off", afterOff.heard?.heard === 1 && afterOff.heard?.with_words === 0 && later.body.heard !== true, { later: later.body, heard: afterOff.heard });
+  step("keeps nothing said after it was turned off", afterOff.heard?.heard === 2 && afterOff.heard?.with_words === 0 && later.body.heard !== true, { later: later.body, heard: afterOff.heard });
 } catch (err) {
   failures += 1;
   console.log(`✗ ${err.message}\n--- wrangler dev said (last 3000 characters) ---\n${devLog.slice(-3000)}`);
