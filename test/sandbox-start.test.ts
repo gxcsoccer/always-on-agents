@@ -23,6 +23,22 @@ vi.mock("../src/connectors/github-lend", async (original) => ({
   ...(await original<typeof import("../src/connectors/github-lend")>()),
   lentToken: async (_env: unknown, lend: unknown, task: unknown) => (lending.asked.push({ lend, task }), lending.answer()),
 }));
+/** What the connector says, check by check, of whether the right a task's files came under stands: "unknown" where it cannot be asked. */
+const standing = { answers: [] as ("holds" | "gone" | "unknown" | Promise<"holds" | "gone" | "unknown">)[], asked: 0 };
+vi.mock("../src/connectors/github-app", async (original) => {
+  const real = await original<typeof import("../src/connectors/github-app")>();
+  return {
+  ...real,
+  // (As the real one where a test says nothing.)
+  standsUnder: async (...args: Parameters<typeof real.standsUnder>) => {
+    if (standing.answers.length === 0) return real.standsUnder(...args);
+    standing.asked += 1;
+    const answer = await standing.answers.shift()!;
+    if (answer === "unknown") throw new Error("whether this chat may still work on that repository could not be found out just now");
+    return answer;
+  },
+  };
+});
 vi.mock("@cloudflare/sandbox", () => ({
   Files: class {
     // As the real one: making a directory that is there already fails, unless asked to accept it.
@@ -86,13 +102,20 @@ function fixture() {
     setInactivityTimeout: ok,
     exec: async (_argv: string[]) => process,
   };
-  const ctx = { storage: { kv, setAlarm: ok }, container, waitUntil: (work: Promise<unknown>) => void background.push(work), id: { name: "fixture" }, exports: { Outbound: () => ({}), DirectoryBackupGateway: {} } };
+  // (As the runtime does: what an object does while being made is done before anything else reaches it.)
+  const attaching: Promise<unknown>[] = [];
+  const ctx = { storage: { kv, setAlarm: ok }, container, blockConcurrencyWhile: (work: () => Promise<unknown>) => (attaching.push(work()), attaching.at(-1)), waitUntil: (work: Promise<unknown>) => void background.push(work), id: { name: "fixture" }, exports: { Outbound: () => ({}), DirectoryBackupGateway: {} } };
   const bodies: any[] = [];
   const env = { BRAIN: { getByName: () => ({ taskEvent: async (_id: string, _seq: number, kind: string, body: unknown) => (bodies.push(body), void reported.push(kind)) }) } };
   restoring.now = undefined;
+  Object.assign(standing, { answers: [], asked: 0 });
   Object.assign(backups, { taken: 0, restored: [], deleted: [], there: new Set<string>(), whileTaking: undefined, deleteFails: false });
   return {
     task: new TaskSandbox(ctx as never, env as never),
+    /** The same task as an object made anew over what it keeps, as after its instance was restarted. */
+    again: () => new TaskSandbox(ctx as never, env as never),
+    /** Once what objects made so far do while being made is done. */
+    attached: () => Promise.all(attaching),
     container,
     reported,
     bodies,
@@ -182,6 +205,223 @@ describe("a sandbox task that a later one goes on from", () => {
     // And what it leaves in its turn is its own.
     await task.alarm();
     expect(await task.snapshot()).toMatchObject({ record: { id: "taken-1" }, cwd: "/workspace/job/repo" });
+  });
+});
+
+describe("a sandbox task that goes on from earlier work in a chat, when whether the chat may still work on it cannot be found out", () => {
+  const SEED = { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/app", under: "link:v1" };
+
+  it("does not fail: it waits, the same task, and starts once, by itself, when it can be found out that it may", async () => {
+    const { task, container, reported, again } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    expect(first.phase).toBe("starting");
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 1 });
+    // Nothing brought in, nothing run, nothing said to have failed; its container is not kept meanwhile.
+    expect(backups.restored).toEqual([]);
+    expect(commands.some((each) => each.join(" ").includes("--continue"))).toBe(false);
+    expect(reported).not.toContain("failed");
+    expect(container.running).toBe(false);
+    // Still not known at the next look: still waiting.
+    standing.answers = ["unknown"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 2 });
+    // Its instance is restarted meanwhile; known now, and it may: started, once, on what the earlier work left, from what it kept.
+    const restarted = again();
+    standing.answers = ["holds", "holds", "holds"];
+    await restarted.alarm();
+    expect(await task.status()).toMatchObject({ phase: "running", follows: "earlier" });
+    expect(backups.restored).toHaveLength(1);
+    expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
+    await task.alarm();
+    expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
+    expect(reported).not.toContain("failed");
+  });
+
+  it("does nothing of its first start again once it has started: a later start from its own checkpoint does not bring the earlier work back", async () => {
+    const { task, container, records } = fixture();
+    ended(container, { code: "0", events: DONE });
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["holds", "holds", "holds"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "running" });
+    expect(await task.status()).not.toHaveProperty("start_later");
+    expect(records.get("start_input")).toBeNull();
+    // Starting again, as when its container is brought back: nothing of the earlier work is brought in again.
+    const state = records.get("state");
+    records.set("state", { ...state, phase: "starting", starting_since: Date.now() });
+    await task.alarm();
+    expect(backups.restored).toHaveLength(1);
+  });
+
+  it("waits the same where it carries attached messages and no words of them came with this start", async () => {
+    const { task, reported } = fixture();
+    standing.answers = ["unknown"];
+    const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: { ...SEED, material: true }, material: {} } as never);
+    expect(first.phase).toBe("starting");
+    expect(reported).not.toContain("failed");
+  });
+
+  it("is started, from the worker's own entry, under the right the earlier work was done under, where whether that stands cannot be found out just now", async () => {
+    const starts: any[] = [];
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", until: Date.now() + 3_600_000, under: "link:v1" };
+    const env = { TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => left } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "starting" }) }) } } as never;
+    standing.answers = ["unknown"];
+    expect(await sandboxWorker.start!(env, { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "link:v1" });
+    // Found out to be gone: refused, as before.
+    standing.answers = ["gone"];
+    expect(await sandboxWorker.start!(env, { id: "after", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
+    expect(starts).toHaveLength(1);
+  });
+
+  it("is launched once where its launch from a put-off start is under way when the object is made anew", async () => {
+    const { task, container, again, attached } = fixture();
+    ended(container, { code: "0", events: DONE });
+    const launches: string[][] = [];
+    let release = () => {};
+    const given = container.exec;
+    // The agent's launch is taken by the container, and its answer has not come back.
+    container.exec = async (argv: string[]) => {
+      if (argv.join(" ").includes("--continue")) {
+        launches.push(argv);
+        await new Promise<void>((done) => (release = done));
+      }
+      return given(argv);
+    };
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["holds", "holds", "holds"];
+    const first = task.alarm();
+    for (let i = 0; i < 50 && launches.length === 0; i++) await new Promise((done) => setTimeout(done, 1));
+    expect(launches).toHaveLength(1);
+    // Made anew meanwhile, over what it keeps, with its container still running; its alarm comes.
+    // (Whether the chat may work on it is known by now, and it may, however often it is asked.)
+    standing.answers = ["holds", "holds", "holds", "holds"];
+    const made = again();
+    await attached();
+    await made.alarm();
+    expect(launches).toHaveLength(1);
+    release();
+    await first;
+    expect(launches).toHaveLength(1);
+    expect(backups.restored).toHaveLength(1);
+  });
+
+  it("brings up no container while it waits, and brings it up again from nothing for each attempt", async () => {
+    const { task, container } = fixture();
+    ended(container, { code: "0", events: DONE });
+    let started = 0;
+    const start = container.start.bind(container);
+    container.start = () => (started++, start());
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    for (let i = 0; i < 3; i++) {
+      standing.answers = ["unknown"];
+      await task.alarm();
+    }
+    expect(started).toBe(0);
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 4 });
+    // Known, and it may, at the second check, after a container came up: it waits again, and the next attempt starts from a fresh one.
+    standing.answers = ["holds", "unknown"];
+    await task.alarm();
+    expect(started).toBe(1);
+    expect(container.running).toBe(false);
+    container.running = true;
+    standing.answers = ["holds", "holds", "holds"];
+    await task.alarm();
+    expect(started).toBe(2);
+    expect(await task.status()).toMatchObject({ phase: "running" });
+  });
+
+  it("still waits where the object is made anew while its container was being removed after the check failed", async () => {
+    const { task, container, again, attached } = fixture();
+    ended(container, { code: "0", events: DONE });
+    // Removing the container takes effect, and its answer never comes back.
+    const destroy = container.destroy.bind(container);
+    container.destroy = async () => (await destroy(), new Promise<void>(() => {}));
+    standing.answers = ["holds", "unknown"];
+    void task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    for (let i = 0; i < 50 && container.running !== false; i++) await new Promise((done) => setTimeout(done, 1));
+    await new Promise((done) => setTimeout(done, 5));
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 1 });
+    // Made anew: it is started, once it may be, from a fresh container.
+    container.destroy = destroy;
+    const made = again();
+    await attached();
+    standing.answers = ["holds", "holds", "holds"];
+    await made.alarm();
+    expect(await made.status()).toMatchObject({ phase: "running" });
+  });
+
+  it("goes no further, and leaves nothing running, where it was cancelled while a check was being answered", async () => {
+    const { task, container } = fixture();
+    ended(container, { code: "0", events: DONE });
+    let started = 0;
+    const start = container.start.bind(container);
+    container.start = () => (started++, start());
+    let answer = (_: "holds") => {};
+    standing.answers = [new Promise((done) => (answer = done))];
+    const starting = task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    await new Promise((done) => setTimeout(done, 5));
+    await task.cancel();
+    standing.answers = ["holds", "holds"];
+    answer("holds");
+    await starting;
+    expect(await task.status()).toMatchObject({ phase: "cancelled" });
+    expect(started).toBe(0);
+    expect(backups.restored).toEqual([]);
+    expect(container.running).toBe(false);
+  });
+
+  it("has, for each attempt, the time a start may take: one that hangs ends for that", async () => {
+    const { task, records } = fixture();
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    // An attempt under way that has hung (the object brought it up, and it never came back).
+    records.set("start_input", null);
+    const state = records.get("state");
+    records.set("state", { ...state, starting_since: Date.now() - 301_000 });
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "failed", error: "startup did not finish in time" });
+  });
+
+  it("fails as before where words of attached messages came with this start, keeping none of them", async () => {
+    const { task, records, reported } = fixture();
+    standing.answers = ["unknown"];
+    const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED, material: { text: "Ann: 保存按钮没反应" } } as never);
+    expect(first.phase).toBe("failed");
+    expect(reported).toContain("failed");
+    expect(records.get("start_input")).toBeUndefined();
+    expect(await task.status()).not.toHaveProperty("start_later");
+  });
+
+  it("stops, as before, once it is found out that the chat may no longer work on it", async () => {
+    const { task, container, reported } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["gone"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer let work on the repository") });
+    expect(reported).toContain("failed");
+    expect(backups.restored).toEqual([]);
+    expect(commands.some((each) => each.join(" ").includes("--continue"))).toBe(false);
+  });
+
+  it("waits no longer than its life", async () => {
+    const { task, records } = fixture();
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", bounds: { lifetime_ms: 300_000 }, seed: SEED } as never);
+    const state = records.get("state");
+    state.created_at -= 301_000;
+    records.set("state", state);
+    standing.answers = ["holds", "holds", "holds"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "failed", error: "exceeded the maximum lifetime" });
+    expect(backups.restored).toEqual([]);
   });
 });
 
@@ -1159,8 +1399,8 @@ describe("a sandbox task that was given messages of the conversation", () => {
     const next = given();
     expect(await next.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed, material: {} })).toMatchObject({ phase: "running" });
     expect(backups.restored).toEqual([{ prefix: "tasks/earlier/", id: "kept", dir: "/workspace/job" }]);
-    // Asked as the earlier one's files are about to be brought here, and again before anything is run on them.
-    expect(next.asked).toEqual(["t:chat:oc_1:fixture", "t:chat:oc_1:fixture"]);
+    // Asked before a container is brought up for it, as the earlier one's files are about to be brought here, and again before anything is run on them.
+    expect(next.asked).toEqual(["t:chat:oc_1:fixture", "t:chat:oc_1:fixture", "t:chat:oc_1:fixture"]);
     expect(next.records.get("state")).toMatchObject({ material: true, follows: "earlier" });
     ended(next.container, { code: "0", events: DONE });
     await next.task.alarm();
@@ -1169,7 +1409,7 @@ describe("a sandbox task that was given messages of the conversation", () => {
     // (What was left says it holds such words, whatever the start itself says: it is asked about all the same.)
     const silent = given();
     await silent.task.start({ id: "fixture", prompt: "add tests", brain: "t:chat:oc_1", seed });
-    expect(silent.asked).toHaveLength(2);
+    expect(silent.asked).toHaveLength(3);
     expect(silent.records.get("state")).toMatchObject({ material: true });
 
     // A message down the line no longer stands: the earlier one's files are not brought here at all.

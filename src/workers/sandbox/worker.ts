@@ -1,5 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
-import { lentUnder, repositoryNamed } from "../../connectors/github-app";
+import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, readChatLend } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
@@ -74,8 +74,11 @@ export const sandboxWorker: Worker = {
       // repository's own conversation, whose right is the same whenever: a chat's link now cannot be
       // shown to be the one there was then, and the work is to be handed over anew.)
       const on = repositoryNamed(left.repository);
-      const now = left.under !== undefined && on ? await lentUnder(env, { scope: work.brain }, on) : undefined;
-      if (left.under !== undefined && (now === undefined || (left.under === "unknown" ? now !== "repo" : left.under !== now))) {
+      // (Asked of that very right. Where it cannot be found out just now, that is not a no: the task is started under it,
+      // and asks again itself before it brings anything in, waiting until it can be found out; see TaskSandbox.)
+      const expected = left.under === "unknown" ? "repo" : left.under;
+      const now = expected !== undefined && on ? await standsUnder(env, work.brain, on, expected).then((said) => (said === "holds" ? expected : undefined), () => expected) : undefined;
+      if (left.under !== undefined && now === undefined) {
         if ((await child.claimed()) === "there") {
           const now = await child.status();
           if ("phase" in now) return told(now as { phase: string; error?: string });
