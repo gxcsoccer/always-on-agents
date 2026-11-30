@@ -404,7 +404,7 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
         event: {
           sender: { sender_type: "user", tenant_key: org, sender_id: { open_id: openId } },
           message: chatId
-            ? { message_id: `om_${chatId}_${openId}_${++n}`, chat_id: chatId, chat_type: "group", message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
+            ? { message_id: `om_${chatId}_${openId}_${++n}`, chat_id: chatId, chat_type: "group", ...(parent ? { parent_id: parent } : {}), message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
             : { message_id: `om_${openId}_${++n}`, chat_id: `oc_${openId}`, chat_type: "p2p", ...(post ? { message_type: "post", content: JSON.stringify({ title: "", content: post }) } : { message_type: "text", content: JSON.stringify({ text }) }), ...(mentions.length ? { mentions } : {}), ...(parent ? { parent_id: parent, root_id: parent } : {}) },
         },
       })!.event;
@@ -5490,6 +5490,25 @@ describe("reading a repository's issues and files (github_read)", () => {
     model.replies([call("github_disconnect", {})], ...done("已取消"));
     await ann.at().says("取消 GitHub 授权");
     expect(await holds()).toEqual({ state: "gone" });
+  });
+
+  it("takes a repository named in the message she replied to, the agent's own included, as named by her", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "初始化");
+    await authorised(ann);
+    const group = ann.at("oc_read_reply");
+    // The agent says something that names the repository (a reminder, say); she replies to it.
+    model.replies(...done(`提醒：请初始化仓库 https://github.com/${PRIVATE}`));
+    await group.says("下午提醒大家");
+    const reminder = `om_sent_${world.sent.length}`;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("有一条"));
+    await group.replies(reminder, "这个仓库里有没有相关的 issue？");
+    expect(toolOutputs()[0]).toMatchObject({ items: [{ number: 7 }] });
+    // Not where she replied to nothing that names it.
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
+    await ann.at("oc_read_reply_other").says("那个仓库里有没有相关的 issue？");
+    expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {

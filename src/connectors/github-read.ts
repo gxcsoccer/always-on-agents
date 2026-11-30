@@ -173,11 +173,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (!setUp(env) || !redirectUri(env)) return { error: UNREADABLE };
   const app = await registry(env).feishuApp(origin.app_id ?? "");
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return { error: UNREADABLE };
+  // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
+  // it: replying to it is pointing at it).
   const own = [...context.said, ...context.recent];
   const named = own.findIndex((each) => reposIn(each.text).includes(repo));
-  if (named < 0) return { error: UNREADABLE };
-  if (named < context.said.length) context.relied?.("said", named);
-  else context.relied?.("recent", named - context.said.length);
+  const pointedAt = named < 0 && (context.pointed ?? []).some((text) => reposIn(text).includes(repo));
+  if (named < 0 && !pointedAt) return { error: UNREADABLE };
+  if (named >= 0 && named < context.said.length) context.relied?.("said", named);
+  else if (named >= 0) context.relied?.("recent", named - context.said.length);
   if (scope.kind === "chat") {
     let is: ReturnType<typeof chatIs> = "unknown";
     try {

@@ -383,6 +383,13 @@ export interface ToolContext {
    */
   recent: { text: string; data: Record<string, unknown> }[];
   /**
+   * The words of the messages the person's messages here were written in reply to, whoever wrote them (another
+   * member, the agent itself), as far as they are on record in this conversation and may be shown here: what the
+   * person points at by replying. Not the person's own words, and not a request; a tool can take what is named
+   * there as named by them.
+   */
+  pointed?: string[];
+  /**
    * Set when the person's message replies to one of the agent's own answers in this conversation,
    * as it reached them. `source`: the one thing that answer (or every answer replied to) was
    * written from that the person linked themselves among `said` and `recent`, as this tool's
