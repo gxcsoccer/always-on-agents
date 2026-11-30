@@ -5607,6 +5607,41 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(logged.filter((each) => each.includes("github_read_later")).map((each) => JSON.parse(each).step)).toEqual([expect.any(String)]);
   });
 
+  it("keeps for the operator how each read ended, with the step where it was not known just now, and nothing of what was asked or read", async () => {
+    const endings = async (stub: any) => (await rowsOf(stub, "SELECT detail FROM audit WHERE action = 'tool.ended' ORDER BY id")).map((each) => JSON.parse(each.detail));
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PUBLIC, 3, "时区不对");
+    // Read; waiting on her authorisation; not named by her; and, authorised, GitHub not answering.
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有没有时区相关的 issue？`);
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says(`看看 ${PRIVATE}#7`);
+    const elsewhere = someone().at();
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("读不到"));
+    await elsewhere.says("有没有相关的 issue？");
+    const bob = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account, bob.account] });
+    world.reposDown = true;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("稍后再试"));
+    await bob.at().says(`${PRIVATE} 有没有相关的 issue？`);
+    world.reposDown = false;
+    const all = [...(await endings(alone.stub)), ...(await endings(elsewhere.stub)), ...(await endings(bob.at().stub))];
+    expect(all.map((each) => each.outcome)).toEqual(["read", "waiting: authorisation", "unreadable: not named", expect.stringMatching(/^later: /)]);
+    expect(all.every((each) => each.tool === "github_read" && typeof each.call === "string")).toBe(true);
+    // Nothing of the repository, the query or what was read; and the model was told none of it.
+    expect(JSON.stringify(all)).not.toMatch(/acme|时区|core|site/i);
+    expect(JSON.stringify(toolOutputs())).not.toContain("later: ");
+  });
+
+  it("lists, read only, which installations of the App are a tenant's", async () => {
+    expect(await (await admin("POST", `tenants/${TENANT}/github-installations`, { installation_id: "4242" })).json()).toEqual({ ok: true });
+    const listed = await (await admin("GET", `tenants/${TENANT}/github-installations`)).json();
+    expect(listed.installations).toContain("4242");
+    expect((await (await admin("GET", "tenants/nobody-here/github-installations")).json()).installations).toEqual([]);
+  });
+
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
     const ann = someone();
     const alone = await authorised(ann);

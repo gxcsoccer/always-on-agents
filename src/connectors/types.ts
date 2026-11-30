@@ -460,6 +460,12 @@ export interface ToolContext {
    */
   identified?(request: Record<string, unknown>, identity: string, under: { condition: string; generation: number }): void;
   /**
+   * How the call ended, in a few words from a fixed list of the tool's own (never anything of what was asked or read:
+   * no names, paths, queries or answers): kept in the operator's audit with the call, so that one ending can be told
+   * from another afterwards. Not given to the model.
+   */
+  outcome?(word: string): void;
+  /**
    * For a tool that hands work to a worker (`hands_to`): to be called with how the piece of work
    * of this call stands, as far as the tool knows it, whenever it has taken the work or has
    * learnt how it ended: "open", or how it ended ("unknown" where it cannot be told whether the

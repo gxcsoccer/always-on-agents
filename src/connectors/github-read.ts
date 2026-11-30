@@ -31,12 +31,16 @@ const clip = (text: unknown) => {
   return whole.length > MAX_TEXT ? `${whole.slice(0, MAX_TEXT)}\n…(cut; ${whole.length - MAX_TEXT} more characters)` : whole;
 };
 const ok = (status: number) => status >= 200 && status < 300;
+/** How a read ended, in a word of a fixed few, for the operator's audit (see `outcome`): kept off what the model is given. */
+const ENDED = Symbol("ended");
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
  * that one "not just now" can be told from another; the model is told only what it was told before, since a step
  * can say something of a repository the asker has not yet been shown to be able to read.
  */
-const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER });
+const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
+/** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
+const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
 function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
@@ -163,7 +167,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (scope.kind === "chat" && repository !== "not_connected") {
     const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
     if (link === "unknown") return later("chat link");
-    if (link === "no") return { error: UNREADABLE };
+    if (link === "no") return refuse("chat link elsewhere");
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
@@ -175,10 +179,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   // Otherwise as the person who asked, with their own authorisation: in their private chat, or in a chat that is the
   // organisation's own now; for a repository they named themselves (and that message is what this rests on).
-  if (scope.kind !== "user" && scope.kind !== "chat") return { error: UNREADABLE };
-  if (!setUp(env) || !redirectUri(env)) return { error: UNREADABLE };
+  if (scope.kind !== "user" && scope.kind !== "chat") return refuse("place");
+  if (!setUp(env) || !redirectUri(env)) return refuse("not set up");
   const app = await registry(env).feishuApp(origin.app_id ?? "");
-  if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return { error: UNREADABLE };
+  if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return refuse("chat app");
   // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
   // it: replying to it is pointing at it).
   // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
@@ -188,7 +192,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (inSaid >= 0) context.relied?.("said", inSaid);
   else if (pointedAt) context.relied?.("said", pointedAt.from);
   else if (inRecent >= 0) context.relied?.("recent", inRecent);
-  else return { error: UNREADABLE };
+  else return refuse("not named");
   if (scope.kind === "chat") {
     let is: ReturnType<typeof chatIs> = "unknown";
     try {
@@ -224,11 +228,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
       },
     };
   }
-  if (repository === "not_connected") return { error: UNREADABLE };
+  if (repository === "not_connected") return refuse("not the organisation's");
   // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
-  if (done === "no_access" || done === "unauthorised") return { error: UNREADABLE };
+  if (done === "no_access" || done === "unauthorised") return refuse(done);
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
@@ -251,5 +255,13 @@ export const githubRead: ConnectorTool = {
     path: { type: "string" },
     ref: { type: "string" },
   },
-  run: read,
+  async run(context, args) {
+    const result = (await read(context, args)) as Record<string | symbol, unknown>;
+    const ended = typeof result?.[ENDED] === "string" ? (result[ENDED] as string) : isWaitingFor(result) ? "waiting: authorisation" : typeof result?.error === "string" ? "error" : "read";
+    if (result && ENDED in result) delete result[ENDED];
+    context.outcome?.(ended);
+    return result;
+  },
 };
+
+const isWaitingFor = (result: unknown) => typeof result === "object" && result !== null && "waiting" in result;
