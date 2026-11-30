@@ -60,6 +60,8 @@ export interface FeishuApp {
   ambient?: number;
   /** 1 if recording is turned on by itself in a group of the organisation's own as the bot is added to it (and, as this is set, in those it is in already that nobody decided for). */
   ambient_default?: number;
+  /** 1 if turning recording on in a chat posts a card there saying so, with a button to turn it off. Off unless an operator turns it on. */
+  ambient_announce?: number;
 }
 
 /**
@@ -226,6 +228,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("feishu_apps", "group_documents_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "ambient INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "ambient_default INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("feishu_apps", "ambient_announce INTEGER NOT NULL DEFAULT 0");
     // The word on the button of a card that announced recording in a chat: it names the chat, to
     // whoever presses it, and nothing else.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_off_words (word TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat TEXT NOT NULL, created_at INTEGER NOT NULL)");
@@ -381,6 +384,12 @@ export class Registry extends DurableObject<Env> {
       const ended = allowed ? [] : [...this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray(), ...this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND on_ = 0 AND cleared_gen < gen", appId).toArray()].map(ambientOf).filter((each, at, all) => all.findIndex((other) => other.chat === each.chat) === at);
       return { allowed, default_on: allowed && defaultOn, ended };
     });
+  }
+
+  /** Whether turning recording on in this app's chats posts a card there. Null for an app that is not known. */
+  async setFeishuAmbientAnnounce(appId: string, announce: boolean): Promise<boolean | null> {
+    if (typeof announce !== "boolean") throw new Error("announce must be true or false");
+    return this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient_announce = ? WHERE app_id = ? RETURNING 1", announce ? 1 : 0, appId).toArray().length > 0 ? announce : null;
   }
 
   /** Keeps the word of a card's off button, for the chat it announced recording in. */

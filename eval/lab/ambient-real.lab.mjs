@@ -118,7 +118,7 @@ try {
   step("connects to Feishu", Boolean(link));
 
   if (SCENARIO === "default") {
-    const made = await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, default_on: true, backfill: false });
+    const made = await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, default_on: true, backfill: false, announce: true });
     step("makes recording the default for the app, touching no group the bot is in already", made.status === 200 && made.body.default_on === true && made.body.turned_on === 0, made.body);
     console.log("  → 请把机器人移出测试群，再把它拉回来（群设置 → 群机器人）");
     const on = await until("recording to be turned on as the bot is added back", async () => { const got = (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body; return got.on === true && got; }, 15 * 60_000);
@@ -132,7 +132,7 @@ try {
     step("and the group is told so", Boolean(said));
     throw Object.assign(new Error("done"), { done: true });
   }
-  step("lets the app listen", (await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true })).status === 200);
+  step("lets the app listen", (await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, announce: true })).status === 200);
   const on = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: true, retention_hours: 1 });
   step("turns listening on: Feishu says the group is the organisation's own, the bot is in it, and lists its members", on.status === 200 && on.body.members > 0, on.body);
   if (on.status !== 200) throw new Error("listening could not be turned on; nothing further can be checked");

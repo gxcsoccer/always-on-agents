@@ -78,6 +78,7 @@ async function listenedChat() {
   await registry().createTenant("acme", "Acme");
   await registry().setFeishuApp("acme", { app_id: app.app_id, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
   await registry().setFeishuAmbient(app.app_id, true);
+  await registry().setFeishuAmbientAnnounce(app.app_id, true);
   feishuFake({ members: ["ou_alice", "ou_bob"] });
   const answer = await admin("POST", ["feishu-apps", app.app_id, "chats", chat, "ambient"], { on: true });
   expect(answer.status).toBe(200);
@@ -187,6 +188,7 @@ describe("turning listening on and off, as an operator", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_untold", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_untold", true);
+    await registry().setFeishuAmbientAnnounce("cli_untold", true);
     feishuFake({ members: ["ou_alice"], sendFails: true });
     const answer = await admin("POST", ["feishu-apps", "cli_untold", "chats", "oc_untold", "ambient"], { on: true });
     expect(answer.status).toBe(409);
@@ -269,7 +271,7 @@ describe("recording on by default, where the operator says so for the app", () =
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     feishuFake({ members: ["ou_alice", "ou_bob"], chats, external });
-    const answer = await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, default_on: defaultOn });
+    const answer = await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, default_on: defaultOn, announce: true });
     expect(answer.status).toBe(200);
     forgetListened(name);
     return { answer: await answer.json(), app: (await registry().feishuApp(name)) as FeishuApp };
@@ -314,6 +316,7 @@ describe("recording on by default, where the operator says so for the app", () =
     await registry().setFeishuApp("acme", { app_id: "cli_def_fill", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     // A group where it was on and was turned off: someone decided for it.
     await registry().setFeishuAmbient("cli_def_fill", true);
+    await registry().setFeishuAmbientAnnounce("cli_def_fill", true);
     await registry().enableChatAmbient("cli_def_fill", "oc_decided", "(operator)");
     await registry().disableChatAmbient("cli_def_fill", "oc_decided");
     feishuFake({ members: ["ou_alice"], chats: ["oc_fresh", "oc_outside", "oc_decided"], external: { oc_outside: true } });
@@ -362,6 +365,7 @@ describe("after review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
   }
   const turnOnByHand = (app: string, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], body);
 
@@ -425,6 +429,7 @@ describe("after Codex's review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -514,6 +519,7 @@ describe("after Codex's second review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -562,6 +568,7 @@ describe("after Codex's third review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_fresh_gen", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_fresh_gen", true, true);
+    await registry().setFeishuAmbientAnnounce("cli_fresh_gen", true);
     const a = (await registry().feishuApp("cli_fresh_gen")) as FeishuApp;
     const added = () => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: "im.chat.member.bot.added_v1", app_id: a.app_id, tenant_key: "t", create_time: String(Date.now()) }, event: { chat_id: "oc_fresh_gen" } });
     const brain = (env as any).BRAIN.getByName("acme:chat:oc_fresh_gen");
@@ -587,6 +594,7 @@ describe("after the outside review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -646,6 +654,7 @@ describe("after the outside review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_link_told", app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
     await registry().setFeishuAmbient("cli_link_told", true);
+    await registry().setFeishuAmbientAnnounce("cli_link_told", true);
     const link = (env as any).FEISHU_LINKS.getByName("cli_link_told");
     const before = (await link.status()).listening_forgotten ?? 0;
     feishuFake({ members: ["ou_alice"] });
@@ -660,6 +669,7 @@ describe("after Codex's fourth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -718,6 +728,7 @@ describe("after Codex's fifth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_stale_off", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_stale_off", true);
+    await registry().setFeishuAmbientAnnounce("cli_stale_off", true);
     const on = await registry().enableChatAmbient("cli_stale_off", "oc_stale_off", "(operator)");
     await registry().markAmbientAnnounced("cli_stale_off", "oc_stale_off", on.gen);
     // While the old finishing waits on Feishu, recording is turned off and on again, and that is done; Feishu's answer to the old one is stale.
@@ -739,6 +750,7 @@ describe("after Codex's fifth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_conf", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_conf", true);
+    await registry().setFeishuAmbientAnnounce("cli_conf", true);
     const on = await registry().enableChatAmbient("cli_conf", "oc_conf", "(operator)", 2 * 3_600_000);
     const again = await registry().setAmbientRetention("cli_conf", "oc_conf", on.gen, 3 * 3_600_000);
     expect(again.conf).toBeGreaterThan(on.conf);
@@ -774,6 +786,7 @@ describe("after Codex's sixth review of #172: nothing done on what was read befo
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
@@ -834,6 +847,7 @@ describe("after Codex's seventh review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -864,6 +878,7 @@ describe("after Codex's eighth review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -919,6 +934,7 @@ describe("after the external review of #172 at 738759e", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
@@ -976,5 +992,48 @@ describe("after the external review of #172 at 738759e", () => {
     expect(answer.status).toBe(200);
     expect(answer.body.retention_ms).toBe(3_600_000);
     expect((await brainOf("oc_finish_retention").inspect()).listening).toMatchObject({ on: true, retention_ms: 3_600_000 });
+  });
+});
+
+describe("recording turned on without a card, as the app says (the default)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const on = (a: FeishuApp, chat: string) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], { on: true });
+
+  it("turns it on all the way, posting nothing in the chat, unless the app is set to", async () => {
+    const a = await app("cli_quiet");
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await on(a, "oc_quiet")).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_quiet")).toEqual([]);
+    const now = await registry().chatAmbient(a.app_id, "oc_quiet");
+    expect(now).toMatchObject({ on: true, announced_gen: now.gen, ready_gen: now.gen });
+    expect((await (env as any).BRAIN.getByName("acme:chat:oc_quiet").inspect()).listening).toMatchObject({ on: true, gen: now.gen });
+  });
+
+  it("is not turned off where a card could not have been sent, as none is", async () => {
+    const a = await app("cli_quiet_nosend");
+    feishuFake({ members: ["ou_alice"], sendFails: true });
+    expect((await on(a, "oc_quiet_nosend")).status).toBe(200);
+    expect(await registry().chatAmbient(a.app_id, "oc_quiet_nosend")).toMatchObject({ on: true });
+  });
+
+  it("posts the card once the app is set to, and only that is changed by setting it", async () => {
+    const a = await app("cli_loud");
+    feishuFake({ members: ["ou_alice"] });
+    const set = await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true });
+    expect(set.status).toBe(200);
+    expect(await set.json()).toEqual({ announce: true });
+    expect(await registry().feishuApp(a.app_id)).toMatchObject({ ambient: 1, ambient_announce: 1 });
+    sent.length = 0;
+    expect((await on(a, "oc_loud")).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_loud" && each.type === "interactive")).toHaveLength(1);
+    expect((await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: "yes" })).status).toBe(400);
+    expect((await admin("POST", ["feishu-apps", "cli_nobody", "ambient"], { announce: false })).status).toBe(404);
   });
 });

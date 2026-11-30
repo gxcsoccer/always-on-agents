@@ -173,7 +173,8 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // finishing a turning on that was cut short does not show it twice. Where it cannot be sent, turning
   // on is undone, as though it never was: the chat stays one nobody decided for.
   // (Told already, by another turning on of this generation: not told again, and never undone here.)
-  if (state.announced_gen !== state.gen) {
+  // (Without a card where the app says so: the generation is taken as told all the same, and turning on goes on as one path.)
+  if (state.announced_gen !== state.gen && app.ambient_announce) {
     try {
       await announce(env, appId, chat, state);
     } catch {

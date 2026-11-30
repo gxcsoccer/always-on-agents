@@ -56,13 +56,20 @@ export const feishuConnector: Connector = {
     }
     // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
-      const { allowed, default_on: defaultOn, backfill, cursor } = await body();
-      if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false" }, 400);
+      const { allowed, default_on: defaultOn, backfill, cursor, announce } = await body();
+      if (announce !== undefined && typeof announce !== "boolean") return json({ error: "announce must be true or false" }, 400);
+      // (Whether turning on posts a card, on its own: nothing else about the app is changed.)
+      if (allowed === undefined && announce !== undefined) {
+        const now = await registry(env).setFeishuAmbientAnnounce(path[1], announce);
+        return now === null ? json({ error: "unknown app" }, 404) : json({ announce: now });
+      }
+      if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false (and announce: true or false, or only that)" }, 400);
       if (defaultOn !== undefined && typeof defaultOn !== "boolean") return json({ error: "default_on must be true or false" }, 400);
       if (backfill !== undefined && typeof backfill !== "boolean") return json({ error: "backfill must be true or false" }, 400);
       if (cursor !== undefined && (typeof cursor !== "string" || cursor.length > 200)) return json({ error: "cursor is what an earlier answer gave as next_cursor" }, 400);
+      if (announce !== undefined && (await registry(env).setFeishuAmbientAnnounce(path[1], announce)) === null) return json({ error: "unknown app" }, 404);
       const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true, cursor);
-      return json(answer.body, answer.status);
+      return json(announce === undefined || answer.status !== 200 ? answer.body : { ...answer.body, announce }, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "chats" && path[4] === "ambient" && path.length === 5) {

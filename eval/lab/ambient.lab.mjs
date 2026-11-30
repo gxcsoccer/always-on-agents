@@ -137,7 +137,7 @@ try {
   // 1. An operator registers the app, lets it listen, and turns listening on in the chat.
   await admin("POST", "tenants", { id: "acme", name: "Acme" });
   step("registers the app", (await admin("POST", "tenants/acme/feishu-apps", { app_id: APP, app_secret: "s", encrypt_key: ENCRYPT, bot_open_id: "ou_lab_bot", transport: "webhook" })).status === 200);
-  step("lets the app listen", (await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true })).status === 200);
+  step("lets the app listen", (await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, announce: true })).status === 200);
   const on = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: true, retention_hours: 24 });
   step("turns listening on in the chat, having listed its members", on.status === 200 && on.body.gen === 1 && on.body.members === 2, on);
 
