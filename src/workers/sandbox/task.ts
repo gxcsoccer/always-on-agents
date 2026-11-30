@@ -529,8 +529,35 @@ export class TaskSandbox extends DurableObject<Env> {
 
   /** Brings a task that is starting up and runs its agent; see #start. Again from the beginning where its start was put off. */
   async #bringUp(state: TaskState, input: StartInput): Promise<TaskState> {
+    // One at a time, whoever brings it up (its start, or an alarm for a put-off start), until its container is gone again.
+    this.#bringingUp = true;
+    try {
+      return await this.#bringingUpNow(state, input);
+    } finally {
+      this.#bringingUp = false;
+    }
+  }
+
+  async #bringingUpNow(state: TaskState, input: StartInput): Promise<TaskState> {
     const t0 = Date.now();
     try {
+      // What decides whether it may go on from earlier work is asked first, before a container is brought up for it:
+      // not known just now, it waits with nothing running; gone, it ends. (Asked again below, as it was, once the
+      // container is up and once the earlier files are in: bringing them in takes time.)
+      if (input.seed) {
+        if (input.seed.under !== undefined) {
+          const stands = input.brain ? await this.standsUnder().catch(() => "unknown" as const) : "gone";
+          if (stands === "unknown" && input.material?.text === undefined) throw new StartLater();
+          if (stands === "gone") throw new Error("this conversation is no longer let work on the repository the earlier piece of work was on, so what it left was not brought here: hand this over as something new");
+        }
+        if (state.material) {
+          const still = await this.#materialStands(state);
+          if (still === "unknown" && input.material?.text === undefined) throw new StartLater();
+          if (still === "gone") throw new Error(MATERIAL_NOT_RUN);
+        }
+      }
+      // From a fresh container: one left running by an attempt that was cut off is not gone on with.
+      if (this.#container.running) await this.#container.destroy().catch(() => undefined);
       state.agent_version = await this.#boot(input.id);
       state.timings.container_ready_ms = Date.now() - t0;
 
@@ -635,10 +662,12 @@ export class TaskSandbox extends DurableObject<Env> {
       // Not a failure: something it needs to be sure of could not be found out just now. Its container goes; it is
       // started again, whole, by the alarm once that can be found out. Still starting, and said to be nothing else.
       if (err instanceof StartLater) {
-        fresh.start_later = (fresh.start_later ?? 0) + 1;
-        this.#save(fresh);
         if (this.#container.running) await this.#container.destroy().catch(() => undefined);
-        return fresh;
+        const now = this.#state() ?? fresh;
+        if (now.phase !== "starting") return now;
+        now.start_later = (now.start_later ?? 0) + 1;
+        this.#save(now);
+        return now;
       }
       fresh.phase = "failed";
       fresh.error = String(err);
@@ -1648,16 +1677,10 @@ export class TaskSandbox extends DurableObject<Env> {
       } else if (later) {
         state.starting_since = Date.now();
         this.#save(state);
-        this.#bringingUp = true;
-        try {
-          await this.#bringUp(state, later);
-        } finally {
-          this.#bringingUp = false;
-        }
+        await this.#bringUp(state, later);
         return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
-      } else if (state.start_later !== undefined) {
-        // (Being brought up just now, by an earlier alarm.)
       } else {
+        // (Also one being brought up just now, from a put-off start: each attempt has the time a start may take.)
         expired = Date.now() - (state.starting_since ?? state.created_at) > STARTUP_DEADLINE_MS;
         if (expired) state.error = "startup did not finish in time";
       }
