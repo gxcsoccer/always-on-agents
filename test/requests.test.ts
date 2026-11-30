@@ -590,6 +590,30 @@ describe("requests that wait, by themselves", () => {
     });
   });
 
+  it("after a read, lets only the one request of hers that waits on her first authorising be replaced, and the same call replay that", async () => {
+    await within(({ requests, request, message, run, outgoing, kept }) => {
+      const waiting = (id: string, on: string, over: Partial<Continuation> = {}) => request(id, { person: "ou_1", events: JSON.stringify({ said: [], recent: [], on }), ...over });
+      // Another tool's request, done, its answer still to be delivered: not something a read-then-replace may end.
+      waiting("r_answer", "authorisation", { status: "answering", claimed_at: Date.now() });
+      outgoing("answer:r_answer", { continuation: "r_answer" });
+      const one = run("run_1");
+      message("改到 B", {}, "run_1");
+      expect(() => requests.mayReplaceAfterRead(one, "r_answer", "call_1")).toThrow(/does not single out/);
+      expect(kept("r_answer").status).toBe("answering");
+      // One waiting on something other than her authorising: not either.
+      waiting("r_link", "link");
+      expect(() => requests.mayReplaceAfterRead(one, "r_link", "call_1")).toThrow(/does not single out/);
+      requests.cancel(kept("r_link"), "call_other");
+      // Hers, waiting on her authorising, the only one: replaced; and the same call made again finds it so.
+      waiting("r_auth", "authorisation");
+      expect(requests.mayReplaceAfterRead(one, "r_auth", "call_1").record.id).toBe("r_auth");
+      requests.cancel(kept("r_auth"), "call_1");
+      expect(requests.mayReplaceAfterRead(one, "r_auth", "call_1").record.id).toBe("r_auth");
+      // Another call may not, by that.
+      expect(() => requests.mayReplaceAfterRead(one, "r_auth", "call_2")).toThrow(/does not single out/);
+    });
+  });
+
   it("takes a reply to be about a request only through that request's answer, its invitation, or a message it was tied to", async () => {
     await within(({ requests, host, request, message, sourceId, run, outgoing }) => {
       const asked = message("读一下这篇");

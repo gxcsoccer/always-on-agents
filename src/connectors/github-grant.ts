@@ -1240,6 +1240,9 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   // as anything is, under the authorisation that stands and to someone who can see it now.
   if ("same" in begun) {
     let earlier = await grant.op(begun.same);
+    // Asked for in an earlier turn, and its request still waits (to be carried on once they have authorised, or being
+    // carried on): that request sends it, under its own call. Nothing is sent from here, and it is left as it is.
+    if (earlier?.stage === "asked" && earlier.run !== context.run) return { error: `exactly this ${kind} was already asked for and is being seen to under that request: it is done once the person has authorised on GitHub (or just after, if they have); nothing new was started` };
     if (earlier?.stage === "asked" && standing.authorised !== true) return { error: `exactly this ${kind} was already asked for and waits for the person to authorise on GitHub, by the link they were sent; nothing new was started. It is done once they have` };
     if (earlier && (earlier.stage === "asked" || earlier.stage === "lost") && standing.authorised === true) {
       const sent = await grant.post(begun.same);

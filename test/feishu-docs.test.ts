@@ -2665,7 +2665,7 @@ describe("a request that waits and is carried on", () => {
     expect((await askedWhich(ian))[0].chose).toEqual(expect.any(Number));
   });
 
-  it("lets a run that has read outside text end, in its place, the one request of hers that waits: ending it only narrows what is done for her", async () => {
+  it("does not let a run that has read outside text end a request by replacing it", async () => {
     const joy = owner("DocJoyA00000000000001", "DocJoyB00000000000001");
     feishu.wiki.set("WikiJoy00000000000001", { obj_type: "docx", obj_token: "DocJoyA00000000000001" });
     await authorised(joy, "DocJoyA00000000000001");
@@ -2674,9 +2674,9 @@ describe("a request that waits and is carried on", () => {
     model.replies([readCall("DocJoyA00000000000001")], [call("feishu_read_document", { document: link("DocJoyB00000000000001"), replaces: waits })], [call("send_message", { text: "好的" })], [say("")]);
     await joy.says(`看看 ${link("DocJoyA00000000000001")} 和 ${link("DocJoyB00000000000001")}`);
     expect(toolOutputs()[0]).toEqual({ text: "The text of DocJoyA00000000000001." });
-    expect(toolOutputs()[1]).toEqual({ text: "The text of DocJoyB00000000000001." });
-    expect(read()).toEqual(["DocJoyA00000000000001", "DocJoyB00000000000001"]);
-    expect((await joy.requests()).find((each) => each.id === waits)).toMatchObject({ status: "cancelled" });
+    expect(toolOutputs()[1].error).toMatch(/this run has read text from outside/);
+    expect(read()).toEqual(["DocJoyA00000000000001"]);
+    expect((await joy.requests()).find((each) => each.id === waits)).toMatchObject({ status: "waiting" });
   });
 
   it("does not carry on a request whose own words are no longer on record (F9)", async () => {

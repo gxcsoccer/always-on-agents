@@ -292,7 +292,9 @@ export class RunTools {
         // Requests.mayReplaceAfterRead): ending it only narrows what is done in their name.
         const replacing = !carried && typeof replaces === "string" && replaces !== "";
         const afterRead = replacing && !this.#b.mayUse(run.id, "cancel_request");
-        const replaced = replacing ? (afterRead ? this.#b.requests.mayReplaceAfterRead(run, replaces as string) : this.#b.requests.mayCancel(run, replaces as string, callId)) : undefined;
+        const replaced = replacing ? (afterRead ? this.#b.requests.mayReplaceAfterRead(run, replaces as string, callId) : this.#b.requests.mayCancel(run, replaces as string, callId)) : undefined;
+        // (After a read, only a request of a tool that acts as the person who asked, waiting on them to authorise it.)
+        if (afterRead && replaced && !this.#b.toolsOf(acting.connector).some((each) => each.name === replaced.record.tool && each.asAsker === true)) throw new Error("this run has read text from outside, and that request is not one that waits for the person to authorise something to be done in their name; nothing was done");
         // Which earlier messages of the person the tool acted on, as it says itself.
         const relied = new Set<number>();
         const named = new Set<number>();

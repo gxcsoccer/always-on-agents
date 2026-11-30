@@ -891,16 +891,27 @@ export class Requests implements Wakes {
    * `by` names the call: a call that already ended the request is let through when replayed.
    */
   /**
-   * Whether a request may be replaced by a call made after the run has read text from outside. Only where the person's
-   * own words single it out (it is their one request waiting here, or the one their message replies to, and the call
-   * names that very one): ending it only narrows what is done in their name, and which one it is was decided by
-   * them, not by anything read. No question is put, and nothing else is called off.
+   * Whether a request may be replaced by a call made after the run has read text from outside. Only one that waits for
+   * the person to authorise (what is to be done in their name, not yet begun: no answer of another's is held back by
+   * ending it), and only where their own words single it out (it is their one such request here, or the one their
+   * message replies to, and the call names that very one): ending it only narrows what is done in their name, and
+   * which one it is was decided by them, not by anything read. No question is put, and nothing else is called off.
+   * The same call made again (its answer was not kept) finds it replaced, as calling one off does.
    */
-  mayReplaceAfterRead(run: RunRow, requestId: string): { record: Continuation; choosing?: number } {
+  mayReplaceAfterRead(run: RunRow, requestId: string, by: string): { record: Continuation; choosing?: number } {
     const acting = this.continuationOf(run.id) ? undefined : this.#b.actingFor(run.id);
     if (!acting) throw new Error("a request can only be replaced when the person themselves asks for that");
+    const done = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND session_id = ? AND status = 'cancelled' AND why = ? AND (person IS NULL OR person = ?)", requestId, run.session_id, calledOff(by), acting.person)[0];
+    if (done) return { record: done };
     const repliedTo = this.basis(run.id).map((each) => (JSON.parse(each.data ?? "{}") as { replies_to?: unknown }).replies_to).filter((each): each is string => typeof each === "string");
-    const open = this.cancellable(run.session_id, acting.person);
+    const authorising = (each: Continuation) => {
+      try {
+        return (JSON.parse(each.events) as { on?: unknown }).on === "authorisation";
+      } catch {
+        return false;
+      }
+    };
+    const open = this.cancellable(run.session_id, acting.person).filter((each) => each.status === "waiting" && authorising(each));
     const candidates = repliedTo.length === 0 ? open : open.filter((each) => repliedTo.every((subject) => this.#belongsTo(each, subject)));
     if (candidates.length !== 1 || candidates[0].id !== requestId) {
       throw new Error("this run has read text from outside, and what the person said here does not single out that request as the one this takes the place of (it is not their one request waiting here, nor the one they replied to); nothing was done. Do what they asked without taking that request's place, or ask them to call it off themselves");

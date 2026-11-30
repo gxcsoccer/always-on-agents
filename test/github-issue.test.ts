@@ -4429,6 +4429,42 @@ describe("acting on GitHub as the person who asked, at once", () => {
     expect(world.writes).toEqual([]);
   });
 
+  it("is one issue for the same one asked for again once she has authorised and before what waited is carried on: that one sends it", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    // She authorises; before the request that waited is carried on, she says the same again.
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    model.replies([proposes()], ...done("在办了"), ...done("建好了"));
+    await alone.says("还是刚才那一条，只要一条");
+    await alone.settle();
+    expect(created().map((each) => each.body.title)).toEqual([TITLE]);
+  });
+
+  it("replays, the same call, a replacement made after a read that was cut short before its answer was kept: done once, said as done", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    reported(PUBLIC, 3, "别的仓库里的");
+    model.replies([proposes()], [say("")]);
+    await alone.says("给 gxcsoccer 的 always-on-agents 提个 issue：不要让人重新输入完整的 owner/name");
+    const request = toolOutputs()[0].request;
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    // (Authorised, but what waited is not carried on yet: in its place, the other, after a read, under one call.)
+    const replacing = () => model.replies([call("github_read", { repo: PUBLIC, what: "search", query: "别的" })], [call("github_create_issue", { repo: PUBLIC, title: "换成这个", body: "正文", replaces: request }, "call_replacing")], ...done("换好了"));
+    replacing();
+    await alone.says(`原来那个不要了，改在 ${PUBLIC} 提：换成这个，先看看那边有没有类似的`);
+    expect((await rowsOf(alone.stub, "SELECT status FROM continuations WHERE id = ?", request))[0].status).toBe("cancelled");
+    // The same call again (its answer was not kept): not refused, and not done twice.
+    replacing();
+    await alone.says(`原来那个不要了，改在 ${PUBLIC} 提：换成这个，先看看那边有没有类似的`);
+    const outs = modelCalls.at(-1).input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output));
+    expect(JSON.stringify(outs)).not.toContain("does not single out");
+    expect(outs).toContainEqual(expect.objectContaining({ created: true }));
+    await alone.settle();
+    expect(world.writes.map((each) => each.body.title)).toEqual(["换成这个"]);
+  });
+
   it("does not, having read something first, end one of two that wait in another's place where her words do not say which", async () => {
     const ann = someone();
     const alone = ann.at();
