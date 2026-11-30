@@ -216,7 +216,7 @@ export class GithubGrant extends DurableObject<Env> {
     const pending = stored?.pending.find((each) => each.nonce === nonce);
     if (!stored || !pending || pending.state || pending.expires_at <= Date.now() || !this.env.GITHUB_CLIENT_ID) return null;
     if (stored.grant && this.#usable(stored.grant)) return null;
-    const about = pending.what ? `\n\n这次是为了你说的：「${pending.what.text}」。${pending.what.where === "chat" ? "这是你在群里提出的，结果会回到那个群里；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}` : "";
+    const about = pending.what ? `\n\n这次是为了你说的：「${pending.what.text}」。${pending.what.where === "chat" ? "这是你在群里提出的，结果会回到那个群里。" : "结果会发在你和我的这个私聊里。"}` : "";
     const url = `${AUTHORIZE}?${new URLSearchParams({ client_id: this.env.GITHUB_CLIENT_ID, redirect_uri: pending.redirect, state: `${name}.${pending.nonce}`, code_challenge: await challengeOf(pending.verifier), code_challenge_method: "S256" })}`;
     return {
       title: "需要你的 GitHub 授权",
@@ -495,9 +495,12 @@ export class GithubGrant extends DurableObject<Env> {
     if (place) {
       // (Also one they have confirmed that is not sent yet, as it waits for them to authorise: what they ask for now is what they want.)
       // Of the same kind and, for a comment, on the same one: an issue does not take a comment's place, nor a comment on one another's.
-      const open = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session && (place.run === undefined || each.confirm.run !== place.run) && sameKind(each, what));
+      const pending = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session && sameKind(each, what));
+      // (Exactly this, already before them, is that one, whichever run asked for it. Others asked for in this same run are
+      // so many things; those of an earlier run are what this takes the place of.)
+      const open = pending.filter(([, each]) => place.run === undefined || each.confirm!.run !== place.run);
       // (Which confirmation that is, is said with it: whoever asks knows whether anything of theirs waits on it.)
-      const shown = place.confirm && open.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
+      const shown = place.confirm && pending.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
       if (shown) return { same: shown[1].confirm!.id };
       for (const [key, each] of open) {
         const over: Op = { ...each, stage: "failed", why: "superseded", confirm: { ...each.confirm!, state: "superseded", decided_at: now } };
@@ -760,7 +763,7 @@ export class GithubGrant extends DurableObject<Env> {
         { label: comment ? "确认发表" : "确认创建", press: op.confirm.approve, kind: "go" },
         { label: "取消", press: op.confirm.cancel, kind: "stop" },
       ],
-      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复提交。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}要改仓库或内容，请点取消后重新告诉我。`,
+      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复提交。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方，大家都能看到。" : "结果会发在你和我的这个私聊里。"}要改仓库或内容，请点取消后重新告诉我。`,
     };
   }
 

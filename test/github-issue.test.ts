@@ -5158,6 +5158,20 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["第一个", "第二个"]);
     });
 
+    it("is one card for one draft asked for twice in the same run, and one issue once she confirms", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const here = ann.at("oc_twice_in_a_run");
+      const before = world.issues.length;
+      model.replies([proposes(REPO, "同一个", "一")], [proposes(REPO, "同一个", "一")], [say("")]);
+      await here.says(`给 ${REPO} 开一个 issue`);
+      const cards = only("oc_twice_in_a_run", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
+      expect(cards).toHaveLength(1);
+      model.replies(...done("建好了"));
+      expect(await press(cards[0], "confirm", { ...ann, chat: "oc_twice_in_a_run" })).toMatchObject({ type: "info" });
+      await after(here.stub);
+      expect(world.issues.slice(before).map((each) => each.title)).toEqual(["同一个"]);
+    });
+
     it("lists among whom it would notify a name she wrote that the draft quotes, as GitHub notifies it", async () => {
       const ann = await (async (p) => (await authorised(p), p))(someone());
       const alone = ann.at();
