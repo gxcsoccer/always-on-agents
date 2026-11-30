@@ -364,12 +364,9 @@ export class BrainAgent extends DurableObject<Env> {
     // Turning off is said here, where the chat is answered, where the connector says the generation ending
     // was told of in the chat on a card (`told`), whatever this Brain was told of it: once for that generation.
     const place = next.place ?? before?.place;
-    if (result !== "late" && !next.on && options.told && place) {
-      this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
-      await this.#wakeBy(Date.now());
-    }
-    if (result !== "changed") return result;
-    await this.#wakeBy(Date.now());
+    const said = result !== "late" && !next.on && options.told && place;
+    if (said) this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
+    if (said || result === "changed") await this.#wakeBy(Date.now());
     return result;
   }
 

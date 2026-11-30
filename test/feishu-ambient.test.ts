@@ -1280,3 +1280,23 @@ describe("after Codex's seventh review of #177", () => {
     expect(await offs()).toHaveLength(1);
   });
 });
+
+describe("after the outside review of #177 at 768a376", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("records a card heard back late for an ended generation once: a second receipt changes nothing settled", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_twice_late", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"] });
+    await registry().enableChatAmbient("cli_twice_late", "oc_twice_late", "(operator)");
+    await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: false });
+    const first = await registry().markAmbientAnnouncedEnded("cli_twice_late", "oc_twice_late", 1);
+    expect(first).toMatchObject({ announced_gen: 1, gen: 2 });
+    await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: false });
+    expect(await registry().chatAmbient("cli_twice_late", "oc_twice_late")).toMatchObject({ cleared_gen: 2 });
+    expect(await registry().markAmbientAnnouncedEnded("cli_twice_late", "oc_twice_late", 1)).toBeNull();
+    expect(await registry().chatAmbient("cli_twice_late", "oc_twice_late")).toMatchObject({ cleared_gen: 2 });
+    const offs = await runInDurableObject((env as any).BRAIN.getByName("acme:chat:oc_twice_late"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(offs).toHaveLength(1);
+  });
+});
