@@ -5592,6 +5592,21 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(await rowsOf(group.stub, "SELECT status FROM continuations WHERE id = ?", request)).toEqual([{ status: "cancelled" }]);
   });
 
+  it("tells the model only that it could not be read just now, and logs for the operator which step it was", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const alone = ann.at();
+    const logged: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
+    world.reposDown = true;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("稍后再试"));
+    await alone.says(`${PRIVATE} 有没有相关的 issue？`);
+    world.reposDown = false;
+    log.mockRestore();
+    expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
+    expect(logged.filter((each) => each.includes("github_read_later")).map((each) => JSON.parse(each).step)).toEqual([expect.any(String)]);
+  });
+
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {
     const ann = someone();
     const alone = await authorised(ann);
