@@ -5164,6 +5164,26 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["第一个", "第二个"]);
     });
 
+    it("puts the second of two issues before her too when the model proposes them one step after the other, as the real model does, told that the first wait ends only that request", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const here = ann.at("oc_one_then_the_other");
+      const before = world.issues.length;
+      // One call a step (parallel_tool_calls is off): the first waits for her, and the model goes on with the second.
+      model.replies([proposes(REPO, "先一个", "一")], [proposes(PUBLIC, "再一个", "二")], [say("")]);
+      await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
+      // What the first call's answer told the model: that it ended only that request.
+      const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
+      expect(told[0]).toContain("This ends only this request, not your turn");
+      const cards = only("oc_one_then_the_other", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
+      expect(cards.map((each: any) => String(part(each, "仓库")).toLowerCase()).sort()).toEqual([PUBLIC, REPO].sort());
+      for (const card of cards) {
+        model.replies(...done("建好了"));
+        expect(await press(card, "confirm", { ...ann, chat: "oc_one_then_the_other" })).toMatchObject({ type: "info" });
+        await after(here.stub);
+      }
+      expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["先一个", "再一个"]);
+    });
+
     it("is one card for one draft asked for twice in the same run, and one issue once she confirms", async () => {
       const ann = await (async (p) => (await authorised(p), p))(someone());
       const here = ann.at("oc_twice_in_a_run");
