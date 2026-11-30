@@ -145,14 +145,17 @@ export async function turnOff(env: Env, appId: string, chat: string): Promise<Ch
  * organisation's own as the bot is added to it. Turned off, recording ends in every chat of the app,
  * each Brain told. Made the default, it is turned on, each group told, in every group the bot is in
  * already that nobody has decided for (where it was never on, nor turned off): never in one where
- * someone turned it off, and never without the checks and the card of turning it on by hand.
+ * someone turned it off, and never without the checks and the card of turning it on by hand. With
+ * `backfill` false, only in groups the bot is added to from now on.
  */
-export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false): Promise<Answer> {
+export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true): Promise<Answer> {
   const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn);
   if (!changed) return { status: 404, body: { error: "unknown app" } };
   forgetListened(appId);
   for (const state of changed.ended) await tellBrain(env, state);
   if (!changed.default_on) return { status: 200, body: { allowed, default_on: false, ended: changed.ended.length } };
+  // (Only for groups the bot is added to from now on, where the operator says so: none it is in already is touched.)
+  if (!backfill) return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0 } };
   const chats = await botChats(env, appId);
   if (chats === "unknown") return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0, note: "the groups the bot is in could not all be listed; none was turned on now, each will be as the bot is added to it" } };
   let turnedOn = 0;

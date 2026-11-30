@@ -77,7 +77,7 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 | `POST /v1/admin/tasks/:id/kill-container` | 销毁容器，用来演练恢复 |
 | `GET /v1/admin/feishu-links/:app_id` | 一条飞书长连接的状态 |
 | `POST /v1/admin/feishu-apps/:app_id/oauth` | 该应用的授权如何取得：`{"token_endpoint":"v2"}` 或 `"v3"`（默认）决定用飞书的哪个接口换令牌；`{"offline_access":true}` 表示请用户允许续期，让授权长期有效。可以只给其中一项。见 [Connector](connectors.zh-CN.md) |
-| `POST /v1/admin/feishu-apps/:app_id/ambient` | `{"allowed":true}` 允许这个应用的群打开群聊记录；加 `"default_on":true` 设为默认打开（机器人进内部群就打开，并把它已在、没人决定过的内部群一并打开，返回打开了几个、跳过了几个）；`false` 立即关掉它所有群的记录。见 [Connector](connectors.zh-CN.md) |
+| `POST /v1/admin/feishu-apps/:app_id/ambient` | `{"allowed":true}` 允许这个应用的群打开群聊记录；加 `"default_on":true` 设为默认打开（机器人进内部群就打开，并把它已在、没人决定过的内部群一并打开，返回打开了几个、跳过了几个；再加 `"backfill":false` 就只对以后新进的群生效，不碰已在的群）；`false` 立即关掉它所有群的记录。见 [Connector](connectors.zh-CN.md) |
 | `GET`、`POST /v1/admin/feishu-apps/:app_id/chats/:chat_id/ambient` | 一个群的群聊记录：`GET` 返回是否开着、代际号、谁在什么时候开的（默认打开的记为 `(default)`）、保留多久；`POST {"on":true,"retention_hours":24}` 打开（先核实内部群、机器人在群里、能列出全部成员，并在群里发出带关闭按钮的卡片；任何一步不成就返回 409 和原因，不打开），`{"on":false}` 关闭并清除已存内容 |
 | `GET`、`DELETE /v1/admin/feishu-grants/:app_id/:tenant_key/:open_id` | 某个人读取文档的授权是否还在；`DELETE` 收回它。不会返回令牌 |
 

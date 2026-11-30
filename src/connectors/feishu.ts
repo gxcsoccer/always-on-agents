@@ -56,10 +56,11 @@ export const feishuConnector: Connector = {
     }
     // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
-      const { allowed, default_on: defaultOn } = await body();
+      const { allowed, default_on: defaultOn, backfill } = await body();
       if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false" }, 400);
       if (defaultOn !== undefined && typeof defaultOn !== "boolean") return json({ error: "default_on must be true or false" }, 400);
-      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false);
+      if (backfill !== undefined && typeof backfill !== "boolean") return json({ error: "backfill must be true or false" }, 400);
+      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true);
       return json(answer.body, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.

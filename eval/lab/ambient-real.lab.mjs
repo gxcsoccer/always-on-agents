@@ -31,6 +31,10 @@ const NONCE = process.env.LAB_MARK ?? randomBytes(3).toString("hex");
 // Where an organisation does not let a user's messages be sent through the API (im:message.send_as_user is
 // restricted), LAB_MANUAL=1: the person writes each message in the group by hand, as told, and this waits.
 const MANUAL = process.env.LAB_MANUAL === "1";
+// LAB_SCENARIO=default: recording on by default for the app, checked by the person taking the bot out of the
+// test group and adding it back, then pressing the card's off button. Always with backfill off: the app's bot
+// may be in other, real groups, and none of them is to be touched.
+const SCENARIO = process.env.LAB_SCENARIO ?? "main";
 
 // ---- lark-cli, as the person in the group ----
 const lark = (...args) => {
@@ -113,6 +117,21 @@ try {
   const link = await until("the long connection", async () => (await admin("GET", `feishu-links/${APP}`)).body.connected === true && (await admin("GET", `feishu-links/${APP}`)).body);
   step("connects to Feishu", Boolean(link));
 
+  if (SCENARIO === "default") {
+    const made = await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, default_on: true, backfill: false });
+    step("makes recording the default for the app, touching no group the bot is in already", made.status === 200 && made.body.default_on === true && made.body.turned_on === 0, made.body);
+    console.log("  → 请把机器人移出测试群，再把它拉回来（群设置 → 群机器人）");
+    const on = await until("recording to be turned on as the bot is added back", async () => { const got = (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body; return got.on === true && got; }, 15 * 60_000);
+    step("turns it on by itself as the bot is added to the group", on.by === "(default)", on);
+    const card = await until("the card in the group", async () => messages().find((each) => each.fromBot && /群聊记录已开启|Recording is on|record_off|关闭群聊记录/.test(each.text)));
+    step("tells the group on a card", Boolean(card), card);
+    console.log("  → 请在测试群里点卡片上的「关闭群聊记录 · Stop recording」按钮");
+    const off = await until("the button to turn it off", async () => (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body.on === false, 15 * 60_000);
+    step("the button turns it off", off);
+    const said = await until("the group to be told it is off", async () => messages().find((each) => each.fromBot && /群聊记录已关闭|Recording is off/.test(each.text)));
+    step("and the group is told so", Boolean(said));
+    throw Object.assign(new Error("done"), { done: true });
+  }
   step("lets the app listen", (await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true })).status === 200);
   const on = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: true, retention_hours: 1 });
   step("turns listening on: Feishu says the group is the organisation's own, the bot is in it, and lists its members", on.status === 200 && on.body.members > 0, on.body);
@@ -152,8 +171,13 @@ try {
   const linkAfter = (await admin("GET", `feishu-links/${APP}`)).body;
   console.log(`\nlong connection: ${JSON.stringify({ events: linkAfter.events, ignored: linkAfter.ignored, failures: linkAfter.failures, trouble: linkAfter.trouble ?? null })}`);
 } catch (err) {
+  if (err.done) {
+    const linkAfter = (await admin("GET", `feishu-links/${APP}`)).body;
+    console.log(`\nlong connection: ${JSON.stringify({ events: linkAfter.events, ignored: linkAfter.ignored, failures: linkAfter.failures, trouble: linkAfter.trouble ?? null })}`);
+  } else {
   failures += 1;
   console.log(`✗ ${err.message}\n--- wrangler dev said (last 3000 characters; no secret is printed by it) ---\n${devLog.slice(-3000)}`);
+  }
 } finally {
   // Listening is left off and the app is not kept connected after this: the local state goes with wrangler dev.
   dev.kill("SIGTERM");

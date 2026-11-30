@@ -280,6 +280,20 @@ describe("recording on by default, where the operator says so for the app", () =
     expect(sent.some((each) => each.chat === "oc_added2")).toBe(false);
   });
 
+  it("is made the default without touching any group the bot is already in, where the operator says not to", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_def_nofill", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    const asked = feishuFake({ members: ["ou_alice"], chats: ["oc_existing"] });
+    const answer = await admin("POST", ["feishu-apps", "cli_def_nofill", "ambient"], { allowed: true, default_on: true, backfill: false });
+    expect(await answer.json()).toMatchObject({ allowed: true, default_on: true, turned_on: 0 });
+    expect(asked.some((path) => path === "/open-apis/im/v1/chats")).toBe(false);
+    expect(await registry().chatAmbient("cli_def_nofill", "oc_existing")).toBeNull();
+    // A group the bot is added to from now on is turned on all the same.
+    const app = (await registry().feishuApp("cli_def_nofill")) as FeishuApp;
+    await receiveFeishu(env as any, app, { schema: "2.0", header: { event_id: "ev_nofill", event_type: "im.chat.member.bot.added_v1", app_id: app.app_id, tenant_key: "t" }, event: { chat_id: "oc_new_one" } });
+    expect(await registry().chatAmbient("cli_def_nofill", "oc_new_one")).toMatchObject({ on: true });
+  });
+
   it("is turned on, as the operator says so, in every group the bot is already in that nobody has decided for, and nowhere else", async () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_def_fill", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
