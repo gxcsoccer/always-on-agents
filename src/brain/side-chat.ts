@@ -172,3 +172,30 @@ export class SideChat implements Wakes {
     return oldest == null ? null : oldest + retention;
   }
 }
+
+/** The system's own lines about listening, in the two languages the system speaks. */
+export function listeningLine(which: "on" | "off" | "isOn" | "isOff", zh: boolean, retentionMs: number): string {
+  const hours = Math.round(retentionMs / 3_600_000);
+  const lines = {
+    on: {
+      en: `From now on I read every message in this chat, not only those that mention me, so that when you mention me I can follow on from what was just said. I do not speak up on my own. What I read is kept for ${hours} hours. Anyone here can turn this off at once by mentioning me with "stop listening" (or "关闭旁听"); what was kept is then deleted.`,
+      zh: `从现在起，我会读这个群里的所有消息，不只是 @ 我的，这样你们 @ 我时我能接上刚才的讨论。我不会主动插话。读到的内容保留 ${hours} 小时。任何人 @ 我说「关闭旁听」（或 stop listening）就会立即关闭，已存的内容随之清除。`,
+    },
+    off: { en: "Listening is off. What was kept of this chat's messages has been deleted.", zh: "旁听已关闭，之前存下的群消息已清除。" },
+    isOn: { en: `Listening is on: what I read here is kept for ${hours} hours. Mention me with "stop listening" to turn it off.`, zh: `旁听开着：读到的内容保留 ${hours} 小时。@ 我说「关闭旁听」即可关闭。` },
+    isOff: { en: "Listening is not on in this chat.", zh: "这个群没有开启旁听。" },
+  };
+  return lines[which][zh ? "zh" : "en"];
+}
+
+/**
+ * Whether a message is one of the fixed words about listening, and which: read from the whole
+ * message and nothing else, so that it is taken without the model (turning listening off must work
+ * also when the model cannot be reached or today's usage is spent).
+ */
+export function listeningCommand(text: string | undefined): "off" | "status" | undefined {
+  const said = (text ?? "").trim().toLowerCase().replace(/[。.!！?？\s]+$/u, "");
+  if (["关闭旁听", "停止旁听", "stop listening", "/ambient off"].includes(said)) return "off";
+  if (["旁听状态", "listening", "/ambient"].includes(said)) return "status";
+  return undefined;
+}

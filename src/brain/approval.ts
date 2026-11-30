@@ -95,7 +95,10 @@ export function decidingReply(decision: "allow" | "deny", asked: Asked, facts: F
     if (queued.unresolved) throw new Error("a reply here was edited and its new text has not arrived yet; call this tool again when it has");
     // A reply that was edited since, whose new text has not arrived yet, may now be a refusal.
     if (facts.unresolved) throw new Error("a reply here was edited and its new text has not arrived yet; call this tool again when it has");
-    let approvals = read.filter(({ says }) => says === "allow");
+    // A reply taken as addressed only because it answers one of the agent's answers (listening in a
+    // group, #165) is never an approval: in a group that is given with a mention, a button or the
+    // question's code. It still refuses, and still counts as its writer having said more, above and below.
+    let approvals = read.filter(({ says, event }) => says === "allow" && !repliedToAgent(event));
     if (approvals.length === 0) throw new Error(`no reply so far is an approval. An approval is a message whose only words are "approve ${asked.code}" (mentioning you in front of it is fine; anything after it, or any other wording, is not). Tell them that, and call this tool again whenever a new reply arrives`);
     // What said "approve" and was not taken, because its author could not be shown to be allowed to write there, is not taken later either.
     const voided = facts.voided?.() ?? new Set<number>();
@@ -220,4 +223,13 @@ export function readDecision(text: string, code: string): "allow" | "deny" | und
   const bare = text.replace(/[\s:：,，.。!！]+/g, " ").trim();
   if (new RegExp(`^(?:approve all|approve|全部批准|都批准|同意|批准) ?${code}$`, "i").test(bare)) return "allow";
   return undefined;
+}
+
+/** Whether a message was taken as addressed only because it replies to one of the agent's own answers (see BrainAgent.hear). */
+function repliedToAgent(event: InboxRow): boolean {
+  try {
+    return (JSON.parse(event.data ?? "{}") as { replied_to_agent?: unknown }).replied_to_agent === true;
+  } catch {
+    return false;
+  }
 }

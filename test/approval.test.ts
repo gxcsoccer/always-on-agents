@@ -243,3 +243,26 @@ describe("whether anything said since speaks against an approval on record", () 
     expect(against([], true)).toBe(true);
   });
 });
+
+describe("a reply to one of the agent's answers that does not mention it (listening in a group, #165)", () => {
+  /** A member's message that was taken as addressed only because it replies to an answer of the agent's. */
+  const replied = (text: string, person = "alice"): Reply => {
+    const plain = said(text, { person });
+    const data = { ...JSON.parse(plain.event.data ?? "{}"), replied_to_agent: true };
+    return { ...plain, event: { ...plain.event, data: JSON.stringify(data) } };
+  };
+
+  it("never approves, even when its words are exactly an approval", () => {
+    expect(() => decidingReply("allow", ASKED, facts([replied("approve ABCD")]))).toThrow(/no reply so far is an approval/);
+  });
+
+  it("still refuses: a refusal from anyone wins", () => {
+    const no = replied("deny ABCD", "bob");
+    expect(decidingReply("deny", ASKED, facts([no]))).toMatchObject({ event: no.event });
+    expect(() => decidingReply("allow", ASKED, facts([said("approve ABCD"), no]))).toThrow(/a reply refuses this/);
+  });
+
+  it("still counts as having said something after approving", () => {
+    expect(() => decidingReply("allow", ASKED, facts([said("approve ABCD"), replied("wait, not yet")]))).toThrow(/said something after approving/);
+  });
+});

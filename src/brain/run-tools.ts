@@ -5,6 +5,7 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
+import type { SideChat } from "./side-chat";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
@@ -43,6 +44,10 @@ export interface RunToolsHost {
   following(runId: string): { acting: Acting; tools: string[]; request: string; task: string; made: InboxRow[]; on?: string; until: number; seen?: Record<string, unknown>; conditions: Record<string, string> } | undefined;
   /** Who may be changing the standing instructions in this run; throws if nobody may. */
   instructionEditors(runId: string): string[];
+  /** The one person whose own words alone started this run, if there is one: see Runner.soleAsker. */
+  soleAsker(runId: string): string | undefined;
+  /** What was heard here where listening is on. */
+  readonly sideChat: Pick<SideChat, "listening" | "read">;
   /** A connector's tools. */
   toolsOf(connector: string): ConnectorTool[];
   /** Where a person is reached directly through a connector, from a verified origin; undefined where they cannot be. */
@@ -461,6 +466,19 @@ export class RunTools {
         return this.#b.outbox.enqueue(`msg:${callId}`, run.session_id, run.id, said, undefined, { summary, ...(commit ? { commit } : {}), comments }, { authored: true });
       },
 
+      /**
+       * What was heard here, for the one person who asked: like a connector's tool that reads text
+       * from outside, the run is one that has read such text from here on (see Runner.mayUse), and
+       * what it gave is not kept once the run is over. Decided where it is carried out, as for any
+       * tool a run may not have.
+       */
+      readSideChat: (callId, ask) => {
+        const asker = this.#b.soleAsker(run.id);
+        if (this.#s.scope().kind !== "chat" || !this.#b.sideChat.listening() || !asker) throw new Error('there is no tool "read_side_chat" in this run');
+        const given = this.#b.sideChat.read(asker, String(session?.session_key ?? ""), ask);
+        this.#b.outside.add(callId);
+        return given;
+      },
       readHistory: (ask) => {
         // Decided where it is carried out, as for any tool a run may not have: not by what was offered.
         if (!readsHistory(this.#s.scope(), String(session?.session_key ?? ""))) throw new Error('there is no tool "read_history" in this run');
