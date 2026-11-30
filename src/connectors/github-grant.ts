@@ -633,13 +633,16 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // As which account: what is looked for later is this account's and no other's.
     op.account = held.account;
-    // And under which giving of the authorisation (one given before each had a mark gets its own now, once).
+    // And under which giving of the authorisation: that of the very token it is sent with, read from the record that
+    // holds that token (as sees() does). Held anew, or given anew, since the token was taken: not sent with it; it is
+    // kept as asked, to be sent once asked again. (One given before each giving had a mark gets its own now, once.)
     const giving = await this.#load();
-    if (giving?.grant && !giving.grant.mark) {
+    if (!giving?.grant || giving.grant.version !== held.version || giving.generation !== op.generation) return "later";
+    if (!giving.grant.mark) {
       giving.grant.mark = random(16);
       await this.ctx.storage.put("grant", giving);
     }
-    if (giving?.grant?.mark) op.mark = giving.grant.mark;
+    op.mark = giving.grant.mark;
     await this.ctx.storage.put(`op:${call}`, { ...op, stage: "posting" } satisfies Op);
     let sent: Response | undefined;
     try {
