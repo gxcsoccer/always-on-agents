@@ -303,8 +303,11 @@ function installWorld() {
       const name = (/repo:(\S+)/.exec(q)?.[1] ?? "").toLowerCase();
       const there = world.repos.get(name);
       if (!there || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Validation Failed" }, { status: 422 });
-      const words = q.replace(/repo:\S+/, "").trim().toLowerCase();
-      const items = world.issues.filter((each) => each.repo === name && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}` }));
+      // (As GitHub does: a person's token of a GitHub App has to say whether it searches issues or pull requests.)
+      const kind = /\bis:issue\b/.test(q) ? "issue" : /\bis:pull-request\b/.test(q) ? "pull" : undefined;
+      if (user && !kind) return Response.json({ message: "Validation Failed", errors: [{ message: "Query must include 'is:issue' or 'is:pull-request'", resource: "Search", field: "q", code: "invalid" }] }, { status: 422 });
+      const words = q.replace(/repo:\S+|is:issue|is:pull-request/g, "").replace(/[()]/g, " ").trim().toLowerCase();
+      const items = world.issues.filter((each) => each.repo === name && (!kind || Boolean((each as { pull?: boolean }).pull) === (kind === "pull")) && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}`, ...((each as { pull?: boolean }).pull ? { pull_request: { url: each.html_url } } : {}) }));
       // (As GitHub can: rows of another repository too, where a test says.)
       const others = world.searchLeaks ? [{ number: 99, title: "别处的", state: "open", html_url: "https://github.com/other/thing/issues/99", repository_url: "https://api.github.com/repos/other/thing" }] : [];
       return Response.json({ total_count: items.length + others.length, incomplete_results: false, items: [...items, ...others] });
@@ -5652,11 +5655,11 @@ describe("reading a repository's issues and files (github_read)", () => {
     world.searchRefused = "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them.";
     model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("稍后"));
     await alone.says(`${PUBLIC} 搜一下时区`);
-    world.searchRefused = 'Query "时区" is not valid';
+    world.searchRefused = 'Query "时区 is:issue is:pull-request" is not valid';
     model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("稍后"));
     await alone.says(`${PUBLIC} 再搜一下时区`);
     world.searchRefused = "";
-    expect((await endings(alone.stub)).slice(-2).map((each) => each.outcome)).toEqual(["later: answer 422 anonymous cannot be searched", "later: answer 422 anonymous invalid"]);
+    expect((await endings(alone.stub)).slice(-2).map((each) => each.outcome)).toEqual(["later: answer 422 anonymous cannot be searched", "later: answer 422 anonymous other"]);
     expect(JSON.stringify(await endings(alone.stub))).not.toMatch(/时区|listed users/);
   });
 
@@ -5665,6 +5668,28 @@ describe("reading a repository's issues and files (github_read)", () => {
     const listed = await (await admin("GET", `tenants/${TENANT}/github-installations`)).json();
     expect(listed.installations).toContain("4242");
     expect((await (await admin("GET", "tenants/nobody-here/github-installations")).json()).installations).toEqual([]);
+  });
+
+  it("searches with her own authorisation as GitHub has it asked, issues and pull requests apart, and says it whole only where both were", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const alone = ann.at();
+    reported(PRIVATE, 4, "todo 本周");
+    world.issues.push({ repo: PRIVATE, number: 5, html_url: `https://github.com/${PRIVATE}/pull/5`, title: "todo 修复", body: "", user: { id: 1 }, pull: true } as any);
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("两条"));
+    await alone.says(`${PRIVATE} 有没有 todo 相关的 issue？`);
+    expect(toolOutputs()[0]).toMatchObject({ total: 2, complete: true });
+    expect(toolOutputs()[0].items.map((each: any) => [each.number, each.pull_request]).sort()).toEqual([[4, false], [5, true]]);
+    // Asked for one kind: asked once, as it is.
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "todo is:pull-request" })], ...done("一条"));
+    await alone.says(`${PRIVATE} 有没有 todo 相关的 PR？`);
+    expect(toolOutputs()[0]).toMatchObject({ total: 1, complete: true, items: [{ number: 5 }] });
+    // One half turned down: nothing of it is said, and not that it was whole.
+    world.searchRefused = "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them.";
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("稍后"));
+    await alone.says(`${PRIVATE} 再查一下 todo`);
+    world.searchRefused = "";
+    expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {

@@ -1435,9 +1435,18 @@ export type ReadAsked = { what: "search"; query: string } | { what: "issue"; num
 export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
+/** Whether a search says itself whether it is of issues or of pull requests. */
+const typed = (query: string) => /(?:^|[\s(])(?:is|type):(?:issue|pr|pull-request)\b/i.test(query);
+
 export function readPaths(repo: string, asked: ReadAsked): string[] {
   // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)
-  if (asked.what === "search") return [`/search/issues?${new URLSearchParams({ q: searchOf(asked.query, repo) ?? `repo:${repo}`, advanced_search: "true", per_page: "20" })}`];
+  if (asked.what === "search") {
+    const query = searchOf(asked.query, repo) ?? `repo:${repo}`;
+    // Asked with a person's token of a GitHub App, a search has to say whether it is of issues or of pull requests
+    // (GitHub turns one that does not down with 422): where it does not, it is asked as two, one of each.
+    const kinds = typed(asked.query) ? [query] : [`is:issue ${query}`, `is:pull-request ${query}`];
+    return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: "20" })}`);
+  }
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];
   return [`/repos/${repo}/contents/${asked.path.split("/").map(encodeURIComponent).join("/")}${asked.ref ? `?${new URLSearchParams({ ref: asked.ref })}` : ""}`];
 }
