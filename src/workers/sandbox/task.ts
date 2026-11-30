@@ -540,6 +540,13 @@ export class TaskSandbox extends DurableObject<Env> {
 
   async #bringingUpNow(state: TaskState, input: StartInput): Promise<TaskState> {
     const t0 = Date.now();
+    /** Stopped (cancelled, or ended by its watchdog) while this waited for something: it goes no further, and nothing of it is left running. */
+    const stopped = async (): Promise<TaskState | undefined> => {
+      const now = this.#state();
+      if (now && now.phase === "starting") return undefined;
+      if (this.#container.running) await this.#container.destroy().catch(() => undefined);
+      return now ?? state;
+    };
     try {
       // What decides whether it may go on from earlier work is asked first, before a container is brought up for it:
       // not known just now, it waits with nothing running; gone, it ends. (Asked again below, as it was, once the
@@ -558,6 +565,8 @@ export class TaskSandbox extends DurableObject<Env> {
       }
       // From a fresh container: one left running by an attempt that was cut off is not gone on with.
       if (this.#container.running) await this.#container.destroy().catch(() => undefined);
+      const before = await stopped();
+      if (before) return before;
       state.agent_version = await this.#boot(input.id);
       state.timings.container_ready_ms = Date.now() - t0;
 
@@ -581,6 +590,8 @@ export class TaskSandbox extends DurableObject<Env> {
           if (still === "unknown" && input.material?.text === undefined) throw new StartLater();
           if (still !== "holds") throw new Error(still === "gone" ? MATERIAL_NOT_RUN : MATERIAL_NOT_KNOWN);
         }
+        const meanwhile = await stopped();
+        if (meanwhile) return meanwhile;
         await this.#backupsOf(input.seed.from).restore(input.seed.record, { dir: WORKSPACE_DIRECTORY });
         state.timings.seed_ms = Date.now() - t1;
         // What the earlier run left of its own ending and its own logs is not this task's: its files and the agent's record are.
@@ -662,12 +673,12 @@ export class TaskSandbox extends DurableObject<Env> {
       // Not a failure: something it needs to be sure of could not be found out just now. Its container goes; it is
       // started again, whole, by the alarm once that can be found out. Still starting, and said to be nothing else.
       if (err instanceof StartLater) {
+        // Written before its container is removed: whatever cuts this off from here, it is known to wait, and the next
+        // attempt (made by this object or one made anew) removes what is left running first.
+        fresh.start_later = (fresh.start_later ?? 0) + 1;
+        this.#save(fresh);
         if (this.#container.running) await this.#container.destroy().catch(() => undefined);
-        const now = this.#state() ?? fresh;
-        if (now.phase !== "starting") return now;
-        now.start_later = (now.start_later ?? 0) + 1;
-        this.#save(now);
-        return now;
+        return this.#state() ?? fresh;
       }
       fresh.phase = "failed";
       fresh.error = String(err);

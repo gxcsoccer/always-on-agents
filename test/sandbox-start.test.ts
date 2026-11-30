@@ -24,7 +24,7 @@ vi.mock("../src/connectors/github-lend", async (original) => ({
   lentToken: async (_env: unknown, lend: unknown, task: unknown) => (lending.asked.push({ lend, task }), lending.answer()),
 }));
 /** What the connector says, check by check, of whether the right a task's files came under stands: "unknown" where it cannot be asked. */
-const standing = { answers: [] as ("holds" | "gone" | "unknown")[], asked: 0 };
+const standing = { answers: [] as ("holds" | "gone" | "unknown" | Promise<"holds" | "gone" | "unknown">)[], asked: 0 };
 vi.mock("../src/connectors/github-app", async (original) => {
   const real = await original<typeof import("../src/connectors/github-app")>();
   return {
@@ -33,7 +33,7 @@ vi.mock("../src/connectors/github-app", async (original) => {
   standsUnder: async (...args: Parameters<typeof real.standsUnder>) => {
     if (standing.answers.length === 0) return real.standsUnder(...args);
     standing.asked += 1;
-    const answer = standing.answers.shift()!;
+    const answer = await standing.answers.shift()!;
     if (answer === "unknown") throw new Error("whether this chat may still work on that repository could not be found out just now");
     return answer;
   },
@@ -334,6 +334,46 @@ describe("a sandbox task that goes on from earlier work in a chat, when whether 
     await task.alarm();
     expect(started).toBe(2);
     expect(await task.status()).toMatchObject({ phase: "running" });
+  });
+
+  it("still waits where the object is made anew while its container was being removed after the check failed", async () => {
+    const { task, container, again, attached } = fixture();
+    ended(container, { code: "0", events: DONE });
+    // Removing the container takes effect, and its answer never comes back.
+    const destroy = container.destroy.bind(container);
+    container.destroy = async () => (await destroy(), new Promise<void>(() => {}));
+    standing.answers = ["holds", "unknown"];
+    void task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    for (let i = 0; i < 50 && container.running !== false; i++) await new Promise((done) => setTimeout(done, 1));
+    await new Promise((done) => setTimeout(done, 5));
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 1 });
+    // Made anew: it is started, once it may be, from a fresh container.
+    container.destroy = destroy;
+    const made = again();
+    await attached();
+    standing.answers = ["holds", "holds", "holds"];
+    await made.alarm();
+    expect(await made.status()).toMatchObject({ phase: "running" });
+  });
+
+  it("goes no further, and leaves nothing running, where it was cancelled while a check was being answered", async () => {
+    const { task, container } = fixture();
+    ended(container, { code: "0", events: DONE });
+    let started = 0;
+    const start = container.start.bind(container);
+    container.start = () => (started++, start());
+    let answer = (_: "holds") => {};
+    standing.answers = [new Promise((done) => (answer = done))];
+    const starting = task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    await new Promise((done) => setTimeout(done, 5));
+    await task.cancel();
+    standing.answers = ["holds", "holds"];
+    answer("holds");
+    await starting;
+    expect(await task.status()).toMatchObject({ phase: "cancelled" });
+    expect(started).toBe(0);
+    expect(backups.restored).toEqual([]);
+    expect(container.running).toBe(false);
   });
 
   it("has, for each attempt, the time a start may take: one that hangs ends for that", async () => {
