@@ -110,6 +110,8 @@ function fixture() {
   Object.assign(backups, { taken: 0, restored: [], deleted: [], there: new Set<string>(), whileTaking: undefined, deleteFails: false });
   return {
     task: new TaskSandbox(ctx as never, env as never),
+    /** The same task as an object made anew over what it keeps, as after its instance was restarted. */
+    again: () => new TaskSandbox(ctx as never, env as never),
     container,
     reported,
     bodies,
@@ -206,7 +208,7 @@ describe("a sandbox task that goes on from earlier work in a chat, when whether 
   const SEED = { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/app", under: "link:v1" };
 
   it("does not fail: it waits, the same task, and starts once, by itself, when it can be found out that it may", async () => {
-    const { task, container, reported } = fixture();
+    const { task, container, reported, again } = fixture();
     const commands = ended(container, { code: "0", events: DONE });
     Object.assign(standing, { answers: ["unknown"], asked: 0 });
     const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
@@ -221,15 +223,54 @@ describe("a sandbox task that goes on from earlier work in a chat, when whether 
     standing.answers = ["unknown"];
     await task.alarm();
     expect(await task.status()).toMatchObject({ phase: "starting", start_later: 2 });
-    // Known now, and it may: started, once, on what the earlier work left.
+    // Its instance is restarted meanwhile; known now, and it may: started, once, on what the earlier work left, from what it kept.
+    const restarted = again();
     standing.answers = ["holds", "holds"];
-    await task.alarm();
+    await restarted.alarm();
     expect(await task.status()).toMatchObject({ phase: "running", follows: "earlier" });
     expect(backups.restored).toHaveLength(1);
     expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
     await task.alarm();
     expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
     expect(reported).not.toContain("failed");
+  });
+
+  it("does nothing of its first start again once it has started: a later start from its own checkpoint does not bring the earlier work back", async () => {
+    const { task, container, records } = fixture();
+    ended(container, { code: "0", events: DONE });
+    standing.answers = ["unknown"];
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["holds", "holds"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "running" });
+    expect(await task.status()).not.toHaveProperty("start_later");
+    expect(records.get("start_input")).toBeNull();
+    // Starting again, as when its container is brought back: nothing of the earlier work is brought in again.
+    const state = records.get("state");
+    records.set("state", { ...state, phase: "starting", starting_since: Date.now() });
+    await task.alarm();
+    expect(backups.restored).toHaveLength(1);
+  });
+
+  it("waits the same where it carries attached messages and no words of them came with this start", async () => {
+    const { task, reported } = fixture();
+    standing.answers = ["unknown"];
+    const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: { ...SEED, material: true }, material: {} } as never);
+    expect(first.phase).toBe("starting");
+    expect(reported).not.toContain("failed");
+  });
+
+  it("is started, from the worker's own entry, under the right the earlier work was done under, where whether that stands cannot be found out just now", async () => {
+    const starts: any[] = [];
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", until: Date.now() + 3_600_000, under: "link:v1" };
+    const env = { TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => left } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "starting" }) }) } } as never;
+    standing.answers = ["unknown"];
+    expect(await sandboxWorker.start!(env, { id: "next", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed).toMatchObject({ under: "link:v1" });
+    // Found out to be gone: refused, as before.
+    standing.answers = ["gone"];
+    expect(await sandboxWorker.start!(env, { id: "after", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
+    expect(starts).toHaveLength(1);
   });
 
   it("stops, as before, once it is found out that the chat may no longer work on it", async () => {
