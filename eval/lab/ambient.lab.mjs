@@ -13,6 +13,8 @@
 //   5. Bob takes his message back: its words are gone
 //   6. Ann says "关闭群聊记录": off in the registry and in the chat, answered in fixed words, no model called
 //   7. what Bob says after that is not kept
+//   8. the operator makes it the default; the bot is added to another group: on there by itself, on a card
+//   9. Bob presses the card's off button: off there
 import { spawn } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -39,13 +41,14 @@ const feishuServer = createServer(async (req, res) => {
   feishu.asked.push(`${req.method} ${url.pathname}`);
   const path = url.pathname.replace(/^\/open-apis/, "");
   if (path === "/auth/v3/tenant_access_token/internal") return json(res, { code: 0, tenant_access_token: "t-lab", expire: 7200 });
-  if (path === `/im/v1/chats/${CHAT}/members/is_in_chat`) return json(res, { code: 0, data: { is_in_chat: true } });
-  if (path === `/im/v1/chats/${CHAT}/members`) return json(res, { code: 0, data: { items: ["ou_ann", "ou_bob"].map((id) => ({ member_id: id, member_id_type: "open_id", name: id, tenant_key: "tk" })), has_more: false } });
-  if (path === `/im/v1/chats/${CHAT}`) return json(res, { code: 0, data: { external: false, tenant_key: "tk", chat_mode: "group", chat_status: "normal" } });
+  if (path === "/im/v1/chats") return json(res, { code: 0, data: { items: [], has_more: false } });
+  if (/^\/im\/v1\/chats\/oc_[^/]+\/members\/is_in_chat$/.test(path)) return json(res, { code: 0, data: { is_in_chat: true } });
+  if (/^\/im\/v1\/chats\/oc_[^/]+\/members$/.test(path)) return json(res, { code: 0, data: { items: ["ou_ann", "ou_bob"].map((id) => ({ member_id: id, member_id_type: "open_id", name: id, tenant_key: "tk" })), has_more: false } });
+  if (/^\/im\/v1\/chats\/oc_[^/]+$/.test(path)) return json(res, { code: 0, data: { external: false, tenant_key: "tk", chat_mode: "group", chat_status: "normal" } });
   if (/\/reactions(\/|$)/.test(path)) return json(res, { code: 0, data: { reaction_id: "r_lab" } });
   if (req.method === "POST" && /^\/im\/v1\/messages(\/[^/]+\/reply)?$/.test(path)) {
     const sent = JSON.parse(raw || "{}");
-    feishu.sent.push({ path, text: (() => { try { return JSON.parse(sent.content ?? "{}").text ?? sent.content; } catch { return sent.content; } })() });
+    feishu.sent.push({ path, chat: sent.receive_id, type: sent.msg_type, text: (() => { try { return JSON.parse(sent.content ?? "{}").text ?? sent.content; } catch { return sent.content; } })() });
     return json(res, { code: 0, data: { message_id: `om_sent_${++sentCount}` } });
   }
   if (req.method === "GET" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) return json(res, { code: 230011, msg: "not found" }, 400);
@@ -183,6 +186,22 @@ try {
   const later = await deliver("im.message.receive_v1", groupMessage("ou_bob", "那就这么定了"));
   const afterOff = await scope();
   step("keeps nothing said after it was turned off", afterOff.heard?.heard === 2 && afterOff.heard?.with_words === 0 && later.body.heard !== true, { later: later.body, heard: afterOff.heard });
+
+  // 8. The operator makes recording the default for the app; the bot is then added to another group.
+  const OTHER = "oc_lab_other";
+  const defaulted = await admin("POST", `feishu-apps/${APP}/ambient`, { allowed: true, default_on: true });
+  step("makes recording the default for the app", defaulted.status === 200 && defaulted.body.default_on === true, defaulted.body);
+  await deliver("im.chat.member.bot.added_v1", { chat_id: OTHER, operator_id: { open_id: "ou_ann" } });
+  const other = await admin("GET", `feishu-apps/${APP}/chats/${OTHER}/ambient`);
+  step("turns it on by itself in a group the bot is added to", other.body.on === true && other.body.by === "(default)", other.body);
+  const card = feishu.sent.find((each) => each.chat === OTHER && each.type === "interactive");
+  step("tells that group on a card with an off button", Boolean(card) && /record_off/.test(card.text), card);
+
+  // 9. Bob presses the card's off button.
+  const word = JSON.parse(card.text).elements.flatMap((each) => each.actions ?? []).find((each) => each.value?.aoa === "record_off").value;
+  const pressed = await deliver("card.action.trigger", { operator: { open_id: "ou_bob", tenant_key: "tk" }, action: { value: word }, context: { open_chat_id: OTHER } });
+  step("the button turns it off for a member, and says so", /已关闭/.test(pressed.body.toast?.content ?? ""), pressed.body);
+  step("off in the registry", (await admin("GET", `feishu-apps/${APP}/chats/${OTHER}/ambient`)).body.on === false);
 } catch (err) {
   failures += 1;
   console.log(`✗ ${err.message}\n--- wrangler dev said (last 3000 characters) ---\n${devLog.slice(-3000)}`);

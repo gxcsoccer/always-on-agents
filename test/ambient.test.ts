@@ -47,28 +47,16 @@ const heard = (id: string, text: string, gen: number, over: { by?: string; data?
 const rows = (stub: any, query: string, ...args: unknown[]) => runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
 
 describe("listening in a group, in the chat's Brain", () => {
-  it("says so in the chat, in fixed words, as it is turned on and off, and how to turn it off", async () => {
+  it("says in the chat, in fixed words, that it was turned off; turning on is announced by the connector, on a card", async () => {
     const { stub, gen } = await listening();
-    const on = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen}:on`);
-    expect(String(on[0]?.text)).toMatch(/stop recording/);
+    expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem = ?", `listening:${gen}:on`)).toEqual([]);
     expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("changed");
-    expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`)).toHaveLength(1);
+    const [off] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
+    expect(String(off.text)).toMatch(/群聊记录已关闭/);
+    expect(String(off.text)).toMatch(/Recording is off/);
     // Word of the same state again, or of an earlier one, says nothing more.
     expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("same");
     expect(await stub.ambient({ on: true, gen, retention_ms: AMBIENT_RETENTION_MS }, [])).toBe("late");
-  });
-
-  it("says it in both languages where nothing yet tells which the chat speaks, and in the right number of hours", async () => {
-    const { stub, gen } = await listening();
-    const [on] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen}:on`);
-    expect(String(on.text)).toMatch(/群聊记录/);
-    expect(String(on.text)).toMatch(/stop recording/);
-    await stub.ambient({ on: true, gen: gen + 1, retention_ms: 3_600_000, place: CONSOLE }, []);
-    await stub.ambient({ on: false, gen: gen + 2, retention_ms: 3_600_000 }, []);
-    await stub.ambient({ on: true, gen: gen + 3, retention_ms: 3_600_000, place: CONSOLE }, []);
-    const [hour] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 3}:on`);
-    expect(String(hour.text)).toMatch(/kept for 1 hour\b/);
-    expect(String(hour.text)).not.toMatch(/1 hours/);
   });
 
   it("keeps what it hears apart from the inbox, and starts no run for it", async () => {

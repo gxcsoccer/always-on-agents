@@ -58,6 +58,8 @@ export interface FeishuApp {
    * permission to receive every message of a group first. Turning it off ends it in every chat.
    */
   ambient?: number;
+  /** 1 if recording is turned on by itself in a group of the organisation's own as the bot is added to it (and, as this is set, in those it is in already that nobody decided for). */
+  ambient_default?: number;
 }
 
 /**
@@ -212,6 +214,10 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("feishu_apps", "group_documents INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "group_documents_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "ambient INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("feishu_apps", "ambient_default INTEGER NOT NULL DEFAULT 0");
+    // The word on the button of a card that announced recording in a chat: it names the chat, to
+    // whoever presses it, and nothing else.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_off_words (word TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat TEXT NOT NULL, created_at INTEGER NOT NULL)");
     // Listening in a chat. A row stays once made, with its generation, so that one turned off and on
     // again never comes back under a generation it had before.
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS chat_ambient (
@@ -348,14 +354,24 @@ export class Registry extends DurableObject<Env> {
    * of the app at once: those are returned, each with its new generation, for their Brains to be
    * told. Null for an app that is not known.
    */
-  async setFeishuAmbient(appId: string, allowed: boolean): Promise<{ allowed: boolean; ended: ChatAmbient[] } | null> {
-    if (typeof allowed !== "boolean") throw new Error("allowed must be true or false");
+  async setFeishuAmbient(appId: string, allowed: boolean, defaultOn = false): Promise<{ allowed: boolean; default_on: boolean; ended: ChatAmbient[] } | null> {
+    if (typeof allowed !== "boolean" || typeof defaultOn !== "boolean") throw new Error("allowed and default_on must be true or false");
     if (!(await this.feishuApp(appId))) return null;
     return this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ? WHERE app_id = ?", allowed ? 1 : 0, appId);
+      this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ?, ambient_default = ? WHERE app_id = ?", allowed ? 1 : 0, allowed && defaultOn ? 1 : 0, appId);
       const ended = allowed ? [] : this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray().map(ambientOf);
-      return { allowed, ended };
+      return { allowed, default_on: allowed && defaultOn, ended };
     });
+  }
+
+  /** Keeps the word of a card's off button, for the chat it announced recording in. */
+  async keepAmbientOffWord(word: string, appId: string, chat: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO ambient_off_words (word, app_id, chat, created_at) VALUES (?, ?, ?, ?)", word, appId, chat, Date.now());
+  }
+
+  /** The chat a card's off button was for, by its word; null for a word that is not one. */
+  async ambientOffWord(word: string): Promise<{ app_id: string; chat: string } | null> {
+    return (this.ctx.storage.sql.exec<{ app_id: string; chat: string }>("SELECT app_id, chat FROM ambient_off_words WHERE word = ?", word).toArray()[0] as { app_id: string; chat: string } | undefined) ?? null;
   }
 
   /**

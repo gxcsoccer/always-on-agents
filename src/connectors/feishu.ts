@@ -24,7 +24,7 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
+import { allowListening, chatEvent, listenedChats, offPressed, turnOff, turnOn } from "./feishu-ambient";
 import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
@@ -56,9 +56,10 @@ export const feishuConnector: Connector = {
     }
     // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
-      const { allowed } = await body();
+      const { allowed, default_on: defaultOn } = await body();
       if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false" }, 400);
-      const answer = await allowListening(env, path[1], allowed);
+      if (defaultOn !== undefined && typeof defaultOn !== "boolean") return json({ error: "default_on must be true or false" }, 400);
+      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false);
       return json(answer.body, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.
@@ -195,6 +196,8 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
+    // The off button on a card that announced recording: anyone in that chat may press it.
+    if (body.event?.action?.value?.aoa === "record_off") return { toast: await offPressed(env, app, body) };
     // A choice on a card another connector had shown: a signed action of its own, handed to that
     // connector with who pressed. It is not a message, starts no run and reaches no model; and it
     // is never taken for an answer to an approval question (told apart before anything else, by

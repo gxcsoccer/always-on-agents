@@ -90,11 +90,21 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-function feishuFake(over: { external?: boolean; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean } = {}) {
+type Fake = { external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; chats?: string[] };
+/** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
+const sent: { chat: string; type: string; content: any }[] = [];
+function feishuFake(over: Fake = {}) {
   const asked: string[] = [];
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     asked.push(url.pathname);
+    if (url.pathname === "/open-apis/im/v1/messages" && init?.method === "POST") {
+      if (over.sendFails) return Response.json({ code: 230002, msg: "bot not in chat" }, { status: 400 });
+      const message = JSON.parse(String(init.body));
+      sent.push({ chat: message.receive_id, type: message.msg_type, content: JSON.parse(message.content) });
+      return Response.json({ code: 0, data: { message_id: `om_sent_${sent.length}` } });
+    }
+    if (url.pathname === "/open-apis/im/v1/chats") return Response.json({ code: 0, data: { items: (over.chats ?? []).map((chat_id) => ({ chat_id })), has_more: false } });
     if (url.pathname.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
     if (url.pathname.endsWith("/members/is_in_chat")) return Response.json({ code: 0, data: { is_in_chat: over.inChat ?? true } });
     if (url.pathname.endsWith("/members")) {
@@ -103,7 +113,11 @@ function feishuFake(over: { external?: boolean; inChat?: boolean; members?: stri
       const more = page + 1 < (over.pages ?? 1);
       return Response.json({ code: 0, data: { items: page === 0 ? (over.members ?? []).map((id) => ({ member_id: id, member_id_type: "open_id", name: "x", tenant_key: "t" })) : [], has_more: more, page_token: String(page + 1) } });
     }
-    if (/\/im\/v1\/chats\/[^/]+$/.test(url.pathname)) return Response.json({ code: 0, data: { external: over.external ?? false, tenant_key: "t", chat_mode: "group", chat_status: "normal" } });
+    if (/\/im\/v1\/chats\/[^/]+$/.test(url.pathname)) {
+      const chat = url.pathname.split("/").at(-1)!;
+      const external = typeof over.external === "object" ? (over.external[chat] ?? false) : (over.external ?? false);
+      return Response.json({ code: 0, data: { external, tenant_key: "t", chat_mode: "group", chat_status: "normal" } });
+    }
     throw new Error(`unexpected fetch to ${url}`);
   });
   return asked;
@@ -147,9 +161,24 @@ describe("turning listening on and off, as an operator", () => {
     expect((await brain.inspect()).listening).toMatchObject({ on: true, gen: 1 });
     const members = await runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT person FROM side_chat_members ORDER BY person").toArray().map((each: any) => each.person));
     expect(members).toEqual(["ou_alice", "ou_bob"]);
-    const said = await runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT target, text FROM outbox").toArray());
-    expect(JSON.parse(String(said[0].target))).toEqual({ connector: "feishu", address: { app_id: app.app_id, chat_id: chat } });
+    // The group is told on a card, with a button anyone there can press to turn it off.
+    const card = sent.filter((each) => each.chat === chat).at(-1)!;
+    expect(card.type).toBe("interactive");
+    expect(JSON.stringify(card.content)).toMatch(/群聊记录/);
+    expect(offButton(card.content)).toMatchObject({ aoa: "record_off", word: expect.stringMatching(/^[A-Za-z0-9_-]{20,}$/) });
     expect((await admin("GET", ["feishu-apps", app.app_id, "chats", chat, "ambient"])).status).toBe(200);
+  });
+
+  it("is not left on where the group could not be told", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_untold", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient("cli_untold", true);
+    feishuFake({ members: ["ou_alice"], sendFails: true });
+    const answer = await admin("POST", ["feishu-apps", "cli_untold", "chats", "oc_untold", "ambient"], { on: true });
+    expect(answer.status).toBe(409);
+    expect((await answer.json()).error).toMatch(/could not be told/);
+    expect(await registry().chatAmbient("cli_untold", "oc_untold")).toMatchObject({ on: false });
+    expect((await (env as any).BRAIN.getByName("acme:chat:oc_untold").inspect()).listening).toMatchObject({ on: false });
   });
 
   it("is turned off by the operator: in the registry, and in the chat's Brain with what was heard emptied", async () => {
@@ -210,4 +239,90 @@ describe("what Feishu says happened in a listened chat", () => {
     expect(answer).toEqual({ ignored: true });
     expect(await registry().chatAmbient(app.app_id, "oc_unlistened")).toBeNull();
   });
+});
+
+/** The button on a card that turns recording off: what it carries. */
+function offButton(card: any): any {
+  for (const element of card?.elements ?? []) for (const action of element?.actions ?? []) if (action?.value?.aoa === "record_off") return action.value;
+  return undefined;
+}
+
+describe("recording on by default, where the operator says so for the app", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const botAdded = (app: string, chat: string) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: "im.chat.member.bot.added_v1", app_id: app, tenant_key: "t" }, event: { chat_id: chat, operator_id: { open_id: "ou_alice" } } });
+  async function app(name: string, defaultOn: boolean, chats: string[] = [], external: Record<string, boolean> = {}) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    feishuFake({ members: ["ou_alice", "ou_bob"], chats, external });
+    const answer = await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, default_on: defaultOn });
+    expect(answer.status).toBe(200);
+    forgetListened(name);
+    return { answer: await answer.json(), app: (await registry().feishuApp(name)) as FeishuApp };
+  }
+
+  it("is not on in a group the bot is added to, unless the operator said so", async () => {
+    const { app: off } = await app("cli_def_off", false);
+    await receiveFeishu(env as any, off, botAdded(off.app_id, "oc_added0"));
+    expect(await registry().chatAmbient(off.app_id, "oc_added0")).toBeNull();
+  });
+
+  it("is turned on, and the group told, as the bot is added to a group of the organisation's own", async () => {
+    const { app: on } = await app("cli_def_on", true);
+    await receiveFeishu(env as any, on, botAdded(on.app_id, "oc_added1"));
+    expect(await registry().chatAmbient(on.app_id, "oc_added1")).toMatchObject({ on: true, by: "(default)" });
+    expect(offButton(sent.filter((each) => each.chat === "oc_added1").at(-1)?.content)).toBeTruthy();
+  });
+
+  it("is not turned on in a group with people from outside the organisation", async () => {
+    const { app: on } = await app("cli_def_ext", true, [], { oc_added2: true });
+    await receiveFeishu(env as any, on, botAdded(on.app_id, "oc_added2"));
+    expect((await registry().chatAmbient(on.app_id, "oc_added2"))?.on ?? false).toBe(false);
+    expect(sent.some((each) => each.chat === "oc_added2")).toBe(false);
+  });
+
+  it("is turned on, as the operator says so, in every group the bot is already in that nobody has decided for, and nowhere else", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_def_fill", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    // A group where it was on and was turned off: someone decided for it.
+    await registry().setFeishuAmbient("cli_def_fill", true);
+    await registry().enableChatAmbient("cli_def_fill", "oc_decided", "(operator)");
+    await registry().disableChatAmbient("cli_def_fill", "oc_decided");
+    feishuFake({ members: ["ou_alice"], chats: ["oc_fresh", "oc_outside", "oc_decided"], external: { oc_outside: true } });
+    const answer = await admin("POST", ["feishu-apps", "cli_def_fill", "ambient"], { allowed: true, default_on: true });
+    expect(await answer.json()).toMatchObject({ allowed: true, default_on: true, turned_on: 1, skipped: { decided: 1, refused: 1 } });
+    expect(await registry().chatAmbient("cli_def_fill", "oc_fresh")).toMatchObject({ on: true });
+    expect(await registry().chatAmbient("cli_def_fill", "oc_decided")).toMatchObject({ on: false });
+    expect((await registry().chatAmbient("cli_def_fill", "oc_outside"))?.on ?? false).toBe(false);
+  });
+});
+
+describe("the button that turns recording off", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const press = (app: FeishuApp, chat: string, value: unknown, who = "ou_bob", tenant = "t") => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: "card.action.trigger", app_id: app.app_id, tenant_key: "t" }, event: { operator: { open_id: who, tenant_key: tenant }, action: { value }, context: { open_chat_id: chat } } });
+
+  it("turns it off for anyone who is in the group, and says so", async () => {
+    const { app, chat, brain } = await listenedChatWithCard();
+    feishuFake({ members: ["ou_alice", "ou_bob"] });
+    const answer: any = await receiveFeishu(env as any, app, press(app, chat, app.button));
+    expect(answer.toast.content).toMatch(/已关闭/);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: false });
+    expect((await brain.inspect()).listening).toMatchObject({ on: false });
+  });
+
+  it("does nothing for someone who is not in the group, a forged word, or a press in another chat", async () => {
+    const { app, chat } = await listenedChatWithCard();
+    feishuFake({ members: ["ou_alice"] });
+    expect(((await receiveFeishu(env as any, app, press(app, chat, app.button, "ou_mallory"))) as any).toast.type).toBe("error");
+    expect(((await receiveFeishu(env as any, app, press(app, chat, { aoa: "record_off", word: "x".repeat(24) }, "ou_alice"))) as any).toast.type).toBe("error");
+    expect(((await receiveFeishu(env as any, app, press(app, "oc_elsewhere", app.button, "ou_alice"))) as any).toast.type).toBe("error");
+    expect(((await receiveFeishu(env as any, app, press(app, chat, app.button, "ou_alice", "other_org"))) as any).toast.type).toBe("error");
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true });
+  });
+
+  /** A listened chat, with the button its card carries. */
+  async function listenedChatWithCard() {
+    const made = await listenedChat();
+    const button = offButton(sent.filter((each) => each.chat === made.chat).at(-1)!.content);
+    return { ...made, app: { ...made.app, button } as FeishuApp & { button: unknown } };
+  }
 });

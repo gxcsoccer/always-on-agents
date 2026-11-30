@@ -344,8 +344,8 @@ export class BrainAgent extends DurableObject<Env> {
   /**
    * What the chat's connector says of listening here: on or off, under which generation, kept for
    * how long, and where the chat itself is answered. Word of an earlier generation than is known
-   * changes nothing. Where it changes, the chat is told in the system's own words (that it is now
-   * read, how long it is kept and how to turn it off; or that it is off and what was kept is gone).
+   * changes nothing. Where it is turned off, the chat is told in the system's own words that what
+   * was kept is gone.
    * `members`: who the connector found in the chat as it was turned on.
    */
   async ambient(next: Listening, members: string[] = []): Promise<"changed" | "same" | "late"> {
@@ -357,8 +357,10 @@ export class BrainAgent extends DurableObject<Env> {
     const zh = this.#speaksChinese();
     const result = this.#side.set(next, members);
     if (result !== "changed") return result;
+    // (Turning on is announced by the connector, on a card with a button to turn it off, before
+    // anything is heard: see feishu-ambient.ts. Turning off is said here, where the chat is answered.)
     const place = next.place ?? before?.place;
-    if (place && (next.on || before?.on)) this.#sayFixed(`listening:${next.gen}:${next.on ? "on" : "off"}`, place, listeningLine(next.on ? "on" : "off", zh, next.retention_ms));
+    if (place && !next.on && before?.on) this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
     await this.#wakeBy(Date.now());
     return result;
   }

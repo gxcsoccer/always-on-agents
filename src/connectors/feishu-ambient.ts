@@ -11,7 +11,8 @@
 import type { Env } from "../env";
 import { type Scope, type Target, scopeName } from "../events";
 import { type ChatAmbient, type FeishuApp, registry } from "../registry";
-import { chatFacts, chatMembers, tenantAccessToken } from "./feishu-api";
+import { botChats, chatFacts, chatMembers, personInChat, sendCardToChat, tenantAccessToken } from "./feishu-api";
+import { LISTENING_ZH, listeningLine } from "../brain/side-chat";
 
 /** How long what the registry said of which chats are listened to is gone by, in one isolate. */
 const LISTENED_FOR_MS = 60_000;
@@ -84,7 +85,51 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   if (!state) return { status: 404, body: { error: "unknown app" } };
   await tellBrain(env, state, members);
   forgetListened(appId);
+  // The group is told before it is left on: on a card that says what is read, for how long, and
+  // has a button anyone there can press to turn it off. Where that could not be sent, it is not on.
+  try {
+    await announce(env, appId, chat, state);
+  } catch {
+    await turnOff(env, appId, chat);
+    return { status: 409, body: { error: "the group could not be told, so recording was not left on" } };
+  }
   return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, members: members.length } };
+}
+
+/** The card that says recording is on in a chat, with its off button: once per generation. */
+async function announce(env: Env, appId: string, chat: string, state: ChatAmbient): Promise<void> {
+  const word = [...crypto.getRandomValues(new Uint8Array(18))].map((b) => b.toString(36).padStart(2, "0")).join("").slice(0, 32);
+  await registry(env).keepAmbientOffWord(word, appId, chat);
+  const plain = (content: string) => ({ tag: "plain_text", content });
+  const card = {
+    config: { wide_screen_mode: true },
+    header: { template: "orange", title: plain(`${LISTENING_ZH}已开启 · Recording is on`) },
+    elements: [
+      { tag: "div", text: plain(listeningLine("on", undefined, state.retention_ms)) },
+      // (Its word names this chat to whoever presses it, and nothing else; who pressed is Feishu's to say.)
+      { tag: "action", actions: [{ tag: "button", text: plain(`关闭${LISTENING_ZH} · Stop recording`), type: "danger", value: { aoa: "record_off", word } }] },
+    ],
+  };
+  await sendCardToChat(env, appId, chat, `ambient-on:${appId}:${chat}:${state.gen}`, card);
+}
+
+/**
+ * A press of a card's off button, as Feishu's signed callback says: by someone of the app's own
+ * organisation who is in the very chat the card was for, now. Off for them, whoever turned it on.
+ */
+export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{ type: "info" | "error"; content: string }> {
+  const refused = { type: "error" as const, content: "这个按钮已经失效，或者你不在这个群里" };
+  const { operator, action, context } = body.event ?? {};
+  if (!operator?.tenant_key || operator.tenant_key !== body.header?.tenant_key) return refused;
+  const person = operator.open_id;
+  const word = action?.value?.word;
+  const chat = context?.open_chat_id;
+  if (typeof person !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(person) || typeof word !== "string" || !/^[A-Za-z0-9_-]{20,64}$/.test(word)) return refused;
+  const meant = await registry(env).ambientOffWord(word);
+  if (!meant || meant.app_id !== app.app_id || meant.chat !== chat) return refused;
+  if ((await personInChat(env, app.app_id, meant.chat, person)) !== true) return refused;
+  const ended = await turnOff(env, app.app_id, meant.chat);
+  return { type: "info", content: ended ? `已关闭${LISTENING_ZH}，之前存下的群消息已清除。` : `${LISTENING_ZH}已经是关着的。` };
 }
 
 /** Turns listening off in one chat: in the registry, and in the chat's Brain, which empties what it heard. */
@@ -95,16 +140,35 @@ export async function turnOff(env: Env, appId: string, chat: string): Promise<Ch
   return state;
 }
 
-/** Whether an app may listen; turned off, listening ends in every chat of it, each Brain told. */
-export async function allowListening(env: Env, appId: string, allowed: boolean): Promise<Answer> {
-  const changed = await registry(env).setFeishuAmbient(appId, allowed);
+/**
+ * Whether an app may record, and whether it does so by itself (`defaultOn`) in a group of the
+ * organisation's own as the bot is added to it. Turned off, recording ends in every chat of the app,
+ * each Brain told. Made the default, it is turned on, each group told, in every group the bot is in
+ * already that nobody has decided for (where it was never on, nor turned off): never in one where
+ * someone turned it off, and never without the checks and the card of turning it on by hand.
+ */
+export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false): Promise<Answer> {
+  const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn);
   if (!changed) return { status: 404, body: { error: "unknown app" } };
   forgetListened(appId);
   for (const state of changed.ended) await tellBrain(env, state);
-  return { status: 200, body: { allowed, ended: changed.ended.length } };
+  if (!changed.default_on) return { status: 200, body: { allowed, default_on: false, ended: changed.ended.length } };
+  const chats = await botChats(env, appId);
+  if (chats === "unknown") return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0, note: "the groups the bot is in could not all be listed; none was turned on now, each will be as the bot is added to it" } };
+  let turnedOn = 0;
+  const skipped = { decided: 0, refused: 0 };
+  for (const chat of chats) {
+    if (await registry(env).chatAmbient(appId, chat)) {
+      skipped.decided += 1;
+      continue;
+    }
+    if ((await turnOn(env, appId, chat, "(default)")).status === 200) turnedOn += 1;
+    else skipped.refused += 1;
+  }
+  return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: turnedOn, skipped } };
 }
 
-const CHAT_EVENTS = new Set(["im.message.recalled_v1", "im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1", "im.chat.member.user.withdrawn_v1", "im.chat.member.bot.deleted_v1", "im.chat.disbanded_v1", "im.chat.updated_v1"]);
+const CHAT_EVENTS = new Set(["im.chat.member.bot.added_v1", "im.message.recalled_v1", "im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1", "im.chat.member.user.withdrawn_v1", "im.chat.member.bot.deleted_v1", "im.chat.disbanded_v1", "im.chat.updated_v1"]);
 
 /**
  * What Feishu says happened in a chat, where that bears on listening there. Undefined for an event
@@ -116,6 +180,14 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   const event = body.event ?? {};
   const chat = event.chat_id;
   if (typeof chat !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(chat)) return { ignored: true };
+  // The bot was added to a group: recording is turned on there, where the app does it by default
+  // (with every check and the card of turning it on by hand). Added again after it was taken out,
+  // it is someone's choice to have it back, and is taken so.
+  if (type === "im.chat.member.bot.added_v1") {
+    if (!app.ambient || !app.ambient_default || !/^oc_/.test(chat)) return { ignored: true };
+    const answer = await turnOn(env, app.app_id, chat, "(default)");
+    return answer.status === 200 ? { ok: true } : { ignored: true };
+  }
   const state = await registry(env).chatAmbient(app.app_id, chat);
   if (!state?.on) return { ignored: true };
   const brain = env.BRAIN.getByName(scopeName({ tenant: state.tenant, kind: "chat", id: chat }));

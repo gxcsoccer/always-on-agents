@@ -6,7 +6,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
-import { MAX_HEARD_TEXT, MAX_SIDE_READ, SideChat } from "../src/brain/side-chat";
+import { MAX_HEARD_TEXT, MAX_SIDE_READ, SideChat, listeningLine } from "../src/brain/side-chat";
 import { BrainStore } from "../src/brain/store";
 import type { InboundEvent } from "../src/events";
 import { AMBIENT_RETENTION_MS } from "../src/registry";
@@ -203,5 +203,17 @@ describe("the registry's word on where listening is on", () => {
     expect(await registry().enableChatAmbient(id, "oc_room", "(operator)", 60_000)).toBe("bad_retention");
     expect(await registry().enableChatAmbient(id, "oc_room", "(operator)", 8 * 24 * HOUR)).toBe("bad_retention");
     expect((await registry().enableChatAmbient(id, "oc_room", "(operator)", 2 * HOUR)).retention_ms).toBe(2 * HOUR);
+  });
+});
+
+describe("the system's own lines about recording", () => {
+  it("are said in both languages where the chat's is not yet known, and count hours right", () => {
+    const both = listeningLine("on", undefined, HOUR);
+    expect(both).toMatch(/群聊记录/);
+    expect(both).toMatch(/stop recording/);
+    expect(both).toMatch(/kept for 1 hour\b/);
+    expect(both).not.toMatch(/1 hours/);
+    expect(listeningLine("on", true, 24 * HOUR)).not.toMatch(/stop recording\b.*kept/);
+    expect(listeningLine("isOn", false, 24 * HOUR)).toMatch(/kept for 24 hours/);
   });
 });
