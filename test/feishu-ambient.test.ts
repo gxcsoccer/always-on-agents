@@ -825,3 +825,33 @@ describe("after Codex's sixth review of #172: nothing done on what was read befo
     expect((await answer.json()).error).toMatch(/changed meanwhile/);
   });
 });
+
+describe("after Codex's seventh review of #172", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const event = (a: FeishuApp, type: string, body: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: a.app_id, tenant_key: "t", create_time: String(at) }, event: body });
+  async function app(name: string, defaultOn = false) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true, defaultOn);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("asks Feishu again, rather than letting it pass, where word that ends recording is dated before the generation began (1)", async () => {
+    const a = await app("cli_uncertain");
+    feishuFake({ members: ["ou_alice"] });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_uncertain", "ambient"], { on: true })).status).toBe(200);
+    // Dated before this generation's turning on, as a change between the check and the turning on would be. Feishu now says it is external.
+    feishuFake({ members: ["ou_alice"], external: true });
+    await receiveFeishu(env as any, a, event(a, "im.chat.member.user.added_v1", { chat_id: "oc_uncertain", external: true, users: [] }, Date.now() - 60_000));
+    expect(await registry().chatAmbient(a.app_id, "oc_uncertain")).toMatchObject({ on: false, decided: false });
+  });
+
+  it("keeps an operator's turning on by hand, with a retention, as their decision for a chat on by default (2)", async () => {
+    const a = await app("cli_hand_on", true);
+    feishuFake({ members: ["ou_alice"], chats: ["oc_hand_on"] });
+    await receiveFeishu(env as any, a, event(a, "im.chat.member.bot.added_v1", { chat_id: "oc_hand_on" }));
+    expect(await registry().chatAmbient(a.app_id, "oc_hand_on")).toMatchObject({ on: true, decided: false });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_hand_on", "ambient"], { on: true, retention_hours: 48 })).status).toBe(200);
+    expect(await registry().chatAmbient(a.app_id, "oc_hand_on")).toMatchObject({ on: true, decided: true, retention_ms: 48 * 3_600_000 });
+  });
+});

@@ -113,7 +113,8 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   if (was?.on && was.ready_gen === was.gen) {
     // (A retention given is taken only under the generation read, still on: where it was turned off meanwhile,
     // that is said, and nothing is turned on again here; turning on again is the whole way, card and all.)
-    const still = byDefault || retentionMs === undefined ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs);
+    // (Asked by hand, it is also the person's decision for the chat, kept with it, under the same generation.)
+    const still = byDefault ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs, true);
     if (still === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
     if (!still) return { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
     await tellBrain(env, still);
@@ -133,7 +134,7 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     }
     // (A retention given is taken, as on any turning on: but only under the generation this set out to finish,
     // still on. Turned off or on again meanwhile, this is over: nothing it does may undo what was done since.)
-    const kept = retentionMs === undefined ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs);
+    const kept = byDefault ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs, true);
     if (kept === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
     const overtaken = { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
     if (!kept) return overtaken;
@@ -329,8 +330,14 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   // ends only the generation read, and only where it is not older than that generation's turning on: word
   // from before (delivered late, or again) ends nothing turned on since.
   const said = Number(body.header?.create_time);
+  // Where it is dated before this generation was turned on, which of the two came first cannot be told (the
+  // chat was checked a little before the turning on was written down): Feishu is asked again how the chat is
+  // now, and recording ended only where it no longer qualifies.
   const ends = async () => {
-    if (Number.isFinite(said) && said > 0 && state.at !== null && said < state.at) return;
+    if (Number.isFinite(said) && said > 0 && state.at !== null && said < state.at) {
+      const now = await chatFactsFor(env, app.app_id, chat);
+      if (now.info.external === false && now.member.is_in_chat === true) return;
+    }
     await turnOff(env, app.app_id, chat, false, state.gen);
   };
   // Feishu's own word that the chat has people from outside, on any of these events: off first, and nothing else done.

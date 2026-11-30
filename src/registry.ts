@@ -496,9 +496,20 @@ export class Registry extends DurableObject<Env> {
    * Sets how long what is heard is kept, in a chat on under this very generation: for finishing a turning
    * on that was cut short. Null where it is no longer on under it (turned off, or on again, meanwhile).
    */
-  async setAmbientRetention(appId: string, chat: string, gen: number, retentionMs: number): Promise<ChatAmbient | "bad_retention" | null> {
-    if (!Number.isInteger(retentionMs) || retentionMs < 3_600_000 || retentionMs > AMBIENT_RETENTION_MAX_MS) return "bad_retention";
-    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET retention_ms = ?, conf = conf + 1 WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING *", retentionMs, appId, chat, gen).toArray()[0];
+  async setAmbientRetention(appId: string, chat: string, gen: number, retentionMs: number | undefined, decided = false): Promise<ChatAmbient | "bad_retention" | null> {
+    if (retentionMs !== undefined && (!Number.isInteger(retentionMs) || retentionMs < 3_600_000 || retentionMs > AMBIENT_RETENTION_MAX_MS)) return "bad_retention";
+    // (`decided`: asked by a person, as turning it on by hand is: their decision for the chat, kept with it.)
+    const row = this.ctx.storage.sql
+      .exec(
+        "UPDATE chat_ambient SET retention_ms = COALESCE(?, retention_ms), conf = conf + (CASE WHEN ? IS NULL THEN 0 ELSE 1 END), decided = CASE WHEN ? = 1 THEN 1 ELSE decided END WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING *",
+        retentionMs ?? null,
+        retentionMs ?? null,
+        decided ? 1 : 0,
+        appId,
+        chat,
+        gen,
+      )
+      .toArray()[0];
     return row ? ambientOf(row) : null;
   }
 
