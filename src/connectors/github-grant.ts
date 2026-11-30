@@ -1028,6 +1028,8 @@ export class GithubGrant extends DurableObject<Env> {
       return "unreachable";
     }
     if (seen.status === 401) return await this.#refused(held.version), "unauthorised";
+    // Held off by GitHub's rate limit: not a no, only not known just now.
+    if (await limited(seen)) return "unreachable";
     const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
     if (!found) return seen.status === 404 || seen.status === 403 || (seen.status >= 300 && seen.status < 400) ? "no_access" : "unreachable";
     if (found.id !== repoId) return "no_access";

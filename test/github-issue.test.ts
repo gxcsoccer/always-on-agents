@@ -332,6 +332,9 @@ function installWorld() {
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
     if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
+    // (A person's look at a repository held off by the rate limit, where a test says.)
+    const limit = !at[2] && !tenant ? world.throttled.get(`repo:${at[1].toLowerCase()}`) : undefined;
+    if (limit) return new Response(limit.body, { status: limit.status, headers: limit.headers });
     // (Where there is an App, a person's token of it sees nothing that is not public and that the App is not installed over.)
     if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
@@ -5454,6 +5457,10 @@ describe("reading a repository's issues and files (github_read)", () => {
     world.external.add("oc_read_tied");
     expect(await holds()).toEqual({ state: "gone" });
     world.external.delete("oc_read_tied");
+    // GitHub holds the look off for a while (its rate limit): not known, which is not a no.
+    world.throttled.set(`repo:${PRIVATE}`, { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 60) }, body: "{}" });
+    await expect(holds()).rejects.toThrow();
+    world.throttled.clear();
     // She can no longer read the repository herself (the organisation still can).
     world.strangers.add(ann.account);
     expect(await holds()).toEqual({ state: "gone" });
