@@ -13,6 +13,7 @@ import { chatFactsFor } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
+import { searchOf } from "./github-search";
 import { type GithubGrant, grantName, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
 
@@ -23,6 +24,7 @@ const UNREADABLE = "that repository cannot be read from here: it is not public, 
 /** How much of a body, a comment or a file is given back, and of the whole answer. */
 const MAX_TEXT = 20_000;
 const MAX_ANSWER = 60_000;
+const MAX_ENTRIES = 300;
 
 const clip = (text: unknown) => {
   const whole = typeof text === "string" ? text : "";
@@ -69,7 +71,10 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
         : { comments_error: "its comments could not be read just now; there may be some" }),
     };
   }
-  if (Array.isArray(body)) return { repo, path: (asked as { path: string }).path, entries: body.map((each: any) => ({ name: each.name, type: each.type, path: each.path })) };
+  if (Array.isArray(body)) {
+    const entries = body.slice(0, MAX_ENTRIES).map((each: any) => ({ name: each.name, type: each.type }));
+    return { repo, path: (asked as { path: string }).path, entries, ...(body.length > MAX_ENTRIES ? { note: `only the first ${MAX_ENTRIES} of ${body.length} entries are given` } : {}) };
+  }
   const inline = body?.encoding === "base64" && typeof body.content === "string" && (body.content !== "" || body.size === 0);
   if (!inline) return { repo, path: body?.path, size: body?.size, text_error: "this file's text was not given back (it may be too large to read this way); nothing of it was read" };
   const text = new TextDecoder().decode(Uint8Array.from(atob(body.content.replace(/\s/g, "")), (c) => c.charCodeAt(0)));
@@ -82,7 +87,9 @@ function bounded(answer: Record<string, unknown>): Record<string, unknown> {
   while (JSON.stringify(shown).length > MAX_ANSWER && Array.isArray(shown.comments) && shown.comments.length > 0) {
     shown = { ...shown, comments: (shown.comments as unknown[]).slice(0, -1), note: "not all of its comments are given: the answer would be too long" };
   }
-  return JSON.stringify(shown).length > MAX_ANSWER ? { ...shown, body: clip(String(shown.body ?? "").slice(0, MAX_ANSWER / 2)) } : shown;
+  if (JSON.stringify(shown).length > MAX_ANSWER && typeof shown.body === "string") shown = { ...shown, body: `${shown.body.slice(0, MAX_ANSWER / 2)}\n…(cut)` };
+  // (Whatever else is too long: given back as not readable whole, rather than past what the model is given.)
+  return JSON.stringify(shown).length > MAX_ANSWER ? { repo: shown.repo, error: "what was read is too long to give back whole; ask for less (a narrower search, a file, a directory further down)" } : shown;
 }
 
 /** Reads with a token GitHub is asked with as it is, or with none. */
@@ -124,6 +131,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
   const asked = askedOf(args);
   if (typeof asked === "string") return { error: asked };
+  if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
   const paths = readPaths(repo, asked);
 
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)

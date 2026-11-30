@@ -20,6 +20,7 @@ import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
 import { MENTION, prose } from "./markdown";
 import { chatIs } from "./feishu-docs";
+import { searchOf } from "./github-search";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
@@ -1433,7 +1434,8 @@ export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
 export function readPaths(repo: string, asked: ReadAsked): string[] {
-  if (asked.what === "search") return [`/search/issues?${new URLSearchParams({ q: `repo:${repo} ${asked.query}`.trim(), per_page: "20" })}`];
+  // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)
+  if (asked.what === "search") return [`/search/issues?${new URLSearchParams({ q: searchOf(asked.query, repo) ?? `repo:${repo}`, advanced_search: "true", per_page: "20" })}`];
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];
   return [`/repos/${repo}/contents/${asked.path.split("/").map(encodeURIComponent).join("/")}${asked.ref ? `?${new URLSearchParams({ ref: asked.ref })}` : ""}`];
 }
@@ -1632,6 +1634,10 @@ async function readHolds(env: Env, scope: Scope, condition: string, generation: 
   const [, name, repo, repoId, account, mark] = found;
   const grant = env.GITHUB_GRANTS.getByName(name);
   if (!(await grant.holds({ generation, mark, account: Number(account) }))) return { state: "gone" };
+  // And they can still read it themselves: that the organisation may, and their authorisation stands, does not say so.
+  const sees = await grant.sees(repo, Number(repoId));
+  if (sees === "later" || sees === "unreachable") throw new Error("whether the person can still read that repository could not be found out just now");
+  if (typeof sees !== "object" || sees.account !== Number(account) || sees.generation !== generation || sees.mark !== mark) return { state: "gone" };
   const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
   if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
   if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };

@@ -5399,6 +5399,10 @@ describe("reading a repository's issues and files (github_read)", () => {
     const ann = someone();
     const alone = ann.at();
     reported(PUBLIC, 3, "时区不对");
+    // (Whatever repository the query names, it is of this one.)
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "repo:other/thing org:other 时区" })], ...done("有一条"));
+    await alone.says(`${PUBLIC} 有没有时区相关的？`);
+    expect(toolOutputs()[0]).toMatchObject({ complete: true, items: [{ number: 3 }] });
     world.searchLeaks = true;
     model.replies([reads({ repo: PUBLIC, what: "search", query: "" })], ...done("有一条"));
     await alone.says(`${PUBLIC} 有哪些 issue？`);
@@ -5450,6 +5454,11 @@ describe("reading a repository's issues and files (github_read)", () => {
     world.external.add("oc_read_tied");
     expect(await holds()).toEqual({ state: "gone" });
     world.external.delete("oc_read_tied");
+    // She can no longer read the repository herself (the organisation still can).
+    world.strangers.add(ann.account);
+    expect(await holds()).toEqual({ state: "gone" });
+    world.strangers.delete(ann.account);
+    expect(await holds()).toMatchObject({ state: "holds" });
     // She takes her authorisation away.
     model.replies([call("github_disconnect", {})], ...done("已取消"));
     await ann.at().says("取消 GitHub 授权");

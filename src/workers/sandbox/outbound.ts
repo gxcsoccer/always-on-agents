@@ -6,6 +6,7 @@
  * Each task gets its own instance, told which task it serves through props. Nothing the guest says
  * about itself is used to decide whose task a request belongs to.
  */
+import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
 import type { Env } from "../../env";
@@ -190,24 +191,13 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // Wherever the query says to look, it is this repository: what it names is taken out and
       // this one put in, over the whole of what is left (in brackets where that has "or", "not"
       // or brackets of its own). What comes back is gone through as well, below.
-      // What is in quotes is the text being looked for, kept as it is: a bracket or a "repo:" there is not the query's own.
-      const parts = (url.searchParams.get("q") ?? "").split(/("[^"]*")/);
-      const asked = parts
-        // (Spaces are tidied outside the quotes only: inside, two spaces are part of a name.)
-        .map((part, at) => (at % 2 === 1 ? part : part.replace(/-?\b(?:repo|org|user):[^\s()]*/gi, " ").replace(/\s+/g, " ")))
-        .join("")
-        .trim();
-      // Its shape, with each quoted text as one plain word.
-      const shape = asked.replace(/"[^"]*"/g, "w");
-      // What is left may no longer be a query: an "or" with nothing on one side of it, empty brackets.
-      if (/^(?:OR|AND)\b|\b(?:OR|AND|NOT)$|\(\s*(?:OR|AND)\b|\b(?:OR|AND|NOT)\s*\)|\b(?:OR|AND|NOT)\s+(?:OR|AND)\b|\(\s*\)/.test(shape) || !balanced(shape)) {
+      const held = searchOf(url.searchParams.get("q") ?? "", own);
+      if (held === undefined) {
         // Turned away here, before anything was asked of GitHub: told apart from what GitHub itself refuses.
         await this.#task.noteGithubRead(kind, 400, { rejected: true });
         return new Response("this search is not a query once the repositories, organisations and users it names are taken out (the search is of this task's repository only); nothing was searched. Text to look for that has brackets in it goes in double quotes\n", { status: 400 });
       }
-      // Already in brackets as a whole (a next page of a search made here): not wrapped again.
-      const whole = /\b(?:OR|AND|NOT)\b|[()]/.test(shape) && !enclosed(shape) ? `(${asked})` : asked;
-      target.searchParams.set("q", `repo:${own} ${whole}`.trim());
+      target.searchParams.set("q", held);
       // Brackets and "or" mean what they say only where this is asked for; without it GitHub
       // answers such a query with nothing found and calls that complete. Always, whatever the guest sent.
       target.searchParams.set("advanced_search", "true");
@@ -420,26 +410,6 @@ function withoutDownloads(value: unknown): unknown {
 }
 
 /** Whether every bracket in a query is closed, and none closed that was not opened. */
-function balanced(query: string): boolean {
-  let depth = 0;
-  for (const each of query) {
-    if (each === "(") depth += 1;
-    else if (each === ")" && --depth < 0) return false;
-  }
-  return depth === 0;
-}
-
-/** Whether a query is one pair of brackets around everything in it. */
-function enclosed(query: string): boolean {
-  if (!query.startsWith("(") || !query.endsWith(")")) return false;
-  let depth = 0;
-  for (let at = 0; at < query.length; at += 1) {
-    if (query[at] === "(") depth += 1;
-    else if (query[at] === ")" && --depth === 0) return at === query.length - 1;
-  }
-  return false;
-}
-
 function sameOrigin(location: string | null, from: URL): boolean {
   if (location === null) return true;
   try {
