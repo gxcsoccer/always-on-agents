@@ -18,7 +18,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
-import { mentionsOf } from "./markdown";
+import { MENTION, prose } from "./markdown";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert } from "./github";
@@ -109,8 +109,12 @@ export interface Op {
 const SEEN_UNDOABLE = ["no_target", "no_comment", "no_access", "moved", "left", "revoked", "changed_since_shown"];
 
 /** Whether GitHub's answer says it was not answered for now (a limit on how often it is asked), whatever its status: then not a no. */
-function limited(response: Response): boolean {
-  return response.status === 429 || ((response.status === 403 || response.status === 429) && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+async function limited(response: Response): Promise<boolean> {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  if (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")) return true;
+  // (A secondary rate limit says so only in what it answers, as the rest of the GitHub connector reads it.)
+  return /secondary rate limit|abuse detection/i.test(await response.clone().text().catch(() => ""));
 }
 
 /** Whether two drafts are of the same kind and, for comments, on the same one: one takes the other's place only then. */
@@ -672,7 +676,7 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // GitHub no longer takes their token (they took the authorisation away there): it is over, as wherever else that is found out.
     if (repository.status === 401) return await this.#refused(held.version), over("revoked");
-    if (limited(repository)) return "later";
+    if (await limited(repository)) return "later";
     if (repository.status === 404 || repository.status === 403) return over("no_access");
     if (repository.status >= 300 && repository.status < 400) return over("moved");
     const seen = repository.ok ? ((await repository.json().catch(() => null)) as { id?: unknown; private?: unknown } | null) : null;
@@ -689,7 +693,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (at.status === 401) return await this.#refused(held.version), over("revoked");
       // (As where it is sent: not there, gone, or moved elsewhere, it is not this one; there and not theirs to see, they may not comment.)
       if (at.status === 404 || at.status === 410 || (at.status >= 300 && at.status < 400)) return over("no_target");
-      if (limited(at)) return "later";
+      if (await limited(at)) return "later";
       if (at.status === 403) return over("no_comment");
       const it = at.ok ? ((await at.json().catch(() => null)) as { title?: unknown; html_url?: unknown; pull_request?: unknown } | null) : null;
       if (!it || typeof it.title !== "string" || typeof it.html_url !== "string") return "later";
@@ -723,8 +727,10 @@ export class GithubGrant extends DurableObject<Env> {
     op.private = seen.private;
     if (target) op.target = target;
     op.confirm.login = held.login;
-    // (Read as GitHub reads it: not in code, not in a quotation.)
-    const mentions = [...mentionsOf(op.body)].map((each) => `@${each}`);
+    // (Read as GitHub reads it: not in code; in a quotation it still notifies.)
+    const names = new Set<string>();
+    prose(op.body, (passage) => passage.replace(MENTION, (match, span, name) => (span ? match : (names.add(String(name).toLowerCase()), match))));
+    const mentions = [...names].map((each) => `@${each}`);
     const comment = op.kind === "comment";
     return {
       title: comment ? "确认在 GitHub 上发表评论" : "确认在 GitHub 上建 issue",
@@ -789,7 +795,8 @@ export class GithubGrant extends DurableObject<Env> {
     // Nothing is sent that the person has not confirmed, whoever asks. One kept from before every one was put before
     // them (with no confirmation at all) is not sent either: it is over, and they can ask again. (One that was
     // being sent, or may have been, is looked for below as ever: never sent again.)
-    if (op.stage === "asked" && op.confirm?.state !== "approved") return op.confirm ? undefined : end("failed", { why: "unconfirmed" });
+    // (Approved on a card that showed what would be done: one approved on a card from before is asked again first, see confirmKept.)
+    if (op.stage === "asked" && (op.confirm?.state !== "approved" || op.confirm.preview === undefined)) return op.confirm ? undefined : end("failed", { why: "unconfirmed" });
     const stands = async () => (await this.#load())?.generation === op.generation;
     const comment = op.kind === "comment";
     const mark = await markOf(this.ctx.id.toString(), call, op.kind);

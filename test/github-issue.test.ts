@@ -5217,6 +5217,14 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(part(pull, "评论在")).toBe(`Pull request #5《一个 PR》  https://github.com/${PRIVATE}/pull/5`);
     });
 
+    it("lists among whom it would notify a name she wrote that the draft quotes, as GitHub notifies it", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const alone = ann.at();
+      model.replies([opens(REPO, TITLE, "> @octo 之前说过这个\n\n补充一下。")], [say("")]);
+      await alone.says(`在 ${REPO} 提个 issue：${TITLE}，引用 @octo 说过的话`);
+      expect(part(alone.cards().at(-1), "会通知")).toContain("@octo");
+    });
+
     it("is not shown while what it is on cannot be found out, without that counting against it; and shown once it can", async () => {
       const ann = await (async (p) => (await authorised(p), p))(someone());
       const alone = ann.at();
