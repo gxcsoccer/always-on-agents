@@ -412,8 +412,9 @@ export class RunTools {
       },
       sendMessage: (callId, text, notify = []) => {
         const carried = this.#b.requests.continuationOf(run.id);
-        // How many of those asked for are reminded, and no more than that: not who, nor why not.
-        const told = (reminded: number) => (notify.length === 0 ? { ok: true } : { ok: true, reminded, not_reminded: notify.length - reminded });
+        // How many of those asked for are reminded, and why each other one is not (in general terms, by the words the model gave): so that it can tell the person.
+        const told = (reminded: number, why: Record<string, string> = {}) =>
+          notify.length === 0 ? { ok: true } : { ok: true, reminded, not_reminded: notify.length - reminded, ...(Object.keys(why).length > 0 ? { why_not: why } : {}) };
         if (!carried) {
           // Sent the same call again (the run was replayed), it is the message already kept, with whoever that reminds.
           if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", `msg:${callId}`).length > 0) return told((JSON.parse(this.#s.rows<{ mention: string | null }>("SELECT mention FROM outbox_reminds WHERE idem = ?", `msg:${callId}`)[0]?.mention ?? "[]") as string[]).length);
@@ -421,6 +422,7 @@ export class RunTools {
           return this.#s.transaction(() => {
             let count = 0;
             let names: Record<string, string> = {};
+            let why: Record<string, string> = {};
             // (Decided against where the message really goes, which is worked out as it is kept.)
             this.#b.outbox.enqueue(`msg:${callId}`, run.session_id, run.id, text, undefined, undefined, {
               authored: true,
@@ -428,11 +430,12 @@ export class RunTools {
                 const taken = this.#b.reminders.claimed(run, notify, target);
                 count = taken.ids.length;
                 names = taken.names;
+                why = taken.why;
                 return taken.ids;
               },
               names: () => names,
             });
-            return told(count);
+            return told(count, why);
           });
         }
         // Everything such a run says belongs to the request it carries on. That request has one

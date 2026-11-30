@@ -98,7 +98,7 @@ describe("who a message may remind", () => {
       // A name without the chat's mark before it is the same name; but never before who someone is.
       expect(reminders.of(asked, HERE)!.who("carol")).toBe(CAROL);
       // With the name she wrote for each, where she wrote one: told as they are taken.
-      expect(reminders.claimed(asked, ["@carol", CAROL, "ou_dave", "ou_erin", "ou_frank", "ou_gail", "ou_hal", "all", "ou_nobody", BOB.toUpperCase(), ANN], HERE)).toEqual({ ids: [CAROL, BOB, ANN], names: { [CAROL]: "@Carol" } });
+      expect(reminders.claimed(asked, ["@carol", CAROL, "ou_dave", "ou_erin", "ou_frank", "ou_gail", "ou_hal", "all", "ou_nobody", BOB.toUpperCase(), ANN], HERE)).toEqual({ ids: [CAROL, BOB, ANN], names: { [CAROL]: "@Carol" }, why: expect.objectContaining({ [CAROL]: expect.stringContaining("same person"), all: "never everyone at once", ou_nobody: expect.stringContaining("not one the person who asked named") }) });
     });
   });
 
@@ -113,7 +113,7 @@ describe("who a message may remind", () => {
       // A timer set to stop once it has reminded: whose it was is told with the taking, not asked for afterwards.
       store.sql.exec("INSERT INTO timers (id, due_at, note, session_key, status, data, created_at) VALUES ('tmr_1', 1, 'n', 'chat', 'active', ?, 1)", JSON.stringify({ by: ANN, named: [{ id: CAROL, name: "@Carol" }], place: PLACE, stop_after_reminding: true }));
       message("", "", { run: "r2", kind: "timer", source: "timer", principal: { kind: "timer", id: "tmr_1", explicit: false }, data: null });
-      expect(reminders.claimed(run("r2"), ["@Carol"], HERE)).toEqual({ ids: [CAROL], names: { [CAROL]: "@Carol" } });
+      expect(reminders.claimed(run("r2"), ["@Carol"], HERE)).toEqual({ ids: [CAROL], names: { [CAROL]: "@Carol" }, why: expect.any(Object) });
     });
   });
 
@@ -130,7 +130,7 @@ describe("who a message may remind", () => {
       expect(may.who("")).toBeUndefined();
       // By who it is, it is still the one it is; but the words name it by no name of its own.
       expect(may.who("ou_helper_bot")).toBe("ou_helper_bot");
-      expect(reminders.claimed(asked, ["@Helper", "ou_helper_bot", "@Guest"], HERE)).toEqual({ ids: ["ou_helper_bot"], names: {} });
+      expect(reminders.claimed(asked, ["@Helper", "ou_helper_bot", "@Guest"], HERE)).toEqual({ ids: ["ou_helper_bot"], names: {}, why: expect.any(Object) });
     });
   });
 
@@ -142,7 +142,7 @@ describe("who a message may remind", () => {
       expect(may.who("@Helper")).toBeUndefined();
       expect(may.who("@Assistant")).toBe("ou_helper_bot");
       // The words may name each by a name that is theirs alone, and by no other.
-      expect(reminders.claimed(asked, ["ou_helper_bot", CAROL], HERE)).toEqual({ ids: ["ou_helper_bot", CAROL], names: { ou_helper_bot: "@Assistant" } });
+      expect(reminders.claimed(asked, ["ou_helper_bot", CAROL], HERE)).toEqual({ ids: ["ou_helper_bot", CAROL], names: { ou_helper_bot: "@Assistant" }, why: expect.any(Object) });
     });
   });
 

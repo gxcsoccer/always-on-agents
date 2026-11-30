@@ -3481,7 +3481,7 @@ describe("reminding people where several talk", () => {
     expect(noted2({ message_type: "text", content: JSON.stringify({ text: "@_user_1 @_user_2 @_user_3 @_user_4" }) }, twice)).toEqual([{ id: "ou_helper_bot", name: "@Helper" }, { id: "ou_helper_bot", name: "@Assistant" }, { id: "ou_colleague", name: "@Helper" }]);
     // Who someone is, to be reminded by, is what the event says in the place it says it: an id given any other way is of nobody to remind.
     expect(noted2({ message_type: "text", content: JSON.stringify({ text: "@_user_1 @_user_2" }) }, [agentItself, { key: "@_user_2", id: "ou_bare", name: "Bare", mentioned_type: "bot" }])).toEqual([{ id: "", name: "@Bare" }]);
-    expect(toolOutputs()).toEqual([{ ok: true, reminded: 3, not_reminded: 2 }]);
+    expect(toolOutputs()).toEqual([{ ok: true, reminded: 3, not_reminded: 2, why_not: { all: "never everyone at once", ou_stranger: expect.stringContaining("not one the person who asked named") } }]);
     // Sent with the three mentions before the words; what the words held of mention markup notifies nobody.
     expect(last().startsWith(`<at user_id="${ann.openId}"></at> <at user_id="ou_colleague"></at> <at user_id="ou_bot_two"></at> 好了，结果在这里。`)).toBe(true);
     expect(last()).not.toMatch(/<at user_id="all">|<at user_id="ou_victim">/);
@@ -3492,7 +3492,7 @@ describe("reminding people where several talk", () => {
     await here.says("还有吗");
     const two = world.sent.filter((each) => each.type === "text").slice(-2).map((each) => String(each.content.text));
     expect(two).toEqual([`<at user_id="${ann.openId}"></at> 补充一句。`, "再补充。"]);
-    expect(toolOutputs().slice(-2)).toEqual([{ ok: true, reminded: 1, not_reminded: 0 }, { ok: true, reminded: 0, not_reminded: 1 }]);
+    expect(toolOutputs().slice(-2)).toEqual([{ ok: true, reminded: 1, not_reminded: 0 }, { ok: true, reminded: 0, not_reminded: 1, why_not: { [ann.openId]: "already reminded of this" } }]);
     // A message that asks for nobody reminds nobody, whatever its words hold.
     model.replies([call("send_message", { text: "只有字 @Carol ou_colleague。", notify: null })], [say("")]);
     await here.says("那就这样");
@@ -3592,7 +3592,7 @@ describe("reminding people where several talk", () => {
     const alone = ann.at();
     model.replies([call("send_message", { text: "好了。", notify: [ann.openId] })], [say("")]);
     await alone.says("做完告诉我");
-    expect(toolOutputs()).toEqual([{ ok: true, reminded: 0, not_reminded: 1 }]);
+    expect(toolOutputs()).toEqual([{ ok: true, reminded: 0, not_reminded: 1, why_not: { [ann.openId]: expect.stringContaining("only in a chat where several people talk") } }]);
     expect(last()).toBe("好了。");
   });
 

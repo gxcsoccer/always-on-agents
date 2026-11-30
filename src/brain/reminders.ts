@@ -147,13 +147,20 @@ export class Reminders {
    * one this message goes out in.
    */
   of(run: RunRow, target: string | null | undefined): { event: string; who(asked: string): string | undefined; name(id: string): string | undefined; timer?: string } | undefined {
-    if (this.#s.scope().kind !== "chat") return undefined;
+    const may = this.#may(run, target);
+    return "none" in may ? undefined : may;
+  }
+
+  /** The same, or why nobody may be reminded by this message: said to the model, so that it can tell the person. */
+  #may(run: RunRow, target: string | null | undefined): { event: string; who(asked: string): string | undefined; name(id: string): string | undefined; timer?: string } | { none: string } {
+    if (this.#s.scope().kind !== "chat") return { none: "people are reminded only in a chat where several people talk" };
     const here = this.#s.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", run.session_id)[0]?.session_key;
     const about = here === undefined ? undefined : this.#about(run.id);
     // Where it came up and where this goes out are one conversation (the same topic of the same
     // chat) and one place as the connector addresses it (the same account, the same chat, for
     // everyone there to see).
-    if (!about || about.sessionKey !== here || about.place !== placeOf(target)) return undefined;
+    if (!about) return { none: "nothing kept says who asked for this or whom they named: one person's own message to the agent here does; a reminder or task set before that was kept (or from several people's messages) does not, and reminds nobody. Ask the person to name them again" };
+    if (about.sessionKey !== here || about.place !== placeOf(target)) return { none: "this message goes somewhere other than where it was asked for, and reminds nobody there" };
     const { by, sessionKey } = about;
     // Named by them: by who they are, always; by the name only where it means one person.
     const ids = new Set(about.named.flatMap((each) => (each.id === "" ? [] : [each.id])));
@@ -210,17 +217,29 @@ export class Reminders {
    * from what stood before taking them (a timer that stops once it has reminded says nothing of
    * whose it was afterwards).
    */
-  claimed(run: RunRow, asked: string[], target: string | null | undefined): { ids: string[]; names: Record<string, string> } {
-    const may = asked.length > 0 ? this.of(run, target) : undefined;
-    if (!may) return { ids: [], names: {} };
+  claimed(run: RunRow, asked: string[], target: string | null | undefined): { ids: string[]; names: Record<string, string>; why: Record<string, string> } {
+    if (asked.length === 0) return { ids: [], names: {}, why: {} };
+    const may = this.#may(run, target);
+    // Why each of those asked for is not reminded: by the words the model gave, and in general terms only.
+    const why: Record<string, string> = {};
+    if ("none" in may) {
+      for (const each of asked) why[each] = may.none;
+      return { ids: [], names: {}, why };
+    }
     const reminded: string[] = [];
     // (Of one thing, not of one message: a run made to send message after message reminds no more people by it.)
     const left = MAX_REMINDED - this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM reminded WHERE event = ?", may.event)[0].n;
     for (const each of asked) {
-      if (reminded.length >= left) break;
+      if (reminded.length >= left) {
+        why[each] = `no more than ${MAX_REMINDED} people are reminded of one thing`;
+        continue;
+      }
       const id = may.who(each);
-      if (id === undefined || reminded.includes(id) || this.#s.rows("SELECT 1 FROM reminded WHERE event = ? AND person = ?", may.event, id).length > 0) continue;
-      reminded.push(id);
+      if (/^@?all$/i.test(each.trim())) why[each] = "never everyone at once";
+      else if (id === undefined) why[each] = "not one the person who asked named with the chat's own mention, nor one who has written to the agent here";
+      else if (reminded.includes(id)) why[each] = "the same person as another of those asked for";
+      else if (this.#s.rows("SELECT 1 FROM reminded WHERE event = ? AND person = ?", may.event, id).length > 0) why[each] = "already reminded of this";
+      else reminded.push(id);
     }
     const names = Object.fromEntries(reminded.flatMap((id) => (may.name(id) ? [[id, may.name(id)!]] : [])));
     for (const id of reminded) this.#s.sql.exec("INSERT INTO reminded (event, person, at) VALUES (?, ?, ?)", may.event, id, Date.now());
@@ -228,6 +247,6 @@ export class Reminders {
       const kept = JSON.parse(this.#s.rows<{ data: string | null }>("SELECT data FROM timers WHERE id = ?", may.timer)[0]?.data ?? "{}") as Record<string, unknown>;
       this.#s.sql.exec("UPDATE timers SET status = CASE WHEN status = 'active' THEN 'done' ELSE status END, data = ? WHERE id = ?", JSON.stringify({ ...kept, reminded: may.event }), may.timer);
     }
-    return { ids: reminded, names };
+    return { ids: reminded, names, why };
   }
 }
