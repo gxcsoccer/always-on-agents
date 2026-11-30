@@ -217,3 +217,51 @@ describe("the system's own lines about recording", () => {
     expect(listeningLine("isOn", false, 24 * HOUR)).toMatch(/kept for 24 hours/);
   });
 });
+
+describe("after review of #172", () => {
+  it("never turns on again under a generation it was turned off under (#4)", () =>
+    within((side) => {
+      side.set(ON(4));
+      side.set({ on: false, gen: 4, retention_ms: AMBIENT_RETENTION_MS });
+      expect(side.set(ON(4))).toBe("late");
+      expect(side.listening()).toBe(false);
+      expect(side.set(ON(5))).toBe("changed");
+    }));
+
+  it("keeps a message taken back before it arrived from ever being kept (low 1)", () =>
+    within((side) => {
+      side.set(ON(1), ["ou_ann"], NOW - HOUR);
+      expect(side.recalled("feishu", "om_early")).toBe(false);
+      side.keep(heard("om_early", "should never be kept"), 1, NOW);
+      expect(side.counts()).toEqual({ heard: 1, with_words: 0 });
+    }));
+
+  it("pages through messages kept in the same millisecond without skipping one (low 2)", () =>
+    within((side) => {
+      side.set(ON(1), ["ou_ann"], NOW - HOUR);
+      side.keep(heard("om_a", "first"), 1, NOW - 60_000);
+      side.keep(heard("om_b", "second"), 1, NOW - 60_000);
+      side.keep(heard("om_c", "third"), 1, NOW - 60_000);
+      const seen: string[] = [];
+      let before: string | undefined;
+      for (let i = 0; i < 5; i++) {
+        const page = side.read("ou_ann", "chat", { limit: 1, ...(before ? { before } : {}) }, NOW);
+        seen.unshift(...page.messages.map((each) => each.text));
+        if (!page.earlier) break;
+        before = page.earlier;
+      }
+      expect(seen).toEqual(["first", "second", "third"]);
+    }));
+
+  it("keeps a chat's retention when it is turned on again without one (#3)", async () => {
+    const registry = (env as any).REGISTRY.getByName("global");
+    await registry.createTenant("acme", "Acme");
+    await registry.setFeishuApp("acme", { app_id: "cli_keep_ret", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry.setFeishuAmbient("cli_keep_ret", true);
+    expect((await registry.enableChatAmbient("cli_keep_ret", "oc_r", "(operator)", 72 * HOUR)).retention_ms).toBe(72 * HOUR);
+    const again = await registry.enableChatAmbient("cli_keep_ret", "oc_r", "(operator)");
+    expect(again).toMatchObject({ retention_ms: 72 * HOUR, fresh: false });
+    await registry.disableChatAmbient("cli_keep_ret", "oc_r");
+    expect(await registry.enableChatAmbient("cli_keep_ret", "oc_r", "(operator)")).toMatchObject({ retention_ms: AMBIENT_RETENTION_MS, fresh: true });
+  });
+});

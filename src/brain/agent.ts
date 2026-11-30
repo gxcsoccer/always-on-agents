@@ -348,7 +348,7 @@ export class BrainAgent extends DurableObject<Env> {
    * was kept is gone.
    * `members`: who the connector found in the chat as it was turned on.
    */
-  async ambient(next: Listening, members: string[] = []): Promise<"changed" | "same" | "late"> {
+  async ambient(next: Listening, members: string[] = [], options: { quiet?: boolean } = {}): Promise<"changed" | "same" | "late"> {
     if (typeof next?.on !== "boolean" || !Number.isInteger(next.gen) || next.gen < 0 || !Number.isInteger(next.retention_ms) || next.retention_ms <= 0) throw new Error("not a state of listening");
     if (next.place !== undefined && (typeof next.place?.connector !== "string" || typeof next.place.address !== "object")) throw new Error("not a place");
     if (!Array.isArray(members) || members.length > 10_000 || members.some((each) => typeof each !== "string" || each === "")) throw new Error("members are a list of ids");
@@ -360,7 +360,8 @@ export class BrainAgent extends DurableObject<Env> {
     // (Turning on is announced by the connector, on a card with a button to turn it off, before
     // anything is heard: see feishu-ambient.ts. Turning off is said here, where the chat is answered.)
     const place = next.place ?? before?.place;
-    if (place && !next.on && before?.on) this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
+    // (Not where turning on is undone because the group could not be told: it was never told it was on.)
+    if (place && !next.on && before?.on && !options.quiet) this.#sayFixed(`listening:${next.gen}:off`, place, listeningLine("off", zh, next.retention_ms));
     await this.#wakeBy(Date.now());
     return result;
   }
@@ -376,7 +377,10 @@ export class BrainAgent extends DurableObject<Env> {
   async hear(event: InboundEvent): Promise<{ heard: boolean } | { addressed: true; accepted: true; duplicate: boolean }> {
     if (!event?.source || !event.source_id || !event.session_key || event.principal?.kind !== "human" || typeof event.principal.id !== "string") throw new Error("not a message that was heard");
     const gen = Number(event.data?.ambient_gen);
-    if (!Number.isInteger(gen) || !this.#side.listening(gen)) return { heard: false };
+    if (!Number.isInteger(gen) || !this.#side.listening(gen)) {
+      await this.#registryOffToo(gen, event);
+      return { heard: false };
+    }
     const parent = event.data?.parent_subject;
     const full = event.data?.if_addressed;
     if (typeof parent === "string" && typeof full === "object" && full !== null && !Array.isArray(full) && this.#answeredHere(parent, event.session_key)) {
@@ -385,6 +389,27 @@ export class BrainAgent extends DurableObject<Env> {
     }
     if (this.#side.keep({ ...event, principal: { ...event.principal, explicit: false } }, gen)) await this.#wakeBy(this.#side.nextWakeAt() ?? Date.now());
     return { heard: true };
+  }
+
+  /**
+   * Where recording was turned off here (a member's fixed words) and the registry could not be told
+   * then, the connector, going by the registry, still passes on what it hears under that generation:
+   * that is the sign to tell the registry again. At most once a minute; and here it stays off whatever
+   * the registry answers (see SideChat.set: never back on under a generation it was off under).
+   */
+  async #registryOffToo(gen: number, event: InboundEvent): Promise<void> {
+    const state = this.#side.state();
+    const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
+    if (!state || state.on || gen !== state.gen || typeof app !== "string") return;
+    const now = Date.now();
+    if (now - Number(this.#store.meta("listening_off_retried") ?? 0) < 60_000) return;
+    this.#store.setMeta("listening_off_retried", String(now));
+    try {
+      const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id);
+      if (ended) this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
+    } catch {
+      // Told again the next time something is passed on here.
+    }
   }
 
   /** A message heard here was taken back where it was written: its words go. */
@@ -410,7 +435,8 @@ export class BrainAgent extends DurableObject<Env> {
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
     if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
     const data = event.data ?? {};
-    if (["card", "question", "reply_only", "routed_from", "about_question"].some((key) => data[key] !== undefined)) return undefined;
+    // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
+    if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return listeningCommand(event.text);
   }
 

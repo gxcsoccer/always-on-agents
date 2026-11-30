@@ -160,3 +160,45 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(modelCalls[0].tools.some((tool: any) => tool.name === "read_side_chat")).toBe(false);
   });
 });
+
+describe("after review of #172, in the chat's Brain", () => {
+  it("lets a run read what was heard more than once in it: with other words, or on from where it stopped (#1)", async () => {
+    const { stub, gen } = await listening(["ou_ann", "ou_bob"]);
+    await stub.hear(heard("om_1", "older: the venue is room 3", gen));
+    await stub.hear(heard("om_2", "newer: the time is Thursday", gen));
+    model.replies([call("read_side_chat", { query: null, before: null, limit: 1 })], [call("read_side_chat", { query: "venue", before: null, limit: null })], [say("")]);
+    await stub.ingest(message("刚才定了什么？", { session_key: "chat", user: "ou_ann", data: { group: true } }));
+    await wake(stub);
+    expect(modelCalls[1].tools.some((tool: any) => tool.name === "read_side_chat")).toBe(true);
+    const outputs = modelCalls[2].input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output));
+    expect(outputs[0].earlier).toMatch(/^c\d+\.\d+$/);
+    expect(outputs[1].error).toBeUndefined();
+    expect(outputs[1].messages.map((each: any) => each.text)).toEqual(["older: the venue is room 3"]);
+  });
+
+  it("does not take a reply to its answer, without a mention, as the fixed words about recording (#7)", async () => {
+    const { stub, gen } = await listening();
+    await rows(stub, "INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_chat', 'chat', 1, 1)");
+    await rows(stub, "INSERT INTO said (outbox_id, run_id, session_id, text, sent_at, reads, receipt_subject) VALUES (902, 'earlier', 's_chat', 'Done', 1, '[]', 'console:message:om_done')");
+    model.replies([say("")]);
+    await stub.hear(heard("om_status", "listening", gen, { by: "ou_ann", data: { parent_subject: "console:message:om_done", if_addressed: { group: true } } }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(1);
+  });
+
+  it("says nothing in the chat where turning on is undone because the group could not be told (#3)", async () => {
+    const { stub, gen } = await listening();
+    expect(await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, [], { quiet: true })).toBe("changed");
+    expect(await rows(stub, "SELECT 1 FROM outbox WHERE idem LIKE 'listening:%'")).toEqual([]);
+  });
+
+  it("brings the registry round to off where a member turned it off and the registry could not be told then (#4)", async () => {
+    const { stub, app, chat, gen } = await listening();
+    // Off here, under the same generation, as when the registry could not be reached.
+    await stub.ambient({ on: false, gen, retention_ms: AMBIENT_RETENTION_MS }, [], { quiet: true });
+    expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: true, gen });
+    // The connector, going by the registry, still passes on what it hears: that is the sign.
+    expect(await stub.hear(heard("om_x", "still coming", gen, { data: { origin: { app_id: app, tenant_key: "t" } } }))).toEqual({ heard: false });
+    expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: false, gen: gen + 1 });
+  });
+});

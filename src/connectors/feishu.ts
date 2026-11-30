@@ -198,7 +198,15 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
     // The off button on a card that announced recording: anyone in that chat may press it.
-    if (body.event?.action?.value?.aoa === "record_off") return { toast: await offPressed(env, app, body) };
+    // (Telling that whoever pressed is in the group can take a while in a large one; Feishu wants an
+    // answer within three seconds: past two, they are told it is under way, and it goes on.)
+    if (body.event?.action?.value?.aoa === "record_off") {
+      const deciding = offPressed(env, app, body).catch(() => ({ type: "error" as const, content: "没能关闭群聊记录，请再点一次" }));
+      const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
+      if (toast !== "slow") return { toast };
+      defer?.(deciding);
+      return { toast: { type: "warning", content: "正在关闭群聊记录，关好后群里会有一条消息" } };
+    }
     // A choice on a card another connector had shown: a signed action of its own, handed to that
     // connector with who pressed. It is not a message, starts no run and reaches no model; and it
     // is never taken for an answer to an approval question (told apart before anything else, by

@@ -90,7 +90,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; chats?: string[] };
+type Fake = { external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -100,11 +100,12 @@ function feishuFake(over: Fake = {}) {
     asked.push(url.pathname);
     if (url.pathname === "/open-apis/im/v1/messages" && init?.method === "POST") {
       if (over.sendFails) return Response.json({ code: 230002, msg: "bot not in chat" }, { status: 400 });
+      if (over.lapseOnce) return (over.lapseOnce = false), Response.json({ code: 99991663, msg: "token invalid" }, { status: 400 });
       const message = JSON.parse(String(init.body));
       sent.push({ chat: message.receive_id, type: message.msg_type, content: JSON.parse(message.content) });
       return Response.json({ code: 0, data: { message_id: `om_sent_${sent.length}` } });
     }
-    if (url.pathname === "/open-apis/im/v1/chats") return Response.json({ code: 0, data: { items: (over.chats ?? []).map((chat_id) => ({ chat_id })), has_more: false } });
+    if (url.pathname === "/open-apis/im/v1/chats") return Response.json({ code: 0, data: { items: (over.chats ?? []).map((chat_id) => ({ chat_id })), ...(over.chatsUnsure ? {} : { has_more: false }) } });
     if (url.pathname.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
     if (url.pathname.endsWith("/members/is_in_chat")) return Response.json({ code: 0, data: { is_in_chat: over.inChat ?? true } });
     if (url.pathname.endsWith("/members")) {
@@ -339,4 +340,64 @@ describe("the button that turns recording off", () => {
     const button = offButton(sent.filter((each) => each.chat === made.chat).at(-1)!.content);
     return { ...made, app: { ...made.app, button } as FeishuApp & { button: unknown } };
   }
+});
+
+describe("after review of #172, in the connector", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function allowedApp(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true);
+  }
+  const turnOnByHand = (app: string, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], body);
+
+  it("takes turning on twice as no change: no second card, and a card that cannot be sent then turns nothing off (#3)", async () => {
+    await allowedApp("cli_twice");
+    feishuFake({ members: ["ou_alice"] });
+    expect((await turnOnByHand("cli_twice", "oc_twice")).status).toBe(200);
+    const cards = sent.filter((each) => each.chat === "oc_twice").length;
+    feishuFake({ members: ["ou_alice"], sendFails: true });
+    const again = await turnOnByHand("cli_twice", "oc_twice");
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({ on: true, gen: 1, already: true });
+    expect(sent.filter((each) => each.chat === "oc_twice").length).toBe(cards);
+    expect(await registry().chatAmbient("cli_twice", "oc_twice")).toMatchObject({ on: true, gen: 1 });
+  });
+
+  it("where turning on is undone because the card could not be sent, says nothing in the group, and recording on by default still comes to it (#3)", async () => {
+    await allowedApp("cli_undone");
+    feishuFake({ members: ["ou_alice"], sendFails: true });
+    expect((await turnOnByHand("cli_undone", "oc_undone")).status).toBe(409);
+    const brain = (env as any).BRAIN.getByName("acme:chat:oc_undone");
+    expect(await runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox").toArray())).toEqual([]);
+    expect(await registry().chatAmbient("cli_undone", "oc_undone")).toMatchObject({ on: false, decided: false });
+    feishuFake({ members: ["ou_alice"], chats: ["oc_undone"] });
+    const answer = await admin("POST", ["feishu-apps", "cli_undone", "ambient"], { allowed: true, default_on: true });
+    expect(await answer.json()).toMatchObject({ turned_on: 1 });
+  });
+
+  it("asks again with a fresh token where Feishu stopped honouring the one it had (#5)", async () => {
+    await allowedApp("cli_lapsed");
+    feishuFake({ members: ["ou_alice"], lapseOnce: true });
+    expect((await turnOnByHand("cli_lapsed", "oc_lapsed")).status).toBe(200);
+  });
+
+  it("turns nothing on by default where Feishu does not say its list of the bot's groups is whole (#5)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_unsure", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    feishuFake({ members: ["ou_alice"], chats: ["oc_maybe"], chatsUnsure: true });
+    const answer = await admin("POST", ["feishu-apps", "cli_unsure", "ambient"], { allowed: true, default_on: true });
+    expect(await answer.json()).toMatchObject({ turned_on: 0 });
+    expect(await registry().chatAmbient("cli_unsure", "oc_maybe")).toBeNull();
+  });
+
+  it("turns on at most so many groups at once by default, and says how many are left for the next time (#6)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_many", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    feishuFake({ members: ["ou_alice"], chats: Array.from({ length: 55 }, (_, i) => `oc_many${i}`) });
+    const first = await (await admin("POST", ["feishu-apps", "cli_many", "ambient"], { allowed: true, default_on: true })).json();
+    expect(first).toMatchObject({ turned_on: 50, left: 5 });
+    const second = await (await admin("POST", ["feishu-apps", "cli_many", "ambient"], { allowed: true, default_on: true })).json();
+    expect(second).toMatchObject({ turned_on: 5, left: 0, skipped: { decided: 50 } });
+  });
 });

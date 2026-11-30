@@ -63,6 +63,9 @@ export class SideChat implements Wakes {
   set(next: Listening, members: string[] = [], at = Date.now()): "changed" | "same" | "late" {
     const now = this.state();
     if (now && next.gen < now.gen) return "late";
+    // Never back on under a generation it was turned off under: off here may be ahead of the
+    // registry (it could not be told just then), and only a new generation turns it on again.
+    if (now && next.gen === now.gen && !now.on && next.on) return "late";
     const same = now !== undefined && now.gen === next.gen && now.on === next.on;
     this.#s.transaction(() => {
       this.#s.setMeta("listening", JSON.stringify({ on: next.on, gen: next.gen, retention_ms: next.retention_ms, ...(next.place ? { place: next.place } : now?.place ? { place: now.place } : {}) }));
@@ -96,7 +99,11 @@ export class SideChat implements Wakes {
 
   /** A message heard here was taken back: its words go. Says whether one was kept. */
   recalled(source: string, sourceId: string): boolean {
-    return this.#s.rows("UPDATE side_chat SET text = NULL, recalled = 1 WHERE source = ? AND source_id = ? RETURNING id", source, sourceId).length > 0;
+    const emptied = this.#s.rows("UPDATE side_chat SET text = NULL, recalled = 1 WHERE source = ? AND source_id = ? RETURNING id", source, sourceId).length > 0;
+    // Taken back before it arrived (the two can come in either order): a row with no words stands in
+    // its place, so that the message itself, arriving later, is never kept.
+    if (!emptied && this.listening()) this.#s.sql.exec("INSERT OR IGNORE INTO side_chat (source, source_id, session_key, person, text, received_at, recalled, gen) VALUES (?, ?, '', '', NULL, ?, 1, ?)", source, sourceId, Date.now(), this.state()!.gen);
+    return emptied;
   }
 
   /** People who came into the chat, from then; one who comes back is counted from coming back. */
@@ -126,19 +133,26 @@ export class SideChat implements Wakes {
       return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
     }
     const since = Math.max(known.joined_at, now - state.retention_ms);
-    const before = ask.before ? Date.parse(ask.before) : Number.POSITIVE_INFINITY;
-    if (Number.isNaN(before)) throw new Error("before must be a time, like 2026-11-30T12:00:00Z, or null");
+    // Before a time, or before the very message an earlier call stopped at (`earlier`: its time and
+    // its place, so that messages of the same millisecond are neither skipped nor given twice).
+    const cursor = /^c(\d+)\.(\d+)$/.exec(ask.before ?? "");
+    const before = cursor ? Number(cursor[1]) : ask.before ? Date.parse(ask.before) : Number.POSITIVE_INFINITY;
+    const beforeId = cursor ? Number(cursor[2]) : Number.MAX_SAFE_INTEGER;
+    if (Number.isNaN(before)) throw new Error("before must be a time, like 2026-11-30T12:00:00Z, what an earlier call gave as `earlier`, or null");
     const limit = Math.min(Math.max(1, ask.limit ?? MAX_SIDE_READ), MAX_SIDE_READ);
     const words = (ask.query ?? "").split(/\s+/).filter((each) => each !== "").slice(0, 10);
     const like = words.map(() => " AND instr(lower(text), lower(?)) > 0").join("");
-    const rows = this.#s.rows<{ person: string; text: string; received_at: number; written_at: number | null }>(
-      `SELECT person, text, received_at, written_at FROM side_chat
-        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at >= ? AND received_at < ?${like}
+    const until = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
+    const rows = this.#s.rows<{ id: number; person: string; text: string; received_at: number; written_at: number | null }>(
+      `SELECT id, person, text, received_at, written_at FROM side_chat
+        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
         ORDER BY received_at DESC, id DESC LIMIT ?`,
       sessionKey,
       state.gen,
       since,
-      Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER,
+      until,
+      until,
+      beforeId,
       ...words,
       limit + 1,
     );
@@ -146,7 +160,7 @@ export class SideChat implements Wakes {
     const given = rows.slice(0, limit).reverse();
     return {
       messages: given.map((each) => ({ at: new Date(each.written_at ?? each.received_at).toISOString(), by: each.person, text: each.text.slice(0, MAX_SIDE_READ_TEXT) })),
-      ...(more && given.length > 0 ? { earlier: new Date(rows[limit - 1].received_at).toISOString() } : {}),
+      ...(more && given.length > 0 ? { earlier: `c${rows[limit - 1].received_at}.${rows[limit - 1].id}` } : {}),
       note: READ_NOTE,
     };
   }

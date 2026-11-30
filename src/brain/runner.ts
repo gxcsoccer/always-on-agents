@@ -1667,6 +1667,10 @@ export class Runner {
     // A run with a call that has to wait is held to the same as one that has read.
     if (!this.sawOutside(runId) && closed !== "waited") return true;
     if (name === "send_message") return true;
+    // Reading again what was heard here is reading, as a connector's tool that only reads is: on from
+    // where an earlier read stopped, or with other words. Who may have it is decided where it is
+    // carried out (see RunTools: this chat, recording on, one person's own run).
+    if (name === "read_side_chat") return true;
     // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
     // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
     // the piece of work whose result it brings.

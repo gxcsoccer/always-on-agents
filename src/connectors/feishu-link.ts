@@ -73,6 +73,15 @@ export class FeishuLink extends DurableObject<Env> {
   #lastFrameAt = 0;
   #connecting = false;
   #inFlight = 0;
+  /**
+   * The app, as the registry last said within the minute, for telling a group message for nobody
+   * here: asked of the registry (one object for every tenant) at most once a minute, never per
+   * message. What is handled is still asked about afresh (see #wanted).
+   */
+  #seen?: { at: number; app: FeishuApp | undefined };
+  /** Group messages let go and not yet written down: counted here, written at most every ten seconds. */
+  #ignoredUnsaved = 0;
+  #ignoredSavedAt = 0;
   #parts = new Map<string, { parts: (Uint8Array | undefined)[]; bytes: number; at: number }>();
 
   /**
@@ -90,7 +99,8 @@ export class FeishuLink extends DurableObject<Env> {
   async status(): Promise<Record<string, unknown>> {
     // Which version of the Worker this object is running, where the platform says: after a deploy
     // an object that is busy takes the new code up to some minutes later, and this shows when it has.
-    return { app_id: this.ctx.storage.kv.get("app_id") ?? null, version: this.env.VERSION?.id ?? null, connected: this.#open(), ping_every_ms: this.#pingEveryMs, in_flight: this.#inFlight, ...this.#stats() };
+    const stats = this.#stats();
+    return { app_id: this.ctx.storage.kv.get("app_id") ?? null, version: this.env.VERSION?.id ?? null, connected: this.#open(), ping_every_ms: this.#pingEveryMs, in_flight: this.#inFlight, ...stats, ignored: (stats.ignored ?? 0) + this.#ignoredUnsaved };
   }
 
   async alarm(): Promise<void> {
@@ -299,7 +309,12 @@ export class FeishuLink extends DurableObject<Env> {
       // listened to: #165) is let go before anything is held for it. It takes no slot, so that a
       // busy group never crowds out what is for the agent, and it is acknowledged, so that Feishu
       // does not send it again.
-      this.#note({ ignored: (this.#stats().ignored ?? 0) + 1 });
+      this.#ignoredUnsaved += 1;
+      if (Date.now() - this.#ignoredSavedAt >= 10_000) {
+        this.#note({ ignored: (this.#stats().ignored ?? 0) + this.#ignoredUnsaved });
+        this.#ignoredUnsaved = 0;
+        this.#ignoredSavedAt = Date.now();
+      }
     } else if (assembled === "rejected" || this.#inFlight >= MAX_IN_FLIGHT) {
       // Told to Feishu as a failure, so that it delivers the message again.
       reply.code = 500;
@@ -338,7 +353,8 @@ export class FeishuLink extends DurableObject<Env> {
     try {
       const body = JSON.parse(new TextDecoder().decode(assembled));
       if (body?.header?.event_type !== "im.message.receive_v1") return false;
-      const app = await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "");
+      if (!this.#seen || Date.now() - this.#seen.at >= 60_000) this.#seen = { at: Date.now(), app: await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "") };
+      const app = this.#seen.app;
       if (!app || body.header.app_id !== app.app_id) return false;
       return ignorable(app, body, await listenedChats(this.env, app));
     } catch {
