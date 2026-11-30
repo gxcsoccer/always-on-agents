@@ -80,6 +80,21 @@ describe("the Feishu long connection", () => {
     expect(await link.status()).toMatchObject({ events: 1 });
   });
 
+  it("lets a group message that is for nobody here go before it is handled, and acknowledges it (#165)", async () => {
+    const feishu = fakeFeishu();
+    const { tenant, appId, link } = await linkedApp();
+    await link.ensure(appId, true);
+    await runDurableObjectAlarm(link);
+    await feishu.waitFor(1);
+    const chatter = { ...message(appId, "om_chatter", "lunch?"), event: { ...message(appId, "om_chatter", "lunch?").event, message: { ...message(appId, "om_chatter", "lunch?").event.message, chat_id: "oc_unlistened", chat_type: "group" } } };
+    await feishu.send(feishu.data("event", chatter));
+    const ack = (await feishu.waitFor(2))[1];
+    expect(JSON.parse(new TextDecoder().decode(ack.payload))).toEqual({ code: 200 });
+    // Not handled at all: not counted as an event, and nothing reached the chat's Brain.
+    expect(await link.status()).toMatchObject({ events: 0, ignored: 1 });
+    expect((await (env as any).BRAIN.getByName(`${tenant}:chat:oc_unlistened`).inspect()).recent_events).toEqual([]);
+  });
+
   it("answers a card press with what Feishu should show, and only after the press is filed", async () => {
     const feishu = fakeFeishu();
     const { tenant, appId, link } = await linkedApp();

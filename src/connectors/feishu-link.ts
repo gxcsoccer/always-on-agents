@@ -20,6 +20,7 @@ import type { Env } from "../env";
 import { registry } from "../registry";
 import type { FeishuApp } from "../registry";
 import { receiveFeishu } from "./feishu";
+import { ignorable, listenedChats } from "./feishu-ambient";
 import { CONTROL, DATA, type Frame, decodeFrame, encodeFrame, headerOf } from "./feishu-frame";
 
 const ENDPOINT = "https://open.feishu.cn/callback/ws/endpoint";
@@ -54,6 +55,8 @@ interface LinkStats {
   last_frame_at?: number;
   last_event_at?: number;
   events: number;
+  /** Group messages let go as they came, for nobody here (see #forNobody): counted, never kept. */
+  ignored?: number;
   failures: number;
   trouble?: Trouble;
   /** A number that goes with the trouble (an HTTP status or Feishu's code), if there is one. */
@@ -135,6 +138,7 @@ export class FeishuLink extends DurableObject<Env> {
     return {
       connects: number("connects") ?? 0,
       events: number("events") ?? 0,
+      ignored: number("ignored") ?? 0,
       failures: number("failures") ?? 0,
       connected_at: number("connected_at"),
       last_frame_at: number("last_frame_at"),
@@ -290,7 +294,13 @@ export class FeishuLink extends DurableObject<Env> {
 
     const started = Date.now();
     const reply: { code: number; data?: string } = { code: 200 };
-    if (assembled === "rejected" || this.#inFlight >= MAX_IN_FLIGHT) {
+    if (assembled !== "rejected" && (await this.#forNobody(assembled))) {
+      // A group message that is for nobody here (it does not mention the bot, and the chat is not
+      // listened to: #165) is let go before anything is held for it. It takes no slot, so that a
+      // busy group never crowds out what is for the agent, and it is acknowledged, so that Feishu
+      // does not send it again.
+      this.#note({ ignored: (this.#stats().ignored ?? 0) + 1 });
+    } else if (assembled === "rejected" || this.#inFlight >= MAX_IN_FLIGHT) {
       // Told to Feishu as a failure, so that it delivers the message again.
       reply.code = 500;
       this.#trouble("too_busy");
@@ -320,6 +330,19 @@ export class FeishuLink extends DurableObject<Env> {
     }
     if (socket === this.#socket && socket.readyState === 1) {
       socket.send(encodeFrame({ ...frame, headers: [...frame.headers, { key: "biz_rt", value: String(Date.now() - started) }], payload: new TextEncoder().encode(JSON.stringify(reply)) }));
+    }
+  }
+
+  /** Whether a whole message is a group message for nobody here, told from it and what is known of listened chats. Anything that cannot be told is not. */
+  async #forNobody(assembled: Uint8Array): Promise<boolean> {
+    try {
+      const body = JSON.parse(new TextDecoder().decode(assembled));
+      if (body?.header?.event_type !== "im.message.receive_v1") return false;
+      const app = await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "");
+      if (!app || body.header.app_id !== app.app_id) return false;
+      return ignorable(app, body, await listenedChats(this.env, app));
+    } catch {
+      return false;
     }
   }
 

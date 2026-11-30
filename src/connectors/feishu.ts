@@ -24,6 +24,7 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
+import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
 import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
@@ -52,6 +53,31 @@ export const feishuConnector: Connector = {
       if (offline !== undefined && typeof offline !== "boolean") return json({ error: "offline_access must be true or false" }, 400);
       const now = await registry(env).setFeishuOauth(path[1], { token_endpoint: endpoint, offline_access: offline, group_documents: shared });
       return now ? json({ ok: true, ...now }) : json({ error: "unknown app" }, 404);
+    }
+    // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
+    if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
+      const { allowed } = await body();
+      if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false" }, 400);
+      const answer = await allowListening(env, path[1], allowed);
+      return json(answer.body, answer.status);
+    }
+    // Listening in one chat: how it stands, and turning it on or off.
+    if (path[0] === "feishu-apps" && path[1] && path[2] === "chats" && path[4] === "ambient" && path.length === 5) {
+      if (!/^oc_[A-Za-z0-9_-]{1,100}$/.test(path[3])) return json({ error: "not a chat id" }, 400);
+      if (method === "GET") {
+        const state = await registry(env).chatAmbient(path[1], path[3]);
+        return json(state ? { on: state.on, gen: state.gen, by: state.by, at: state.at, retention_ms: state.retention_ms } : { on: false });
+      }
+      if (method !== "POST") return json({ error: "GET or POST" }, 405);
+      const { on, retention_hours: hours } = await body();
+      if (typeof on !== "boolean") return json({ error: "give on: true or false" }, 400);
+      if (hours !== undefined && (typeof hours !== "number" || !Number.isInteger(hours))) return json({ error: "retention_hours must be a whole number of hours" }, 400);
+      if (!on) {
+        const state = await turnOff(env, path[1], path[3]);
+        return json(state ? { on: false, gen: state.gen } : { on: false, was: "off" });
+      }
+      const answer = await turnOn(env, path[1], path[3], "(operator)", hours === undefined ? undefined : hours * 3_600_000);
+      return json(answer.body, answer.status);
     }
     // What Feishu says about one chat, asked from here because the operator's own machine may not
     // reach Feishu: a few fixed facts, never a name, a member or a message.
@@ -214,9 +240,14 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
     return { toast: { type: "warning", content: `正在记录你的选择：${said}。如果对话里一直没有回应，请再点一次` } };
   }
 
-  const normalized = normalize(app, body);
+  // What happened in a chat that bears on listening there (a message taken back, people coming and going, the bot taken out).
+  const happened = await chatEvent(env, app, body);
+  if (happened !== undefined) return happened;
+  const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
+  // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.
+  if (normalized.hear) return { ...(await brain.hear(normalized.event)), scope: scopeName(normalized.scope) };
   return { ...(await brain.ingest(normalized.event)), scope: scopeName(normalized.scope) };
 }
 
@@ -254,8 +285,15 @@ export function normalizeCardAction(app: FeishuApp, body: any): { scope: Scope; 
   };
 }
 
-/** Exported for tests. Returns undefined for events the agent does not act on. */
-export function normalize(app: FeishuApp, body: any): { scope: Scope; event: InboundEvent } | undefined {
+/**
+ * Exported for tests. Returns undefined for events the agent does not act on. `listened`: the chats
+ * of this app where listening is on, each with its generation (#165). A group message that does
+ * not mention the agent there is given as heard (`hear`): not addressed, with nothing kept of what
+ * it links, shows or names, and, where it replies to a message outside a topic, what it replies to
+ * and everything it would have been as an addressed message, for the chat's Brain to take it so
+ * if it replies to one of the agent's own answers.
+ */
+export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<string, number>): { scope: Scope; event: InboundEvent; hear?: true } | undefined {
   if (body.schema !== "2.0" || body.header?.event_type !== "im.message.receive_v1") return undefined;
   const { sender, message } = body.event ?? {};
   // Other bots talking is not a person asking.
@@ -269,10 +307,17 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
 
   const mentions: any[] = Array.isArray(message.mentions) ? message.mentions : [];
   const group = message.chat_type === "group";
+  /** The generation of listening this message is heard under, where it is heard rather than addressed. */
+  let heard: number | undefined;
   if (group) {
     // In a group, only messages that @ this very bot are for the agent. Without knowing the bot's
     // own id there is no telling it from any other bot in the group, so groups are not served.
-    if (!app.bot_open_id || !mentions.some((m) => m.id?.open_id === app.bot_open_id)) return undefined;
+    if (!app.bot_open_id) return undefined;
+    // Any other is heard, where listening is on in the chat; and let go otherwise.
+    if (!mentions.some((m) => m.id?.open_id === app.bot_open_id)) {
+      heard = listened?.get(message.chat_id);
+      if (heard === undefined) return undefined;
+    }
   } else if (message.chat_type !== "p2p") {
     return undefined;
   }
@@ -353,7 +398,7 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
   // A topic thread is a conversation of its own. An ordinary reply to a message is not: it stays in
   // the chat's conversation, which is where people answer what the agent just said.
   const thread: string | undefined = message.thread_id || undefined;
-  return {
+  const addressed: { scope: Scope; event: InboundEvent } = {
     scope: { tenant: app.tenant, kind: group ? "chat" : "user", id: group ? message.chat_id : openId },
     event: {
       source: "feishu",
@@ -411,6 +456,30 @@ export function normalize(app: FeishuApp, body: any): { scope: Scope; event: Inb
       reply_to: {
         connector: "feishu",
         address: { app_id: app.app_id, chat_id: message.chat_id, ...(group ? { message_id: message.message_id, ...(thread ? { thread: "1", thread_id: thread } : {}) } : {}) },
+      },
+    },
+  };
+  if (heard === undefined) return addressed;
+  // Heard, not addressed: who wrote it and where, and nothing else of what it links, shows or names.
+  // What it replies to is named only outside a topic, where every message points at the topic's first.
+  const full = addressed.event.data ?? {};
+  const parent = !thread && typeof message.parent_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(message.parent_id) ? `feishu:message:${message.parent_id}` : undefined;
+  return {
+    scope: addressed.scope,
+    hear: true,
+    event: {
+      ...addressed.event,
+      principal: { kind: "human", id: openId, explicit: false },
+      data: {
+        origin: full.origin,
+        group: true,
+        ambient: true,
+        ambient_gen: heard,
+        message_id: message.message_id,
+        chat_id: message.chat_id,
+        chat_type: message.chat_type,
+        ...(full.written_at !== undefined ? { written_at: full.written_at } : {}),
+        ...(parent ? { parent_subject: parent, if_addressed: full } : {}),
       },
     },
   };

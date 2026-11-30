@@ -140,3 +140,31 @@ export async function personInChat(env: Env, appId: string, chatId: string, open
     return "unknown";
   }
 }
+
+/**
+ * Everyone in a chat (by open_id), as Feishu lists the chat's members to the app: for counting each
+ * of them as there from the moment listening is turned on (see SideChat). "unknown" where the whole
+ * list could not be had (Feishu did not answer whole, or it is longer than is looked through): then
+ * listening is not turned on, since nobody could be told apart from someone who came in later.
+ */
+export async function chatMembers(env: Env, appId: string, chatId: string, again = true): Promise<string[] | "unknown"> {
+  const LAPSED = 99991663;
+  try {
+    const token = await tenantAccessToken(env, appId);
+    const people: string[] = [];
+    let page = "";
+    for (let pages = 0; pages < 50; pages++) {
+      const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+      const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), chatMembers(env, appId, chatId, false));
+      if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+      for (const each of body.data.items) if (typeof each.member_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(each.member_id)) people.push(each.member_id);
+      if (body.data.has_more === false) return people;
+      if (body.data.has_more !== true || typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
+      page = body.data.page_token;
+    }
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
