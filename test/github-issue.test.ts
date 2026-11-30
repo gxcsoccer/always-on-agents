@@ -39,6 +39,8 @@ const world = {
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
   messages: new Map<string, { chat: string; by: string; text: string }>(),
+  /** What GitHub says in turning a search down (422), where a test says. */
+  searchRefused: "",
   /** Files are answered without their text (as GitHub does of one too large). */
   noInline: false,
   /** Whether a search answers with rows of another repository as well. */
@@ -112,6 +114,7 @@ function installWorld() {
   world.messages.clear();
   world.searchLeaks = false;
   world.noInline = false;
+  world.searchRefused = "";
   world.sent.length = 0;
   world.closed.length = 0;
   world.codes.clear();
@@ -295,6 +298,7 @@ function installWorld() {
     if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
     // A search of one repository's issues and pull requests, by words in their titles.
     if (url.pathname === "/search/issues") {
+      if (world.searchRefused) return Response.json({ message: "Validation Failed", errors: [{ message: world.searchRefused, resource: "Search", field: "q", code: "invalid" }] }, { status: 422 });
       const q = url.searchParams.get("q") ?? "";
       const name = (/repo:(\S+)/.exec(q)?.[1] ?? "").toLowerCase();
       const there = world.repos.get(name);
@@ -5644,6 +5648,16 @@ describe("reading a repository's issues and files (github_read)", () => {
     await alone.says(`看下 ${PUBLIC} 的 big.bin`);
     world.noInline = false;
     expect((await endings(alone.stub)).at(-1).outcome).toBe("file content unavailable");
+    // A search GitHub turned down: which of its few reasons, and nothing of what it said (which quotes the query).
+    world.searchRefused = "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them.";
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("稍后"));
+    await alone.says(`${PUBLIC} 搜一下时区`);
+    world.searchRefused = 'Query "时区" is not valid';
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], ...done("稍后"));
+    await alone.says(`${PUBLIC} 再搜一下时区`);
+    world.searchRefused = "";
+    expect((await endings(alone.stub)).slice(-2).map((each) => each.outcome)).toEqual(["later: answer 422 anonymous cannot be searched", "later: answer 422 anonymous invalid"]);
+    expect(JSON.stringify(await endings(alone.stub))).not.toMatch(/时区|listed users/);
   });
 
   it("lists, read only, which installations of the App are a tenant's", async () => {

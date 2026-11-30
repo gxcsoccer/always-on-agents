@@ -35,7 +35,7 @@ const ok = (status: number) => status >= 200 && status < 300;
 const ENDED = Symbol("ended");
 /** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
 const OUTCOMES = new RegExp(
-  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)))$`,
+  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|invalid|other))?))$`,
 );
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
@@ -46,11 +46,25 @@ const later = (step: string) => (console.log(JSON.stringify({ event: "github_rea
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
+/**
+ * Which of GitHub's few reasons a refused request (422) was, as one of a fixed few words: nothing of what GitHub said is
+ * kept, since it can quote what was asked.
+ */
+function whyRefused(body: unknown): string {
+  const said = [(body as { message?: unknown } | null)?.message, ...(((body as { errors?: unknown } | null)?.errors as { message?: unknown; code?: unknown }[] | undefined) ?? []).flatMap((each) => [each?.message, each?.code])]
+    .filter((each): each is string => typeof each === "string")
+    .join(" ")
+    .toLowerCase();
+  if (said.includes("cannot be searched")) return "cannot be searched";
+  if (said.includes("invalid") || said.includes("validation")) return "invalid";
+  return "other";
+}
+
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
 function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
   if (first.status === 404 || first.status === 410) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
-  if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
+  if (!ok(first.status)) return later(`answer ${first.status} ${by}${first.status === 422 ? ` ${whyRefused(first.body)}` : ""}`);
   const body = first.body as Record<string, any> | null;
   if (asked.what === "search") {
     const rows = Array.isArray(body?.items) ? (body!.items as any[]) : undefined;
