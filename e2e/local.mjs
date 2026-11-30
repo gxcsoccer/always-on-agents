@@ -107,7 +107,8 @@ async function person(base) {
         const got = await local(`${base}/v1/console/users/${user}/messages?after=${after}&wait=25`, { headers }).then((r) => r.json());
         for (const each of got.messages ?? []) {
           after = Math.max(after, Number(each.id));
-          heard.push({ text: String(each.text ?? ""), at: Date.now() });
+          // (When the Worker made it, not when it was fetched: a long poll returns late.)
+          heard.push({ text: String(each.text ?? ""), at: Number(each.created_at) });
         }
       }
     },
@@ -135,11 +136,14 @@ const scenarios = {
       const p = await person(base);
       const m = mark();
       const sent = await p.says(`20 秒后提醒我，提醒的话里带上这个标记：${m}。现在先只回一个字：好，不要带标记`);
-      // A message that bears the mark and comes no sooner than the timer could have fired; and a timer that did.
-      const found = await p.hears((each) => each.text.includes(m), { within: 120_000 });
-      const timers = (await p.scope()).timers ?? [];
-      const late = Boolean(found) && found.at - sent >= 15_000;
-      return { ok: late && timers.some((t) => t.status === "done"), after_s: found ? Math.round((found.at - sent) / 1000) : null, timers: timers.map((t) => t.status) };
+      // A timer set for later, and a message bearing the mark that the Worker made once it was due: not one said at once.
+      let timer;
+      for (const end = Date.now() + 60_000; Date.now() < end && !timer; ) {
+        timer = ((await p.scope()).timers ?? []).find((t) => t.due_at >= sent + 10_000);
+        if (!timer) await new Promise((done) => setTimeout(done, 1_000));
+      }
+      const found = timer ? await p.hears((each) => each.text.includes(m) && each.at >= timer.due_at, { within: 120_000 }) : undefined;
+      return { ok: Boolean(found), timer: Boolean(timer), after_s: found ? Math.round((found.at - sent) / 1000) : null };
     },
   },
   sandbox: {
@@ -147,16 +151,16 @@ const scenarios = {
     async run(base) {
       const p = await person(base);
       const m = mark();
-      await p.says(`交给沙箱做：在沙箱里运行 echo ${m}-$((6*7))，把输出原样告诉我`);
-      // What the container printed (the shell works out the number; the request does not say it), in the task's own result, then said to the person.
-      const printed = `${m}-42`;
+      await p.says(`交给沙箱做：在沙箱里运行 echo ${m}-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \\n')，把输出原样告诉我`);
+      // A value only the container could have made (random, made there), read from the task's own result, then said to the person in full.
       let task;
       for (const end = Date.now() + 600_000; Date.now() < end && !task; ) {
         task = ((await p.scope()).tasks ?? []).find((t) => ["succeeded", "failed", "cancelled", "lost"].includes(t.status));
         if (!task) await new Promise((done) => setTimeout(done, 2_000));
       }
-      const found = task ? await p.hears((each) => each.text.includes(printed), { within: 120_000 }) : undefined;
-      return { ok: task?.status === "succeeded" && JSON.stringify(task.result ?? "").includes(printed) && Boolean(found), task: task?.status ?? "none", said: Boolean(found) };
+      const printed = new RegExp(`${m}-[0-9a-f]{16}`).exec(String(task?.result ?? ""))?.[0];
+      const found = task?.status === "succeeded" && printed ? await p.hears((each) => each.text.includes(printed), { within: 120_000 }) : undefined;
+      return { ok: Boolean(found), task: task?.status ?? "none", made: Boolean(printed), said: Boolean(found) };
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
