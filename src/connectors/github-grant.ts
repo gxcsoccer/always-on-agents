@@ -1435,14 +1435,18 @@ export type ReadAsked = { what: "search"; query: string } | { what: "issue"; num
 export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
+/** Whether a search names a kind of thing (issue or pull request) anywhere outside quotes, either way. */
+const namesKind = (query: string) => /(?:^|[^\w:])-?(?:is|type):(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(query.replace(/"[^"]*"/g, " "));
+
 export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean } = {}): string[] {
   // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)
   if (asked.what === "search") {
     const query = searchOf(asked.query, repo) ?? `repo:${repo}`;
     // Asked with a person's token of a GitHub App, a search has to say whether it is of issues or of pull requests
-    // (GitHub turns one that does not down with 422). So it is asked as two, the whole of it each time, one held to
-    // issues and one to pull requests: whatever the query says of kinds itself, each is then what it means.
-    const kinds = as.person ? [`is:issue ${query}`, `is:pull-request ${query}`] : [query];
+    // (GitHub turns one that does not down with 422). One that says nothing of kinds is asked as two, the whole of it
+    // each time, one held to issues and one to pull requests. One that names a kind anywhere (outside quotes) is
+    // asked once, as it is: GitHub takes two kinds named together as either, so adding one would change what it means.
+    const kinds = as.person && !namesKind(asked.query) ? [`is:issue ${query}`, `is:pull-request ${query}`] : [query];
     return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: "20" })}`);
   }
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];

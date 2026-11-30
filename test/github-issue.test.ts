@@ -308,12 +308,13 @@ function installWorld() {
       if (!there || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Validation Failed" }, { status: 422 });
       // (As GitHub does: a person's token of a GitHub App has to say whether it searches issues or pull requests.)
       const kinds = [/\bis:issue\b/.test(q) && "issue", /\bis:pull-request\b/.test(q) && "pull"].filter(Boolean);
-      const kind = kinds.length === 1 ? kinds[0] : kinds.length > 1 ? "none" : undefined;
+      // (Two kinds named together are taken as either, as GitHub does.)
+      const kind = kinds.length === 1 ? kinds[0] : kinds.length > 1 ? "both" : undefined;
       const halfSaid = kind ? world.searchHalf?.(kind as string) : undefined;
       if (halfSaid) return halfSaid;
       if (user && !kind) return Response.json({ message: "Validation Failed", errors: [{ message: "Query must include 'is:issue' or 'is:pull-request'", resource: "Search", field: "q", code: "invalid" }] }, { status: 422 });
       const words = q.replace(/repo:\S+|is:issue|is:pull-request/g, "").replace(/[()]/g, " ").trim().toLowerCase();
-      const items = world.issues.filter((each) => each.repo === name && kind !== "none" && (!kind || Boolean((each as { pull?: boolean }).pull) === (kind === "pull")) && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}`, ...((each as { pull?: boolean }).pull ? { pull_request: { url: each.html_url } } : {}) }));
+      const items = world.issues.filter((each) => each.repo === name && (!kind || kind === "both" || Boolean((each as { pull?: boolean }).pull) === (kind === "pull")) && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}`, ...((each as { pull?: boolean }).pull ? { pull_request: { url: each.html_url } } : {}) }));
       // (As GitHub can: rows of another repository too, where a test says.)
       const others = world.searchLeaks ? [{ number: 99, title: "别处的", state: "open", html_url: "https://github.com/other/thing/issues/99", repository_url: "https://api.github.com/repos/other/thing" }] : [];
       return Response.json({ total_count: items.length + others.length, incomplete_results: false, items: [...items, ...others] });
@@ -5686,11 +5687,13 @@ describe("reading a repository's issues and files (github_read)", () => {
     await alone.says(`${PRIVATE} 有没有 todo 相关的 issue？`);
     expect(toolOutputs()[0]).toMatchObject({ total: 2, complete: true });
     expect(toolOutputs()[0].items.map((each: any) => [each.number, each.pull_request]).sort()).toEqual([[4, false], [5, true]]);
-    // Asked for one kind: asked once, as it is.
+    expect(toolOutputs()[0].order).toBe("issues first, then pull requests; not ranked together");
+    // Naming a kind: asked once, as it is (GitHub takes two kinds named together as either).
     model.replies([reads({ repo: PRIVATE, what: "search", query: "todo is:pull-request" })], ...done("一条"));
     await alone.says(`${PRIVATE} 有没有 todo 相关的 PR？`);
     expect(toolOutputs()[0]).toMatchObject({ total: 1, complete: true, items: [{ number: 5 }] });
-    expect(toolOutputs()[0].order).toBe("issues first, then pull requests; not ranked together");
+    // (Asked once, as it named a kind: no order to tell.)
+    expect(toolOutputs()[0].order).toBeUndefined();
     // Not found in one half, found in the other: not "nothing was found", whichever half it is.
     for (const missing of ["issue", "pull"]) {
       world.searchHalf = (kind) => (kind === missing ? Response.json({ message: "Not Found" }, { status: 404 }) : undefined);
@@ -5698,6 +5701,17 @@ describe("reading a repository's issues and files (github_read)", () => {
       await alone.says(`${PRIVATE} 查一下 todo`);
       expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
     }
+    // A half that answered with rows of the other kind (as GitHub does where the query names a kind too): each row
+    // once, and no count added up, nor said to be whole.
+    world.searchHalf = (kind) =>
+      kind === "issue"
+        ? Response.json({ total_count: 2, incomplete_results: false, items: [4, 5].map((number) => ({ number, title: "todo", state: "open", html_url: `https://github.com/${PRIVATE}/issues/${number}`, repository_url: `https://api.github.com/repos/${PRIVATE}`, ...(number === 5 ? { pull_request: {} } : {}) })) })
+        : undefined;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("两条"));
+    await alone.says(`${PRIVATE} 又查 todo`);
+    expect(toolOutputs()[0]).toMatchObject({ complete: false });
+    expect(toolOutputs()[0].total).toBeUndefined();
+    expect(toolOutputs()[0].items.map((each: any) => each.number).sort()).toEqual([4, 5]);
     // A half whose count is not a whole number: not said to be whole, and no count given.
     world.searchHalf = (kind) => (kind === "pull" ? Response.json({ total_count: null, incomplete_results: false, items: [] }) : undefined);
     model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("一条"));
