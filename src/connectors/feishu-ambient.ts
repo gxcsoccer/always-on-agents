@@ -78,13 +78,23 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // retention given is taken, and the chat's Brain told it. (On but not yet told: turning on was cut
   // short, and is finished below, under the same generation.)
   const was = await registry(env).chatAmbient(appId, chat);
-  if (was?.on && was.announced_gen === was.gen) {
+  if (was?.on && was.ready_gen === was.gen) {
     const still = byDefault ? was : await registry(env).enableChatAmbient(appId, chat, by, retentionMs);
     if (still === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
     if (still && typeof still === "object" && still.on) {
       await tellBrain(env, still);
       return { status: 200, body: { on: true, gen: still.gen, retention_ms: still.retention_ms, already: true } };
     }
+  }
+  // Cut short after the group was told and before its Brain was: its Brain is told now, with who is in the chat now
+  // (they all were when the group was told), and it is done. No second card.
+  if (was?.on && was.announced_gen === was.gen) {
+    const members = await chatMembers(env, appId, chat);
+    if (members === "unknown") return { status: 409, body: { error: "the chat's members could not all be listed; asking again finishes turning on" } };
+    await tellBrain(env, was, members);
+    await registry(env).markAmbientReady(appId, chat, was.gen);
+    forgetListened(appId);
+    return { status: 200, body: { on: true, gen: was.gen, retention_ms: was.retention_ms, members: members.length } };
   }
   // By default, only where nobody decided (asked first here, so that nothing is asked of Feishu where it would not be turned on).
   if (byDefault && was && !was.on && was.decided) return { status: 409, body: { error: "someone decided for this chat; recording on by default does not turn it on again" } };
@@ -113,6 +123,7 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   }
   await registry(env).markAmbientAnnounced(appId, chat, state.gen);
   await tellBrain(env, state, members);
+  await registry(env).markAmbientReady(appId, chat, state.gen);
   forgetListened(appId);
   return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, members: members.length } };
 }
@@ -205,7 +216,7 @@ export async function allowListening(env: Env, appId: string, allowed: boolean, 
   const open: string[] = [];
   for (const chat of chats) {
     const state = await registry(env).chatAmbient(appId, chat);
-    if ((state?.on && state.announced_gen === state.gen) || (state && !state.on && state.decided)) skipped.decided += 1;
+    if ((state?.on && state.ready_gen === state.gen) || (state && !state.on && state.decided)) skipped.decided += 1;
     else open.push(chat);
   }
   // At most so many at once (each takes several calls to Feishu): the rest are said to be left, and
@@ -242,7 +253,11 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
     return answer.status === 200 ? { ok: true } : { ignored: true };
   }
   const state = await registry(env).chatAmbient(app.app_id, chat);
-  if (!state?.on) return { ignored: true };
+  if (!state?.on) {
+    // Ended, and its Brain has not yet confirmed it emptied what it kept (cut short): told again, whatever came now.
+    if (state && state.cleared_gen < state.gen) await turnOff(env, app.app_id, chat, state.decided);
+    return { ignored: true };
+  }
   const brain = env.BRAIN.getByName(scopeName({ tenant: state.tenant, kind: "chat", id: chat }));
   // Feishu's own word that the chat has people from outside, on any of these events: off first, and nothing else done.
   if (event.external === true && type !== "im.message.recalled_v1") {

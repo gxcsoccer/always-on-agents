@@ -492,3 +492,52 @@ describe("after Codex's review of #172, in the connector", () => {
     expect((await brainOf("oc_join").inspect()).listening).toMatchObject({ on: false });
   });
 });
+
+describe("after Codex's second review of #172", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const chatEvent = (app: FeishuApp, type: string, event: Record<string, unknown>) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: app.app_id, tenant_key: "t", create_time: String(Date.now()) }, event });
+  async function app(name: string, defaultOn = false) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true, defaultOn);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const membersOf = (chat: string) => runInDurableObject(brainOf(chat), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT person FROM side_chat_members ORDER BY person").toArray().map((each: any) => each.person));
+
+  it("finishes turning on cut short after the group was told and before its Brain was: with who is in the chat (A)", async () => {
+    const a = await app("cli_told_only");
+    const on = await registry().enableChatAmbient(a.app_id, "oc_told_only", "(operator)");
+    await registry().markAmbientAnnounced(a.app_id, "oc_told_only", on.gen);
+    feishuFake({ members: ["ou_alice", "ou_bob"] });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_told_only", "ambient"], { on: true })).status).toBe(200);
+    expect((await brainOf("oc_told_only").inspect()).listening).toMatchObject({ on: true, gen: on.gen });
+    expect(await membersOf("oc_told_only")).toEqual(["ou_alice", "ou_bob"]);
+    expect(await registry().chatAmbient(a.app_id, "oc_told_only")).toMatchObject({ ready_gen: on.gen });
+  });
+
+  it("finishes, as the default is set again, a chat it was turning on by default when cut short (A)", async () => {
+    const a = await app("cli_told_default", true);
+    const on = await registry().enableChatAmbientByDefault(a.app_id, "oc_told_default");
+    await registry().markAmbientAnnounced(a.app_id, "oc_told_default", on.gen);
+    feishuFake({ members: ["ou_alice"], chats: ["oc_told_default"] });
+    const answer = await (await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: true, default_on: true })).json();
+    expect(answer).toMatchObject({ turned_on: 1 });
+    expect((await brainOf("oc_told_default").inspect()).listening).toMatchObject({ on: true });
+    expect(await membersOf("oc_told_default")).toEqual(["ou_alice"]);
+  });
+
+  it("tells its Brain again, as anything more happens in the chat, where recording ended by what happened and the Brain had not confirmed (B)", async () => {
+    const a = await app("cli_auto_cut");
+    feishuFake({ members: ["ou_alice"] });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_auto_cut", "ambient"], { on: true })).status).toBe(200);
+    // Cut short: ended in the registry, as the bot was taken out; its Brain not told.
+    await registry().disableChatAmbient(a.app_id, "oc_auto_cut", false);
+    expect((await brainOf("oc_auto_cut").inspect()).listening).toMatchObject({ on: true });
+    await receiveFeishu(env as any, a, chatEvent(a, "im.chat.member.bot.deleted_v1", { chat_id: "oc_auto_cut" }));
+    expect((await brainOf("oc_auto_cut").inspect()).listening).toMatchObject({ on: false });
+    const now = await registry().chatAmbient(a.app_id, "oc_auto_cut");
+    expect(now.cleared_gen).toBe(now.gen);
+    expect(now.decided).toBe(false);
+  });
+});

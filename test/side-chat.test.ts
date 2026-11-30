@@ -190,6 +190,7 @@ describe("the registry's word on where listening is on", () => {
     // Listed to the connector only once the group has been told.
     expect(await registry().ambientChats(id)).toEqual([]);
     await registry().markAmbientAnnounced(id, "oc_room", 1);
+    await registry().markAmbientReady(id, "oc_room", 1);
     expect(await registry().ambientChats(id)).toEqual([{ chat: "oc_room", gen: 1 }]);
     expect(await registry().disableChatAmbient(id, "oc_room")).toMatchObject({ on: false, gen: 2 });
     expect(await registry().disableChatAmbient(id, "oc_room")).toBeNull();
@@ -303,6 +304,7 @@ describe("after Codex's review of #172", () => {
     const on = await registry.enableChatAmbient("cli_codex", "oc_c1", "(operator)");
     expect(await registry.ambientChats("cli_codex")).toEqual([]);
     await registry.markAmbientAnnounced("cli_codex", "oc_c1", on.gen);
+    await registry.markAmbientReady("cli_codex", "oc_c1", on.gen);
     expect(await registry.ambientChats("cli_codex")).toEqual([{ chat: "oc_c1", gen: on.gen }]);
     // Turned off by a person: decided. By default it never comes back.
     await registry.disableChatAmbient("cli_codex", "oc_c1", true);
