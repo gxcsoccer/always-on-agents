@@ -13,17 +13,26 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const vars = Object.fromEntries(
-  readFileSync(join(root, ".dev.vars"), "utf8")
-    .split("\n")
-    .map((line) => /^\s*([A-Z_]+)\s*=\s*"?(.*?)"?\s*$/.exec(line))
-    .filter(Boolean)
-    .map((m) => [m[1], m[2]]),
-);
-if (!vars.ADMIN_KEY || !vars.OPENAI_API_KEY) {
-  console.error("set OPENAI_API_KEY and ADMIN_KEY in .dev.vars");
-  process.exit(2);
+/** The local secrets, read only when something is to be run. */
+let vars;
+function secrets() {
+  vars = Object.fromEntries(
+    readFileSync(join(root, ".dev.vars"), "utf8")
+      .split("\n")
+      .map((line) => /^\s*([A-Z_]+)\s*=\s*"?(.*?)"?\s*$/.exec(line))
+      .filter(Boolean)
+      .map((m) => [m[1], m[2]]),
+  );
+  if (!vars.ADMIN_KEY || !vars.OPENAI_API_KEY) {
+    console.error("set OPENAI_API_KEY and ADMIN_KEY in .dev.vars");
+    process.exit(2);
+  }
 }
+/** Only to this machine, and never on to wherever a redirect points: the admin key goes with these requests. */
+const local = (url, init = {}) => fetch(url, { ...init, redirect: "manual" }).then((r) => {
+  if (r.status >= 300 && r.status < 400) throw new Error(`redirected: ${url}`);
+  return r;
+});
 
 /** A mark no earlier run could have written: what each check looks for. */
 const mark = () => `e2e-${Math.random().toString(36).slice(2, 10)}`;
@@ -40,7 +49,11 @@ async function freePort() {
 
 /** Starts the Worker with its own, empty state; stopped when this process ends. */
 async function start() {
-  if (process.env.E2E_BASE) return { base: process.env.E2E_BASE, stop: () => undefined };
+  if (process.env.E2E_BASE) {
+    const given = new URL(process.env.E2E_BASE);
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(given.hostname)) throw new Error("E2E_BASE has to be this machine (127.0.0.1, localhost or [::1])");
+    return { base: given.origin, stop: () => undefined };
+  }
   const port = await freePort();
   const state = mkdtempSync(join(tmpdir(), "aoa-e2e-"));
   const child = spawn("pnpm", ["exec", "wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -53,11 +66,13 @@ async function start() {
     } catch {}
   };
   process.on("exit", stop);
+  // (Stopped also when this is interrupted: nothing it started is left running.)
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (stop(), process.exit(130)));
   const base = `http://127.0.0.1:${port}`;
   // (The sandbox image is built on the first start, which takes a while.)
   for (let waited = 0; waited < 600_000; waited += 1_000) {
     if (child.exitCode !== null) throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
-    const ok = await fetch(`${base}/healthz`).then((r) => r.ok, () => false);
+    const ok = await local(`${base}/healthz`).then((r) => r.ok, () => false);
     if (ok) return { base, stop, state };
     await sleep(1_000);
   }
@@ -69,32 +84,35 @@ async function start() {
 async function person(base) {
   const admin = { authorization: `Bearer ${vars.ADMIN_KEY}`, "content-type": "application/json" };
   const tenant = mark();
-  const made = await fetch(`${base}/v1/admin/tenants`, { method: "POST", headers: admin, body: JSON.stringify({ id: tenant, name: tenant }) }).then((r) => r.json());
+  const made = await local(`${base}/v1/admin/tenants`, { method: "POST", headers: admin, body: JSON.stringify({ id: tenant, name: tenant }) }).then((r) => r.json());
   if (!made.api_key) throw new Error(`no tenant: ${JSON.stringify(made)}`);
   const headers = { authorization: `Bearer ${made.api_key}`, "content-type": "application/json" };
   const user = "e2e";
   let after = 0;
+  /** Every reply so far, in order, with when it was seen: nothing read is lost to a later look. */
+  const heard = [];
   return {
     tenant,
+    heard,
     async says(text) {
-      const r = await fetch(`${base}/v1/console/users/${user}/messages`, { method: "POST", headers, body: JSON.stringify({ text }) });
+      const r = await local(`${base}/v1/console/users/${user}/messages`, { method: "POST", headers, body: JSON.stringify({ text }) });
       if (!r.ok) throw new Error(`not accepted: ${r.status}`);
+      return Date.now();
     },
-    /** The replies until one satisfies `until`, or the time runs out: every reply seen, in order. */
-    async hears(until, within = 60_000) {
-      const seen = [];
-      for (const end = Date.now() + within; Date.now() < end; ) {
-        const got = await fetch(`${base}/v1/console/users/${user}/messages?after=${after}&wait=25`, { headers }).then((r) => r.json());
+    /** Waits until a reply from position `from` on satisfies `until`, or the time runs out: that reply, or undefined. */
+    async hears(until, { from = 0, within = 60_000 } = {}) {
+      for (const end = Date.now() + within; ; ) {
+        const found = heard.slice(from).find(until);
+        if (found || Date.now() >= end) return found;
+        const got = await local(`${base}/v1/console/users/${user}/messages?after=${after}&wait=25`, { headers }).then((r) => r.json());
         for (const each of got.messages ?? []) {
-          after = Math.max(after, Number(each.id ?? each.seq ?? after));
-          seen.push(String(each.text ?? ""));
+          after = Math.max(after, Number(each.id));
+          heard.push({ text: String(each.text ?? ""), at: Date.now() });
         }
-        if (seen.some(until)) return seen;
       }
-      return seen;
     },
     async scope() {
-      return fetch(`${base}/v1/admin/scopes/${tenant}:user:${user}`, { headers: admin }).then((r) => r.json());
+      return local(`${base}/v1/admin/scopes/${tenant}:user:${user}`, { headers: admin }).then((r) => r.json());
     },
   };
 }
@@ -107,8 +125,8 @@ const scenarios = {
       const p = await person(base);
       const m = mark();
       await p.says(`请原样回我这个标记，不要别的：${m}`);
-      const seen = await p.hears((each) => each.includes(m));
-      return { ok: seen.some((each) => each.includes(m)), replies: seen.length };
+      const found = await p.hears((each) => each.text.includes(m));
+      return { ok: Boolean(found), replies: p.heard.length };
     },
   },
   timer: {
@@ -116,10 +134,12 @@ const scenarios = {
     async run(base) {
       const p = await person(base);
       const m = mark();
-      await p.says(`20 秒后提醒我，提醒的话里带上这个标记：${m}。现在先只回一个字：好`);
-      const first = await p.hears(() => true);
-      const later = await p.hears((each) => each.includes(m), 90_000);
-      return { ok: first.length > 0 && later.some((each) => each.includes(m)), replies: first.length + later.length };
+      const sent = await p.says(`20 秒后提醒我，提醒的话里带上这个标记：${m}。现在先只回一个字：好，不要带标记`);
+      // A message that bears the mark and comes no sooner than the timer could have fired; and a timer that did.
+      const found = await p.hears((each) => each.text.includes(m), { within: 120_000 });
+      const timers = (await p.scope()).timers ?? [];
+      const late = Boolean(found) && found.at - sent >= 15_000;
+      return { ok: late && timers.some((t) => t.status === "done"), after_s: found ? Math.round((found.at - sent) / 1000) : null, timers: timers.map((t) => t.status) };
     },
   },
   sandbox: {
@@ -127,10 +147,16 @@ const scenarios = {
     async run(base) {
       const p = await person(base);
       const m = mark();
-      await p.says(`交给沙箱做：在沙箱里运行 echo ${m}，把输出原样告诉我`);
-      const seen = await p.hears((each) => each.includes(m), 600_000);
-      const tasks = (await p.scope()).tasks ?? [];
-      return { ok: seen.some((each) => each.includes(m)) && tasks.some((t) => t.status === "succeeded"), replies: seen.length, tasks: tasks.map((t) => t.status) };
+      await p.says(`交给沙箱做：在沙箱里运行 echo ${m}-$((6*7))，把输出原样告诉我`);
+      // What the container printed (the shell works out the number; the request does not say it), in the task's own result, then said to the person.
+      const printed = `${m}-42`;
+      let task;
+      for (const end = Date.now() + 600_000; Date.now() < end && !task; ) {
+        task = ((await p.scope()).tasks ?? []).find((t) => ["succeeded", "failed", "cancelled", "lost"].includes(t.status));
+        if (!task) await new Promise((done) => setTimeout(done, 2_000));
+      }
+      const found = task ? await p.hears((each) => each.text.includes(printed), { within: 120_000 }) : undefined;
+      return { ok: task?.status === "succeeded" && JSON.stringify(task.result ?? "").includes(printed) && Boolean(found), task: task?.status ?? "none", said: Boolean(found) };
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
@@ -148,6 +174,7 @@ if (unknown.length > 0) {
 }
 
 const runnable = chosen.filter((name) => scenarios[name].run && scenarios[name].needs.every((each) => have.has(each)));
+if (runnable.length > 0) secrets();
 const { base, stop } = runnable.length > 0 ? await start() : { base: "", stop: () => undefined };
 let failed = 0;
 for (const name of chosen) {
