@@ -16,6 +16,8 @@ export async function standins() {
   const state = {
     /** What the Worker sent to chats: to which place, of what kind, with what content. */
     sent: [],
+    /** Calls to Feishu nothing here stands in for: answered 404, and kept, so that a Worker relying on one is seen to. */
+    unstood: [],
     /** People of the organisation, by open_id, with their GitHub account number. */
     people: new Map(),
     /** Repositories, by owner/name (lowercase). */
@@ -60,7 +62,10 @@ export async function standins() {
         return json(res, { code: 0, data: { message_id: `om_sent_${state.sent.length}` } });
       }
       if (req.method === "GET" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) return json(res, { code: 230011, msg: "not found" }, 400);
-      return json(res, { code: 0, data: {} });
+      // A card written over once it is over, or one shown to one person taken away: done, and nothing kept.
+      if ((req.method === "PATCH" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) || path === "/ephemeral/v1/delete") return json(res, { code: 0, data: {} });
+      state.unstood.push(`${req.method} ${path}`);
+      return json(res, { code: 404, msg: `not stood in for: ${req.method} ${path}` }, 404);
     }
     if (host === "github.com" && url.pathname === "/login/oauth/access_token") {
       const form = new URLSearchParams(raw);
@@ -77,13 +82,15 @@ export async function standins() {
       const account = state.tokens.get(bearer);
       const tenant = bearer === TENANT_TOKEN;
       if (!tenant && account === undefined) return json(res, { message: "Bad credentials" }, 401);
-      if (url.pathname === "/user") return json(res, { id: account, login: `e2e-user${account}` });
+      // (Who someone is, and anything made in their name, only for a person's own token: the tenant's is no one.)
+      if (url.pathname === "/user") return tenant ? json(res, { message: "Resource not accessible by integration" }, 403) : json(res, { id: account, login: `e2e-user${account}` });
       if (url.pathname === "/user/installations") return json(res, { installations: [] });
       const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
       const repo = at ? state.repos.get(at[1].toLowerCase()) : undefined;
       if (!at || !repo) return json(res, { message: "Not Found" }, 404);
       if (!at[2]) return json(res, { id: repo.id, private: false, full_name: repo.full_name, permissions: { pull: true, push: true, admin: false } });
       if (req.method === "GET") return json(res, state.issues.filter((each) => each.repo === at[1].toLowerCase() && `e2e-user${each.user.id}` === url.searchParams.get("creator")));
+      if (tenant) return json(res, { message: "Resource not accessible by integration" }, 403);
       const asked = JSON.parse(raw);
       const number = state.issues.filter((each) => each.repo === at[1].toLowerCase()).length + 1;
       const made = { repo: at[1].toLowerCase(), number, html_url: `https://github.com/${repo.full_name}/issues/${number}`, title: asked.title, body: asked.body, user: { id: account } };

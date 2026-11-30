@@ -22,10 +22,10 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   const standins = (env as { E2E_STANDINS?: string }).E2E_STANDINS;
   if (!standins || !STOOD_IN.has(url.host)) return real(input, init);
   const moved = `${standins}${url.pathname}${url.search}`;
-  const request = new Request(moved, input instanceof Request ? input : init);
-  const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+  // (One request, as asked: what `init` says over what the request carries, as fetch itself takes them.)
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
   headers.set("x-e2e-host", url.host);
-  return real(new Request(request, { headers }));
+  return input instanceof Request ? real(new Request(moved, input), { ...init, headers }) : real(moved, { ...init, headers });
 }) as typeof fetch;
 
 export default main;

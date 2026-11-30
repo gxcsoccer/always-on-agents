@@ -7,7 +7,7 @@
 // E2E_BASE=http://127.0.0.1:8798 uses a local Worker already running instead of starting one.
 import { spawn } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -50,6 +50,14 @@ async function freePort() {
   });
 }
 
+/** Everything this run started, to be stopped once, whatever way the run ends. */
+const started = [];
+function stopAll() {
+  for (const stop of started.splice(0)) stop();
+}
+process.on("exit", stopAll);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (stopAll(), process.exit(130)));
+
 /**
  * Starts the Worker with its own, empty state; stopped when this process ends. `stood` (the stand-ins
  * for Feishu and GitHub): the same Worker through e2e/entry.ts, which sends those services' calls to
@@ -71,14 +79,14 @@ async function start(stood, tries = 3) {
   let log = "";
   child.stdout.on("data", (chunk) => (log += chunk));
   child.stderr.on("data", (chunk) => (log += chunk));
+  // (Stopped, and its state taken away, when this process ends however it ends: see `stopAll`.)
   const stop = () => {
     try {
       process.kill(-child.pid, "SIGTERM");
     } catch {}
+    rmSync(state, { recursive: true, force: true });
   };
-  process.on("exit", stop);
-  // (Stopped also when this is interrupted: nothing it started is left running.)
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (stop(), process.exit(130)));
+  started.push(stop);
   const base = `http://127.0.0.1:${port}`;
   // (The sandbox image is built on the first start, which takes a while.)
   for (let waited = 0; waited < 600_000; waited += 1_000) {
@@ -155,7 +163,6 @@ async function feishu(base, stood) {
   });
   await post("tenants", { id: tenant, name: tenant });
   await post(`tenants/${tenant}/feishu-apps`, { app_id: app, app_secret: "e2e", encrypt_key: key, bot_open_id: "ou_e2e_bot", transport: "webhook" });
-  let n = 0;
   const deliver = async (type, event) => {
     // As Feishu sends it: AES-256-CBC under the SHA-256 of the app's key, the IV first; signed over the body as sent.
     const iv = randomBytes(16);
@@ -188,8 +195,12 @@ async function feishu(base, stood) {
       });
       return id;
     };
-    /** Presses one of a card's buttons (0: the first), where it was shown to them. */
-    const presses = (card, which, chat = own) => deliver("card.action.trigger", { operator: { open_id: openId, tenant_key: ORG }, action: { value: card.elements.find((each) => each.tag === "action").actions[which].value }, context: { open_chat_id: chat } });
+    /** Presses the card's button whose label says `which` ("确认" or "取消"), where it was shown to them. */
+    const presses = (card, which, chat = own) => {
+      const button = card.elements.find((each) => each.tag === "action").actions.find((each) => String(each.text?.content ?? "").includes(which));
+      if (!button) throw new Error(`no button labelled ${which} on the card`);
+      return deliver("card.action.trigger", { operator: { open_id: openId, tenant_key: ORG }, action: { value: button.value }, context: { open_chat_id: chat } });
+    };
     /** Asks for an issue alone with the agent, and authorises GitHub when invited, the whole way through the browser's pages. */
     const authorises = async (repo) => {
       const m = mark();
@@ -314,7 +325,7 @@ const scenarios = {
       if (!card) return { ok: false, card: "none" };
       const shown = { repo: part(card.content, "仓库") === site, as_her: (part(card.content, "操作") ?? "").includes(`@e2e-user${ann.account}`) };
       const before = madeIn(stood, site).length;
-      await ann.presses(card.content, 0);
+      await ann.presses(card.content, "确认");
       const issue = await waitFor(() => madeIn(stood, site).find((each) => each.title.includes(m)));
       // Said back to her, in her own chat with the agent, and nowhere else.
       const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
@@ -336,7 +347,9 @@ const scenarios = {
       // Authorised once, alone with the agent; what that first request was for is let go.
       const { m: first } = await ann.authorises(site);
       const setUp = await waitFor(() => confirmations(stood, ann.own).find((each) => part(each.content, "标题")?.includes(first)));
-      if (setUp) await ann.presses(setUp.content, 1);
+      // (Where even that card does not come, authorising itself did not go through: said as that, not as missing cards later.)
+      if (!setUp) return { ok: false, authorised: "no card after authorising" };
+      await ann.presses(setUp.content, "取消");
       // In a group: two issues asked for in one message, each put before her alone, on a card of its own.
       const chat = `oc_group_${f.tenant.slice(4)}`;
       const alone = `only:${chat}:${ann.openId}`;
@@ -356,8 +369,8 @@ const scenarios = {
       // Nothing is made before she presses.
       const before = { site: madeIn(stood, site).length, docs: madeIn(stood, docs).length };
       // She confirms one and cancels the other.
-      const confirmed = await ann.presses(toA[0].content, 0, chat);
-      const cancelled = await ann.presses(toB[0].content, 1, chat);
+      const confirmed = await ann.presses(toA[0].content, "确认", chat);
+      const cancelled = await ann.presses(toB[0].content, "取消", chat);
       const issue = await waitFor(() => madeIn(stood, site).find((each) => each.title.includes(a)));
       const told = issue ? await f.sent((each) => each.type !== "interactive" && each.text.includes(issue.html_url)) : undefined;
       // The cancelled one is over: nothing of it waits any more, and nothing is made of it however long it is given.
@@ -399,10 +412,12 @@ if (unknown.length > 0) {
 const runnable = chosen.filter((name) => scenarios[name].run && scenarios[name].needs.every((each) => have.has(each)));
 if (runnable.length > 0) secrets();
 // One Worker as deployed, and, where a scenario has Feishu and GitHub stood in for, one through e2e/entry.ts.
-const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
-const { base, stop } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "", stop: () => undefined };
-const throughStandins = stood ? await start(stood) : { base: "", stop: () => undefined };
 let failed = 0;
+try {
+const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
+if (stood) started.push(() => stood.stop());
+const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };
+const throughStandins = stood ? await start(stood) : { base: "" };
 for (const name of chosen) {
   const scenario = scenarios[name];
   const missing = scenario.needs.filter((each) => !have.has(each));
@@ -420,7 +435,11 @@ for (const name of chosen) {
     console.log(`FAIL    ${name}  ${String(err?.message ?? err).slice(0, 300)}`);
   }
 }
-stop();
-throughStandins.stop();
-stood?.stop();
+if (stood?.state.unstood.length) console.log(`(Feishu calls the stand-in does not answer for, refused with 404: ${[...new Set(stood.state.unstood)].join(", ")})`);
+} catch (err) {
+  failed++;
+  console.log(`FAIL    (starting)  ${String(err?.message ?? err).slice(0, 600)}`);
+} finally {
+  stopAll();
+}
 process.exit(failed > 0 ? 1 : 0);
