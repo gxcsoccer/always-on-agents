@@ -5251,6 +5251,34 @@ describe("confirming an issue whose repository the person did not write out whol
       expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["先一个", "再一个"]);
     });
 
+    it("tells the model, as a call waits, to say now what it found of the rest; and the run that carries it on, to answer only what that call did", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      reported(PRIVATE, 9, "本周 todo");
+      const here = ann.at("oc_rest_said_now");
+      // In a group: one repository read with her own authorisation (it has one already), an issue proposed in another,
+      // and what was found of the first said at once, while the card waits.
+      model.replies([call("github_read", { repo: PRIVATE, what: "search", query: "todo" })], [proposes(REPO, "这周的 todo", "一")], [call("send_message", { text: `${PRIVATE} 已经有 #9，跳过了。` })], [say("")]);
+      await here.says(`给 ${PRIVATE} 和 ${REPO} 各开一个 issue，已有相关的就跳过`);
+      const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
+      expect(told.find((each) => each.includes("ends only this request"))).toContain("say it now, with send_message");
+      await after(here.stub);
+      expect(JSON.stringify(world.sent)).toContain("已经有 #9，跳过了");
+      const card = only("oc_rest_said_now", ann).find((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
+      model.replies(...done("建好了"));
+      await press(card, "confirm", { ...ann, chat: "oc_rest_said_now" });
+      await after(here.stub);
+      // The run that carried it on: told which call it is about and to answer that alone; given that call's result,
+      // and nothing of what the first run read or said of the other repository.
+      const input = modelCalls.at(-1).input;
+      const opening = input.find((item: any) => item.role === "user" && String(item.content).includes("can now be carried on"));
+      expect(String(opening.content)).toContain("github_create_issue");
+      expect(String(opening.content)).toContain("answer none of the rest here");
+      expect(input.filter((item: any) => item.type === "function_call_output").map((item: any) => JSON.parse(item.output))).toContainEqual(expect.objectContaining({ created: true }));
+      expect(JSON.stringify(input)).not.toContain("已经有 #9");
+      expect(JSON.stringify(input)).not.toContain("本周 todo");
+    });
+
     it("is one card for one draft asked for twice in the same run, and one issue once she confirms", async () => {
       const ann = await (async (p) => (await authorised(p), p))(someone());
       const here = ann.at("oc_twice_in_a_run");
