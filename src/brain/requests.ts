@@ -19,10 +19,10 @@ import type { BrainStore, InboxRow, Row, RunRow, Wakes } from "./store";
 export const HANDLING_LIMIT_MS = 60 * 60_000;
 
 export const WAITING_NOTE =
-  "This cannot be done until the person does something that only they can do (authorise it, say). The system itself is showing them how, in this conversation; do not repeat or paraphrase that, and do not ask them to send their request again. The request is kept under the id given here and is carried on by itself once they have done it: its answer is sent to them then. There is nothing more for you to do about it in this run, and nothing to say about it.";
+  "This cannot be done until the person does something that only they can do (authorise it, say). The system itself is showing them how, in this conversation; do not repeat or paraphrase that, and do not ask them to send their request again. The request is kept under the id given here and is carried on by itself once they have done it: its answer is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another issue, say), do that now, each with its own call.";
 
 export const UNDER_WAY_NOTE =
-  "This has been handed over and is being worked on elsewhere; it takes a while and nobody has to do anything meanwhile. The system itself has told the person so; do not repeat or paraphrase that. The request is kept under the id given here and is carried on by itself when the work is done: its result is sent to them then. There is nothing more for you to do about it in this run, and nothing to say about it.";
+  "This has been handed over and is being worked on elsewhere; it takes a while and nobody has to do anything meanwhile. The system itself has told the person so; do not repeat or paraphrase that. The request is kept under the id given here and is carried on by itself when the work is done: its result is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another issue, say), do that now, each with its own call.";
 
 /** A request that waits, or is being carried on: see the `continuations` table. */
 export interface Continuation {
