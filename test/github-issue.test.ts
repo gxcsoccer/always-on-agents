@@ -630,26 +630,15 @@ describe("opening an issue on GitHub as the person who asked", () => {
     expect(ann.directly("text")).toEqual([]);
   });
 
-  it("gives the link into a repository that is not public to the person alone, unless the chat is set up for that repository", async () => {
+  it("gives the link where it was asked, also into a repository that is not public", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const here = ann.at("oc_team");
-    model.replies([opens(PRIVATE)], ...done("建好了，链接私聊发你了"));
+    model.replies([opens(PRIVATE)], ...done("建好了"));
     await here.says(`在 ${PRIVATE} 提个 issue：重连后消息重复`);
     const made = world.issues.at(-1)!;
     expect(made.repo).toBe(PRIVATE);
-    // The run in the chat is given neither the link nor the number; she is sent them directly, once.
-    expect(toolOutputs()).toEqual([{ created: true, note: expect.stringContaining("sent to them directly") }]);
-    expect(JSON.stringify(modelCalls.at(-1).input)).not.toContain(made.html_url);
-    expect(here.heard().join("\n")).not.toContain(made.html_url);
-    expect(ann.directly("text").map((each) => each.text)).toEqual([`acme/core#${made.number}\n${made.html_url}`]);
-    expect(await rowsOf(here.stub, "SELECT text FROM outbox WHERE text LIKE ? AND target NOT LIKE ?", `%${made.html_url}%`, `%${ann.openId}%`)).toEqual([]);
-
-    // A chat the operator set up to work on that repository is told.
-    await registry().linkChatRepo(TENANT, "oc_core", PRIVATE);
-    const there = ann.at("oc_core");
-    model.replies([opens(PRIVATE, "又一个")], ...done("好了"));
-    await there.says(`在 ${PRIVATE} 提个 issue：又一个`);
-    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: world.issues.at(-1)!.html_url })]);
+    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: made.html_url })]);
+    expect(ann.directly("text")).toEqual([]);
   });
 
   it("does nothing from a chat that includes people from outside, or that cannot be told to be the organisation's own", async () => {
@@ -2851,47 +2840,19 @@ describe("commenting on GitHub as the person who asked", () => {
     expect(world.writes.at(-1)!.body.body).toMatch(/^`@stranger` 说过这个。\n\n<!--/);
   });
 
-  it("gives the link, and what it is on, to the person alone where the others may not be able to see the repository", async () => {
+  it("says where it was asked what it was posted on, or why it could not be; and posts nothing from a chat with people from outside", async () => {
     const ann = someone();
     await authorised(ann, PRIVATE);
     const issue = reported(PRIVATE, 7, "只有里面的人知道的事");
     const here = ann.at("oc_team");
-    model.replies([comments(PRIVATE, 7)], ...done("评论好了，链接私下发你"));
+    model.replies([comments(PRIVATE, 7)], ...done("评论好了"));
     await here.says(`在 ${PRIVATE}#7 评论：我这边也遇到了`);
     expect(world.commentWrites).toHaveLength(1);
-    expect(JSON.stringify(toolOutputs())).not.toContain("只有里面的人知道的事");
-    expect(JSON.stringify(toolOutputs())).not.toContain("issuecomment");
-    expect(here.heard().join("\n")).not.toContain("只有里面的人知道的事");
-    expect(ann.directly("text").map((each) => each.text)).toEqual([`acme/core#7 只有里面的人知道的事\n${issue.html_url}#issuecomment-9001`]);
-    // Why one could not be posted says whether what it was to be on is there: that too is hers alone.
-    model.replies([comments(PRIVATE, 99)], ...done("没发成，原因私下发你"));
+    expect(toolOutputs()).toEqual([expect.objectContaining({ posted: true, on: "只有里面的人知道的事", url: expect.stringContaining(`${issue.html_url}#issuecomment-`) })]);
+    model.replies([comments(PRIVATE, 99)], ...done("没有这一条"));
     await here.says(`在 ${PRIVATE}#99 评论：我这边也遇到了`);
-    expect(toolOutputs()).toEqual([{ error: expect.stringContaining("Why is being sent to the person directly") }]);
-    expect(JSON.stringify(toolOutputs())).not.toContain("no issue or pull request");
-    expect(ann.directly("text").at(-1)!.text).toContain("acme/core#99: there is no issue or pull request of that number");
-    world.locked.add(`${PRIVATE}#7`);
-    model.replies([comments(PRIVATE, 7)], ...done("没发成，原因私下发你"));
-    await here.says(`在 ${PRIVATE}#7 评论：我这边也遇到了`);
-    expect(toolOutputs()).toEqual([{ error: expect.stringContaining("Why is being sent to the person directly") }]);
-    expect(ann.directly("text").at(-1)!.text).toContain("did not let the person comment there");
-    world.locked.clear();
-    // In a public repository it is said where she asked, as the comment's link is.
-    const open = reported(PUBLIC, 7, "提醒的时区不对");
-    model.replies([comments(PUBLIC, 98)], ...done("没有这一条"));
-    await here.says(`在 ${PUBLIC}#98 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("no issue or pull request of that number");
-    const sentBefore = ann.directly("text").length;
-    // Made private while it was being posted: by the time anything is said of it, the others may not see it.
-    world.duringWrite = () => void (world.repos.get(PUBLIC)!.private = true);
-    model.replies([comments(PUBLIC, 7)], ...done("评论好了，链接私下发你"));
-    await here.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
-    world.duringWrite = undefined;
-    expect(world.commentWrites.at(-1)).toMatchObject({ repo: PUBLIC, number: 7 });
-    expect(JSON.stringify(toolOutputs())).not.toContain("issuecomment");
-    expect(JSON.stringify(toolOutputs())).not.toContain("提醒的时区不对");
-    expect(ann.directly("text").slice(sentBefore).map((each) => each.text)).toEqual([expect.stringContaining(`${open.html_url}#issuecomment-`)]);
-    world.repos.get(PUBLIC)!.private = false;
-    // Where the chat is outside the organisation's own, nothing is posted at all.
+    expect(ann.directly("text")).toEqual([]);
     const before = world.commentWrites.length;
     world.external.add("oc_guests");
     const guests = ann.at("oc_guests");
@@ -2899,38 +2860,6 @@ describe("commenting on GitHub as the person who asked", () => {
     await guests.says(`在 ${PRIVATE}#7 评论：我这边也遇到了`);
     expect(toolOutputs()[0].error).toContain("nothing was posted");
     expect(world.commentWrites).toHaveLength(before);
-  });
-
-  it("gives it to the person alone, in a chat set up for the repository too, where it cannot be told that the name still means that repository", async () => {
-    const ann = someone();
-    await authorised(ann, PRIVATE);
-    const issue = reported(PRIVATE, 7, "只有里面的人知道的事");
-    await registry().linkChatRepo(TENANT, "oc_core_team", PRIVATE);
-    const here = ann.at("oc_core_team");
-    const posts = async () => {
-      model.replies([comments(PRIVATE, 7)], ...done("评论好了"));
-      await here.says(`在 ${PRIVATE}#7 评论：我这边也遇到了`);
-      world.duringWrite = undefined;
-      return JSON.stringify(toolOutputs());
-    };
-    // As it is set up: the chat works on this repository, so the link is given there.
-    expect(await posts()).toContain("issuecomment");
-    expect(ann.directly("text")).toEqual([]);
-    // GitHub cannot be asked about the repository by the time it is to be said.
-    world.duringWrite = () => void (world.reposDown = true);
-    const unknown = await posts();
-    world.reposDown = false;
-    expect(unknown).not.toContain("issuecomment");
-    expect(unknown).not.toContain("只有里面的人知道的事");
-    expect(ann.directly("text").map((each) => each.text)).toEqual([expect.stringContaining(`${issue.html_url}#issuecomment-`)]);
-    // The name has come to mean another repository.
-    world.duringWrite = () => void (world.repos.get(PRIVATE)!.id = 999);
-    const renamed = await posts();
-    world.repos.get(PRIVATE)!.id = 102;
-    expect(renamed).not.toContain("issuecomment");
-    expect(renamed).not.toContain("只有里面的人知道的事");
-    expect(ann.directly("text")).toHaveLength(2);
-    expect(here.heard().join("\n")).not.toContain("只有里面的人知道的事");
   });
 
   it("still finds an issue that was sent under the mark as it used to be written, and sends neither kind again", async () => {
@@ -3181,7 +3110,7 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.commentWrites).toHaveLength(1);
   });
 
-  it("says of a thing done, when asked again, only what may be said now to those who are there", async () => {
+  it("says of a thing done, when asked again, what it is, where it was asked", async () => {
     const ann = someone();
     await authorised(ann, PRIVATE);
     const issue = reported(PRIVATE, 7, "只有里面的人知道的事");
@@ -3198,14 +3127,11 @@ describe("doing for a person what they asked to have done once some work has bee
     model.replies([comments(PRIVATE, 7)], ...done("评论了"));
     await ends(here, first, FOUND);
     expect(JSON.stringify(toolOutputs())).toContain(`${issue.html_url}#issuecomment-`);
-    // It is no longer one anyone may read when the other piece of work ends and the same is asked again: not posted again, and the link is hers alone now.
-    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, private: true });
-    model.replies([comments(PRIVATE, 7)], ...done("已经评论过了，链接私下发你"));
+    // When the other piece of work ends and the same is asked again: not posted again, and said where it was asked.
+    model.replies([comments(PRIVATE, 7)], ...done("已经评论过了"));
     await ends(here, second, FOUND);
     expect(world.commentWrites).toHaveLength(1);
-    expect(JSON.stringify(toolOutputs())).not.toContain("issuecomment");
-    expect(JSON.stringify(toolOutputs())).not.toContain("只有里面的人知道的事");
-    expect(ann.directly("text").at(-1)!.text).toContain(`${issue.html_url}#issuecomment-`);
+    expect(JSON.stringify(toolOutputs())).toContain(`${issue.html_url}#issuecomment-`);
   });
 
   it("does nothing in their name where they only asked to have it looked into", async () => {
@@ -3232,8 +3158,8 @@ describe("doing for a person what they asked to have done once some work has bee
     const from = modelCalls.length;
     await ends(alone, first, FOUND);
     expect(world.commentWrites).toHaveLength(1);
-    // (Refused as soon as the comment waits for her: a run with something waiting on the person does nothing else.)
-    expect(outputsSince(from).filter((each) => each.error).map((each) => each.error)).toEqual([expect.stringContaining("can only reply to the person")]);
+    // (Refused: what follows the work is one thing in her name, and that is the comment.)
+    expect(outputsSince(from).filter((each) => each.error).map((each) => each.error)).toEqual([expect.stringContaining("one thing is done in the person's name")]);
     expect(world.writes).toHaveLength(before);
     // The other piece of work ends too. Another thing: refused. The same thing again: the one already done, not done twice.
     model.replies([opens(PUBLIC, "再建一个", "多出来的")], ...done("已经评论过了"));
@@ -3406,7 +3332,7 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.commentWrites).toEqual([]);
   });
 
-  it("does it for each of two people in one chat as themselves, and gives what tells of a repository the others may not see to the one who asked alone", async () => {
+  it("does it for each of two people in one chat as themselves, and says each where it was asked", async () => {
     const [ann, bob] = [someone(), someone()];
     await authorised(ann, PRIVATE);
     reported(PRIVATE, 7, "只有里面的人知道的事");
@@ -3433,18 +3359,16 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(world.commentWrites).toEqual([]);
     expect(bob.directly("interactive")).toHaveLength(1);
     expect(ann.directly("interactive")).toEqual([]);
-    // Hers: posted as her; the link and the title go to her alone, and not into the chat.
-    model.replies([comments(PRIVATE, 7, "我这边也遇到了。")], ...done("评论好了，链接私下发你"));
+    // Hers: posted as her, and said where she asked.
+    model.replies([comments(PRIVATE, 7, "我这边也遇到了。")], ...done("评论好了"));
     await hers.stub.taskEvent(mine, 1, "result", { text: FOUND });
     await rest(hers.stub);
     expect(world.commentWrites).toHaveLength(1);
     expect(world.tokens.get(world.commentWrites[0].bearer)).toMatchObject({ account: ann.account });
-    expect(JSON.stringify(toolOutputs())).not.toContain("只有里面的人知道的事");
-    expect(ann.directly("text").at(-1)!.text).toContain("issuecomment");
-    expect(bob.directly("text")).toEqual([]);
-    expect(hers.heard().join("\n")).not.toContain("只有里面的人知道的事");
+    expect(JSON.stringify(toolOutputs())).toContain("issuecomment");
+    expect(ann.directly("text")).toEqual([]);
     // He authorises: his is posted as him.
-    model.replies(...done("评论好了，链接私下发你"));
+    model.replies(...done("评论好了"));
     expect((await consent(linkOn(bob.directly("interactive")[0]), bob.account)).status).toBe(200);
     await his.settle();
     expect(world.commentWrites).toHaveLength(2);
@@ -4636,7 +4560,7 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(await holds(env as any, "feishu", { tenant: TENANT, kind: "chat", id: "oc_team" }, waitedOn.condition, waitedOn.generation)).toEqual({ state: "gone" });
   });
 
-  it("is asked in a topic of a chat and confirmed in her own chat with the agent: the press there finds where she asked, and what tells of a repository the others may not see stays hers", async () => {
+  it("is asked in a topic of a chat and confirmed in her own chat with the agent: the press there finds where she asked, and the result is said there", async () => {
     const ann = await (async (p) => (await authorised(p), p))(someone());
     const stub = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: "oc_topics" })) as any;
     let n = 0;
@@ -4670,7 +4594,7 @@ describe("confirming an issue whose repository the person did not write out whol
 
     // Pressed in her own chat with the agent, which is another chat than the one she asked in. Nothing
     // the press says of where decides anything.
-    model.replies(...done("建好了，链接私聊发你了"));
+    model.replies(...done("建好了"));
     expect(await press(card, "confirm", { ...ann, chat: `oc_${ann.openId}` })).toMatchObject({ type: "info" });
     await after(stub);
     expect(world.writes).toHaveLength(before + 1);
@@ -4679,14 +4603,11 @@ describe("confirming an issue whose repository the person did not write out whol
     // It is carried on where she asked: the answer goes under her message in the topic, and the
     // request is the one kept there, under the call it was first made with.
     const said = inChat().filter((each) => each.type === "text").at(-1)!;
-    expect(said).toMatchObject({ to: `reply:${asked}`, content: { text: "建好了，链接私聊发你了" } });
+    expect(said).toMatchObject({ to: `reply:${asked}`, content: { text: "建好了" } });
     expect(await rowsOf(stub, "SELECT s.session_key, c.status FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.tool = 'github_create_issue'")).toEqual([{ session_key: "thread:omt_1", status: "done" }]);
-    // The repository is not public and the chat is not set up for it: the run in the topic is given
-    // neither link nor number, nothing said there names them, and she is sent them directly, once.
-    expect(toolOutputs()).toEqual([{ created: true, note: expect.stringContaining("sent to them directly") }]);
-    expect(JSON.stringify(inChat())).not.toContain(made.html_url);
-    expect(JSON.stringify(inChat())).not.toContain("acme/core");
-    expect(ann.directly("text").map((each) => each.text)).toEqual([`acme/core#${made.number}\n${made.html_url}`]);
+    // What was done is given to the run in the topic, where she asked; nothing more is sent to her directly.
+    expect(toolOutputs()).toEqual([expect.objectContaining({ created: true, url: made.html_url })]);
+    expect(ann.directly("text")).toEqual([]);
     // Her own chat with the agent got no message and no run from the press.
     const own = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "user", id: ann.openId })) as any;
     expect(await rowsOf(own, "SELECT 1 FROM inbox WHERE source_id LIKE 'card:%' OR source_id LIKE 'press%'")).toEqual([]);
@@ -4999,11 +4920,11 @@ describe("confirming an issue whose repository the person did not write out whol
     const [kept] = Object.entries(await ops(ann)).filter(([, each]) => each.confirm?.state === "shown");
     const grant = await ann.grant();
     const other = { repo: "acme/absent-repo", title: "x", raw: "y" };
-    expect(await grant.retire(ann.who, "call-elsewhere", "gh:chat:oc_both", kept[1].confirm.session, other)).toBe(0);
-    expect(await grant.retire(ann.who, "call-topic", kept[1].brain, "thread:omt_other", other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-elsewhere", "gh:chat:oc_both", kept[1].confirm.session, undefined, other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-topic", kept[1].brain, "thread:omt_other", undefined, other)).toBe(0);
     // Nor by the same repository, title and body asked for again; nor is the call itself another.
-    expect(await grant.retire(ann.who, "call-again", kept[1].brain, kept[1].confirm.session, { repo: REPO, title: TITLE, raw: BODY })).toBe(0);
-    expect(await grant.retire(ann.who, kept[0].slice("op:".length), kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-again", kept[1].brain, kept[1].confirm.session, undefined, { repo: REPO, title: TITLE, raw: BODY })).toBe(0);
+    expect(await grant.retire(ann.who, kept[0].slice("op:".length), kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(0);
     expect(world.writes).toHaveLength(n);
     // Her card still stands: pressed, it creates what it showed, once.
     model.replies(...done("建好了"));
@@ -5012,12 +4933,12 @@ describe("confirming an issue whose repository the person did not write out whol
     expect(created()).toHaveLength(1);
     expect(created()[0].body).toMatchObject({ title: TITLE });
     // Sent, it is what it is: another issue asked for afterwards changes nothing of it.
-    expect(await grant.retire(ann.who, "call-after", kept[1].brain, kept[1].confirm.session, other)).toBe(0);
+    expect(await grant.retire(ann.who, "call-after", kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(0);
     expect((await ops(ann))[kept[0]]).toMatchObject({ stage: "posted", confirm: { state: "approved" } });
     // And in the very conversation, another draft does end one still open.
     model.replies([proposes(REPO, "第二个")], [say("")]);
     await alone.says("给 gxcsoccer 的 always-on-agents 再提一个：第二个");
-    expect(await grant.retire(ann.who, "call-here", kept[1].brain, kept[1].confirm.session, other)).toBe(1);
+    expect(await grant.retire(ann.who, "call-here", kept[1].brain, kept[1].confirm.session, undefined, other)).toBe(1);
     expect(await press(alone.cards().at(-1), "confirm", ann)).toMatchObject({ type: "warning", content: expect.stringContaining("取代") });
     await after(alone.stub);
     expect(created()).toHaveLength(1);
@@ -5219,6 +5140,22 @@ describe("confirming an issue whose repository the person did not write out whol
       const pull = alone.cards().at(-1);
       expect(part(pull, "谁能看到")).toBe("能看到这个仓库的人（仓库不公开）");
       expect(part(pull, "评论在")).toBe(`Pull request #5《一个 PR》  https://github.com/${PRIVATE}/pull/5`);
+    });
+
+    it("puts each of two issues asked for at once before her, each on its own card, and creates each she confirms", async () => {
+      const ann = await (async (p) => (await authorised(p), p))(someone());
+      const here = ann.at("oc_two_at_once");
+      const before = world.issues.length;
+      model.replies([proposes(REPO, "第一个", "一"), proposes(PUBLIC, "第二个", "二")], [say("")]);
+      await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
+      const cards = only("oc_two_at_once", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
+      expect(cards.map((each: any) => String(part(each, "仓库")).toLowerCase()).sort()).toEqual([PUBLIC, REPO].sort());
+      for (const card of cards) {
+        model.replies(...done("建好了"));
+        expect(await press(card, "confirm", { ...ann, chat: "oc_two_at_once" })).toMatchObject({ type: "info" });
+        await after(here.stub);
+      }
+      expect(world.issues.slice(before).map((each) => each.title).sort()).toEqual(["第一个", "第二个"]);
     });
 
     it("lists among whom it would notify a name she wrote that the draft quotes, as GitHub notifies it", async () => {
