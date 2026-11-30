@@ -387,37 +387,47 @@ export class GithubGrant extends DurableObject<Env> {
 
   /**
    * Takes back, at the person's word, an issue or comment made for them here: found by its link among this person's
-   * own, made in that conversation (or any, where `anywhere`: their own chat with the agent). Only under the
-   * authorisation it was made under, as the same account, while they can still see the repository and it is still the
-   * one that was made (by this person, carrying its mark). An issue is closed as not planned; a comment is deleted.
-   * Taken back once: asked again, it is said to be so already.
+   * own kept writes, made in that very conversation (the same Brain and the same conversation in it: a topic of a chat
+   * is one of its own), or in any, where `anywhere` (their own chat with the agent). Kept writes are this person's
+   * last MAX_OPS: an older one may have been cleared, and is then not found.
+   *
+   * Only under the authorisation it was made under, as the same account, while they can still see the repository and
+   * it is still the one that was made (by this person, carrying its mark); checked again just before it is changed. An
+   * issue is closed as not planned; a comment is deleted. Said to be taken back only once that is seen (a close
+   * answered, an issue seen closed, a delete answered): GitHub answering "not found" for one is not taken for that.
+   * Taken back once: asked again, it is said to be so (after the same checks).
    */
-  undo(url: string, brain: string, anywhere: boolean): Promise<{ state: "undone" | "already" | "none" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "failed"; op?: Op }> {
-    const key = `undo:${url}`;
+  async undo(url: string, brain: string, session: string, anywhere: boolean): Promise<{ state: "undone" | "already" | "none" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed"; op?: Op }> {
+    // Each asks within its own reach first; only then is the one change to GitHub shared.
+    const found = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].find(([, each]) => each.stage === "posted" && (each.issue?.url === url || each.comment?.url === url) && (anywhere || (each.brain === brain && each.session === session)));
+    if (!found) return { state: "none" };
+    const [key] = found;
     const under = this.#undoing.get(key);
     if (under) return under;
-    const going = this.#undo(url, brain, anywhere).finally(() => this.#undoing.delete(key));
+    const going = this.#undo(key).finally(() => this.#undoing.delete(key));
     this.#undoing.set(key, going);
     return going;
   }
 
   #undoing = new Map<string, ReturnType<GithubGrant["undo"]>>();
 
-  async #undo(url: string, brain: string, anywhere: boolean): ReturnType<GithubGrant["undo"]> {
-    const found = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].find(([, each]) => each.stage === "posted" && (each.issue?.url === url || each.comment?.url === url) && (anywhere || each.brain === brain));
-    if (!found) return { state: "none" };
-    const [key, op] = found;
-    if (op.undone) return { state: "already", op };
-    const stored = await this.#load();
-    if (!stored || stored.generation !== op.generation) return { state: "changed", op };
+  async #undo(key: string): ReturnType<GithubGrant["undo"]> {
+    const op = await this.ctx.storage.get<Op>(key);
+    if (!op || op.stage !== "posted") return { state: "none" };
+    // Under the giving of the authorisation it was made under, as the same account: asked now, and again just before
+    // anything is changed (it may have been given up meanwhile).
     const held = await this.#token();
     if (held === "later") return { state: "later", op };
     if (!held) return { state: "unauthorised", op };
-    if (held.account !== op.account) return { state: "changed", op };
-    const done = async (): Promise<{ state: "undone" | "already"; op: Op }> => {
-      const next: Op = { ...op, undone: { at: Date.now() } };
+    const stands = async () => {
+      const now = await this.#load();
+      return now?.generation === op.generation && now.grant?.account === op.account;
+    };
+    if (!(await stands()) || held.account !== op.account) return { state: "changed", op };
+    const done = async (state: "undone" | "already"): Promise<{ state: "undone" | "already"; op: Op }> => {
+      const next: Op = { ...op, undone: op.undone ?? { at: Date.now() } };
       await this.ctx.storage.put(key, next);
-      return { state: "undone", op: next };
+      return { state, op: next };
     };
     const mark = await markOf(this.ctx.id.toString(), key.slice("op:".length), op.kind);
     const ours = (body: unknown, by: unknown) => by === held.account && typeof body === "string" && body.trimEnd().endsWith(mark);
@@ -430,28 +440,35 @@ export class GithubGrant extends DurableObject<Env> {
       const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
       if (!repository) return { state: "failed", op };
       if (repository.id !== op.repo_id) return { state: "moved", op };
+      // Taken back before, and seen so then: said again, now that the checks above hold.
+      if (op.undone) return { state: "already", op };
       if (op.kind === "comment" && op.comment) {
         const at = await github(held.token, `/repos/${op.repo}/issues/comments/${op.comment.id}`);
-        if (at.status === 404 || at.status === 410) return { ...(await done()), state: "already" };
+        if (at.status === 401) return await this.#refused(held.version), { state: (await stands()) ? "unauthorised" : "changed", op };
+        // (Not found is not deleted: GitHub answers so at times for what is there.)
+        if (at.status === 404 || at.status === 410) return { state: "unknown", op };
         const it = at.ok ? ((await at.json().catch(() => null)) as { body?: unknown; user?: { id?: unknown } } | null) : null;
         if (!it) return { state: at.status === 403 ? "no_access" : "failed", op };
         if (!ours(it.body, it.user?.id)) return { state: "none", op };
+        if (!(await stands())) return { state: "changed", op };
         const gone = await github(held.token, `/repos/${op.repo}/issues/comments/${op.comment.id}`, { method: "DELETE" });
-        if (gone.status === 204 || gone.status === 404) return gone.status === 204 ? done() : { ...(await done()), state: "already" };
-        return { state: gone.status === 403 ? "no_access" : "failed", op };
+        if (gone.status === 204) return done("undone");
+        return { state: gone.status === 403 ? "no_access" : gone.status === 404 || gone.status === 410 ? "unknown" : "failed", op };
       }
       if (!op.issue) return { state: "none", op };
       const at = await github(held.token, `/repos/${op.repo}/issues/${op.issue.number}`);
-      if (at.status === 404 || at.status === 410) return { ...(await done()), state: "already" };
+      if (at.status === 401) return await this.#refused(held.version), { state: (await stands()) ? "unauthorised" : "changed", op };
+      if (at.status === 404 || at.status === 410) return { state: "unknown", op };
       const it = at.ok ? ((await at.json().catch(() => null)) as { body?: unknown; user?: { id?: unknown }; state?: unknown; html_url?: unknown } | null) : null;
       if (!it) return { state: at.status === 403 ? "no_access" : "failed", op };
       if (it.html_url !== op.issue.url || !ours(it.body, it.user?.id)) return { state: "none", op };
-      if (it.state === "closed") return { ...(await done()), state: "already" };
+      if (it.state === "closed") return done("already");
+      if (!(await stands())) return { state: "changed", op };
       const closed = await github(held.token, `/repos/${op.repo}/issues/${op.issue.number}`, { method: "PATCH", body: JSON.stringify({ state: "closed", state_reason: "not_planned" }) });
-      if (closed.ok) return done();
-      return { state: closed.status === 403 ? "no_access" : "failed", op };
+      if (closed.ok && ((await closed.json().catch(() => null)) as { state?: unknown } | null)?.state === "closed") return done("undone");
+      return { state: closed.status === 403 ? "no_access" : closed.ok || closed.status === 404 ? "unknown" : "failed", op };
     } catch {
-      return { state: "failed", op };
+      return { state: "unknown", op };
     }
   }
 
@@ -1352,7 +1369,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
 export const githubUndo: ConnectorTool = {
   name: "github_undo",
   description:
-    "Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted. `url` is its link, as it was given when it was made. Only something made for this same person: in this conversation, or anywhere where this is their own chat with the agent. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.",
+    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only the last ${MAX_OPS} made for them are kept to be taken back (anything older, or anything else, they close or delete on GitHub themselves). What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
   effect: "act",
   asAsker: true,
   optional: true,
@@ -1386,10 +1403,11 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     if (!there) return { error: "the person is no longer in this chat, so nothing is done here in their name; nothing was taken back" };
   }
   const grant = env.GITHUB_GRANTS.getByName(await grantName(who));
-  const { state, op } = await grant.undo(url, scopeName(scope), scope.kind === "user");
+  const { state, op } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user");
   const what = op?.kind === "comment" ? "comment" : "issue";
   if (state === "undone" || state === "already") return { undone: true, ...(state === "already" ? { already: true } : {}), url, note: `${state === "already" ? `The ${what} was already ${what === "comment" ? "deleted" : "closed"}; nothing more was done.` : `The ${what} was ${what === "comment" ? "deleted" : "closed, as not planned"}, as the person.`} ${NOT_RECALLED}` };
-  if (state === "none") return { error: "that is not one made for this person through this (in this conversation): nothing was taken back. Only what was made here for them can be" };
+  if (state === "none") return { error: `that is not one made for this person through this, in this conversation (or it is older than what is kept: the last ${MAX_OPS} of theirs), so nothing was taken back. Only what was made here for them can be; anything else they can close or delete on GitHub themselves` };
+  if (state === "unknown") return { error: "it could not be confirmed that it was taken back (GitHub did not find it just now, or did not answer whole); it is not said to be done. They can ask again in a little while, or close or delete it on GitHub themselves" };
   if (state === "changed" || state === "unauthorised") return { error: "the person's GitHub authorisation is not the authorisation it was made under any more (it was given up, or given anew, perhaps as another account), so it is not taken back from here; nothing was done. They can close or delete it on GitHub themselves" };
   if (state === "no_access") return { error: "the person cannot see that repository (or change it) any more, so nothing was taken back. They can ask whoever runs it" };
   if (state === "moved") return { error: "that name no longer means the repository it was made in; nothing was taken back" };
