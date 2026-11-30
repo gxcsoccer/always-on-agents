@@ -60,6 +60,7 @@ export const feishuConnector: Connector = {
       if (announce !== undefined && typeof announce !== "boolean") return json({ error: "announce must be true or false" }, 400);
       // (Whether turning on posts a card, on its own: nothing else about the app is changed.)
       if (allowed === undefined && announce !== undefined) {
+        if (defaultOn !== undefined || backfill !== undefined || cursor !== undefined) return json({ error: "default_on, backfill and cursor go with allowed" }, 400);
         const now = await registry(env).setFeishuAmbientAnnounce(path[1], announce);
         return now === null ? json({ error: "unknown app" }, 404) : json({ announce: now });
       }
@@ -67,8 +68,7 @@ export const feishuConnector: Connector = {
       if (defaultOn !== undefined && typeof defaultOn !== "boolean") return json({ error: "default_on must be true or false" }, 400);
       if (backfill !== undefined && typeof backfill !== "boolean") return json({ error: "backfill must be true or false" }, 400);
       if (cursor !== undefined && (typeof cursor !== "string" || cursor.length > 200)) return json({ error: "cursor is what an earlier answer gave as next_cursor" }, 400);
-      if (announce !== undefined && (await registry(env).setFeishuAmbientAnnounce(path[1], announce)) === null) return json({ error: "unknown app" }, 404);
-      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true, cursor);
+      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true, cursor, announce);
       return json(announce === undefined || answer.status !== 200 ? answer.body : { ...answer.body, announce }, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.

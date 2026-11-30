@@ -173,8 +173,8 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // finishing a turning on that was cut short does not show it twice. Where it cannot be sent, turning
   // on is undone, as though it never was: the chat stays one nobody decided for.
   // (Told already, by another turning on of this generation: not told again, and never undone here.)
-  // (Without a card where the app says so: the generation is taken as told all the same, and turning on goes on as one path.)
-  if (state.announced_gen !== state.gen && app.ambient_announce) {
+  // (Without a card where the generation was made so, as the app was set then: it is taken as told all the same, and turning on goes on as one path.)
+  if (state.announced_gen !== state.gen && state.announce) {
     try {
       await announce(env, appId, chat, state);
     } catch {
@@ -270,8 +270,8 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
  * someone turned it off, and never without the checks and the card of turning it on by hand. With
  * `backfill` false, only in groups the bot is added to from now on.
  */
-export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true, cursor?: string): Promise<Answer> {
-  const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn);
+export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true, cursor?: string, announce?: boolean): Promise<Answer> {
+  const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn, announce);
   if (!changed) return { status: 404, body: { error: "unknown app" } };
   await forgetEverywhere(env, appId);
   // Each chat's Brain told on its own: one that cannot be reached just now does not keep the others

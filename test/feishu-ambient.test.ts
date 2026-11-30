@@ -1037,3 +1037,55 @@ describe("recording turned on without a card, as the app says (the default)", ()
     expect((await admin("POST", ["feishu-apps", "cli_nobody", "ambient"], { announce: false })).status).toBe(404);
   });
 });
+
+describe("after Codex's review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const adminIn = async (where: any, path: string[], body: Record<string, unknown>) => (await feishuConnector.admin!({ method: "POST", path, url: new URL("https://agent.test/"), body: async () => body }, where))!;
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("saves allowed and announce together, as one: never one request's half with another's (1)", async () => {
+    const a = await app("cli_one_save");
+    feishuFake({ members: ["ou_alice"] });
+    // While one save is under way, an opposite one is made, whole.
+    const meanwhile = racing("setFeishuAmbientAnnounce", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false, announce: false }));
+    const meanwhileToo = racing("setFeishuAmbient", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false, announce: false }));
+    for (const where of [meanwhile, meanwhileToo]) {
+      expect((await adminIn(where, ["feishu-apps", a.app_id, "ambient"], { allowed: true, announce: true })).status).toBe(200);
+      const now = (await registry().feishuApp(a.app_id)) as FeishuApp;
+      expect(Boolean(now.ambient)).toBe(Boolean(now.ambient_announce));
+    }
+  });
+
+  it("decides whether the group is told as the generation is made, and keeps to it when turning on is finished later (2)", async () => {
+    const a = await app("cli_decided_at_gen");
+    // Set to post a card while this turning on is checking the chat: the generation it makes is told of it.
+    feishuFake({ members: ["ou_alice"], duringFacts: () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true }) });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_at_gen", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_at_gen" && each.type === "interactive")).toHaveLength(1);
+    // A generation made to post a card, cut short before it went out, still posts it when finished after the app stopped posting.
+    const b = await app("cli_kept_at_gen");
+    await admin("POST", ["feishu-apps", b.app_id, "ambient"], { announce: true });
+    const first = await registry().enableChatAmbient(b.app_id, "oc_kept_at_gen", "(operator)");
+    await admin("POST", ["feishu-apps", b.app_id, "ambient"], { announce: false });
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", b.app_id, "chats", "oc_kept_at_gen", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_kept_at_gen" && each.type === "interactive")).toHaveLength(1);
+    expect(await registry().chatAmbient(b.app_id, "oc_kept_at_gen")).toMatchObject({ gen: first.gen, announce: true });
+  });
+
+  it("refuses what it would not do: on-by-default settings without allowed (P2)", async () => {
+    const a = await app("cli_combo");
+    for (const body of [{ announce: true, default_on: true }, { announce: true, backfill: false }, { announce: false, cursor: "x" }]) {
+      const answer = await admin("POST", ["feishu-apps", a.app_id, "ambient"], body);
+      expect(answer.status).toBe(400);
+    }
+    expect(await registry().feishuApp(a.app_id)).toMatchObject({ ambient_announce: 0, ambient_default: 0 });
+  });
+});
