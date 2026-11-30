@@ -435,7 +435,8 @@ export class Registry extends DurableObject<Env> {
    * comes to it). Only where it is on under that very generation.
    */
   async undoChatAmbient(appId: string, chat: string, gen: number): Promise<ChatAmbient | null> {
-    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 0 WHERE app_id = ? AND chat = ? AND on_ = 1 AND gen = ? RETURNING *", appId, chat, gen).toArray()[0];
+    // (Never a generation the group was told of: that one is on, whoever told it.)
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 0 WHERE app_id = ? AND chat = ? AND on_ = 1 AND gen = ? AND announced_gen < gen RETURNING *", appId, chat, gen).toArray()[0];
     return row ? ambientOf(row) : null;
   }
 
@@ -482,14 +483,14 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** The group was told, on the card, that recording is on under this generation: from now on its messages are passed on. */
-  async markAmbientAnnounced(appId: string, chat: string, gen: number): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1", gen, appId, chat, gen);
+  async markAmbientAnnounced(appId: string, chat: string, gen: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING 1", gen, appId, chat, gen).toArray().length > 0;
   }
 
   /** The chat's Brain confirmed it is on under this generation, with who was in the chat: turning on is done. */
-  async markAmbientReady(appId: string, chat: string, gen: number): Promise<void> {
+  async markAmbientReady(appId: string, chat: string, gen: number): Promise<boolean> {
     // (Only under a generation the group was told of.)
-    this.ctx.storage.sql.exec("UPDATE chat_ambient SET ready_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 AND announced_gen = ?", gen, appId, chat, gen, gen);
+    return this.ctx.storage.sql.exec("UPDATE chat_ambient SET ready_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 AND announced_gen = ? RETURNING 1", gen, appId, chat, gen, gen).toArray().length > 0;
   }
 
   /**

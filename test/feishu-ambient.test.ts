@@ -747,28 +747,29 @@ describe("after Codex's fifth review of #172, in the connector", () => {
   });
 });
 
+/** The Worker's env, with the registry doing `during` right after it first answers `method`: something done meanwhile. */
+function racing(method: string, during: () => Promise<unknown>) {
+  let fired = false;
+  const wrap = (stub: any) =>
+    new Proxy(stub, {
+      get(target, name) {
+        if (name === method && !fired)
+          return async (...args: unknown[]) => {
+            const answer = await target[name](...args);
+            fired = true;
+            await during();
+            return answer;
+          };
+        return target[name];
+      },
+    });
+  // (Defined on the copy itself: the test runtime's env is a proxy, and assigning through it would change it for every test.)
+  const real = (env as any).REGISTRY;
+  return Object.defineProperty(Object.create(env as any), "REGISTRY", { value: { getByName: (name: string) => wrap(real.getByName(name)) } });
+}
+
 describe("after Codex's sixth review of #172: nothing done on what was read before is done to what came since", () => {
   afterEach(() => vi.unstubAllGlobals());
-  /** The Worker's env, with the registry doing `during` right after it first answers `method`: something done meanwhile. */
-  function racing(method: string, during: () => Promise<unknown>) {
-    let fired = false;
-    const wrap = (stub: any) =>
-      new Proxy(stub, {
-        get(target, name) {
-          if (name === method && !fired)
-            return async (...args: unknown[]) => {
-              const answer = await target[name](...args);
-              fired = true;
-              await during();
-              return answer;
-            };
-          return target[name];
-        },
-      });
-    // (Defined on the copy itself: the test runtime's env is a proxy, and assigning through it would change it for every test.)
-    const real = (env as any).REGISTRY;
-    return Object.defineProperty(Object.create(env as any), "REGISTRY", { value: { getByName: (name: string) => wrap(real.getByName(name)) } });
-  }
   async function app(name: string) {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
@@ -909,5 +910,71 @@ describe("after Codex's eighth review of #172", () => {
     const now = await registry().chatAmbient(a.app_id, "oc_unaskable_stale");
     expect(now).toMatchObject({ on: true });
     expect(now.ready_gen).toBe(now.gen);
+  });
+});
+
+describe("after the external review of #172 at 738759e", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+
+  it("never undoes a generation the group was told of, where a second turning on finds it done and cannot send its card (2)", async () => {
+    const a = await app("cli_twice_on");
+    const over: Parameters<typeof feishuFake>[0] = { members: ["ou_alice"] };
+    feishuFake(over);
+    // This one read the chat as off; meanwhile another turned it on all the way. Then cards cannot be sent.
+    const meanwhile = racing("chatAmbient", async () => {
+      expect((await on(a, "oc_twice_on")).status).toBe(200);
+      over.sendFails = true;
+    });
+    const answer = await turnOn(meanwhile, a.app_id, "oc_twice_on", "(operator)");
+    expect(answer.status).toBe(200);
+    const now = await registry().chatAmbient(a.app_id, "oc_twice_on");
+    expect(now).toMatchObject({ on: true, decided: true });
+    expect(now.ready_gen).toBe(now.gen);
+    expect((await brainOf("oc_twice_on").inspect()).listening).toMatchObject({ on: true, gen: now.gen });
+  });
+
+  it("never undoes a generation another turning on told the group of, where this one's card could not be sent (2)", async () => {
+    const a = await app("cli_card_lost");
+    const over: Parameters<typeof feishuFake>[0] = { members: ["ou_alice"] };
+    feishuFake(over);
+    // This one turned it on; before it sends its card, another finishes this same generation, card and all. Then this one's card fails.
+    const meanwhile = racing("enableChatAmbient", async () => {
+      expect((await on(a, "oc_card_lost")).status).toBe(200);
+      over.sendFails = true;
+    });
+    const answer = await turnOn(meanwhile, a.app_id, "oc_card_lost", "(operator)");
+    expect(answer.status).toBe(200);
+    const now = await registry().chatAmbient(a.app_id, "oc_card_lost");
+    expect(now).toMatchObject({ on: true, gen: 1, decided: true });
+    expect(now.ready_gen).toBe(1);
+  });
+
+  it("says a turning on was overtaken where it was turned off while the group was being told (2)", async () => {
+    const a = await app("cli_off_while_told");
+    feishuFake({ members: ["ou_alice"] });
+    const meanwhile = racing("enableChatAmbient", () => on(a, "oc_off_while_told", { on: false }));
+    const answer = await turnOn(meanwhile, a.app_id, "oc_off_while_told", "(operator)");
+    expect(answer.status).toBe(409);
+    expect(await registry().chatAmbient(a.app_id, "oc_off_while_told")).toMatchObject({ on: false });
+  });
+
+  it("tells the chat's Brain the retention the registry has now, where it changed while a cut-short turning on was being finished (3)", async () => {
+    const a = await app("cli_finish_retention");
+    feishuFake({ members: ["ou_alice"] });
+    const first = await registry().enableChatAmbient(a.app_id, "oc_finish_retention", "(operator)");
+    await registry().markAmbientAnnounced(a.app_id, "oc_finish_retention", first.gen);
+    const meanwhile = racing("setAmbientRetention", () => registry().setAmbientRetention(a.app_id, "oc_finish_retention", first.gen, 3_600_000, true));
+    const answer = await turnOn(meanwhile, a.app_id, "oc_finish_retention", "(operator)", 48 * 3_600_000);
+    expect(answer.status).toBe(200);
+    expect(answer.body.retention_ms).toBe(3_600_000);
+    expect((await brainOf("oc_finish_retention").inspect()).listening).toMatchObject({ on: true, retention_ms: 3_600_000 });
   });
 });

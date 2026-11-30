@@ -215,3 +215,16 @@ describe("after Codex's fifth review of #172, in the chat's Brain", () => {
     expect((await stub.inspect()).listening).toMatchObject({ retention_ms: 3_600_000 });
   });
 });
+
+describe("after the external review of #172 at 738759e", () => {
+  it("brings its clearing forward where how long it keeps what is heard is shortened (4)", async () => {
+    const { stub, gen } = await listening();
+    await stub.hear(heard("om_short", "kept a week", gen));
+    const week = await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
+    await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now() + 7 * 24 * 3_600_000));
+    expect(await stub.ambient({ on: true, gen, retention_ms: 3_600_000, conf: 5 })).toBe("same");
+    const alarm = await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
+    expect(week).not.toBeNull();
+    expect(alarm).toBeLessThanOrEqual(Date.now() + 3_600_000);
+  });
+});

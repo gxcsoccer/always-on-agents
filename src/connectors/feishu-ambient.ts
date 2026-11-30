@@ -140,12 +140,13 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     if (!kept) return overtaken;
     const members = await chatMembers(env, appId, chat);
     if (members === "unknown") return { status: 409, body: { error: "the chat's members could not all be listed; asking again finishes turning on" } };
+    // (Its Brain is told the chat as it is now, a retention set meanwhile and all, not as first read.)
     const still = await registry(env).chatAmbient(appId, chat);
     if (!still?.on || still.gen !== kept.gen) return overtaken;
-    await tellBrain(env, kept, members);
-    await registry(env).markAmbientReady(appId, chat, kept.gen);
+    await tellBrain(env, still, members);
+    if (!(await registry(env).markAmbientReady(appId, chat, still.gen))) return overtaken;
     await forgetEverywhere(env, appId);
-    return { status: 200, body: { on: true, gen: kept.gen, retention_ms: kept.retention_ms, members: members.length } };
+    return { status: 200, body: { on: true, gen: still.gen, retention_ms: still.retention_ms, members: members.length } };
   }
   // By default, only where nobody decided (asked first here, so that nothing is asked of Feishu where it would not be turned on).
   if (byDefault && was && !was.on && was.decided) return { status: 409, body: { error: "someone decided for this chat; recording on by default does not turn it on again" } };
@@ -160,21 +161,33 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   if (state === "not_allowed") return { status: 409, body: { error: "listening is not allowed for this app" } };
   if (state === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
   if (!state) return { status: 404, body: { error: "unknown app" } };
+  const overtaken = { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
+  // Turned on all the way by another meanwhile (both read it as off): done, and nothing of it is undone here.
+  if (!state.fresh && state.ready_gen === state.gen) {
+    await tellBrain(env, state);
+    return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, already: true } };
+  }
   // The group is told first, on a card that says what is read, for how long, with a button anyone there
   // can press to turn it off; only once it went out is anything passed on, or kept by the chat's Brain.
   // The card is the same message for the same generation (Feishu drops a repeat within an hour), so
   // finishing a turning on that was cut short does not show it twice. Where it cannot be sent, turning
   // on is undone, as though it never was: the chat stays one nobody decided for.
-  try {
-    await announce(env, appId, chat, state);
-  } catch {
-    await registry(env).undoChatAmbient(appId, chat, state.gen);
-    forgetListened(appId);
-    return { status: 409, body: { error: "the group could not be told, so recording was not left on" } };
+  // (Told already, by another turning on of this generation: not told again, and never undone here.)
+  if (state.announced_gen !== state.gen) {
+    try {
+      await announce(env, appId, chat, state);
+    } catch {
+      // (Not undone where the group was told meanwhile by another turning on, or it was turned off: as that left it.)
+      if (await registry(env).undoChatAmbient(appId, chat, state.gen)) {
+        forgetListened(appId);
+        return { status: 409, body: { error: "the group could not be told, so recording was not left on" } };
+      }
+    }
   }
-  await registry(env).markAmbientAnnounced(appId, chat, state.gen);
+  // (Turned off meanwhile: this generation is over, and so is this turning on.)
+  if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) return overtaken;
   await tellBrain(env, state, members);
-  await registry(env).markAmbientReady(appId, chat, state.gen);
+  if (!(await registry(env).markAmbientReady(appId, chat, state.gen))) return overtaken;
   await forgetEverywhere(env, appId);
   return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, members: members.length } };
 }

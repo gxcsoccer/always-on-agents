@@ -112,7 +112,8 @@ describe("reading back what was heard", () => {
       side.keep(heard("om_2", "after carol came"), 1, NOW - 30 * 60_000);
       expect(side.read("ou_carol", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after carol came"]);
       // Ann left and came back: what was said while she was away is not hers to have read back.
-      side.left(["ou_ann"]);
+      // (Every time here is the test's own, never the clock's: what is compared with NOW is said against NOW.)
+      side.left(["ou_ann"], NOW - 20 * 60_000);
       side.joined(["ou_ann"], NOW - 10 * 60_000);
       side.keep(heard("om_3", "after ann came back"), 1, NOW - 5 * 60_000);
       expect(side.read("ou_ann", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after ann came back"]);
@@ -290,10 +291,12 @@ describe("after Codex's review of #172", () => {
       side.keep(heard("om_unknown", "no time known", "ou_bob", { data: { unknownTime: true } }), 1, NOW - 20 * 60_000);
       expect(side.read("ou_carol", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["written after carol came"]);
       // Left and came back: what was written while she was away is not hers either, though it arrived after.
-      side.left(["ou_carol"]);
+      side.left(["ou_carol"], NOW - 20 * 60_000);
       side.joined(["ou_carol"], NOW - 10 * 60_000);
       side.keep(heard("om_away", "written while she was away", "ou_bob", { data: { written_at: NOW - 15 * 60_000 } }), 1, NOW - 5 * 60_000);
-      expect(side.read("ou_carol", "chat", {}, NOW).messages).toEqual([]);
+      side.keep(heard("om_rejoined", "written after she came back", "ou_bob", { data: { written_at: NOW - 4 * 60_000 } }), 1, NOW - 3 * 60_000);
+      // (She is here again, from coming back: what was written since is hers; what was written while away is not.)
+      expect(side.read("ou_carol", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["written after she came back"]);
     }));
 
   it("lists to the connector only chats whose group has been told, and turns on by default only where nobody decided (3)", async () => {

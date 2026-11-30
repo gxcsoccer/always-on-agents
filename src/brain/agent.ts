@@ -356,6 +356,11 @@ export class BrainAgent extends DurableObject<Env> {
     // (The language is told before anything kept is emptied.)
     const zh = this.#speaksChinese();
     const result = this.#side.set(next, members);
+    // (How long it keeps what is heard may have been shortened: its clearing is brought forward to match.)
+    if (result === "same") {
+      const clear = this.#side.nextWakeAt();
+      if (clear !== null) await this.#wakeBy(clear);
+    }
     if (result !== "changed") return result;
     // (Turning on is announced by the connector, on a card with a button to turn it off, before
     // anything is heard: see feishu-ambient.ts. Turning off is said here, where the chat is answered.)
@@ -461,6 +466,9 @@ export class BrainAgent extends DurableObject<Env> {
     }
     const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
     let gen = state.gen;
+    // Off here first, before the registry is asked: cut short while it is, it is off all the same, and the
+    // registry is told again by what is heard next (#registryOffToo).
+    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
     if (typeof app === "string") {
       try {
         const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true);
