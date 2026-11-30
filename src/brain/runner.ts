@@ -1632,7 +1632,7 @@ export class Runner {
   /**
    * Whether a tool may be used in this run now. Before the run has read outside text: any tool it
    * has. After: the reply to the person, a connector's tools that only read, and those that do
-   * nothing until the person confirms the very thing (`confirms`). That is a list of
+   * nothing until the person confirms the very thing (`confirms`), also while another call of it waits. That is a list of
    * what is allowed, not of what is forbidden, so a tool added later is refused until it is put on
    * it.
    */
@@ -1647,11 +1647,13 @@ export class Runner {
     if (name === "send_message") return true;
     // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
     // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
-    // the piece of work whose result it brings. (Not in a run held because a call of it has to wait.)
+    // the piece of work whose result it brings.
     const acting = this.actingFor(runId);
-    const after = acting === undefined && closed !== "waited" ? this.following(runId) : undefined;
+    // (Also in a run one of whose calls waits: each such call is a thing of its own, put before the person on its own, so
+    // two asked for at once are two cards.)
+    const after = acting === undefined ? this.following(runId) : undefined;
     const tools = acting !== undefined ? toolsIn(acting, this.#b.toolsOf) : after ? toolsIn(after.acting, this.#b.toolsOf).filter((each) => after.tools.includes(each.name)) : [];
-    return tools.some((each) => each.name === name && (each.effect === "read" || (each.confirms === true && closed !== "waited")));
+    return tools.some((each) => each.name === name && (each.effect === "read" || each.confirms === true));
   }
 
   /**

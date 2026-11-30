@@ -396,6 +396,8 @@ export interface ToolContext {
   callId: string;
   /** The conversation the call is made in, by its key: for a tool that has something said there later, by whatever it sets going. */
   sessionKey?: string;
+  /** The run the call is made in: calls of one run were asked for together. */
+  run?: string;
   /**
    * Set when this call carries on a request that waited (see Waiting). The call is good only
    * for the generation the request waited on and only until `notAfter`: if the connector has

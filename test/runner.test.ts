@@ -1151,7 +1151,7 @@ describe("the run loop, by itself", () => {
       });
     });
 
-    it("may still use, once it has read text from outside, a tool that does nothing until the person confirms the very thing; not another that acts, and neither while a call of it waits", async () => {
+    it("may still use, once it has read text from outside, a tool that does nothing until the person confirms the very thing, also while a call of it waits; not another that acts", async () => {
       await within(async ({ runner, event, store, settings, outside }) => {
         settings.connectorTools = [
           { name: "feishu_read_document", effect: "read", description: "", parameters: {} } as unknown as ConnectorTool,
@@ -1165,11 +1165,11 @@ describe("the run loop, by itself", () => {
         // Having read from outside.
         outside.add("c1");
         expect(may()).toEqual([true, true, false, true, false]);
-        // A call of it waits: only replying and reading.
+        // A call of it waits: replying, reading, and asking for another thing to be confirmed (two asked for at once are two cards).
         store.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ?", id);
-        expect(may()).toEqual([true, true, false, false, false]);
+        expect(may()).toEqual([true, true, false, true, false]);
         outside.delete("c1");
-        expect(may()).toEqual([true, true, false, false, false]);
+        expect(may()).toEqual([true, true, false, true, false]);
       });
     });
 

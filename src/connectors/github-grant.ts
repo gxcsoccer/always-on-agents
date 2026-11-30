@@ -22,7 +22,7 @@ import { MENTION, prose } from "./markdown";
 import { chatIs } from "./feishu-docs";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
-import { githubTokenFor, lentUnder } from "./github-app";
+import { githubTokenFor } from "./github-app";
 import { type ConnectorTool, DeliveryDeferred, type Ended, type Holds, type Invitation, type Pressed, type Presser, type ToolContext, type Waiting } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -132,6 +132,8 @@ export interface Confirm {
   name: string;
   /** The conversation within the Brain it was asked in, and whether several people share it. */
   session: string;
+  /** The run it was asked in: what is asked for together, in one run, is so many things, none in another's place. */
+  run?: string;
   where: "private" | "chat";
   /** The body as the call that asked for it gave it, before anything was made of it: by this the same call made again is told from another draft (see `retire`). */
   raw?: string;
@@ -214,7 +216,7 @@ export class GithubGrant extends DurableObject<Env> {
     const pending = stored?.pending.find((each) => each.nonce === nonce);
     if (!stored || !pending || pending.state || pending.expires_at <= Date.now() || !this.env.GITHUB_CLIENT_ID) return null;
     if (stored.grant && this.#usable(stored.grant)) return null;
-    const about = pending.what ? `\n\n这次是为了你说的：「${pending.what.text}」。${pending.what.where === "chat" ? "这是你在群里提出的，结果会回到那个群里；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}` : "";
+    const about = pending.what ? `\n\n这次是为了你说的：「${pending.what.text}」。${pending.what.where === "chat" ? "这是你在群里提出的，结果会回到那个群里。" : "结果会发在你和我的这个私聊里。"}` : "";
     const url = `${AUTHORIZE}?${new URLSearchParams({ client_id: this.env.GITHUB_CLIENT_ID, redirect_uri: pending.redirect, state: `${name}.${pending.nonce}`, code_challenge: await challengeOf(pending.verifier), code_challenge_method: "S256" })}`;
     return {
       title: "需要你的 GitHub 授权",
@@ -483,7 +485,7 @@ export class GithubGrant extends DurableObject<Env> {
    * another repository, the same thing asked again with its repository named whole: none of them
    * is ever sent on a confirmation given to, or still open for, an earlier one.
    */
-  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number" | "target">, brain: string, until?: number, place?: { session: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | { same: string }> {
+  async begin(who: Who, call: string, what: Pick<Op, "repo" | "repo_id" | "private" | "title" | "body"> & Pick<Op, "kind" | "number" | "target">, brain: string, until?: number, place?: { session: string; run?: string; where: "private" | "chat"; confirm?: { name: string; raw?: string } }): Promise<Op | "full" | { same: string }> {
     const stored = (await this.#load()) ?? { who, generation: 1, pending: [] };
     if (!same(stored.who, who)) throw new Error("this record belongs to someone else");
     const before = await this.op(call);
@@ -493,9 +495,12 @@ export class GithubGrant extends DurableObject<Env> {
     if (place) {
       // (Also one they have confirmed that is not sent yet, as it waits for them to authorise: what they ask for now is what they want.)
       // Of the same kind and, for a comment, on the same one: an issue does not take a comment's place, nor a comment on one another's.
-      const open = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session && sameKind(each, what));
+      const pending = kept.filter(([, each]) => each.stage === "asked" && (each.confirm?.state === "shown" || each.confirm?.state === "approved") && each.brain === brain && each.confirm.session === place.session && sameKind(each, what));
+      // (Exactly this, already before them, is that one, whichever run asked for it. Others asked for in this same run are
+      // so many things; those of an earlier run are what this takes the place of.)
+      const open = pending.filter(([, each]) => place.run === undefined || each.confirm!.run !== place.run);
       // (Which confirmation that is, is said with it: whoever asks knows whether anything of theirs waits on it.)
-      const shown = place.confirm && open.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
+      const shown = place.confirm && pending.find(([, each]) => each.confirm!.state === "shown" && each.confirm!.expires_at > now && each.generation === stored.generation && each.repo_id === what.repo_id && each.title === what.title && each.body === what.body);
       if (shown) return { same: shown[1].confirm!.id };
       for (const [key, each] of open) {
         const over: Op = { ...each, stage: "failed", why: "superseded", confirm: { ...each.confirm!, state: "superseded", decided_at: now } };
@@ -513,7 +518,7 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
-    const confirm: Confirm | undefined = place?.confirm ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}), ...(stored.grant ? { account: stored.grant.account, login: stored.grant.login } : {}) } : undefined;
+    const confirm: Confirm | undefined = place?.confirm ? { id: random(24), approve: random(32), cancel: random(32), state: "shown", expires_at: Math.min(now + CONFIRM_TTL_MS, deadline), name: place.confirm.name, session: place.session, ...(place.run ? { run: place.run } : {}), where: place.where, ...(place.confirm.raw !== undefined ? { raw: place.confirm.raw } : {}), ...(stored.grant ? { account: stored.grant.account, login: stored.grant.login } : {}) } : undefined;
     const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, ...(confirm ? { confirm } : {}) };
     void this.ctx.storage.put("grant", stored);
     void this.ctx.storage.put(`op:${call}`, op);
@@ -532,7 +537,7 @@ export class GithubGrant extends DurableObject<Env> {
    * only where what is asked now is another thing: the same repository, title and body asked
    * again leaves it as it is. One being sent, or sent, is not touched. Says how many it ended.
    */
-  async retire(who: Who, call: string, brain: string, session: string, draft: { repo: string; title: string; raw: string; kind?: "comment"; number?: number }): Promise<number> {
+  async retire(who: Who, call: string, brain: string, session: string, run: string | undefined, draft: { repo: string; title: string; raw: string; kind?: "comment"; number?: number }): Promise<number> {
     const stored = await this.#load();
     if (!stored || !same(stored.who, who)) return 0;
     const now = Date.now();
@@ -544,6 +549,7 @@ export class GithubGrant extends DurableObject<Env> {
         (each.confirm?.state === "shown" || each.confirm?.state === "approved") &&
         each.brain === brain &&
         each.confirm.session === session &&
+        (run === undefined || each.confirm.run !== run) &&
         !(each.repo === draft.repo && each.title === draft.title && (each.confirm.raw ?? each.body) === draft.raw),
     );
     for (const [key, each] of open) void this.ctx.storage.put(key, { ...each, stage: "failed", why: "superseded", confirm: { ...each.confirm!, state: "superseded", decided_at: now } } satisfies Op);
@@ -757,7 +763,7 @@ export class GithubGrant extends DurableObject<Env> {
         { label: comment ? "确认发表" : "确认创建", press: op.confirm.approve, kind: "go" },
         { label: "取消", press: op.confirm.cancel, kind: "stop" },
       ],
-      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复提交。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方；仓库不公开、也没有绑定给那个群时，链接只私聊发你。" : "结果会发在你和我的这个私聊里。"}要改仓库或内容，请点取消后重新告诉我。`,
+      note: `这张卡片只有你能看到，${Math.round(CONFIRM_TTL_MS / 60_000)} 分钟内有效。提交的内容就是上面的${comment ? "正文" : "标题和正文"}，末尾另附一行页面上不显示的标记，用来避免重复提交。${op.confirm.where === "chat" ? "结果会回到你提出请求的地方，大家都能看到。" : "结果会发在你和我的这个私聊里。"}要改仓库或内容，请点取消后重新告诉我。`,
     };
   }
 
@@ -1351,27 +1357,18 @@ async function act(kind: Kind, context: ToolContext, args: Record<string, unknow
   // fact about what is kept, for whoever keeps count of what a request has had done.
   // (Only where it was looked for and is not there: a call stopped before that says nothing of what is kept.)
   if (failed && seen.op && !now) return { ...(result as Record<string, unknown>), untouched: true };
-  const made = now?.stage === "posted" ? receipt(now) : undefined;
-  if (!made) return result;
-  // Who else here may see its link could not be worked out this time: it goes to the person alone.
-  return context.scope.kind === "chat" ? made.alone : made.open;
+  // (Said where it was asked, as anything else is.)
+  return (now?.stage === "posted" ? receipt(now) : undefined) ?? result;
 }
 
-/** What is said of one that is there: where anyone present may see it, and where only the person may. */
-function receipt(op: Op, name = op.repo): { open: Record<string, unknown>; alone: Record<string, unknown> } | undefined {
+/** What is said of one that is there. */
+function receipt(op: Op, name = op.repo): Record<string, unknown> | undefined {
   if (op.kind === "comment") {
     if (!op.comment || op.number === undefined) return undefined;
-    const on = op.target?.title ?? "";
-    return {
-      open: { posted: true, repo: name, number: op.number, on, url: op.comment.url, note: "The comment was posted as the person, in their name. Give them the link, and say what it is on." },
-      alone: { posted: true, direct: { text: `${name}#${op.number}${on ? ` ${on}` : ""}\n${op.comment.url}` }, note: "The comment was posted as the person. Its link is being sent to them directly and is not given here: say that, and nothing more about it." },
-    };
+    return { posted: true, repo: name, number: op.number, on: op.target?.title ?? "", url: op.comment.url, note: "The comment was posted as the person, in their name. Give them the link, and say what it is on." };
   }
   if (!op.issue) return undefined;
-  return {
-    open: { created: true, repo: name, number: op.issue.number, url: op.issue.url, note: "The issue was created as the person, in their name. Give them the link." },
-    alone: { created: true, direct: { text: `${name}#${op.issue.number}\n${op.issue.url}` }, note: "The issue was created as the person. Its link is being sent to them directly and is not given here: say that, and nothing more about it." },
-  };
+  return { created: true, repo: name, number: op.issue.number, url: op.issue.url, note: "The issue was created as the person, in their name. Give them the link." };
 }
 
 /** Why what was counted of some work's searches of issues does not show that it looked through them all; nothing where it does. */
@@ -1432,7 +1429,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     // this conversation (or confirmed and not sent) is over now, before anything about this one
     // is looked into. So it is over also where this one comes to nothing: named wrongly, too
     // long, in a repository that is not connected, or kept waiting on something else.
-    await grant.retire(who, context.callId, scopeName(scope), context.sessionKey ?? "", { repo, title: String(args.title ?? "").trim(), raw: String(args.body ?? "").trim(), ...(kind === "comment" ? { kind, number: Number(args.number) } : {}) });
+    await grant.retire(who, context.callId, scopeName(scope), context.sessionKey ?? "", context.run, { repo, title: String(args.title ?? "").trim(), raw: String(args.body ?? "").trim(), ...(kind === "comment" ? { kind, number: Number(args.number) } : {}) });
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
     const title = kind === "issue" ? String(args.title ?? "").trim() : "";
     const written = String(args.body ?? "").trim();
@@ -1500,7 +1497,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (!kept && !confirmable(repository.name, fresh!.title, fresh!.body)) {
     return { error: `what is done in the person's name is shown to them whole to confirm first, and this is too long to be shown whole on a card; ${none}. Make it shorter and call this again` };
   }
-  const place = { session: context.sessionKey ?? "", where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
+  const place = { session: context.sessionKey ?? "", ...(context.run ? { run: context.run } : {}), where: scope.kind === "chat" ? ("chat" as const) : ("private" as const) };
   const begin = () => grant.begin(who, context.callId, { repo, repo_id: repository.id, private: repository.private, ...fresh! }, scopeName(scope), context.after?.until, { ...place, confirm: { name: repository.name, raw: String(args.body ?? "").trim() } });
   let op = kept ? ((await grant.confirmKept(context.callId, { ...place, name: repository.name })) ?? kept) : await begin();
   // Exactly this is kept as before the person on a card. That is so only while a request here waits on that card:
@@ -1546,32 +1543,9 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     return { waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: Math.min(invitation.expires_at, op.deadline), interaction: `github.${name}.${invitation.nonce}`, ...(scope.kind === "chat" ? { privately: true as const } : {}), request: kind === "comment" ? { repo: op.repo, number: op.number } : { repo: op.repo, title: op.title } } } satisfies Waiting;
   }
   if (done.stage === "lost") return { error: uncertain(kind) };
-  // Where several people talk, what tells of a repository the others may not be able to see is
-  // the person's alone: unless this chat is set up to work on that repository. As things are now,
-  // asked again after the sending (a repository can be made private meanwhile); where it cannot
-  // be told, it is taken as one they may not see.
-  const hidden = async () => {
-    if (scope.kind !== "chat") return false;
-    // First that the name still means the repository this was done in: a chat set up for a
-    // repository is set up for it by name, and a name can come to mean another one.
-    const now = await repositoryOf(env, scope.tenant, repo);
-    if (typeof now !== "object" || now.id !== op.repo_id) return true;
-    // (Set up for it as a task's lending asks: linked to it, and still a chat of the organisation's own.)
-    return now.private && (await lentUnder(env, { scope: `${scope.tenant}:${scope.kind}:${scope.id}` }, repo)) === undefined;
-  };
+  // Said where it was asked: what was done, or why not.
   const made = done.stage === "posted" ? receipt(done, repository.name) : undefined;
-  if (!made) {
-    const reason = why(kind, done.why ?? "") ?? `the ${kind} was not ${kind === "issue" ? "created" : "posted"}`;
-    // Why a comment could not be posted says whether what it was to be on is there.
-    if (kind === "comment" && (done.why === "no_target" || done.why === "no_comment") && (await hidden())) {
-      return { error: "the comment was not posted. Why is being sent to the person directly and is not given here: say that, and nothing more about it", direct: { text: `${op.repo}#${op.number}: ${reason}` } };
-    }
-    return { error: reason };
-  }
-  if (await hidden()) {
-    return { ...made.alone, note: `The ${kind} was ${kind === "issue" ? "created" : "posted"} as the person. The repository is not public and this chat is not set up for it, so its link is being sent to them directly and is not given here: say that, and nothing more about it.` };
-  }
-  return made.open;
+  return made ?? { error: why(kind, done.why ?? "") ?? `the ${kind} was not ${kind === "issue" ? "created" : "posted"}` };
 }
 
 export const githubDisconnect: ConnectorTool = {
