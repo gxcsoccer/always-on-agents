@@ -7,7 +7,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { feishuConnector, normalize, receiveFeishu } from "../src/connectors/feishu";
-import { forgetListened, ignorable } from "../src/connectors/feishu-ambient";
+import { forgetListened, ignorable, listenedChats } from "../src/connectors/feishu-ambient";
 import type { FeishuApp } from "../src/registry";
 
 const APP: FeishuApp = { app_id: "cli_test", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
@@ -90,7 +90,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
+type Fake = { duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -123,6 +123,10 @@ function feishuFake(over: Fake = {}) {
     }
     if (/\/im\/v1\/chats\/[^/]+$/.test(url.pathname)) {
       const chat = url.pathname.split("/").at(-1)!;
+      // (Something done meanwhile, while Feishu is asked about the chat: once.)
+      const during = over.duringFacts;
+      over.duringFacts = undefined;
+      await during?.();
       const external = typeof over.external === "object" ? (over.external[chat] ?? false) : (over.external ?? false);
       return Response.json({ code: 0, data: { external, tenant_key: "t", chat_mode: "group", chat_status: "normal" } });
     }
@@ -395,7 +399,8 @@ describe("after review of #172, in the connector", () => {
     await registry().setFeishuApp("acme", { app_id: "cli_unsure", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     feishuFake({ members: ["ou_alice"], chats: ["oc_maybe"], chatsUnsure: true });
     const answer = await admin("POST", ["feishu-apps", "cli_unsure", "ambient"], { allowed: true, default_on: true });
-    expect(await answer.json()).toMatchObject({ turned_on: 0 });
+    // Something to try again, not done: see the fourth review's (4).
+    expect(answer.status).toBe(503);
     expect(await registry().chatAmbient("cli_unsure", "oc_maybe")).toBeNull();
   });
 
@@ -644,5 +649,63 @@ describe("after the outside review of #172, in the connector", () => {
     feishuFake({ members: ["ou_alice"] });
     expect((await admin("POST", ["feishu-apps", "cli_link_told", "chats", "oc_link_told", "ambient"], { on: true })).status).toBe(200);
     expect((await link.status()).listening_forgotten).toBeGreaterThan(before);
+  });
+});
+
+describe("after Codex's fourth review of #172, in the connector", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("ends a finishing of turning on that a turning off overtook, rather than turning it on again (1)", async () => {
+    const a = await app("cli_overtaken");
+    const on = await registry().enableChatAmbient(a.app_id, "oc_overtaken", "(operator)");
+    await registry().markAmbientAnnounced(a.app_id, "oc_overtaken", on.gen);
+    // While the finishing asks Feishu about the chat, an operator turns recording off, and that goes through.
+    feishuFake({ members: ["ou_alice"], duringFacts: () => admin("POST", ["feishu-apps", a.app_id, "chats", "oc_overtaken", "ambient"], { on: false }) });
+    const late = await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_overtaken", "ambient"], { on: true, retention_hours: 48 });
+    expect(late.status).toBe(409);
+    const now = await registry().chatAmbient(a.app_id, "oc_overtaken");
+    expect(now).toMatchObject({ on: false });
+    expect(now.ready_gen).toBeLessThan(now.gen);
+  });
+
+  it("never marks turning on done under a generation the group was not told of (1)", async () => {
+    const a = await app("cli_not_told");
+    const on = await registry().enableChatAmbient(a.app_id, "oc_not_told", "(operator)");
+    await registry().markAmbientReady(a.app_id, "oc_not_told", on.gen);
+    expect((await registry().chatAmbient(a.app_id, "oc_not_told")).ready_gen).toBe(0);
+  });
+
+  it("does not let a look at the registry that was under way as what it knew was forgotten put the old answer back, nor be taken up after (3)", async () => {
+    // A registry whose answers come only when the test says: the first, as it was before a chat was turned on; the next, after.
+    const answers: ((rows: unknown[]) => void)[] = [];
+    const slow = { REGISTRY: { getByName: () => ({ ambientChats: () => new Promise((resolve) => answers.push(resolve)) }) } };
+    const a = { ...APP, app_id: "cli_inflight_slow", ambient: 1 } as FeishuApp;
+    forgetListened(a.app_id);
+    const under = listenedChats(slow as any, a);
+    // Turned on meanwhile, and what was known forgotten, before the first look answers.
+    forgetListened(a.app_id);
+    const after = listenedChats(slow as any, a);
+    expect(answers).toHaveLength(2);
+    // The look begun after answers first; the old one, begun before, answers last, as it may.
+    answers[1]([{ chat: "oc_inflight", gen: 1 }]);
+    expect((await after).has("oc_inflight")).toBe(true);
+    answers[0]([]);
+    await under;
+    expect((await listenedChats(slow as any, a)).has("oc_inflight")).toBe(true);
+  });
+
+  it("answers a listing of the bot's groups that failed as something to try again, never as done (4)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_list_failed", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    feishuFake({ members: ["ou_alice"], chats: ["oc_somewhere"], chatsUnsure: true });
+    const answer = await admin("POST", ["feishu-apps", "cli_list_failed", "ambient"], { allowed: true, default_on: true });
+    expect(answer.status).toBe(503);
+    expect((await answer.json()).next_cursor).not.toBeNull();
   });
 });

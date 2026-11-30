@@ -119,13 +119,9 @@ export class SideChat implements Wakes {
    */
   joined(people: string[], at = Date.now()): void {
     if (!this.listening()) return;
-    for (const person of people)
-      this.#s.sql.exec(
-        `INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET
-           joined_at = CASE WHEN left_at IS NULL THEN MAX(joined_at, excluded.joined_at) WHEN excluded.joined_at > left_at THEN excluded.joined_at ELSE joined_at END`,
-        person,
-        at,
-      );
+    // (When they last came in only ever moves forwards, as when they last left does: word of either, in
+    // whatever order it comes, leaves the latest of each; whether they are here is which is later.)
+    for (const person of people) this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET joined_at = MAX(joined_at, excluded.joined_at)", person, at);
   }
 
   /** People who left the chat, then (as the chat service says): kept as having left, so that late word of an earlier coming in does not count them back. */
@@ -143,10 +139,14 @@ export class SideChat implements Wakes {
   read(person: string, sessionKey: string, ask: { query?: string; before?: string; limit?: number }, now = Date.now()): { messages: { at: string; by: string; text: string }[]; earlier?: string; note: string } {
     const state = this.state();
     if (!state?.on) throw new Error("listening is not on in this chat, so there is nothing heard here to read");
-    // (In the chat as far as is known: came in, and not left since.)
-    const known = this.#s.rows<{ joined_at: number }>("SELECT joined_at FROM side_chat_members WHERE person = ? AND (left_at IS NULL OR joined_at > left_at)", person)[0];
+    // In the chat, as far as is known: came in, and not left since, by word of both. Or, where that word is
+    // missing (missed), taken to be here from when they were first found writing here since they last left:
+    // kept apart from what word says, so that word of their coming in, come later, still counts as it says.
+    const row = this.#s.rows<{ joined_at: number; left_at: number | null; guessed_at: number | null }>("SELECT joined_at, left_at, guessed_at FROM side_chat_members WHERE person = ?", person)[0];
+    const since = !row ? undefined : row.left_at === null || row.joined_at > row.left_at ? row.joined_at : row.guessed_at !== null && row.guessed_at > row.left_at ? row.guessed_at : undefined;
+    const known = since === undefined ? undefined : { joined_at: since };
     if (!known) {
-      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET joined_at = excluded.joined_at", person, now);
+      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at, left_at, guessed_at) VALUES (?, 0, 0, ?) ON CONFLICT(person) DO UPDATE SET guessed_at = excluded.guessed_at", person, now);
       return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
     }
     // Before a time, or before the very message an earlier call stopped at (`earlier`: its time and

@@ -360,3 +360,21 @@ describe("after the outside review of #172", () => {
     expect(await registry.enableChatAmbientByDefault("cli_app_off", "oc_by_default")).toMatchObject({ on: true, fresh: true });
   });
 });
+
+describe("after Codex's fourth review of #172", () => {
+  it("moves when someone came in and when they left only forwards, each on its own, whatever order word of them comes in (2)", () =>
+    within((side, store) => {
+      const T = NOW - 10 * HOUR;
+      side.set(ON(1), [], T);
+      // In at 100, out at 200; in again at 500. Word of a coming in at 300 and of a leaving at 400 (between those) comes late.
+      side.joined(["ou_eve"], T + 100);
+      side.left(["ou_eve"], T + 200);
+      side.joined(["ou_eve"], T + 500);
+      side.joined(["ou_eve"], T + 300);
+      side.left(["ou_eve"], T + 400);
+      expect(store.rows("SELECT joined_at, left_at FROM side_chat_members WHERE person = 'ou_eve'")).toEqual([{ joined_at: T + 500, left_at: T + 400 }]);
+      side.keep(heard("om_away", "while she was away", "ou_bob", { data: { written_at: T + 450 } }), 1, T + 450);
+      side.keep(heard("om_back", "after she came back", "ou_bob", { data: { written_at: T + 550 } }), 1, T + 550);
+      expect(side.read("ou_eve", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after she came back"]);
+    }));
+});

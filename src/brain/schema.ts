@@ -547,10 +547,14 @@ function repairAnswers(sql: SqlStorage): void {
 }
 
 /** Steps that are more than their SQL: what is done, in the same step, before it. */
-/** Adds when a member left (step 52), where the table does not have it yet. */
+/**
+ * Adds when a member last left, and since when someone not known to be there was taken to be (step 52),
+ * where the table does not have them yet.
+ */
 function memberLeftAt(sql: SqlStorage): void {
-  const has = (sql.exec("SELECT name FROM pragma_table_info('side_chat_members')").toArray() as { name: string }[]).some((each) => each.name === "left_at");
-  if (!has) sql.exec("ALTER TABLE side_chat_members ADD COLUMN left_at INTEGER");
+  const has = new Set((sql.exec("SELECT name FROM pragma_table_info('side_chat_members')").toArray() as { name: string }[]).map((each) => each.name));
+  if (!has.has("left_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN left_at INTEGER");
+  if (!has.has("guessed_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN guessed_at INTEGER");
 }
 
 const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt };

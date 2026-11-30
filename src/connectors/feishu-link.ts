@@ -81,6 +81,8 @@ export class FeishuLink extends DurableObject<Env> {
   #seen?: { at: number; app: FeishuApp | undefined };
   /** That refresh, while it is under way: asked once, however many messages wait for it. */
   #seeing?: Promise<FeishuApp | undefined>;
+  /** How often what was known was forgotten: a refresh begun before, answering after, is not kept. */
+  #epoch = 0;
   /** How often this object was told to forget what it knew of listened chats (see forgetAmbient). */
   #forgotten = 0;
   /** Group messages let go and not yet written down: counted here, written at most every ten seconds. */
@@ -107,6 +109,8 @@ export class FeishuLink extends DurableObject<Env> {
    */
   async forgetAmbient(): Promise<void> {
     this.#seen = undefined;
+    this.#seeing = undefined;
+    this.#epoch += 1;
     forgetListened(this.ctx.storage.kv.get<string>("app_id") ?? "");
     this.#forgotten += 1;
   }
@@ -370,11 +374,15 @@ export class FeishuLink extends DurableObject<Env> {
       const body = JSON.parse(new TextDecoder().decode(assembled));
       if (body?.header?.event_type !== "im.message.receive_v1") return false;
       if (!this.#seen || Date.now() - this.#seen.at >= 60_000) {
-        this.#seeing ??= this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "").finally(() => (this.#seeing = undefined));
-        const seen = await this.#seeing;
-        this.#seen = { at: Date.now(), app: seen };
+        const asOf = this.#epoch;
+        const under = (this.#seeing ??= this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "").finally(() => {
+          if (this.#seeing === under) this.#seeing = undefined;
+        }));
+        const seen = await under;
+        if (this.#epoch === asOf) this.#seen = { at: Date.now(), app: seen };
+        else return false;
       }
-      const app = this.#seen.app;
+      const app = this.#seen!.app;
       if (!app || body.header.app_id !== app.app_id) return false;
       return ignorable(app, body, await listenedChats(this.env, app));
     } catch {

@@ -484,7 +484,18 @@ export class Registry extends DurableObject<Env> {
 
   /** The chat's Brain confirmed it is on under this generation, with who was in the chat: turning on is done. */
   async markAmbientReady(appId: string, chat: string, gen: number): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE chat_ambient SET ready_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1", gen, appId, chat, gen);
+    // (Only under a generation the group was told of.)
+    this.ctx.storage.sql.exec("UPDATE chat_ambient SET ready_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 AND announced_gen = ?", gen, appId, chat, gen, gen);
+  }
+
+  /**
+   * Sets how long what is heard is kept, in a chat on under this very generation: for finishing a turning
+   * on that was cut short. Null where it is no longer on under it (turned off, or on again, meanwhile).
+   */
+  async setAmbientRetention(appId: string, chat: string, gen: number, retentionMs: number): Promise<ChatAmbient | "bad_retention" | null> {
+    if (!Number.isInteger(retentionMs) || retentionMs < 3_600_000 || retentionMs > AMBIENT_RETENTION_MAX_MS) return "bad_retention";
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET retention_ms = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING *", retentionMs, appId, chat, gen).toArray()[0];
+    return row ? ambientOf(row) : null;
   }
 
   /** The chat's Brain confirmed it emptied what it kept, as told it was off under this generation. */

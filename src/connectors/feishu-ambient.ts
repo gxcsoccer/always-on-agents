@@ -19,6 +19,8 @@ const LISTENED_FOR_MS = 60_000;
 const listened = new Map<string, { at: number; chats: Map<string, number> }>();
 /** A refresh under way, per app: asked of the registry once, however many messages wait for it. */
 const refreshing = new Map<string, Promise<Map<string, number>>>();
+/** How often what was known of an app's listened chats was forgotten: a refresh begun before, answering after, keeps nothing. */
+const forgotten = new Map<string, number>();
 
 /**
  * The chats of one app that are listened to, each with its generation, as the registry said within
@@ -32,15 +34,19 @@ export async function listenedChats(env: Env, app: FeishuApp): Promise<ReadonlyM
   if (kept && Date.now() - kept.at < LISTENED_FOR_MS) return kept.chats;
   let under = refreshing.get(app.app_id);
   if (!under) {
-    under = registry(env)
+    const asOf = forgotten.get(app.app_id) ?? 0;
+    const made: Promise<Map<string, number>> = registry(env)
       .ambientChats(app.app_id)
       .then((rows) => {
         const chats = new Map(rows.map((each) => [each.chat, each.gen] as const));
-        listened.set(app.app_id, { at: Date.now(), chats });
+        if ((forgotten.get(app.app_id) ?? 0) === asOf) listened.set(app.app_id, { at: Date.now(), chats });
         return chats;
       })
-      .finally(() => refreshing.delete(app.app_id));
-    refreshing.set(app.app_id, under);
+      .finally(() => {
+        if (refreshing.get(app.app_id) === made) refreshing.delete(app.app_id);
+      });
+    under = made;
+    refreshing.set(app.app_id, made);
   }
   return under;
 }
@@ -48,6 +54,9 @@ export async function listenedChats(env: Env, app: FeishuApp): Promise<ReadonlyM
 /** Forgets what was said of an app's listened chats, after a change made here. */
 export function forgetListened(appId: string): void {
   listened.delete(appId);
+  // (And a refresh under way is neither taken up after this, nor lets what it finds be kept.)
+  refreshing.delete(appId);
+  forgotten.set(appId, (forgotten.get(appId) ?? 0) + 1);
 }
 
 /**
@@ -119,12 +128,16 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
       await turnOff(env, appId, chat, false);
       return { status: 409, body: { error: "the chat is no longer the organisation's own with the bot in it, or that could not be told; recording was ended" } };
     }
-    // (A retention given is taken, as on any turning on.)
-    const kept = retentionMs === undefined ? was : await registry(env).enableChatAmbient(appId, chat, by, retentionMs);
+    // (A retention given is taken, as on any turning on: but only under the generation this set out to finish,
+    // still on. Turned off or on again meanwhile, this is over: nothing it does may undo what was done since.)
+    const kept = retentionMs === undefined ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs);
     if (kept === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
-    if (!kept || typeof kept !== "object") return { status: 409, body: { error: "listening is not allowed for this app" } };
+    const overtaken = { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
+    if (!kept) return overtaken;
     const members = await chatMembers(env, appId, chat);
     if (members === "unknown") return { status: 409, body: { error: "the chat's members could not all be listed; asking again finishes turning on" } };
+    const still = await registry(env).chatAmbient(appId, chat);
+    if (!still?.on || still.gen !== kept.gen) return overtaken;
     await tellBrain(env, kept, members);
     await registry(env).markAmbientReady(appId, chat, kept.gen);
     await forgetEverywhere(env, appId);
@@ -247,7 +260,8 @@ export async function allowListening(env: Env, appId: string, allowed: boolean, 
   // is gone on with by the same request again, from `next_cursor`. A page is gone through whatever
   // came of the one before, so a group refused never stands in the way of those after it.
   const page = await botChatsPage(env, appId, cursor, BACKFILL_AT_ONCE);
-  if (page === "unknown") return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0, next_cursor: cursor ?? null, note: "the groups the bot is in could not be listed just now; ask again from next_cursor, and each will in any case be turned on as the bot is added to it" } };
+  // (Not listed: something to try again, from the same cursor. `next_cursor` is said only where a page was gone through, and null only after the last.)
+  if (page === "unknown") return { status: 503, body: { error: "the groups the bot is in could not be listed just now; ask again with the same cursor", cursor: cursor ?? null } };
   const states = new Map((await registry(env).chatAmbients(appId, page.chats)).map((each) => [each.chat, each] as const));
   let turnedOn = 0;
   const skipped = { decided: 0, refused: 0 };
