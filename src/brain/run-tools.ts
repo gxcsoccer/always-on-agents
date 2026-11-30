@@ -423,6 +423,7 @@ export class RunTools {
             let count = 0;
             let names: Record<string, string> = {};
             let why: Record<string, string> = {};
+            let checked = false;
             // (Decided against where the message really goes, which is worked out as it is kept.)
             this.#b.outbox.enqueue(`msg:${callId}`, run.session_id, run.id, text, undefined, undefined, {
               authored: true,
@@ -431,10 +432,13 @@ export class RunTools {
                 count = taken.ids.length;
                 names = taken.names;
                 why = taken.why;
+                checked = true;
                 return taken.ids;
               },
               names: () => names,
             });
+            // (Not where it goes as the conversation's own place: then nobody was looked at at all.)
+            if (!checked) why = Object.fromEntries(notify.map((each) => [each, "this message goes to a place other than the conversation's own (where it was asked), and reminds nobody there"]));
             return told(count, why);
           });
         }

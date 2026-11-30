@@ -159,6 +159,16 @@ export class Reminders {
     // Where it came up and where this goes out are one conversation (the same topic of the same
     // chat) and one place as the connector addresses it (the same account, the same chat, for
     // everyone there to see).
+    if (!about) {
+      // A reminder called off since it fired, or one that stops once it has reminded and has: said as that.
+      const [only, ...rest] = this.#b.basis(run.id);
+      if (only && rest.length === 0 && only.source === "timer" && only.kind === "timer") {
+        const timer = this.#s.rows<{ data: string | null; status: string }>("SELECT data, status FROM timers WHERE id = ?", String((JSON.parse(only.principal) as { id?: unknown }).id ?? ""))[0];
+        if (timer?.status === "cancelled") return { none: "this reminder was called off, and reminds nobody" };
+        const kept = JSON.parse(timer?.data ?? "{}") as { stop_after_reminding?: unknown; reminded?: unknown };
+        if (kept.stop_after_reminding === true && kept.reminded !== undefined) return { none: "this reminder has already reminded people once, and reminds nobody again" };
+      }
+    }
     if (!about) return { none: "nothing kept says who asked for this or whom they named: one person's own message to the agent here does; a reminder or task set before that was kept (or from several people's messages) does not, and reminds nobody. Ask the person to name them again" };
     if (about.sessionKey !== here || about.place !== placeOf(target)) return { none: "this message goes somewhere other than where it was asked for, and reminds nobody there" };
     const { by, sessionKey } = about;
@@ -170,7 +180,7 @@ export class Reminders {
     const who = (asked: string): string | undefined => {
       const ref = asked.trim();
       // (Never everyone at once, whatever the place calls that.)
-      if (ref === "" || ref.toLowerCase() === "all") return undefined;
+      if (ref === "" || /^@?all$/i.test(ref)) return undefined;
       if (ref.toLowerCase() === by.toLowerCase()) return by;
       const meant = names.get(ref.toLowerCase());
       if (meant?.size === 1 && !meant.has("")) return [...meant][0];
@@ -230,15 +240,12 @@ export class Reminders {
     // (Of one thing, not of one message: a run made to send message after message reminds no more people by it.)
     const left = MAX_REMINDED - this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM reminded WHERE event = ?", may.event)[0].n;
     for (const each of asked) {
-      if (reminded.length >= left) {
-        why[each] = `no more than ${MAX_REMINDED} people are reminded of one thing`;
-        continue;
-      }
       const id = may.who(each);
       if (/^@?all$/i.test(each.trim())) why[each] = "never everyone at once";
       else if (id === undefined) why[each] = "no one person to remind could be told from this: it is not one the person who asked named with the chat's own mention (a name two of those named share means neither), nor one who has written to the agent here";
       else if (reminded.includes(id)) why[each] = "the same person as another of those asked for";
       else if (this.#s.rows("SELECT 1 FROM reminded WHERE event = ? AND person = ?", may.event, id).length > 0) why[each] = "already reminded of this";
+      else if (reminded.length >= left) why[each] = `no more than ${MAX_REMINDED} people are reminded of one thing`;
       else reminded.push(id);
     }
     const names = Object.fromEntries(reminded.flatMap((id) => (may.name(id) ? [[id, may.name(id)!]] : [])));

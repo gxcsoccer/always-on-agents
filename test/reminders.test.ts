@@ -130,7 +130,7 @@ describe("who a message may remind", () => {
       expect(may.who("")).toBeUndefined();
       // By who it is, it is still the one it is; but the words name it by no name of its own.
       expect(may.who("ou_helper_bot")).toBe("ou_helper_bot");
-      expect(reminders.claimed(asked, ["@Helper", "ou_helper_bot", "@Guest"], HERE)).toEqual({ ids: ["ou_helper_bot"], names: {}, why: expect.any(Object) });
+      expect(reminders.claimed(asked, ["@Helper", "ou_helper_bot", "@Guest"], HERE)).toEqual({ ids: ["ou_helper_bot"], names: {}, why: { "@Helper": expect.stringContaining("no one person to remind could be told from this"), "@Guest": expect.stringContaining("no one person to remind could be told from this") } });
     });
   });
 
@@ -143,6 +143,24 @@ describe("who a message may remind", () => {
       expect(may.who("@Assistant")).toBe("ou_helper_bot");
       // The words may name each by a name that is theirs alone, and by no other.
       expect(reminders.claimed(asked, ["ou_helper_bot", CAROL], HERE)).toEqual({ ids: ["ou_helper_bot", CAROL], names: { ou_helper_bot: "@Assistant" }, why: expect.any(Object) });
+    });
+  });
+
+  it("says why nobody is reminded: elsewhere than asked, nothing kept of who asked, a reminder called off or that has reminded once", async () => {
+    await within(({ message, run, reminders, store }) => {
+      message(ANN, "tell @Carol", { run: "r1", data: { group: true, mentioned: [{ name: "@Carol", id: CAROL }] } });
+      expect(reminders.claimed(run("r1"), ["@Carol"], AT({ chat_id: "oc_other" })).why).toEqual({ "@Carol": expect.stringContaining("somewhere other than where it was asked") });
+      // A reminder set before who asked and whom they named was kept.
+      store.sql.exec("INSERT INTO timers (id, due_at, note, session_key, status, data, created_at) VALUES ('tmr_old', 1, 'n', 'chat', 'done', NULL, 1)");
+      message("", "", { run: "r2", kind: "timer", source: "timer", principal: { kind: "timer", id: "tmr_old", explicit: false }, data: null });
+      expect(reminders.claimed(run("r2"), ["@Carol"], HERE).why).toEqual({ "@Carol": expect.stringContaining("nothing kept says who asked for this") });
+      // Called off since it fired; and one that stops once it has reminded, and has.
+      store.sql.exec("INSERT INTO timers (id, due_at, note, session_key, status, data, created_at) VALUES ('tmr_off', 1, 'n', 'chat', 'cancelled', ?, 1)", JSON.stringify({ by: ANN, named: [{ id: CAROL, name: "@Carol" }], place: PLACE }));
+      message("", "", { run: "r3", kind: "timer", source: "timer", principal: { kind: "timer", id: "tmr_off", explicit: false }, data: null });
+      expect(reminders.claimed(run("r3"), ["@Carol"], HERE).why).toEqual({ "@Carol": "this reminder was called off, and reminds nobody" });
+      store.sql.exec("INSERT INTO timers (id, due_at, note, session_key, status, data, created_at) VALUES ('tmr_once', 1, 'n', 'chat', 'done', ?, 1)", JSON.stringify({ by: ANN, named: [{ id: CAROL, name: "@Carol" }], place: PLACE, stop_after_reminding: true, reminded: "timer:x" }));
+      message("", "", { run: "r4", kind: "timer", source: "timer", principal: { kind: "timer", id: "tmr_once", explicit: false }, data: null });
+      expect(reminders.claimed(run("r4"), ["@Carol"], HERE).why).toEqual({ "@Carol": expect.stringContaining("already reminded people once") });
     });
   });
 
@@ -185,7 +203,8 @@ describe("who a message may remind", () => {
       // Two by one message, then the rest asked for by another: only as many as are left of the few.
       expect(reminders.claim(asked, many.slice(0, 2), HERE)).toEqual(many.slice(0, 2));
       expect(reminders.claim(asked, many, HERE)).toEqual(many.slice(2, MAX_REMINDED));
-      // A run made to send message after message reminds nobody more of it.
+      // A run made to send message after message reminds nobody more of it: past the few, or already reminded, as each is.
+      expect(reminders.claimed(asked, [many.at(-1)!, many[0], "all"], HERE).why).toEqual({ [many.at(-1)!]: `no more than ${MAX_REMINDED} people are reminded of one thing`, [many[0]]: "already reminded of this", all: "never everyone at once" });
       expect(reminders.claim(asked, many, HERE)).toEqual([]);
       expect(reminders.claim(asked, [ANN], HERE)).toEqual([]);
       // Of another thing, a few again.

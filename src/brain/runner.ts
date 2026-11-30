@@ -1647,7 +1647,7 @@ export class Runner {
     if (name === "send_message") return true;
     // A tool that only proposes, and does nothing until the person has confirmed that very thing (see
     // ConnectorTool.confirms), whatever the run has read: of the person the run acts for, or what was named to follow
-    // the piece of work whose result it brings. (Not in a run held because a call of it has to wait.)
+    // the piece of work whose result it brings.
     const acting = this.actingFor(runId);
     // (Also in a run one of whose calls waits: each such call is a thing of its own, put before the person on its own, so
     // two asked for at once are two cards.)

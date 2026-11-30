@@ -620,7 +620,8 @@ describe("opening an issue on GitHub as the person who asked", () => {
     // The card goes to her directly, never into the chat.
     expect(here.cards()).toEqual([]);
     expect(ann.directly("interactive")).toHaveLength(1);
-    expect(JSON.stringify(ann.directly("interactive")[0])).toContain("结果会回到那个群里");
+    expect(JSON.stringify(ann.directly("interactive")[0])).toContain("结果会回到那个群里。");
+    expect(JSON.stringify(ann.directly("interactive")[0])).not.toContain("私聊发你");
     model.replies(...done("建好了：https://github.com/Acme/site/issues/1"));
     expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
     await here.settle();
@@ -5150,6 +5151,11 @@ describe("confirming an issue whose repository the person did not write out whol
       await here.says(`给 ${REPO} 和 ${PUBLIC} 各开一个 issue`);
       const cards = only("oc_two_at_once", ann).filter((each: any) => String(each.header.title.content).startsWith("确认在 GitHub 上"));
       expect(cards.map((each: any) => String(part(each, "仓库")).toLowerCase()).sort()).toEqual([PUBLIC, REPO].sort());
+      // Said on the card: the result comes back here, for everyone to see.
+      for (const card of cards) {
+        expect(JSON.stringify(card)).toContain("结果会回到你提出请求的地方，大家都能看到。");
+        expect(JSON.stringify(card)).not.toContain("私聊发你");
+      }
       for (const card of cards) {
         model.replies(...done("建好了"));
         expect(await press(card, "confirm", { ...ann, chat: "oc_two_at_once" })).toMatchObject({ type: "info" });
