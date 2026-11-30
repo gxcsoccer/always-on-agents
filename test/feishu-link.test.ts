@@ -95,6 +95,28 @@ describe("the Feishu long connection", () => {
     expect((await (env as any).BRAIN.getByName(`${tenant}:chat:oc_unlistened`).inspect()).recent_events).toEqual([]);
   });
 
+  it("hears a chat turned on at once once told to forget what it knew, though it let that chat's messages go just before (#172 review 1)", async () => {
+    const feishu = fakeFeishu();
+    const { tenant, appId, link } = await linkedApp();
+    await link.ensure(appId, true);
+    await runDurableObjectAlarm(link);
+    await feishu.waitFor(1);
+    const said = (id: string) => ({ ...message(appId, id, "chatter"), event: { ...message(appId, id, "chatter").event, message: { ...message(appId, id, "chatter").event.message, chat_id: "oc_turned_on", chat_type: "group" } } });
+    await feishu.send(feishu.data("event", said("om_before")));
+    await feishu.waitFor(2);
+    expect(await link.status()).toMatchObject({ ignored: 1, events: 0 });
+    // Turned on meanwhile (as the connector does it, in the registry), and the link told to forget.
+    await registry().setFeishuAmbient(appId, true);
+    const on = await registry().enableChatAmbient(appId, "oc_turned_on", "(operator)");
+    await registry().markAmbientAnnounced(appId, "oc_turned_on", on.gen);
+    await registry().markAmbientReady(appId, "oc_turned_on", on.gen);
+    await link.forgetAmbient();
+    await feishu.send(feishu.data("event", said("om_after")));
+    await feishu.waitFor(3);
+    expect(await link.status()).toMatchObject({ ignored: 1, events: 1 });
+    void tenant;
+  });
+
   it("answers a card press with what Feishu should show, and only after the press is filed", async () => {
     const feishu = fakeFeishu();
     const { tenant, appId, link } = await linkedApp();

@@ -373,7 +373,9 @@ export class Registry extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ?, ambient_default = ? WHERE app_id = ?", allowed ? 1 : 0, allowed && defaultOn ? 1 : 0, appId);
       // Ended now, and any ended before whose Brain has not yet confirmed it emptied what it kept: asked again.
-      const ended = allowed ? [] : [...this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray(), ...this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND on_ = 0 AND cleared_gen < gen", appId).toArray()].map(ambientOf).filter((each, at, all) => all.findIndex((other) => other.chat === each.chat) === at);
+      // (Each chat's decision is left as it was: the app no longer recording is not anyone's decision for a
+      // chat, and where nobody decided, recording on by default comes back to it as the app may record again.)
+      const ended = allowed ? [] : [...this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray(), ...this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND on_ = 0 AND cleared_gen < gen", appId).toArray()].map(ambientOf).filter((each, at, all) => all.findIndex((other) => other.chat === each.chat) === at);
       return { allowed, default_on: allowed && defaultOn, ended };
     });
   }
@@ -494,6 +496,11 @@ export class Registry extends DurableObject<Env> {
   async chatAmbient(appId: string, chat: string): Promise<ChatAmbient | null> {
     const row = this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
     return row ? ambientOf(row) : null;
+  }
+
+  /** Listening in each of some chats of one app, where it was ever turned on: one call for them all. */
+  async chatAmbients(appId: string, chats: string[]): Promise<ChatAmbient[]> {
+    return this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat IN (SELECT value FROM json_each(?))", appId, JSON.stringify(chats.slice(0, 500))).toArray().map(ambientOf);
   }
 
   /** The chats of one app where listening is on, each with its generation: none while the app may not listen. */

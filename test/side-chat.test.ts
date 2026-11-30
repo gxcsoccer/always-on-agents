@@ -315,3 +315,48 @@ describe("after Codex's review of #172", () => {
     expect(await registry.enableChatAmbientByDefault("cli_codex", "oc_c2")).toMatchObject({ on: true, gen: two.gen + 2, by: "(default)", fresh: true });
   });
 });
+
+describe("after the outside review of #172", () => {
+  it("gives nothing at the very time asked to go back before, when asked by a time (3)", () =>
+    within((side) => {
+      side.set(ON(1), ["ou_ann"], NOW - HOUR);
+      side.keep(heard("om_at", "said at the very moment"), 1, NOW - 30 * 60_000);
+      expect(side.read("ou_ann", "chat", { before: new Date(NOW - 30 * 60_000).toISOString() }, NOW).messages).toEqual([]);
+    }));
+
+  it("does not let word of someone coming in, arriving after word of them leaving, count them in from before they left (4)", () =>
+    within((side) => {
+      side.set(ON(1), [], NOW - 5 * HOUR);
+      side.left(["ou_dan"], NOW - HOUR);
+      // Their coming in at T0, told late, after their leaving at T1.
+      side.joined(["ou_dan"], NOW - 2 * HOUR);
+      side.keep(heard("om_gone", "said while dan was away", "ou_bob", { data: { written_at: NOW - 30 * 60_000 } }), 1, NOW - 29 * 60_000);
+      expect(side.read("ou_dan", "chat", {}, NOW).messages).toEqual([]);
+      // Coming back after they left counts from then.
+      side.joined(["ou_dan"], NOW - 10 * 60_000);
+      side.keep(heard("om_back", "said after dan came back", "ou_bob", { data: { written_at: NOW - 5 * 60_000 } }), 1, NOW - 4 * 60_000);
+      expect(side.read("ou_dan", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["said after dan came back"]);
+    }));
+
+  it("empties what is as old as the retention at the very moment it falls due (low 4)", () =>
+    within((side) => {
+      side.set(ON(1, 2 * HOUR), ["ou_ann"], NOW - 10 * HOUR);
+      side.keep(heard("om_due", "due now"), 1, NOW - 2 * HOUR);
+      side.purge(side.nextWakeAt()!);
+      expect(side.counts()).toEqual({ heard: 1, with_words: 0 });
+    }));
+
+  it("leaves each chat's decision as it was when the app may no longer record, so the default comes back where nobody decided (6)", async () => {
+    const registry = (env as any).REGISTRY.getByName("global");
+    await registry.createTenant("acme", "Acme");
+    await registry.setFeishuApp("acme", { app_id: "cli_app_off", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry.setFeishuAmbient("cli_app_off", true, true);
+    await registry.enableChatAmbientByDefault("cli_app_off", "oc_by_default");
+    await registry.enableChatAmbient("cli_app_off", "oc_by_hand", "(operator)");
+    await registry.setFeishuAmbient("cli_app_off", false);
+    expect(await registry.chatAmbient("cli_app_off", "oc_by_default")).toMatchObject({ on: false, decided: false });
+    expect(await registry.chatAmbient("cli_app_off", "oc_by_hand")).toMatchObject({ on: false, decided: true });
+    await registry.setFeishuAmbient("cli_app_off", true, true);
+    expect(await registry.enableChatAmbientByDefault("cli_app_off", "oc_by_default")).toMatchObject({ on: true, fresh: true });
+  });
+});

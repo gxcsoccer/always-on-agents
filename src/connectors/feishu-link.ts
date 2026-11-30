@@ -20,7 +20,7 @@ import type { Env } from "../env";
 import { registry } from "../registry";
 import type { FeishuApp } from "../registry";
 import { receiveFeishu } from "./feishu";
-import { ignorable, listenedChats } from "./feishu-ambient";
+import { forgetListened, ignorable, listenedChats } from "./feishu-ambient";
 import { CONTROL, DATA, type Frame, decodeFrame, encodeFrame, headerOf } from "./feishu-frame";
 
 const ENDPOINT = "https://open.feishu.cn/callback/ws/endpoint";
@@ -79,6 +79,10 @@ export class FeishuLink extends DurableObject<Env> {
    * message. What is handled is still asked about afresh (see #wanted).
    */
   #seen?: { at: number; app: FeishuApp | undefined };
+  /** That refresh, while it is under way: asked once, however many messages wait for it. */
+  #seeing?: Promise<FeishuApp | undefined>;
+  /** How often this object was told to forget what it knew of listened chats (see forgetAmbient). */
+  #forgotten = 0;
   /** Group messages let go and not yet written down: counted here, written at most every ten seconds. */
   #ignoredUnsaved = 0;
   #ignoredSavedAt = 0;
@@ -96,11 +100,23 @@ export class FeishuLink extends DurableObject<Env> {
     return { connected: this.#open() };
   }
 
+  /**
+   * Forgets what this object knew of the app and of which of its chats are listened to: told by the
+   * connector as recording is turned on or off anywhere, so that a chat turned on is heard at once, and
+   * one turned off let go at once, rather than up to a minute later.
+   */
+  async forgetAmbient(): Promise<void> {
+    this.#seen = undefined;
+    forgetListened(this.ctx.storage.kv.get<string>("app_id") ?? "");
+    this.#forgotten += 1;
+  }
+
   async status(): Promise<Record<string, unknown>> {
     // Which version of the Worker this object is running, where the platform says: after a deploy
     // an object that is busy takes the new code up to some minutes later, and this shows when it has.
     const stats = this.#stats();
-    return { app_id: this.ctx.storage.kv.get("app_id") ?? null, version: this.env.VERSION?.id ?? null, connected: this.#open(), ping_every_ms: this.#pingEveryMs, in_flight: this.#inFlight, ...stats, ignored: (stats.ignored ?? 0) + this.#ignoredUnsaved };
+    return {
+      listening_forgotten: this.#forgotten, app_id: this.ctx.storage.kv.get("app_id") ?? null, version: this.env.VERSION?.id ?? null, connected: this.#open(), ping_every_ms: this.#pingEveryMs, in_flight: this.#inFlight, ...stats, ignored: (stats.ignored ?? 0) + this.#ignoredUnsaved };
   }
 
   async alarm(): Promise<void> {
@@ -353,7 +369,11 @@ export class FeishuLink extends DurableObject<Env> {
     try {
       const body = JSON.parse(new TextDecoder().decode(assembled));
       if (body?.header?.event_type !== "im.message.receive_v1") return false;
-      if (!this.#seen || Date.now() - this.#seen.at >= 60_000) this.#seen = { at: Date.now(), app: await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "") };
+      if (!this.#seen || Date.now() - this.#seen.at >= 60_000) {
+        this.#seeing ??= this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "").finally(() => (this.#seeing = undefined));
+        const seen = await this.#seeing;
+        this.#seen = { at: Date.now(), app: seen };
+      }
       const app = this.#seen.app;
       if (!app || body.header.app_id !== app.app_id) return false;
       return ignorable(app, body, await listenedChats(this.env, app));

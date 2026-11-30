@@ -188,25 +188,24 @@ export async function sendCardToChat(env: Env, appId: string, chatId: string, id
   if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}`);
 }
 
-/** The groups the app's bot is in, as Feishu lists them to the app; "unknown" where the whole list could not be had. */
-export async function botChats(env: Env, appId: string, again = true): Promise<string[] | "unknown"> {
+/**
+ * One page of the groups the app's bot is in, as Feishu lists them to the app, from `cursor` (Feishu's
+ * own page token; none for the first page): its chats, and where the next page starts (null where this
+ * was the last). "unknown" where Feishu did not answer whole.
+ */
+export async function botChatsPage(env: Env, appId: string, cursor: string | undefined, size = 50, again = true): Promise<{ chats: string[]; next: string | null } | "unknown"> {
   const LAPSED = 99991663;
   try {
     const token = await tenantAccessToken(env, appId);
-    const chats: string[] = [];
-    let page = "";
-    for (let pages = 0; pages < 20; pages++) {
-      const response = await fetch(`${API}/im/v1/chats?${new URLSearchParams({ page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
-      const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { chat_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
-      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), botChats(env, appId, false));
-      if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
-      for (const each of body.data.items) if (typeof each.chat_id === "string" && /^oc_[A-Za-z0-9_-]{1,100}$/.test(each.chat_id)) chats.push(each.chat_id);
-      // (Only a list said to be whole is whole: one that does not say is not known.)
-      if (body.data.has_more === false) return chats;
-      if (body.data.has_more !== true || typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
-      page = body.data.page_token;
-    }
-    return "unknown";
+    const response = await fetch(`${API}/im/v1/chats?${new URLSearchParams({ page_size: String(size), ...(cursor ? { page_token: cursor } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { chat_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+    if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), botChatsPage(env, appId, cursor, size, false));
+    if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+    const chats = body.data.items.flatMap((each) => (typeof each.chat_id === "string" && /^oc_[A-Za-z0-9_-]{1,100}$/.test(each.chat_id) ? [each.chat_id] : []));
+    // (Only a list said to be whole, or to go on from a page token, is taken: one that does not say is not known.)
+    if (body.data.has_more === false) return { chats, next: null };
+    if (body.data.has_more !== true || typeof body.data.page_token !== "string" || body.data.page_token === "") return "unknown";
+    return { chats, next: body.data.page_token };
   } catch {
     return "unknown";
   }

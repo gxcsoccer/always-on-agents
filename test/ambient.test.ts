@@ -112,7 +112,7 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(await stub.heardRecalled("console", "om_1")).toBe(true);
     expect((await stub.inspect()).heard).toEqual({ heard: 1, with_words: 0 });
     await stub.heardMembers({ joined: ["ou_carol"], left: ["ou_ann"] });
-    expect((await rows(stub, "SELECT person FROM side_chat_members ORDER BY person")).map((each: any) => each.person)).toEqual(["ou_carol"]);
+    expect((await rows(stub, "SELECT person FROM side_chat_members WHERE left_at IS NULL OR joined_at > left_at ORDER BY person")).map((each: any) => each.person)).toEqual(["ou_carol"]);
   });
 
   it("is turned off by a member's fixed words, without the model: in the registry, here, and with what was heard emptied", async () => {

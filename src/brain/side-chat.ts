@@ -112,15 +112,25 @@ export class SideChat implements Wakes {
     return emptied;
   }
 
-  /** People who came into the chat, from then; one who comes back is counted from coming back. */
+  /**
+   * People who came into the chat, from then (as the chat service says). One who comes back is counted
+   * from coming back; word of their coming in that is not later than their last leaving is old word,
+   * come late, and changes nothing.
+   */
   joined(people: string[], at = Date.now()): void {
     if (!this.listening()) return;
-    for (const person of people) this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET joined_at = MAX(joined_at, excluded.joined_at)", person, at);
+    for (const person of people)
+      this.#s.sql.exec(
+        `INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET
+           joined_at = CASE WHEN left_at IS NULL THEN MAX(joined_at, excluded.joined_at) WHEN excluded.joined_at > left_at THEN excluded.joined_at ELSE joined_at END`,
+        person,
+        at,
+      );
   }
 
-  /** People who left the chat: whatever they come back to is counted from then. */
-  left(people: string[]): void {
-    for (const person of people) this.#s.sql.exec("DELETE FROM side_chat_members WHERE person = ?", person);
+  /** People who left the chat, then (as the chat service says): kept as having left, so that late word of an earlier coming in does not count them back. */
+  left(people: string[], at = Date.now()): void {
+    for (const person of people) this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at, left_at) VALUES (?, 0, ?) ON CONFLICT(person) DO UPDATE SET left_at = MAX(COALESCE(left_at, 0), excluded.left_at)", person, at);
   }
 
   /**
@@ -133,16 +143,18 @@ export class SideChat implements Wakes {
   read(person: string, sessionKey: string, ask: { query?: string; before?: string; limit?: number }, now = Date.now()): { messages: { at: string; by: string; text: string }[]; earlier?: string; note: string } {
     const state = this.state();
     if (!state?.on) throw new Error("listening is not on in this chat, so there is nothing heard here to read");
-    const known = this.#s.rows<{ joined_at: number }>("SELECT joined_at FROM side_chat_members WHERE person = ?", person)[0];
+    // (In the chat as far as is known: came in, and not left since.)
+    const known = this.#s.rows<{ joined_at: number }>("SELECT joined_at FROM side_chat_members WHERE person = ? AND (left_at IS NULL OR joined_at > left_at)", person)[0];
     if (!known) {
-      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO NOTHING", person, now);
+      this.#s.sql.exec("INSERT INTO side_chat_members (person, joined_at) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET joined_at = excluded.joined_at", person, now);
       return { messages: [], note: "It is not known since when the person who asked is in this chat, so nothing heard before now is read back to them." };
     }
     // Before a time, or before the very message an earlier call stopped at (`earlier`: its time and
     // its place, so that messages of the same millisecond are neither skipped nor given twice).
     const cursor = /^c(\d+)\.(\d+)$/.exec(ask.before ?? "");
     const before = cursor ? Number(cursor[1]) : ask.before ? Date.parse(ask.before) : Number.POSITIVE_INFINITY;
-    const beforeId = cursor ? Number(cursor[2]) : Number.MAX_SAFE_INTEGER;
+    // (Asked by a time: before it, nothing at it. Asked by where an earlier read stopped: before that row.)
+    const beforeId = cursor ? Number(cursor[2]) : 0;
     if (Number.isNaN(before)) throw new Error("before must be a time, like 2026-11-30T12:00:00Z, what an earlier call gave as `earlier`, or null");
     const limit = Math.min(Math.max(1, ask.limit ?? MAX_SIDE_READ), MAX_SIDE_READ);
     const words = (ask.query ?? "").split(/\s+/).filter((each) => each !== "").slice(0, 10);
@@ -150,7 +162,7 @@ export class SideChat implements Wakes {
     const until = Number.isFinite(before) ? before : Number.MAX_SAFE_INTEGER;
     const rows = this.#s.rows<{ id: number; person: string; text: string; received_at: number; written_at: number | null }>(
       `SELECT id, person, text, received_at, written_at FROM side_chat
-        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at >= ? AND written_at IS NOT NULL AND written_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
+        WHERE session_key = ? AND text IS NOT NULL AND recalled = 0 AND gen = ? AND received_at > ? AND written_at IS NOT NULL AND written_at >= ? AND (received_at < ? OR (received_at = ? AND id < ?))${like}
         ORDER BY received_at DESC, id DESC LIMIT ?`,
       sessionKey,
       state.gen,
@@ -182,7 +194,7 @@ export class SideChat implements Wakes {
   /** Empties the words of what is older than the retention, and removes rows long emptied. */
   purge(now = Date.now()): void {
     const retention = this.state()?.retention_ms;
-    if (retention !== undefined) this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL AND received_at < ?", now - retention);
+    if (retention !== undefined) this.#s.sql.exec("UPDATE side_chat SET text = NULL WHERE text IS NOT NULL AND received_at <= ?", now - retention);
     this.#s.sql.exec("DELETE FROM side_chat WHERE text IS NULL AND received_at < ?", now - KEEP_EMPTIED_MS);
   }
 

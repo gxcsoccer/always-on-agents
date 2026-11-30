@@ -406,7 +406,10 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("listening_off_retried", String(now));
     try {
       const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id);
-      if (ended) this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
+      if (ended) {
+        this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
+        await registry(this.env).markAmbientCleared(app, this.#store.scope().id, ended.gen);
+      }
     } catch {
       // Told again the next time something is passed on here.
     }
@@ -420,8 +423,9 @@ export class BrainAgent extends DurableObject<Env> {
   /** People came into the chat, or left it, as its connector heard. */
   async heardMembers(change: { joined?: string[]; left?: string[]; at?: number }): Promise<void> {
     const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter((each): each is string => typeof each === "string" && each !== "").slice(0, 1_000) : []);
-    this.#side.left(ids(change?.left));
-    this.#side.joined(ids(change?.joined), Number.isFinite(change?.at) && Number(change.at) > 0 ? Number(change.at) : Date.now());
+    const at = Number.isFinite(change?.at) && Number(change.at) > 0 ? Number(change.at) : Date.now();
+    this.#side.left(ids(change?.left), at);
+    this.#side.joined(ids(change?.joined), at);
   }
 
   /** Whether a message names one of the agent's own answers in this conversation, as delivered here, and not a question the system put. */

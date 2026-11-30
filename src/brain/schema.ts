@@ -496,6 +496,10 @@ export const MIGRATIONS: string[] = [
      gen INTEGER NOT NULL, UNIQUE (source, source_id));
    CREATE INDEX IF NOT EXISTS side_chat_by_session ON side_chat (session_key, received_at);
    CREATE TABLE IF NOT EXISTS side_chat_members (person TEXT PRIMARY KEY, joined_at INTEGER NOT NULL);`,
+  // 52: when a member was last said to have left (see SideChat.left): word of them coming in that is not
+  // later than that is word from before they left, come late, and counts them in from nothing.
+  // (The column is added just before, where it is not there yet: see BEFORE.)
+  `SELECT 1;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -543,7 +547,13 @@ function repairAnswers(sql: SqlStorage): void {
 }
 
 /** Steps that are more than their SQL: what is done, in the same step, before it. */
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers };
+/** Adds when a member left (step 52), where the table does not have it yet. */
+function memberLeftAt(sql: SqlStorage): void {
+  const has = (sql.exec("SELECT name FROM pragma_table_info('side_chat_members')").toArray() as { name: string }[]).some((each) => each.name === "left_at");
+  if (!has) sql.exec("ALTER TABLE side_chat_members ADD COLUMN left_at INTEGER");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

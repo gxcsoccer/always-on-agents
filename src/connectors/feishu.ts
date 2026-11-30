@@ -56,11 +56,12 @@ export const feishuConnector: Connector = {
     }
     // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
-      const { allowed, default_on: defaultOn, backfill } = await body();
+      const { allowed, default_on: defaultOn, backfill, cursor } = await body();
       if (typeof allowed !== "boolean") return json({ error: "give allowed: true or false" }, 400);
       if (defaultOn !== undefined && typeof defaultOn !== "boolean") return json({ error: "default_on must be true or false" }, 400);
       if (backfill !== undefined && typeof backfill !== "boolean") return json({ error: "backfill must be true or false" }, 400);
-      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true);
+      if (cursor !== undefined && (typeof cursor !== "string" || cursor.length > 200)) return json({ error: "cursor is what an earlier answer gave as next_cursor" }, 400);
+      const answer = await allowListening(env, path[1], allowed, defaultOn ?? false, backfill ?? true, cursor);
       return json(answer.body, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.
@@ -68,7 +69,8 @@ export const feishuConnector: Connector = {
       if (!/^oc_[A-Za-z0-9_-]{1,100}$/.test(path[3])) return json({ error: "not a chat id" }, 400);
       if (method === "GET") {
         const state = await registry(env).chatAmbient(path[1], path[3]);
-        return json(state ? { on: state.on, gen: state.gen, by: state.by, at: state.at, retention_ms: state.retention_ms } : { on: false });
+        // (Whether turning on is done: the group told and its Brain on; and how far each step got, for an operator finishing one cut short.)
+        return json(state ? { on: state.on, ready: state.on && state.announced_gen === state.gen && state.ready_gen === state.gen, gen: state.gen, by: state.by, at: state.at, retention_ms: state.retention_ms, announced_gen: state.announced_gen, ready_gen: state.ready_gen, cleared_gen: state.cleared_gen, decided: state.decided } : { on: false });
       }
       if (method !== "POST") return json({ error: "GET or POST" }, 405);
       const { on, retention_hours: hours } = await body();

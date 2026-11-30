@@ -11,12 +11,14 @@
 import type { Env } from "../env";
 import { type Scope, type Target, scopeName } from "../events";
 import { type ChatAmbient, type FeishuApp, registry } from "../registry";
-import { botChats, chatFactsFor, chatMembers, personInChat, sendCardToChat } from "./feishu-api";
+import { botChatsPage, chatFactsFor, chatMembers, personInChat, sendCardToChat } from "./feishu-api";
 import { LISTENING_ZH, listeningLine } from "../brain/side-chat";
 
 /** How long what the registry said of which chats are listened to is gone by, in one isolate. */
 const LISTENED_FOR_MS = 60_000;
 const listened = new Map<string, { at: number; chats: Map<string, number> }>();
+/** A refresh under way, per app: asked of the registry once, however many messages wait for it. */
+const refreshing = new Map<string, Promise<Map<string, number>>>();
 
 /**
  * The chats of one app that are listened to, each with its generation, as the registry said within
@@ -28,14 +30,35 @@ export async function listenedChats(env: Env, app: FeishuApp): Promise<ReadonlyM
   if (!app.ambient) return new Map();
   const kept = listened.get(app.app_id);
   if (kept && Date.now() - kept.at < LISTENED_FOR_MS) return kept.chats;
-  const chats = new Map((await registry(env).ambientChats(app.app_id)).map((each) => [each.chat, each.gen] as const));
-  listened.set(app.app_id, { at: Date.now(), chats });
-  return chats;
+  let under = refreshing.get(app.app_id);
+  if (!under) {
+    under = registry(env)
+      .ambientChats(app.app_id)
+      .then((rows) => {
+        const chats = new Map(rows.map((each) => [each.chat, each.gen] as const));
+        listened.set(app.app_id, { at: Date.now(), chats });
+        return chats;
+      })
+      .finally(() => refreshing.delete(app.app_id));
+    refreshing.set(app.app_id, under);
+  }
+  return under;
 }
 
 /** Forgets what was said of an app's listened chats, after a change made here. */
 export function forgetListened(appId: string): void {
   listened.delete(appId);
+}
+
+/**
+ * Forgets, after a change, what was said of an app's listened chats: here, and in the object that holds
+ * its long connection (an object of its own, which keeps its own for a minute otherwise), so that a chat
+ * turned on is heard at once and one turned off is let go at once. Best effort: a minute at most if not.
+ */
+async function forgetEverywhere(env: Env, appId: string): Promise<void> {
+  forgetListened(appId);
+  const app = await registry(env).feishuApp(appId).catch(() => null);
+  if (app?.transport === "long_connection") await env.FEISHU_LINKS.getByName(appId).forgetAmbient().catch(() => undefined);
 }
 
 /**
@@ -89,12 +112,23 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // Cut short after the group was told and before its Brain was: its Brain is told now, with who is in the chat now
   // (they all were when the group was told), and it is done. No second card.
   if (was?.on && was.announced_gen === was.gen) {
+    // (Asked again of Feishu as on turning on: the chat may have been opened to people from outside, or the bot taken
+    // out, meanwhile. Where it is no longer the organisation's own, with the bot in it, it is ended, as by what happened.)
+    const now = await chatFactsFor(env, appId, chat);
+    if (now.info.external !== false || now.member.is_in_chat !== true) {
+      await turnOff(env, appId, chat, false);
+      return { status: 409, body: { error: "the chat is no longer the organisation's own with the bot in it, or that could not be told; recording was ended" } };
+    }
+    // (A retention given is taken, as on any turning on.)
+    const kept = retentionMs === undefined ? was : await registry(env).enableChatAmbient(appId, chat, by, retentionMs);
+    if (kept === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
+    if (!kept || typeof kept !== "object") return { status: 409, body: { error: "listening is not allowed for this app" } };
     const members = await chatMembers(env, appId, chat);
     if (members === "unknown") return { status: 409, body: { error: "the chat's members could not all be listed; asking again finishes turning on" } };
-    await tellBrain(env, was, members);
-    await registry(env).markAmbientReady(appId, chat, was.gen);
-    forgetListened(appId);
-    return { status: 200, body: { on: true, gen: was.gen, retention_ms: was.retention_ms, members: members.length } };
+    await tellBrain(env, kept, members);
+    await registry(env).markAmbientReady(appId, chat, kept.gen);
+    await forgetEverywhere(env, appId);
+    return { status: 200, body: { on: true, gen: kept.gen, retention_ms: kept.retention_ms, members: members.length } };
   }
   // By default, only where nobody decided (asked first here, so that nothing is asked of Feishu where it would not be turned on).
   if (byDefault && was && !was.on && was.decided) return { status: 409, body: { error: "someone decided for this chat; recording on by default does not turn it on again" } };
@@ -124,7 +158,7 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   await registry(env).markAmbientAnnounced(appId, chat, state.gen);
   await tellBrain(env, state, members);
   await registry(env).markAmbientReady(appId, chat, state.gen);
-  forgetListened(appId);
+  await forgetEverywhere(env, appId);
   return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, members: members.length } };
 }
 
@@ -173,7 +207,7 @@ export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{
  */
 export async function turnOff(env: Env, appId: string, chat: string, decided = true): Promise<ChatAmbient | null> {
   let state = await registry(env).disableChatAmbient(appId, chat, decided);
-  forgetListened(appId);
+  await forgetEverywhere(env, appId);
   if (!state) {
     const was = await registry(env).chatAmbient(appId, chat);
     if (was && !was.on && was.cleared_gen < was.gen) state = was;
@@ -193,13 +227,13 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
  * someone turned it off, and never without the checks and the card of turning it on by hand. With
  * `backfill` false, only in groups the bot is added to from now on.
  */
-export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true): Promise<Answer> {
+export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true, cursor?: string): Promise<Answer> {
   const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn);
   if (!changed) return { status: 404, body: { error: "unknown app" } };
-  forgetListened(appId);
+  await forgetEverywhere(env, appId);
   // Each chat's Brain told on its own: one that cannot be reached just now does not keep the others
-  // from being told. (Its connector stops passing anything on within the minute; what it kept goes
-  // when its retention runs out, or when it is next told.)
+  // from being told. (Its connector stops passing anything on at once; what it kept goes when its
+  // retention runs out, or when it is next told.)
   let unreached = 0;
   for (const state of changed.ended)
     await tellBrain(env, state).then(
@@ -209,24 +243,25 @@ export async function allowListening(env: Env, appId: string, allowed: boolean, 
   if (!changed.default_on) return { status: 200, body: { allowed, default_on: false, ended: changed.ended.length, ...(unreached ? { unreached } : {}) } };
   // (Only for groups the bot is added to from now on, where the operator says so: none it is in already is touched.)
   if (!backfill) return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0 } };
-  const chats = await botChats(env, appId);
-  if (chats === "unknown") return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0, note: "the groups the bot is in could not all be listed; none was turned on now, each will be as the bot is added to it" } };
+  // One page of the groups the bot is in at a time (each takes several calls to Feishu): what is left
+  // is gone on with by the same request again, from `next_cursor`. A page is gone through whatever
+  // came of the one before, so a group refused never stands in the way of those after it.
+  const page = await botChatsPage(env, appId, cursor, BACKFILL_AT_ONCE);
+  if (page === "unknown") return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: 0, next_cursor: cursor ?? null, note: "the groups the bot is in could not be listed just now; ask again from next_cursor, and each will in any case be turned on as the bot is added to it" } };
+  const states = new Map((await registry(env).chatAmbients(appId, page.chats)).map((each) => [each.chat, each] as const));
   let turnedOn = 0;
   const skipped = { decided: 0, refused: 0 };
-  const open: string[] = [];
-  for (const chat of chats) {
-    const state = await registry(env).chatAmbient(appId, chat);
-    if ((state?.on && state.ready_gen === state.gen) || (state && !state.on && state.decided)) skipped.decided += 1;
-    else open.push(chat);
-  }
-  // At most so many at once (each takes several calls to Feishu): the rest are said to be left, and
-  // the same request made again goes on with them (those turned on now count as decided then).
-  for (const chat of open.slice(0, BACKFILL_AT_ONCE)) {
+  for (const chat of page.chats) {
+    const state = states.get(chat);
+    if ((state?.on && state.ready_gen === state.gen) || (state && !state.on && state.decided)) {
+      skipped.decided += 1;
+      continue;
+    }
     const answer = await turnOn(env, appId, chat, "(default)", undefined, true).catch(() => undefined);
     if (answer?.status === 200) turnedOn += 1;
     else skipped.refused += 1;
   }
-  return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: turnedOn, left: Math.max(0, open.length - BACKFILL_AT_ONCE), skipped } };
+  return { status: 200, body: { allowed, default_on: true, ended: 0, turned_on: turnedOn, skipped, next_cursor: page.next } };
 }
 
 /** How many groups recording on by default is turned on in by one request: the rest wait for the same request again. */
@@ -244,15 +279,17 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   const event = body.event ?? {};
   const chat = event.chat_id;
   if (typeof chat !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(chat)) return { ignored: true };
+  const state = await registry(env).chatAmbient(app.app_id, chat);
   // The bot was added to a group: recording is turned on there, where the app does it by default
-  // (with every check and the card of turning it on by hand). Added again after it was taken out,
-  // it is someone's choice to have it back, and is taken so.
+  // (with every check and the card of turning it on by hand), and only where nobody decided. A Brain
+  // not yet confirmed off is told again first; and where Feishu says here the chat has people from
+  // outside, nothing is asked of it.
   if (type === "im.chat.member.bot.added_v1") {
-    if (!app.ambient || !app.ambient_default || !/^oc_/.test(chat)) return { ignored: true };
+    if (state && !state.on && state.cleared_gen < state.gen) await turnOff(env, app.app_id, chat, state.decided);
+    if (event.external === true || !app.ambient || !app.ambient_default || !/^oc_/.test(chat)) return { ignored: true };
     const answer = await turnOn(env, app.app_id, chat, "(default)", undefined, true);
     return answer.status === 200 ? { ok: true } : { ignored: true };
   }
-  const state = await registry(env).chatAmbient(app.app_id, chat);
   if (!state?.on) {
     // Ended, and its Brain has not yet confirmed it emptied what it kept (cut short): told again, whatever came now.
     if (state && state.cleared_gen < state.gen) await turnOff(env, app.app_id, chat, state.decided);
@@ -272,7 +309,8 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
     const at = Number(body.header?.create_time);
     await brain.heardMembers({ joined: people(), ...(Number.isFinite(at) && at > 0 ? { at } : {}) });
   } else if (type === "im.chat.member.user.deleted_v1" || type === "im.chat.member.user.withdrawn_v1") {
-    await brain.heardMembers({ left: people() });
+    const at = Number(body.header?.create_time);
+    await brain.heardMembers({ left: people(), ...(Number.isFinite(at) && at > 0 ? { at } : {}) });
   } else if (type === "im.chat.member.bot.deleted_v1" || type === "im.chat.disbanded_v1") {
     // (Ended by what happened, not by anyone's choice: added back, recording on by default comes back to it.)
     await turnOff(env, app.app_id, chat, false);
