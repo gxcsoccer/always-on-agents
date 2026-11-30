@@ -7,7 +7,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { feishuConnector, normalize, receiveFeishu } from "../src/connectors/feishu";
-import { forgetListened, ignorable, listenedChats } from "../src/connectors/feishu-ambient";
+import { forgetListened, ignorable, listenedChats, turnOn } from "../src/connectors/feishu-ambient";
 import type { FeishuApp } from "../src/registry";
 
 const APP: FeishuApp = { app_id: "cli_test", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
@@ -744,5 +744,84 @@ describe("after Codex's fifth review of #172, in the connector", () => {
     expect(again.conf).toBeGreaterThan(on.conf);
     const more = await registry().enableChatAmbient("cli_conf", "oc_conf", "(operator)", 4 * 3_600_000);
     expect(more.conf).toBeGreaterThan(again.conf);
+  });
+});
+
+describe("after Codex's sixth review of #172: nothing done on what was read before is done to what came since", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  /** The Worker's env, with the registry doing `during` right after it first answers `method`: something done meanwhile. */
+  function racing(method: string, during: () => Promise<unknown>) {
+    let fired = false;
+    const wrap = (stub: any) =>
+      new Proxy(stub, {
+        get(target, name) {
+          if (name === method && !fired)
+            return async (...args: unknown[]) => {
+              const answer = await target[name](...args);
+              fired = true;
+              await during();
+              return answer;
+            };
+          return target[name];
+        },
+      });
+    // (Defined on the copy itself: the test runtime's env is a proxy, and assigning through it would change it for every test.)
+    const real = (env as any).REGISTRY;
+    return Object.defineProperty(Object.create(env as any), "REGISTRY", { value: { getByName: (name: string) => wrap(real.getByName(name)) } });
+  }
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const event = (a: FeishuApp, type: string, body: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: a.app_id, tenant_key: "t", create_time: String(at) }, event: body });
+
+  it("tells an earlier generation's ending to its Brain, never ending the one turned on since (1)", async () => {
+    const a = await app("cli_retell_race");
+    feishuFake({ members: ["ou_alice"] });
+    expect((await on(a, "oc_retell_race")).status).toBe(200);
+    // Ended by what happened, its Brain not yet told.
+    await registry().disableChatAmbient(a.app_id, "oc_retell_race", false);
+    // An event reads that; before it goes on, an operator turns recording on again, and that is done.
+    const meanwhile = racing("chatAmbient", () => on(a, "oc_retell_race"));
+    await receiveFeishu(meanwhile, a, event(a, "im.chat.member.user.added_v1", { chat_id: "oc_retell_race", users: [] }));
+    const now = await registry().chatAmbient(a.app_id, "oc_retell_race");
+    expect(now).toMatchObject({ on: true });
+    expect(now.ready_gen).toBe(now.gen);
+    expect((await brainOf("oc_retell_race").inspect()).listening).toMatchObject({ on: true, gen: now.gen });
+  });
+
+  it("changes how long a chat keeps what is heard only under the generation it read, and says so where that was turned off meanwhile (2)", async () => {
+    const a = await app("cli_retention_race");
+    feishuFake({ members: ["ou_alice"] });
+    expect((await on(a, "oc_retention_race")).status).toBe(200);
+    const before = await registry().chatAmbient(a.app_id, "oc_retention_race");
+    const meanwhile = racing("chatAmbient", () => admin("POST", ["feishu-apps", a.app_id, "chats", "oc_retention_race", "ambient"], { on: false }));
+    const answer = await turnOn(meanwhile, a.app_id, "oc_retention_race", "(operator)", 48 * 3_600_000);
+    expect(answer.status).toBe(409);
+    const now = await registry().chatAmbient(a.app_id, "oc_retention_race");
+    expect(now).toMatchObject({ on: false, gen: before.gen + 1 });
+  });
+
+  it("does not let word of the bot being taken out, older than the generation on now, end it (sweep)", async () => {
+    const a = await app("cli_old_word");
+    feishuFake({ members: ["ou_alice"] });
+    const taken = Date.now() - 60_000;
+    expect((await on(a, "oc_old_word")).status).toBe(200);
+    await receiveFeishu(env as any, a, event(a, "im.chat.member.bot.deleted_v1", { chat_id: "oc_old_word" }, taken));
+    expect(await registry().chatAmbient(a.app_id, "oc_old_word")).toMatchObject({ on: true });
+  });
+
+  it("says the chat was changed meanwhile, not that recording was ended, where the old check ended nothing (wording)", async () => {
+    const a = await app("cli_wording");
+    const first = await registry().enableChatAmbient(a.app_id, "oc_wording", "(operator)");
+    await registry().markAmbientAnnounced(a.app_id, "oc_wording", first.gen);
+    feishuFake({ members: ["ou_alice"], externalFirst: true, duringFacts: async () => { await on(a, "oc_wording", { on: false }); await on(a, "oc_wording"); } });
+    const answer = await on(a, "oc_wording");
+    expect(answer.status).toBe(409);
+    expect((await answer.json()).error).toMatch(/changed meanwhile/);
   });
 });

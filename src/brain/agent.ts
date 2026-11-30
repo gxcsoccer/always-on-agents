@@ -405,7 +405,8 @@ export class BrainAgent extends DurableObject<Env> {
     if (now - Number(this.#store.meta("listening_off_retried") ?? 0) < 60_000) return;
     this.#store.setMeta("listening_off_retried", String(now));
     try {
-      const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id);
+      // (Only the generation it was turned off under here: one turned on since is not this one's to end.)
+      const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true, gen);
       if (ended) {
         this.#side.set({ on: false, gen: ended.gen, retention_ms: state.retention_ms });
         await registry(this.env).markAmbientCleared(app, this.#store.scope().id, ended.gen);

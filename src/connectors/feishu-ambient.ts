@@ -111,12 +111,13 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // short, and is finished below, under the same generation.)
   const was = await registry(env).chatAmbient(appId, chat);
   if (was?.on && was.ready_gen === was.gen) {
-    const still = byDefault ? was : await registry(env).enableChatAmbient(appId, chat, by, retentionMs);
+    // (A retention given is taken only under the generation read, still on: where it was turned off meanwhile,
+    // that is said, and nothing is turned on again here; turning on again is the whole way, card and all.)
+    const still = byDefault || retentionMs === undefined ? was : await registry(env).setAmbientRetention(appId, chat, was.gen, retentionMs);
     if (still === "bad_retention") return { status: 400, body: { error: "retention_hours must be between 1 and 168" } };
-    if (still && typeof still === "object" && still.on) {
-      await tellBrain(env, still);
-      return { status: 200, body: { on: true, gen: still.gen, retention_ms: still.retention_ms, already: true } };
-    }
+    if (!still) return { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
+    await tellBrain(env, still);
+    return { status: 200, body: { on: true, gen: still.gen, retention_ms: still.retention_ms, already: true } };
   }
   // Cut short after the group was told and before its Brain was: its Brain is told now, with who is in the chat now
   // (they all were when the group was told), and it is done. No second card.
@@ -126,7 +127,8 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     const now = await chatFactsFor(env, appId, chat);
     if (now.info.external !== false || now.member.is_in_chat !== true) {
       // (Only the generation this set out to finish: what Feishu said may be older than a turning on since.)
-      await turnOff(env, appId, chat, false, was.gen);
+      const ended = await turnOff(env, appId, chat, false, was.gen);
+      if (!ended) return { status: 409, body: { error: "recording in this chat was changed meanwhile; ask again to turn it on" } };
       return { status: 409, body: { error: "the chat is no longer the organisation's own with the bot in it, or that could not be told; recording was ended" } };
     }
     // (A retention given is taken, as on any turning on: but only under the generation this set out to finish,
@@ -219,6 +221,16 @@ export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{
  * heard; then the registry is told it did. Where an earlier turning off was cut short before the Brain
  * confirmed, asking again tells it again. `decided`: see Registry.disableChatAmbient.
  */
+/**
+ * Tells a chat's Brain again of an ending it has not yet confirmed: that very ending, of that generation,
+ * as read; then records its confirmation for that generation. Nothing in the registry is changed: a
+ * generation turned on since is left as it is (its Brain takes word of an older one as late).
+ */
+async function retellOff(env: Env, state: ChatAmbient): Promise<void> {
+  await tellBrain(env, state);
+  await registry(env).markAmbientCleared(state.app_id, state.chat, state.gen);
+}
+
 export async function turnOff(env: Env, appId: string, chat: string, decided = true, gen?: number): Promise<ChatAmbient | null> {
   let state = await registry(env).disableChatAmbient(appId, chat, decided, gen);
   await forgetEverywhere(env, appId);
@@ -302,20 +314,28 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   // not yet confirmed off is told again first; and where Feishu says here the chat has people from
   // outside, nothing is asked of it.
   if (type === "im.chat.member.bot.added_v1") {
-    if (state && !state.on && state.cleared_gen < state.gen) await turnOff(env, app.app_id, chat, state.decided);
+    if (state && !state.on && state.cleared_gen < state.gen) await retellOff(env, state);
     if (event.external === true || !app.ambient || !app.ambient_default || !/^oc_/.test(chat)) return { ignored: true };
     const answer = await turnOn(env, app.app_id, chat, "(default)", undefined, true);
     return answer.status === 200 ? { ok: true } : { ignored: true };
   }
   if (!state?.on) {
     // Ended, and its Brain has not yet confirmed it emptied what it kept (cut short): told again, whatever came now.
-    if (state && state.cleared_gen < state.gen) await turnOff(env, app.app_id, chat, state.decided);
+    if (state && state.cleared_gen < state.gen) await retellOff(env, state);
     return { ignored: true };
   }
   const brain = env.BRAIN.getByName(scopeName({ tenant: state.tenant, kind: "chat", id: chat }));
+  // Word that ends recording (the bot taken out, the chat disbanded, Feishu saying it has people from outside)
+  // ends only the generation read, and only where it is not older than that generation's turning on: word
+  // from before (delivered late, or again) ends nothing turned on since.
+  const said = Number(body.header?.create_time);
+  const ends = async () => {
+    if (Number.isFinite(said) && said > 0 && state.at !== null && said < state.at) return;
+    await turnOff(env, app.app_id, chat, false, state.gen);
+  };
   // Feishu's own word that the chat has people from outside, on any of these events: off first, and nothing else done.
   if (event.external === true && type !== "im.message.recalled_v1") {
-    await turnOff(env, app.app_id, chat, false);
+    await ends();
     return { ok: true };
   }
   const people = (): string[] => (Array.isArray(event.users) ? event.users : []).map((each: any) => each?.user_id?.open_id).filter((id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id));
@@ -330,7 +350,7 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
     await brain.heardMembers({ left: people(), ...(Number.isFinite(at) && at > 0 ? { at } : {}) });
   } else if (type === "im.chat.member.bot.deleted_v1" || type === "im.chat.disbanded_v1") {
     // (Ended by what happened, not by anyone's choice: added back, recording on by default comes back to it.)
-    await turnOff(env, app.app_id, chat, false);
+    await ends();
   }
   return { ok: true };
 }
