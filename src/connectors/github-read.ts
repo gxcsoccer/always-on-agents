@@ -63,7 +63,9 @@ function whyRefused(body: unknown): string {
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
 function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
-  if (first.status === 404 || first.status === 410) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
+  // A search asked as two is not found only where neither was; one half not answered is not known.
+  if (asked.what === "search" && answers.every((each) => each.status === 404 || each.status === 410)) return { error: "nothing was found" };
+  if (asked.what !== "search" && (first.status === 404 || first.status === 410)) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
   const body = first.body as Record<string, any> | null;
   if (asked.what === "search") {
     // (One answer, or two where it was asked as one of issues and one of pull requests: all of them, or nothing.)
@@ -76,14 +78,16 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
     if (!rows || rows.some((each) => typeof each?.repository_url !== "string")) return { error: "GitHub's answer to this search could not be read; it is not known what there is" };
     const items = rows.filter((each) => each.repository_url.toLowerCase() === `${API}/repos/${repo}`);
     const mixed = items.length !== rows.length;
-    const total = bodies.every((each) => typeof each!.total_count === "number") ? bodies.reduce((sum, each) => sum + (each!.total_count as number), 0) : undefined;
+    const counted = bodies.every((each) => Number.isSafeInteger(each!.total_count) && (each!.total_count as number) >= 0);
+    const total = counted ? bodies.reduce((sum, each) => sum + (each!.total_count as number), 0) : undefined;
     // Whole only where each was read whole.
-    const complete = !mixed && bodies.every((each) => each!.incomplete_results === false && (each!.items as any[]).length >= (each!.total_count as number));
+    const complete = !mixed && counted && bodies.every((each) => each!.incomplete_results === false && (each!.items as any[]).length >= (each!.total_count as number));
     return {
       repo,
       ...(mixed || total === undefined ? {} : { total }),
       complete,
       ...(complete ? {} : { note: "not every match was read (there are more than one page, or GitHub did not answer whole): what is listed is not all there is" }),
+      ...(answers.length > 1 ? { order: "issues first, then pull requests; not ranked together" } : {}),
       items: items.map((each) => ({ number: each.number, title: each.title, state: each.state, pull_request: Boolean(each.pull_request), url: each.html_url, updated_at: each.updated_at })),
     };
   }

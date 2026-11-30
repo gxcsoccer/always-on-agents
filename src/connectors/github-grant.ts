@@ -1055,7 +1055,7 @@ export class GithubGrant extends DurableObject<Env> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     const answers: { status: number; body: unknown }[] = [];
-    for (const path of readPaths(repo, asked)) {
+    for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;
       try {
         answer = await github(held.token, path);
@@ -1435,16 +1435,14 @@ export type ReadAsked = { what: "search"; query: string } | { what: "issue"; num
 export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
-/** Whether a search says itself whether it is of issues or of pull requests. */
-const typed = (query: string) => /(?:^|[\s(])(?:is|type):(?:issue|pr|pull-request)\b/i.test(query);
-
-export function readPaths(repo: string, asked: ReadAsked): string[] {
+export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean } = {}): string[] {
   // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)
   if (asked.what === "search") {
     const query = searchOf(asked.query, repo) ?? `repo:${repo}`;
     // Asked with a person's token of a GitHub App, a search has to say whether it is of issues or of pull requests
-    // (GitHub turns one that does not down with 422): where it does not, it is asked as two, one of each.
-    const kinds = typed(asked.query) ? [query] : [`is:issue ${query}`, `is:pull-request ${query}`];
+    // (GitHub turns one that does not down with 422). So it is asked as two, the whole of it each time, one held to
+    // issues and one to pull requests: whatever the query says of kinds itself, each is then what it means.
+    const kinds = as.person ? [`is:issue ${query}`, `is:pull-request ${query}`] : [query];
     return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: "20" })}`);
   }
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];

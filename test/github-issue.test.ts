@@ -39,6 +39,8 @@ const world = {
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
   messages: new Map<string, { chat: string; by: string; text: string }>(),
+  /** How GitHub answers a search of one kind (issue, pull, or none where it names both), where a test says. */
+  searchHalf: undefined as undefined | ((kind: string) => Response | undefined),
   /** What GitHub says in turning a search down (422), where a test says. */
   searchRefused: "",
   /** Files are answered without their text (as GitHub does of one too large). */
@@ -115,6 +117,7 @@ function installWorld() {
   world.searchLeaks = false;
   world.noInline = false;
   world.searchRefused = "";
+  world.searchHalf = undefined;
   world.sent.length = 0;
   world.closed.length = 0;
   world.codes.clear();
@@ -304,10 +307,13 @@ function installWorld() {
       const there = world.repos.get(name);
       if (!there || (!tenant && there.private && world.strangers.has(user!.account))) return Response.json({ message: "Validation Failed" }, { status: 422 });
       // (As GitHub does: a person's token of a GitHub App has to say whether it searches issues or pull requests.)
-      const kind = /\bis:issue\b/.test(q) ? "issue" : /\bis:pull-request\b/.test(q) ? "pull" : undefined;
+      const kinds = [/\bis:issue\b/.test(q) && "issue", /\bis:pull-request\b/.test(q) && "pull"].filter(Boolean);
+      const kind = kinds.length === 1 ? kinds[0] : kinds.length > 1 ? "none" : undefined;
+      const halfSaid = kind ? world.searchHalf?.(kind as string) : undefined;
+      if (halfSaid) return halfSaid;
       if (user && !kind) return Response.json({ message: "Validation Failed", errors: [{ message: "Query must include 'is:issue' or 'is:pull-request'", resource: "Search", field: "q", code: "invalid" }] }, { status: 422 });
       const words = q.replace(/repo:\S+|is:issue|is:pull-request/g, "").replace(/[()]/g, " ").trim().toLowerCase();
-      const items = world.issues.filter((each) => each.repo === name && (!kind || Boolean((each as { pull?: boolean }).pull) === (kind === "pull")) && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}`, ...((each as { pull?: boolean }).pull ? { pull_request: { url: each.html_url } } : {}) }));
+      const items = world.issues.filter((each) => each.repo === name && kind !== "none" && (!kind || Boolean((each as { pull?: boolean }).pull) === (kind === "pull")) && (!words || each.title.toLowerCase().includes(words))).map((each) => ({ number: each.number, title: each.title, state: "open", html_url: each.html_url, repository_url: `https://api.github.com/repos/${each.repo}`, ...((each as { pull?: boolean }).pull ? { pull_request: { url: each.html_url } } : {}) }));
       // (As GitHub can: rows of another repository too, where a test says.)
       const others = world.searchLeaks ? [{ number: 99, title: "别处的", state: "open", html_url: "https://github.com/other/thing/issues/99", repository_url: "https://api.github.com/repos/other/thing" }] : [];
       return Response.json({ total_count: items.length + others.length, incomplete_results: false, items: [...items, ...others] });
@@ -5684,6 +5690,21 @@ describe("reading a repository's issues and files (github_read)", () => {
     model.replies([reads({ repo: PRIVATE, what: "search", query: "todo is:pull-request" })], ...done("一条"));
     await alone.says(`${PRIVATE} 有没有 todo 相关的 PR？`);
     expect(toolOutputs()[0]).toMatchObject({ total: 1, complete: true, items: [{ number: 5 }] });
+    expect(toolOutputs()[0].order).toBe("issues first, then pull requests; not ranked together");
+    // Not found in one half, found in the other: not "nothing was found", whichever half it is.
+    for (const missing of ["issue", "pull"]) {
+      world.searchHalf = (kind) => (kind === missing ? Response.json({ message: "Not Found" }, { status: 404 }) : undefined);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("稍后"));
+      await alone.says(`${PRIVATE} 查一下 todo`);
+      expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("could not be asked just now") });
+    }
+    // A half whose count is not a whole number: not said to be whole, and no count given.
+    world.searchHalf = (kind) => (kind === "pull" ? Response.json({ total_count: null, incomplete_results: false, items: [] }) : undefined);
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("一条"));
+    await alone.says(`${PRIVATE} 再查 todo`);
+    expect(toolOutputs()[0]).toMatchObject({ complete: false });
+    expect(toolOutputs()[0].total).toBeUndefined();
+    world.searchHalf = undefined;
     // One half turned down: nothing of it is said, and not that it was whole.
     world.searchRefused = "The listed users and repositories cannot be searched either because the resources do not exist or you do not have permission to view them.";
     model.replies([reads({ repo: PRIVATE, what: "search", query: "todo" })], ...done("稍后"));
