@@ -1,0 +1,47 @@
+/* aoa · 月光 v1 */
+:root {
+  color-scheme: light dark;
+  --aoa-canvas: #F3F3F1;
+  --aoa-panel: #FCFCFB;
+  --aoa-sidebar: rgb(247 247 245 / 88%);
+  --aoa-selected: #E9E8E6;
+  --aoa-ink: #21201C;
+  --aoa-secondary: #63635E;
+  --aoa-line: #DAD9D6;
+  --aoa-focus: #5B5BD6;
+  --aoa-dot: #5B5BD6;
+  --aoa-warm-core: #E9A981;
+  --aoa-warm-edge: #F0D1B9;
+  --aoa-home-grey: #DADBD7;
+  --aoa-home-blue: #C7E4F2;
+  --aoa-warm-in: 240ms;
+  --aoa-warm-out: 320ms;
+  --aoa-ui: Inter, "PingFang SC", -apple-system, sans-serif;
+  --aoa-mono: "JetBrains Mono", "SF Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --aoa-canvas: #131519;
+    --aoa-panel: #18191B;
+    --aoa-sidebar: rgb(22 23 26 / 88%);
+    --aoa-selected: #272A2D;
+    --aoa-ink: #EDEEF0;
+    --aoa-secondary: #B0B4BA;
+    --aoa-line: #2E3135;
+    --aoa-focus: #6E6ADE;
+    --aoa-home-grey: #25282D;
+    --aoa-home-blue: #233B50;
+    --aoa-dot: #6E6ADE;
+    --aoa-warm-core: #854D36;
+    --aoa-warm-edge: #584039;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --aoa-warm-in: 0ms; --aoa-warm-out: 0ms; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --aoa-sidebar: #F7F7F5; }
+}
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
+  :root { --aoa-sidebar: #16171A; }
+}
