@@ -90,7 +90,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
+type Fake = { tokenFails?: boolean; externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -113,7 +113,7 @@ function feishuFake(over: Fake = {}) {
       const more = from + size < (over.chats ?? []).length;
       return Response.json({ code: 0, data: { items: page.map((chat_id) => ({ chat_id })), ...(over.chatsUnsure ? {} : { has_more: more, ...(more ? { page_token: String(from + size) } : {}) }) } });
     }
-    if (url.pathname.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
+    if (url.pathname.endsWith("/tenant_access_token/internal")) return over.tokenFails ? Response.json({ code: 99991400, msg: "busy" }, { status: 500 }) : Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
     if (url.pathname.endsWith("/members/is_in_chat")) return Response.json({ code: 0, data: { is_in_chat: over.inChat ?? true } });
     if (url.pathname.endsWith("/members")) {
       if (over.membersFail) return Response.json({ code: 99991663, msg: "no permission" }, { status: 400 });
@@ -853,5 +853,61 @@ describe("after Codex's seventh review of #172", () => {
     expect(await registry().chatAmbient(a.app_id, "oc_hand_on")).toMatchObject({ on: true, decided: false });
     expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_hand_on", "ambient"], { on: true, retention_hours: 48 })).status).toBe(200);
     expect(await registry().chatAmbient(a.app_id, "oc_hand_on")).toMatchObject({ on: true, decided: true, retention_ms: 48 * 3_600_000 });
+  });
+});
+
+describe("after Codex's eighth review of #172", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const event = (a: FeishuApp, type: string, body: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: a.app_id, tenant_key: "t", create_time: String(at) }, event: body });
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient(name, true);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("ends the generation read where Feishu cannot be asked again about the chat (token not to be had)", async () => {
+    const a = await app("cli_unaskable");
+    const over: Parameters<typeof feishuFake>[0] = { members: ["ou_alice"] };
+    feishuFake(over);
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_unaskable", "ambient"], { on: true })).status).toBe(200);
+    await registry().forgetFeishuToken(a.app_id, "t-app");
+    over.tokenFails = true;
+    await receiveFeishu(env as any, a, event(a, "im.chat.member.bot.deleted_v1", { chat_id: "oc_unaskable" }, Date.now() - 60_000));
+    expect(await registry().chatAmbient(a.app_id, "oc_unaskable")).toMatchObject({ on: false, decided: false });
+  });
+
+  it("ends nothing turned on since, where Feishu cannot be asked again and the generation read is no longer on", async () => {
+    const a = await app("cli_unaskable_stale");
+    const over: Parameters<typeof feishuFake>[0] = { members: ["ou_alice"] };
+    feishuFake(over);
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_unaskable_stale", "ambient"], { on: true })).status).toBe(200);
+    const old = Date.now() - 60_000;
+    // While the event is under way, recording is turned off and on again; then Feishu cannot be asked.
+    let fired = false;
+    const real = (env as any).REGISTRY;
+    const meanwhile = Object.defineProperty(Object.create(env as any), "REGISTRY", {
+      value: {
+        getByName: (name: string) =>
+          new Proxy(real.getByName(name), {
+            get(target, key) {
+              if (key !== "chatAmbient" || fired) return target[key];
+              return async (...args: unknown[]) => {
+                const answer = await target[key](...args);
+                fired = true;
+                await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_unaskable_stale", "ambient"], { on: false });
+                expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_unaskable_stale", "ambient"], { on: true })).status).toBe(200);
+                await registry().forgetFeishuToken(a.app_id, "t-app");
+                over.tokenFails = true;
+                return answer;
+              };
+            },
+          }),
+      },
+    });
+    await receiveFeishu(meanwhile, a, event(a, "im.chat.member.bot.deleted_v1", { chat_id: "oc_unaskable_stale" }, old));
+    const now = await registry().chatAmbient(a.app_id, "oc_unaskable_stale");
+    expect(now).toMatchObject({ on: true });
+    expect(now.ready_gen).toBe(now.gen);
   });
 });

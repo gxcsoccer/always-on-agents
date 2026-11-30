@@ -335,8 +335,10 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   // now, and recording ended only where it no longer qualifies.
   const ends = async () => {
     if (Number.isFinite(said) && said > 0 && state.at !== null && said < state.at) {
-      const now = await chatFactsFor(env, app.app_id, chat);
-      if (now.info.external === false && now.member.is_in_chat === true) return;
+      // (Kept only where Feishu confirms it qualifies: where it cannot be asked at all, a token not to be had
+      // say, that is not confirmed, and the generation read is ended like any other.)
+      const now = await chatFactsFor(env, app.app_id, chat).catch(() => undefined);
+      if (now?.info.external === false && now.member.is_in_chat === true) return;
     }
     await turnOff(env, app.app_id, chat, false, state.gen);
   };
