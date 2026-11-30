@@ -91,7 +91,8 @@ const placeOf = (app: string, chat: string): Target => ({ connector: "feishu", a
 /** Tells a chat's Brain how listening stands there, with who is in the chat where it was just turned on. */
 async function tellBrain(env: Env, state: ChatAmbient, members: string[] = [], quiet = false): Promise<void> {
   const scope: Scope = { tenant: state.tenant, kind: "chat", id: state.chat };
-  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { quiet });
+  // (Ending said in the chat only where its turning on was, on a card: a group never told it was on is not told it is off.)
+  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { quiet: quiet || !state.announce });
 }
 
 export type Answer = { status: number; body: Record<string, unknown> };

@@ -1119,3 +1119,28 @@ describe("after Codex's second review of #177: generations from before the setti
     expect(sent.filter((each) => each.chat === "oc_upgraded_cut" && each.type === "interactive")).toHaveLength(1);
   });
 });
+
+describe("turning off says nothing in a group that was not told on a card that recording was on", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const offLines = (chat: string) =>
+    runInDurableObject((env as any).BRAIN.getByName(`acme:chat:${chat}`), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+
+  for (const announce of [false, true])
+    it(`${announce ? "says" : "does not say"} it was turned off, by an operator or the app, where the generation was ${announce ? "" : "not "}announced`, async () => {
+      const a = await app(`cli_off_line_${announce}`, announce);
+      feishuFake({ members: ["ou_alice"] });
+      for (const chat of [`oc_off_op_${announce}`, `oc_off_app_${announce}`]) expect((await admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], { on: true })).status).toBe(200);
+      await admin("POST", ["feishu-apps", a.app_id, "chats", `oc_off_op_${announce}`, "ambient"], { on: false });
+      await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+      for (const chat of [`oc_off_op_${announce}`, `oc_off_app_${announce}`]) {
+        expect((await (env as any).BRAIN.getByName(`acme:chat:${chat}`).inspect()).listening).toMatchObject({ on: false });
+        expect(await offLines(chat)).toHaveLength(announce ? 1 : 0);
+      }
+    });
+});

@@ -245,7 +245,7 @@ curl -X POST $B/v1/admin/feishu-apps/cli_xxx/chats/oc_xxx/ambient -H "authorizat
   -H 'content-type: application/json' -d '{"on":true,"retention_hours":24}'
 ```
 
-**关闭**（任何一种都立即生效，并清除已存的内容）：发了卡片时卡片上的按钮，任何群成员都能按（按的时候核实他此刻在群里）；群里任何成员 @ 机器人说「关闭群聊记录」（或 `stop recording`），系统直接处理，不经过模型，额度用完时也有效；运维 `{"on":false}`；应用层 `{"allowed":false}` 会关掉这个应用所有群的记录；机器人被移出群、群解散、群变成外部群时自动关闭。@ 机器人说「群聊记录状态」会得到一句固定的回答。
+**关闭**（任何一种都立即生效，并清除已存的内容）：发了卡片时卡片上的按钮，任何群成员都能按（按的时候核实他此刻在群里）；群里任何成员 @ 机器人说「关闭群聊记录」（或 `stop recording`），系统直接处理，不经过模型，额度用完时也有效；运维 `{"on":false}`；应用层 `{"allowed":false}` 会关掉这个应用所有群的记录；机器人被移出群、群解散、群变成外部群时自动关闭。@ 机器人说「群聊记录状态」会得到一句固定的回答。只有打开时发过卡片的群，关闭时才会在群里说一句；成员用口令关闭的，总会得到回复。
 
 **飞书后台需要**：应用权限"获取群组中所有消息"（`im:message.group_msg`，敏感权限，需要审核），以及读取群成员的权限（`im:chat.members:read`，或 `im:chat:readonly` 等任一项：没有它时，查机器人是否在群里、列出群成员都会被飞书拒绝，记录打不开）；订阅事件 `im.chat.member.bot.added_v1`（机器人进群，默认打开要用）、`im.message.recalled_v1`（撤回）、`im.chat.member.user.added_v1` / `deleted_v1` / `withdrawn_v1`（进出群）、`im.chat.member.bot.deleted_v1`（机器人被移出）、`im.chat.disbanded_v1`（解散）、`im.chat.updated_v1`（群信息变化）。权限是按应用生效的：一旦开通，飞书会把机器人所在**每个**群的消息都发过来。没打开的群里没 @ 的消息，在 connector 收到时立即丢弃，不存、不记日志、不占长连接的处理名额。哪些群打开着，connector 每个应用每分钟最多问一次 registry，所以关闭后最多一分钟内还会收到几条，Brain 按代际号丢掉。
 
