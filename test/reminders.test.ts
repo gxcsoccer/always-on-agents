@@ -98,7 +98,7 @@ describe("who a message may remind", () => {
       // A name without the chat's mark before it is the same name; but never before who someone is.
       expect(reminders.of(asked, HERE)!.who("carol")).toBe(CAROL);
       // With the name she wrote for each, where she wrote one: told as they are taken.
-      expect(reminders.claimed(asked, ["@carol", CAROL, "ou_dave", "ou_erin", "ou_frank", "ou_gail", "ou_hal", "all", "ou_nobody", BOB.toUpperCase(), ANN], HERE)).toEqual({ ids: [CAROL, BOB, ANN], names: { [CAROL]: "@Carol" }, why: expect.objectContaining({ [CAROL]: expect.stringContaining("same person"), all: "never everyone at once", ou_nobody: expect.stringContaining("not one the person who asked named") }) });
+      expect(reminders.claimed(asked, ["@carol", CAROL, "ou_dave", "ou_erin", "ou_frank", "ou_gail", "ou_hal", "all", "ou_nobody", BOB.toUpperCase(), ANN], HERE)).toEqual({ ids: [CAROL, BOB, ANN], names: { [CAROL]: "@Carol" }, why: expect.objectContaining({ [CAROL]: expect.stringContaining("same person"), all: "never everyone at once", ou_nobody: expect.stringContaining("no one person to remind could be told from this") }) });
     });
   });
 

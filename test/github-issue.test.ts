@@ -3481,7 +3481,7 @@ describe("reminding people where several talk", () => {
     expect(noted2({ message_type: "text", content: JSON.stringify({ text: "@_user_1 @_user_2 @_user_3 @_user_4" }) }, twice)).toEqual([{ id: "ou_helper_bot", name: "@Helper" }, { id: "ou_helper_bot", name: "@Assistant" }, { id: "ou_colleague", name: "@Helper" }]);
     // Who someone is, to be reminded by, is what the event says in the place it says it: an id given any other way is of nobody to remind.
     expect(noted2({ message_type: "text", content: JSON.stringify({ text: "@_user_1 @_user_2" }) }, [agentItself, { key: "@_user_2", id: "ou_bare", name: "Bare", mentioned_type: "bot" }])).toEqual([{ id: "", name: "@Bare" }]);
-    expect(toolOutputs()).toEqual([{ ok: true, reminded: 3, not_reminded: 2, why_not: { all: "never everyone at once", ou_stranger: expect.stringContaining("not one the person who asked named") } }]);
+    expect(toolOutputs()).toEqual([{ ok: true, reminded: 3, not_reminded: 2, why_not: { all: "never everyone at once", ou_stranger: expect.stringContaining("no one person to remind could be told from this") } }]);
     // Sent with the three mentions before the words; what the words held of mention markup notifies nobody.
     expect(last().startsWith(`<at user_id="${ann.openId}"></at> <at user_id="ou_colleague"></at> <at user_id="ou_bot_two"></at> 好了，结果在这里。`)).toBe(true);
     expect(last()).not.toMatch(/<at user_id="all">|<at user_id="ou_victim">/);

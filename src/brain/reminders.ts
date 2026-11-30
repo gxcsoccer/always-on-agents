@@ -236,7 +236,7 @@ export class Reminders {
       }
       const id = may.who(each);
       if (/^@?all$/i.test(each.trim())) why[each] = "never everyone at once";
-      else if (id === undefined) why[each] = "not one the person who asked named with the chat's own mention, nor one who has written to the agent here";
+      else if (id === undefined) why[each] = "no one person to remind could be told from this: it is not one the person who asked named with the chat's own mention (a name two of those named share means neither), nor one who has written to the agent here";
       else if (reminded.includes(id)) why[each] = "the same person as another of those asked for";
       else if (this.#s.rows("SELECT 1 FROM reminded WHERE event = ? AND person = ?", may.event, id).length > 0) why[each] = "already reminded of this";
       else reminded.push(id);
