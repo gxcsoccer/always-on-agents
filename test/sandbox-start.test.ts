@@ -23,6 +23,22 @@ vi.mock("../src/connectors/github-lend", async (original) => ({
   ...(await original<typeof import("../src/connectors/github-lend")>()),
   lentToken: async (_env: unknown, lend: unknown, task: unknown) => (lending.asked.push({ lend, task }), lending.answer()),
 }));
+/** What the connector says, check by check, of whether the right a task's files came under stands: "unknown" where it cannot be asked. */
+const standing = { answers: [] as ("holds" | "gone" | "unknown")[], asked: 0 };
+vi.mock("../src/connectors/github-app", async (original) => {
+  const real = await original<typeof import("../src/connectors/github-app")>();
+  return {
+  ...real,
+  // (As the real one where a test says nothing.)
+  standsUnder: async (...args: Parameters<typeof real.standsUnder>) => {
+    if (standing.answers.length === 0) return real.standsUnder(...args);
+    standing.asked += 1;
+    const answer = standing.answers.shift()!;
+    if (answer === "unknown") throw new Error("whether this chat may still work on that repository could not be found out just now");
+    return answer;
+  },
+  };
+});
 vi.mock("@cloudflare/sandbox", () => ({
   Files: class {
     // As the real one: making a directory that is there already fails, unless asked to accept it.
@@ -90,6 +106,7 @@ function fixture() {
   const bodies: any[] = [];
   const env = { BRAIN: { getByName: () => ({ taskEvent: async (_id: string, _seq: number, kind: string, body: unknown) => (bodies.push(body), void reported.push(kind)) }) } };
   restoring.now = undefined;
+  Object.assign(standing, { answers: [], asked: 0 });
   Object.assign(backups, { taken: 0, restored: [], deleted: [], there: new Set<string>(), whileTaking: undefined, deleteFails: false });
   return {
     task: new TaskSandbox(ctx as never, env as never),
@@ -182,6 +199,63 @@ describe("a sandbox task that a later one goes on from", () => {
     // And what it leaves in its turn is its own.
     await task.alarm();
     expect(await task.snapshot()).toMatchObject({ record: { id: "taken-1" }, cwd: "/workspace/job/repo" });
+  });
+});
+
+describe("a sandbox task that goes on from earlier work in a chat, when whether the chat may still work on it cannot be found out", () => {
+  const SEED = { from: "earlier", record: { id: "kept", dir: "/workspace/job" } as never, cwd: "/workspace/job/repo", repository: "https://github.com/acme/app", under: "link:v1" };
+
+  it("does not fail: it waits, the same task, and starts once, by itself, when it can be found out that it may", async () => {
+    const { task, container, reported } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    const first = await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    expect(first.phase).toBe("starting");
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 1 });
+    // Nothing brought in, nothing run, nothing said to have failed; its container is not kept meanwhile.
+    expect(backups.restored).toEqual([]);
+    expect(commands.some((each) => each.join(" ").includes("--continue"))).toBe(false);
+    expect(reported).not.toContain("failed");
+    expect(container.running).toBe(false);
+    // Still not known at the next look: still waiting.
+    standing.answers = ["unknown"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "starting", start_later: 2 });
+    // Known now, and it may: started, once, on what the earlier work left.
+    standing.answers = ["holds", "holds"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "running", follows: "earlier" });
+    expect(backups.restored).toHaveLength(1);
+    expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
+    await task.alarm();
+    expect(commands.filter((each) => each.join(" ").includes("--continue"))).toHaveLength(1);
+    expect(reported).not.toContain("failed");
+  });
+
+  it("stops, as before, once it is found out that the chat may no longer work on it", async () => {
+    const { task, container, reported } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", seed: SEED } as never);
+    standing.answers = ["gone"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "failed", error: expect.stringContaining("no longer let work on the repository") });
+    expect(reported).toContain("failed");
+    expect(backups.restored).toEqual([]);
+    expect(commands.some((each) => each.join(" ").includes("--continue"))).toBe(false);
+  });
+
+  it("waits no longer than its life", async () => {
+    const { task, records } = fixture();
+    Object.assign(standing, { answers: ["unknown"], asked: 0 });
+    await task.start({ id: "fixture", prompt: "go on", brain: "acme:chat:oc_1", bounds: { lifetime_ms: 300_000 }, seed: SEED } as never);
+    const state = records.get("state");
+    state.created_at -= 301_000;
+    records.set("state", state);
+    standing.answers = ["holds", "holds"];
+    await task.alarm();
+    expect(await task.status()).toMatchObject({ phase: "failed", error: "exceeded the maximum lifetime" });
+    expect(backups.restored).toEqual([]);
   });
 });
 

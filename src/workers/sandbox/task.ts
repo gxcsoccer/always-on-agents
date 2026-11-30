@@ -163,6 +163,12 @@ export interface TaskState {
   };
   /** When the current `starting` phase began. Startup is timed from here, not from task creation. */
   starting_since: number;
+  /**
+   * Set while its start waits for something that could not be found out just now (whether the right its files came
+   * under stands, whether what was attached stands): it is started again, whole, from a fresh container, once that
+   * can be, for as long as it may live. How many times it has been put off so far.
+   */
+  start_later?: number;
   /** Reports not yet acknowledged by the Brain, in order. Delivered at least once. */
   out: { seq: number; kind: WorkerEventKind; body: Record<string, unknown> }[];
   out_seq: number;
@@ -354,7 +360,12 @@ const MATERIAL_NOT_RUN = "a message of the conversation that was attached to thi
 const MATERIAL_ASK_MS = 15_000;
 const MATERIAL_NOT_KNOWN ="it could not be found out just now whether the messages attached to this work (or to the work it goes on from) still stand, so nothing was run: hand this over again in a little while";
 
+/** Thrown where a start cannot go on until something can be found out: it is put off, not failed (see start_later). */
+class StartLater extends Error {}
+
 export class TaskSandbox extends DurableObject<Env> {
+  /** Whether an alarm is bringing a put-off start up again just now: one at a time. */
+  #bringingUp = false;
   readonly #container: Container;
   readonly #files: Files;
   readonly #outbound: Fetcher;
@@ -508,9 +519,17 @@ export class TaskSandbox extends DurableObject<Env> {
       recoveries: 0,
     };
     this.#save(state);
+    // What it was started with, for starting it again whole where its start has to wait (see start_later). Not for
+    // one given messages of the conversation: their words are not kept here, so its start is not put off (see #bringUp).
+    if (input.material === undefined) this.ctx.storage.kv.put("start_input", input);
     // Armed before any I/O: if this request dies mid-startup, the alarm still notices and cleans up.
     await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS);
+    return this.#bringUp(state, input);
+  }
 
+  /** Brings a task that is starting up and runs its agent; see #start. Again from the beginning where its start was put off. */
+  async #bringUp(state: TaskState, input: StartInput): Promise<TaskState> {
+    const t0 = Date.now();
     try {
       state.agent_version = await this.#boot(input.id);
       state.timings.container_ready_ms = Date.now() - t0;
@@ -522,13 +541,17 @@ export class TaskSandbox extends DurableObject<Env> {
         const t1 = Date.now();
         // What the earlier one left came to be under a right: its files are brought here only under
         // that same right, asked now, when they are about to be (bringing the container up took a while).
-        if (input.seed.under !== undefined && (!input.brain || (await lentUnder(this.env, { scope: input.brain }, await this.repository())) !== input.seed.under)) {
-          throw new Error("this conversation is no longer let work on the repository the earlier piece of work was on, so what it left was not brought here: hand this over as something new");
+        // (Where that cannot be found out just now, it is not a no: the start waits for it.)
+        if (input.seed.under !== undefined) {
+          const stands = input.brain ? await this.standsUnder().catch(() => "unknown" as const) : "gone";
+          if (stands === "unknown" && input.material === undefined) throw new StartLater();
+          if (stands !== "holds") throw new Error(stands === "gone" ? "this conversation is no longer let work on the repository the earlier piece of work was on, so what it left was not brought here: hand this over as something new" : "whether this conversation may still work on the repository the earlier piece of work was on could not be found out just now, so what it left was not brought here: hand this over again in a little while");
         }
         // What the earlier one left may hold messages that were attached to it, or to work before it: its files are
         // brought here only while every one of them still stands, as the Brain says now, when they are about to be.
         if (state.material) {
           const still = await this.#materialStands(state);
+          if (still === "unknown" && input.material === undefined) throw new StartLater();
           if (still !== "holds") throw new Error(still === "gone" ? MATERIAL_NOT_RUN : MATERIAL_NOT_KNOWN);
         }
         await this.#backupsOf(input.seed.from).restore(input.seed.record, { dir: WORKSPACE_DIRECTORY });
@@ -570,16 +593,17 @@ export class TaskSandbox extends DurableObject<Env> {
       // (Getting ready took time, most of all bringing an earlier task's workspace in: a task whose
       // life ran out meanwhile is not started. See #launch; ended below, as any start that fails.)
       // What an earlier task left was brought in under a right, asked as it was about to be: that took a while, and
-      // nothing is run on it unless the right stands still. (A start is asked for once: where it cannot be found out
-      // just now it fails, saying so, and can be handed over again.)
+      // nothing is run on it unless the right stands still. (Where it cannot be found out just now, the start waits for it.)
       if (input.seed?.under !== undefined) {
         const still = await this.standsUnder().catch(() => "unknown" as const);
+        if (still === "unknown" && input.material === undefined) throw new StartLater();
         if (still !== "holds") throw new Error(still === "gone" ? "this conversation is no longer let work on the repository the earlier piece of work was on, so nothing was run on what it left: hand this over as something new" : "it could not be found out just now whether this conversation may still work on that repository, so nothing was run: hand this over again in a little while");
       }
       // So with what was attached: getting ready took time (a container, a clone, an earlier task's files), and the
       // agent is given those words, or run on files that hold them, only if they stand still, asked last of all.
       if (state.material) {
         const still = await this.#materialStands(state);
+        if (still === "unknown" && input.material === undefined) throw new StartLater();
         if (still !== "holds") throw new Error(still === "gone" ? MATERIAL_NOT_RUN : MATERIAL_NOT_KNOWN);
       }
       await this.#launch(state, input.seed ? "follow_up" : "first", input.material?.text);
@@ -593,6 +617,14 @@ export class TaskSandbox extends DurableObject<Env> {
       // the watchdog, meanwhile (which is likely what made this throw). Then that stands.
       const fresh = this.#state() ?? state;
       if (fresh.phase !== "starting") return fresh;
+      // Not a failure: something it needs to be sure of could not be found out just now. Its container goes; it is
+      // started again, whole, by the alarm once that can be found out. Still starting, and said to be nothing else.
+      if (err instanceof StartLater) {
+        fresh.start_later = (fresh.start_later ?? 0) + 1;
+        this.#save(fresh);
+        if (this.#container.running) await this.#container.destroy().catch(() => undefined);
+        return fresh;
+      }
       fresh.phase = "failed";
       fresh.error = String(err);
       // Said to whoever started it in answer to the call, and reported as well: the caller may no
@@ -1592,9 +1624,23 @@ export class TaskSandbox extends DurableObject<Env> {
     if (alive && state.phase === "starting") {
       // Starting, for the first time or again after its container was lost: it has the time a start
       // may take, and no longer than the whole of its life.
+      // (One whose start waits for something that could not be found out has its whole life for that, and is
+      // started again now: the same task, from the beginning, once.)
+      const later = state.start_later !== undefined && !this.#bringingUp ? (this.ctx.storage.kv.get("start_input") as StartInput | undefined) : undefined;
       if (age > lifetimeOf(state)) {
         expired = true;
         state.error = "exceeded the maximum lifetime";
+      } else if (later) {
+        this.#save(state);
+        this.#bringingUp = true;
+        try {
+          await this.#bringUp({ ...state, starting_since: Date.now() }, later);
+        } finally {
+          this.#bringingUp = false;
+        }
+        return void (await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS));
+      } else if (state.start_later !== undefined) {
+        // (Being brought up just now, by an earlier alarm.)
       } else {
         expired = Date.now() - (state.starting_since ?? state.created_at) > STARTUP_DEADLINE_MS;
         if (expired) state.error = "startup did not finish in time";
