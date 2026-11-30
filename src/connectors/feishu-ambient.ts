@@ -194,7 +194,7 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) {
     // (The card went out for a generation ended before that was heard back: recorded, and its ending said in the chat, as for any told.)
     const ended = carded ? await registry(env).markAmbientAnnouncedEnded(appId, chat, state.gen) : null;
-    if (ended) await tellBrain(env, ended);
+    if (ended) await retellOff(env, ended);
     return overtaken;
   }
   await tellBrain(env, state, members);

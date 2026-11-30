@@ -1203,3 +1203,40 @@ describe("after Codex's fourth review of #177", () => {
     expect(await offs()).toHaveLength(1);
   });
 });
+
+describe("after Codex's fifth review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("keeps the off line owed for a card heard back late until its Brain took it, where telling it failed (once, however often asked again)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_late_told_fail", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"], duringSend: () => admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false }) });
+    // This turning on's own word to the chat's Brain fails, once.
+    let failed = false;
+    const real = (env as any).BRAIN;
+    const brainDown = Object.defineProperty(Object.create(env as any), "BRAIN", {
+      value: {
+        getByName: (name: string) =>
+          new Proxy(real.getByName(name), {
+            get(target, key) {
+              if (key === "ambient" && !failed)
+                return async () => {
+                  failed = true;
+                  throw new Error("the Brain could not be reached just then");
+                };
+              return target[key];
+            },
+          }),
+      },
+    });
+    await turnOn(brainDown, "cli_late_told_fail", "oc_late_told_fail", "(operator)").catch(() => undefined);
+    expect(failed).toBe(true);
+    const offs = () => runInDurableObject(real.getByName("acme:chat:oc_late_told_fail"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(await offs()).toHaveLength(0);
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false });
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "chats", "oc_late_told_fail", "ambient"], { on: false });
+    expect(await offs()).toHaveLength(1);
+  });
+});

@@ -508,7 +508,8 @@ export class Registry extends DurableObject<Env> {
    * now; null where it moved on since.
    */
   async markAmbientAnnouncedEnded(appId: string, chat: string, gen: number): Promise<ChatAmbient | null> {
-    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ? WHERE app_id = ? AND chat = ? AND on_ = 0 AND gen = ? AND announce = 1 RETURNING *", gen, appId, chat, gen + 1).toArray()[0];
+    // (And its Brain owes taking the ending as told, until it confirms: asked again as any ending not confirmed is.)
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ?, cleared_gen = MIN(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND on_ = 0 AND gen = ? AND announce = 1 RETURNING *", gen, gen, appId, chat, gen + 1).toArray()[0];
     return row ? ambientOf(row) : null;
   }
 
