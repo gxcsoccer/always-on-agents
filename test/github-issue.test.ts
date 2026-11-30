@@ -5509,6 +5509,30 @@ describe("reading a repository's issues and files (github_read)", () => {
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
     await ann.at("oc_read_reply_other").says("那个仓库里有没有相关的 issue？");
     expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
+    // Not from inside a topic, where a message's "reply" is only where the topic began.
+    const stub = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: "oc_read_reply" })) as any;
+    await stub.ingest(
+      normalize(APP, {
+        schema: "2.0",
+        header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: CHAT_APP },
+        event: {
+          sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: ann.openId } },
+          message: { message_id: `om_oc_read_reply_topic_${Math.random()}`, chat_id: "oc_read_reply", chat_type: "group", thread_id: "omt_r", parent_id: reminder, root_id: reminder, message_type: "text", content: JSON.stringify({ text: "@_user_1 这个仓库里有没有相关的 issue？" }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }] },
+        },
+      })!.event,
+    );
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
+    await rest(stub);
+    expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
+    // Nor from another member's words as they are kept here (they may have been changed or taken back since): only as fetched.
+    const bob = someone();
+    const bobs = bob.at("oc_read_reply");
+    model.replies(...done("好的"));
+    await bobs.says(`大家看下 https://github.com/${PRIVATE}`);
+    const his = `om_oc_read_reply_${bob.openId}_1`;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
+    await group.replies(his, "这个仓库里有没有相关的 issue？");
+    expect(JSON.stringify(toolOutputs()[0])).toContain("cannot be read from here");
   });
 
   it("reads nothing for someone who cannot read it, and says the same as of a repository that is not there", async () => {

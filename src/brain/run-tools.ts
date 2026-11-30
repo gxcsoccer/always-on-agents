@@ -135,20 +135,24 @@ export class RunTools {
    * handed over in. Told from what is kept of it on either side: a request kept before there
    * was an index has its row made now; one that never waited has only its row.
    */
-  /** The words of the messages this run's own messages reply to, as on record here (see ToolContext.pointed). */
+  /**
+   * The words of the messages this run's own messages are a direct reply to (see ToolContext.pointed): the agent's own
+   * answer delivered here, as it may be shown now; the person's own earlier message on record; or another member's,
+   * only as the chat connector fetched it (what is kept here of it may since have been changed or taken back).
+   * Nothing for a message written in a topic, whose "reply" is only where the topic began.
+   */
   #pointed(run: RunRow): string[] {
     const words: string[] = [];
     for (const event of this.#b.requests.basis(run.id)) {
-      const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; quoted?: { text?: unknown } };
-      const subject = typeof data.replies_to === "string" ? data.replies_to : undefined;
-      if (!subject) continue;
-      // A message of the conversation's on record (anyone's), an answer of the agent's delivered here (as it may be shown now), or what the connector fetched.
-      const prefix = `${event.source}:message:`;
-      const parent = subject.startsWith(prefix)
-        ? this.#s.rows<{ text: string | null }>("SELECT text FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND session_key = ? AND id < ?", event.source, subject.slice(prefix.length), event.session_key, event.id)[0]?.text
-        : undefined;
+      const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted?: { text?: unknown; other?: unknown } };
+      if (typeof data.replies_to !== "string" || data.replied_directly !== true) continue;
+      const subject = data.replies_to;
       const answer = this.#s.rows<{ text: string | null }>(`SELECT a.text FROM ${this.#s.answers} a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.session_key = ? ORDER BY a.outbox_id DESC LIMIT 1`, subject, event.session_key)[0]?.text;
-      for (const text of [parent, answer, data.quoted?.text]) if (typeof text === "string" && text !== "") words.push(text);
+      const prefix = `${event.source}:message:`;
+      const mine = subject.startsWith(prefix)
+        ? this.#s.rows<{ text: string | null }>("SELECT text FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND session_key = ? AND id < ? AND json_extract(principal, '$.id') = json_extract(?, '$.id')", event.source, subject.slice(prefix.length), event.session_key, event.id, event.principal)[0]?.text
+        : undefined;
+      for (const text of [answer, mine, data.quoted?.text]) if (typeof text === "string" && text !== "") words.push(text);
     }
     return words;
   }
