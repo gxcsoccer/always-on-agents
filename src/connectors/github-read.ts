@@ -35,7 +35,7 @@ const ok = (status: number) => status >= 200 && status < 300;
 const ENDED = Symbol("ended");
 /** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
 const OUTCOMES = new RegExp(
-  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)))$`,
+  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
 );
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
@@ -46,29 +46,59 @@ const later = (step: string) => (console.log(JSON.stringify({ event: "github_rea
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
+/**
+ * Which of GitHub's known reasons a refused search (422) was, as one of a fixed few words; any other, "other". Taken
+ * from its messages one by one, as GitHub begins them (what GitHub says can quote the query, so nothing of it is kept,
+ * and words of the query are not taken for a reason).
+ */
+function whyRefused(body: unknown): string {
+  const errors = (body as { errors?: unknown } | null)?.errors;
+  const said = [(body as { message?: unknown } | null)?.message, ...(Array.isArray(errors) ? errors.map((each) => (each as { message?: unknown } | null)?.message) : [])].filter((each): each is string => typeof each === "string");
+  if (said.some((each) => each.startsWith("The listed users and repositories cannot be searched"))) return "cannot be searched";
+  // (Outside what it quotes, in double quotes: that can be the query.)
+  if (said.some((each) => /\bis:issue\b.*\bis:pull-request\b/.test(each.replace(/"[^"]*"/g, "")))) return "type required";
+  return "other";
+}
+
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
 function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
-  if (first.status === 404 || first.status === 410) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
-  if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
+  // A search asked as two is not found only where neither was; one half not answered is not known.
+  if (asked.what === "search" && answers.every((each) => each.status === 404 || each.status === 410)) return { error: "nothing was found" };
+  if (asked.what !== "search" && (first.status === 404 || first.status === 410)) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
   const body = first.body as Record<string, any> | null;
   if (asked.what === "search") {
-    const rows = Array.isArray(body?.items) ? (body!.items as any[]) : undefined;
+    // (One answer, or two where it was asked as one of issues and one of pull requests: all of them, or nothing.)
+    const refused = answers.find((each) => !ok(each.status));
+    if (refused) return later(`answer ${refused.status} ${by}${refused.status === 422 ? ` ${whyRefused(refused.body)}` : ""}`);
+    const bodies = answers.map((each) => each.body as Record<string, any> | null);
+    const halves = bodies.every((each) => Array.isArray(each?.items)) ? bodies.map((each) => each!.items as any[]) : undefined;
     // Rows of this repository only: GitHub may answer with more than was asked for. Where it did, or said less
     // than a whole answer, the search is not said to have been read whole, and its count is not given.
-    if (!rows || rows.some((each) => typeof each?.repository_url !== "string")) return { error: "GitHub's answer to this search could not be read; it is not known what there is" };
-    const items = rows.filter((each) => each.repository_url.toLowerCase() === `${API}/repos/${repo}`);
-    const mixed = items.length !== rows.length;
-    const total = typeof body!.total_count === "number" ? body!.total_count : undefined;
-    const complete = !mixed && body!.incomplete_results === false && total !== undefined && items.length >= total;
+    if (!halves || halves.flat().some((each) => typeof each?.repository_url !== "string")) return { error: "GitHub's answer to this search could not be read; it is not known what there is" };
+    const own = halves.map((half) => half.filter((each) => each.repository_url.toLowerCase() === `${API}/repos/${repo}`));
+    const elsewhere = own.some((half, at) => half.length !== halves[at].length);
+    // Asked as two (issues, then pull requests): each half only of its own kind, and nothing in both. Where GitHub
+    // answered otherwise, each of this repository's rows is kept once, put with its own kind, and no count is added
+    // up, nor is it said to be whole.
+    const strayed = own.length === 2 && (own[0].some((each) => each.pull_request) || own[1].some((each) => !each.pull_request) || new Set(own.flat().map((each) => each.number)).size !== own[0].length + own[1].length);
+    const once = strayed ? [...new Map(own.flat().map((each) => [each.number, each])).values()] : own.flat();
+    const items = strayed ? [...once.filter((each) => !each.pull_request), ...once.filter((each) => each.pull_request)] : once;
+    const mixed = elsewhere || strayed;
+    const counted = bodies.every((each) => Number.isSafeInteger(each!.total_count) && (each!.total_count as number) >= 0);
+    const total = counted ? bodies.reduce((sum, each) => sum + (each!.total_count as number), 0) : undefined;
+    // Whole only where each was read whole.
+    const complete = !mixed && counted && bodies.every((each) => each!.incomplete_results === false && (each!.items as any[]).length >= (each!.total_count as number));
     return {
       repo,
       ...(mixed || total === undefined ? {} : { total }),
       complete,
       ...(complete ? {} : { note: "not every match was read (there are more than one page, or GitHub did not answer whole): what is listed is not all there is" }),
+      ...(answers.length > 1 ? { order: "issues first, then pull requests; not ranked together" } : {}),
       items: items.map((each) => ({ number: each.number, title: each.title, state: each.state, pull_request: Boolean(each.pull_request), url: each.html_url, updated_at: each.updated_at })),
     };
   }
+  if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
   if (asked.what === "issue") {
     const comments = second && ok(second.status) && Array.isArray(second.body) ? (second.body as any[]) : undefined;
     return {

@@ -1055,7 +1055,7 @@ export class GithubGrant extends DurableObject<Env> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     const answers: { status: number; body: unknown }[] = [];
-    for (const path of readPaths(repo, asked)) {
+    for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;
       try {
         answer = await github(held.token, path);
@@ -1435,9 +1435,27 @@ export type ReadAsked = { what: "search"; query: string } | { what: "issue"; num
 export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
-export function readPaths(repo: string, asked: ReadAsked): string[] {
+/**
+ * Whether a search names a kind of thing (issue or pull request), either way, its value quoted or not: as a term of
+ * its own, the qualifier at the term's start. Text in quotes is part of the term it is in, so words being looked
+ * for (or a label's name) that read like one do not count.
+ */
+function namesKind(query: string): boolean {
+  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
+  return terms.some((term) => /^-?(?:is|type):"?(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(term));
+}
+
+export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean } = {}): string[] {
   // (Held to that repository whatever the query names, as the sandbox's searches are; one that is not a query then is asked as a plain search of it.)
-  if (asked.what === "search") return [`/search/issues?${new URLSearchParams({ q: searchOf(asked.query, repo) ?? `repo:${repo}`, advanced_search: "true", per_page: "20" })}`];
+  if (asked.what === "search") {
+    const query = searchOf(asked.query, repo) ?? `repo:${repo}`;
+    // Asked with a person's token of a GitHub App, a search has to say whether it is of issues or of pull requests
+    // (GitHub turns one that does not down with 422). One that says nothing of kinds is asked as two, the whole of it
+    // each time, one held to issues and one to pull requests. One that names a kind anywhere (outside quotes) is
+    // asked once, as it is: GitHub takes two kinds named together as either, so adding one would change what it means.
+    const kinds = as.person && !namesKind(asked.query) ? [`is:issue ${query}`, `is:pull-request ${query}`] : [query];
+    return kinds.map((q) => `/search/issues?${new URLSearchParams({ q, advanced_search: "true", per_page: "20" })}`);
+  }
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];
   return [`/repos/${repo}/contents/${asked.path.split("/").map(encodeURIComponent).join("/")}${asked.ref ? `?${new URLSearchParams({ ref: asked.ref })}` : ""}`];
 }
