@@ -89,9 +89,12 @@ export function ignorable(app: FeishuApp, body: any, chats: ReadonlyMap<string, 
 const placeOf = (app: string, chat: string): Target => ({ connector: "feishu", address: { app_id: app, chat_id: chat } });
 
 /** Tells a chat's Brain how listening stands there, with who is in the chat where it was just turned on. */
-async function tellBrain(env: Env, state: ChatAmbient, members: string[] = [], quiet = false): Promise<void> {
+async function tellBrain(env: Env, state: ChatAmbient, members: string[] = []): Promise<void> {
   const scope: Scope = { tenant: state.tenant, kind: "chat", id: state.chat };
-  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { quiet });
+  // (Ending said in the chat only where the generation ending was told of there, on a card that went out:
+  // it was made to post one, and was marked told, which is only once the card went out.)
+  const told = !state.on && state.announce && state.announced_gen === state.gen - 1;
+  await env.BRAIN.getByName(scopeName(scope)).ambient({ on: state.on, gen: state.gen, retention_ms: state.retention_ms, conf: state.conf, place: placeOf(state.app_id, state.chat) }, members, { told });
 }
 
 export type Answer = { status: number; body: Record<string, unknown> };
@@ -173,9 +176,12 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   // finishing a turning on that was cut short does not show it twice. Where it cannot be sent, turning
   // on is undone, as though it never was: the chat stays one nobody decided for.
   // (Told already, by another turning on of this generation: not told again, and never undone here.)
-  if (state.announced_gen !== state.gen) {
+  // (Without a card where the generation was made so, as the app was set then: it is taken as told all the same, and turning on goes on as one path.)
+  let carded = false;
+  if (state.announced_gen !== state.gen && state.announce) {
     try {
       await announce(env, appId, chat, state);
+      carded = true;
     } catch {
       // (Not undone where the group was told meanwhile by another turning on, or it was turned off: as that left it.)
       if (await registry(env).undoChatAmbient(appId, chat, state.gen)) {
@@ -185,7 +191,12 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
     }
   }
   // (Turned off meanwhile: this generation is over, and so is this turning on.)
-  if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) return overtaken;
+  if (!(await registry(env).markAmbientAnnounced(appId, chat, state.gen))) {
+    // (The card went out for a generation ended before that was heard back: recorded, and its ending said in the chat, as for any told.)
+    const ended = carded ? await registry(env).markAmbientAnnouncedEnded(appId, chat, state.gen) : null;
+    if (ended) await retellOff(env, ended);
+    return overtaken;
+  }
   await tellBrain(env, state, members);
   if (!(await registry(env).markAmbientReady(appId, chat, state.gen))) return overtaken;
   await forgetEverywhere(env, appId);
@@ -242,7 +253,7 @@ export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{
  */
 async function retellOff(env: Env, state: ChatAmbient): Promise<void> {
   await tellBrain(env, state);
-  await registry(env).markAmbientCleared(state.app_id, state.chat, state.gen);
+  await registry(env).markAmbientCleared(state.app_id, state.chat, state.gen, state.announced_gen);
 }
 
 export async function turnOff(env: Env, appId: string, chat: string, decided = true, gen?: number): Promise<ChatAmbient | null> {
@@ -256,7 +267,7 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
   }
   if (state) {
     await tellBrain(env, state);
-    await registry(env).markAmbientCleared(appId, chat, state.gen);
+    await registry(env).markAmbientCleared(appId, chat, state.gen, state.announced_gen);
   }
   return state;
 }
@@ -269,8 +280,8 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
  * someone turned it off, and never without the checks and the card of turning it on by hand. With
  * `backfill` false, only in groups the bot is added to from now on.
  */
-export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true, cursor?: string): Promise<Answer> {
-  const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn);
+export async function allowListening(env: Env, appId: string, allowed: boolean, defaultOn = false, backfill = true, cursor?: string, announce?: boolean): Promise<Answer> {
+  const changed = await registry(env).setFeishuAmbient(appId, allowed, defaultOn, announce);
   if (!changed) return { status: 404, body: { error: "unknown app" } };
   await forgetEverywhere(env, appId);
   // Each chat's Brain told on its own: one that cannot be reached just now does not keep the others
@@ -279,7 +290,7 @@ export async function allowListening(env: Env, appId: string, allowed: boolean, 
   let unreached = 0;
   for (const state of changed.ended)
     await tellBrain(env, state).then(
-      () => registry(env).markAmbientCleared(state.app_id, state.chat, state.gen),
+      () => registry(env).markAmbientCleared(state.app_id, state.chat, state.gen, state.announced_gen),
       () => (unreached += 1),
     );
   if (!changed.default_on) return { status: 200, body: { allowed, default_on: false, ended: changed.ended.length, ...(unreached ? { unreached } : {}) } };

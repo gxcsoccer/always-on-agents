@@ -60,6 +60,8 @@ export interface FeishuApp {
   ambient?: number;
   /** 1 if recording is turned on by itself in a group of the organisation's own as the bot is added to it (and, as this is set, in those it is in already that nobody decided for). */
   ambient_default?: number;
+  /** 1 if turning recording on in a chat posts a card there saying so, with a button to turn it off. Off unless an operator turns it on. */
+  ambient_announce?: number;
 }
 
 /**
@@ -89,6 +91,8 @@ export interface ChatAmbient {
   ready_gen: number;
   /** Goes up with every change of how it is set (how long what is heard is kept): its Brain takes the newest. */
   conf: number;
+  /** Whether the group is told of this generation on a card: as the app was set when the generation was made. */
+  announce: boolean;
 }
 
 /** How long what is heard in a chat is kept, unless whoever turns it on says otherwise; and the longest that may be said. */
@@ -226,6 +230,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("feishu_apps", "group_documents_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "ambient INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("feishu_apps", "ambient_default INTEGER NOT NULL DEFAULT 0");
+    this.#addColumn("feishu_apps", "ambient_announce INTEGER NOT NULL DEFAULT 0");
     // The word on the button of a card that announced recording in a chat: it names the chat, to
     // whoever presses it, and nothing else.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_off_words (word TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat TEXT NOT NULL, created_at INTEGER NOT NULL)");
@@ -239,6 +244,8 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_ambient", "cleared_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "ready_gen INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "conf INTEGER NOT NULL DEFAULT 0");
+    // (1 for every generation from before the setting, all of which were announced on a card; each made since names it.)
+    this.#addColumn("chat_ambient", "announce INTEGER NOT NULL DEFAULT 1");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. */
@@ -370,17 +377,24 @@ export class Registry extends DurableObject<Env> {
    * of the app at once: those are returned, each with its new generation, for their Brains to be
    * told. Null for an app that is not known.
    */
-  async setFeishuAmbient(appId: string, allowed: boolean, defaultOn = false): Promise<{ allowed: boolean; default_on: boolean; ended: ChatAmbient[] } | null> {
-    if (typeof allowed !== "boolean" || typeof defaultOn !== "boolean") throw new Error("allowed and default_on must be true or false");
+  async setFeishuAmbient(appId: string, allowed: boolean, defaultOn = false, announce?: boolean): Promise<{ allowed: boolean; default_on: boolean; ended: ChatAmbient[] } | null> {
+    if (typeof allowed !== "boolean" || typeof defaultOn !== "boolean" || (announce !== undefined && typeof announce !== "boolean")) throw new Error("allowed, default_on and announce must be true or false");
     if (!(await this.feishuApp(appId))) return null;
     return this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ?, ambient_default = ? WHERE app_id = ?", allowed ? 1 : 0, allowed && defaultOn ? 1 : 0, appId);
+      // (Whether a card is posted, where given, in the same write: one save, never half of it.)
+      this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient = ?, ambient_default = ?, ambient_announce = COALESCE(?, ambient_announce) WHERE app_id = ?", allowed ? 1 : 0, allowed && defaultOn ? 1 : 0, announce === undefined ? null : announce ? 1 : 0, appId);
       // Ended now, and any ended before whose Brain has not yet confirmed it emptied what it kept: asked again.
       // (Each chat's decision is left as it was: the app no longer recording is not anyone's decision for a
       // chat, and where nobody decided, recording on by default comes back to it as the app may record again.)
       const ended = allowed ? [] : [...this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1 WHERE app_id = ? AND on_ = 1 RETURNING *", appId).toArray(), ...this.ctx.storage.sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND on_ = 0 AND cleared_gen < gen", appId).toArray()].map(ambientOf).filter((each, at, all) => all.findIndex((other) => other.chat === each.chat) === at);
       return { allowed, default_on: allowed && defaultOn, ended };
     });
+  }
+
+  /** Whether turning recording on in this app's chats posts a card there. Null for an app that is not known. */
+  async setFeishuAmbientAnnounce(appId: string, announce: boolean): Promise<boolean | null> {
+    if (typeof announce !== "boolean") throw new Error("announce must be true or false");
+    return this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient_announce = ? WHERE app_id = ? RETURNING 1", announce ? 1 : 0, appId).toArray().length > 0 ? announce : null;
   }
 
   /** Keeps the word of a card's off button, for the chat it announced recording in. */
@@ -410,8 +424,9 @@ export class Registry extends DurableObject<Env> {
       // A retention not given is the one it has, where it is on; the default where it is turned on now.
       const row = this.ctx.storage.sql
         .exec(
-          `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided) VALUES (?, ?, ?, 1, 1, ?, ?, ?, 1)
+          `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided, announce) VALUES (?, ?, ?, 1, 1, ?, ?, ?, 1, (SELECT ambient_announce FROM feishu_apps WHERE app_id = ?1))
            ON CONFLICT(app_id, chat) DO UPDATE SET
+             announce = CASE WHEN on_ = 1 THEN announce ELSE excluded.announce END,
              retention_ms = CASE WHEN ? IS NOT NULL THEN excluded.retention_ms WHEN on_ = 1 THEN retention_ms ELSE excluded.retention_ms END,
              gen = CASE WHEN on_ = 1 THEN gen ELSE gen + 1 END, by_ = CASE WHEN on_ = 1 THEN by_ ELSE excluded.by_ END,
              at = CASE WHEN on_ = 1 THEN at ELSE excluded.at END, on_ = 1, decided = 1, conf = conf + 1
@@ -468,8 +483,8 @@ export class Registry extends DurableObject<Env> {
       if (was && was.decided !== 0) return "decided";
       const row = this.ctx.storage.sql
         .exec(
-          `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided) VALUES (?, ?, ?, 1, 1, '(default)', ?, ?, 0)
-           ON CONFLICT(app_id, chat) DO UPDATE SET on_ = 1, gen = gen + 1, by_ = '(default)', at = excluded.at, retention_ms = excluded.retention_ms, conf = conf + 1
+          `INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided, announce) VALUES (?, ?, ?, 1, 1, '(default)', ?, ?, 0, (SELECT ambient_announce FROM feishu_apps WHERE app_id = ?1))
+           ON CONFLICT(app_id, chat) DO UPDATE SET on_ = 1, gen = gen + 1, by_ = '(default)', at = excluded.at, retention_ms = excluded.retention_ms, conf = conf + 1, announce = excluded.announce
            RETURNING *`,
           appId,
           chat,
@@ -485,6 +500,17 @@ export class Registry extends DurableObject<Env> {
   /** The group was told, on the card, that recording is on under this generation: from now on its messages are passed on. */
   async markAmbientAnnounced(appId: string, chat: string, gen: number): Promise<boolean> {
     return this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ? WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 1 RETURNING 1", gen, appId, chat, gen).toArray().length > 0;
+  }
+
+  /**
+   * The card for this generation went out, but the generation was ended (and nothing since) before that
+   * was heard back: recorded all the same, so that its ending is said in the chat. The chat as it stands
+   * now; null where it moved on since.
+   */
+  async markAmbientAnnouncedEnded(appId: string, chat: string, gen: number): Promise<ChatAmbient | null> {
+    // (And its Brain owes taking the ending as told, until it confirms: asked again as any ending not confirmed is.)
+    const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET announced_gen = ?, cleared_gen = MIN(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND on_ = 0 AND gen = ? AND announce = 1 AND announced_gen < ? RETURNING *", gen, gen, appId, chat, gen + 1, gen).toArray()[0];
+    return row ? ambientOf(row) : null;
   }
 
   /** The chat's Brain confirmed it is on under this generation, with who was in the chat: turning on is done. */
@@ -515,8 +541,9 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** The chat's Brain confirmed it emptied what it kept, as told it was off under this generation. */
-  async markAmbientCleared(appId: string, chat: string, gen: number): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE chat_ambient SET cleared_gen = MAX(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 0", gen, appId, chat, gen);
+  async markAmbientCleared(appId: string, chat: string, gen: number, announcedGen?: number): Promise<void> {
+    // (`announcedGen`: as the Brain was told it; a card heard back since owes it word again, not settled by this.)
+    this.ctx.storage.sql.exec("UPDATE chat_ambient SET cleared_gen = MAX(cleared_gen, ?) WHERE app_id = ? AND chat = ? AND gen = ? AND on_ = 0 AND (? IS NULL OR announced_gen = ?)", gen, appId, chat, gen, announcedGen ?? null, announcedGen ?? null);
   }
 
   /** Listening in one chat, as it stands; null where it was never turned on. */
@@ -1236,5 +1263,5 @@ export function registry(env: Env) {
 }
 
 function ambientOf(row: Record<string, unknown>): ChatAmbient {
-  return { app_id: String(row.app_id), chat: String(row.chat), tenant: String(row.tenant), on: row.on_ === 1, gen: Number(row.gen), by: (row.by_ as string | null) ?? null, at: (row.at as number | null) ?? null, retention_ms: Number(row.retention_ms), decided: row.decided !== 0, announced_gen: Number(row.announced_gen ?? 0), cleared_gen: Number(row.cleared_gen ?? 0), ready_gen: Number(row.ready_gen ?? 0), conf: Number(row.conf ?? 0) };
+  return { app_id: String(row.app_id), chat: String(row.chat), tenant: String(row.tenant), on: row.on_ === 1, gen: Number(row.gen), by: (row.by_ as string | null) ?? null, at: (row.at as number | null) ?? null, retention_ms: Number(row.retention_ms), decided: row.decided !== 0, announced_gen: Number(row.announced_gen ?? 0), cleared_gen: Number(row.cleared_gen ?? 0), ready_gen: Number(row.ready_gen ?? 0), conf: Number(row.conf ?? 0), announce: row.announce === 1 };
 }

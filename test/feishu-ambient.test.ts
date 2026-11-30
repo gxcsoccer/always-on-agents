@@ -78,6 +78,7 @@ async function listenedChat() {
   await registry().createTenant("acme", "Acme");
   await registry().setFeishuApp("acme", { app_id: app.app_id, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
   await registry().setFeishuAmbient(app.app_id, true);
+  await registry().setFeishuAmbientAnnounce(app.app_id, true);
   feishuFake({ members: ["ou_alice", "ou_bob"] });
   const answer = await admin("POST", ["feishu-apps", app.app_id, "chats", chat, "ambient"], { on: true });
   expect(answer.status).toBe(200);
@@ -90,7 +91,7 @@ async function listenedChat() {
 const admin = async (method: string, path: string[], body: Record<string, unknown> = {}) => (await feishuConnector.admin!({ method, path, url: new URL("https://agent.test/"), body: async () => body }, env as any))!;
 
 /** Feishu, as far as turning listening on asks of it: the app's token, the chat, whether the bot is in it, and its members page by page. */
-type Fake = { tokenFails?: boolean; externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
+type Fake = { duringSend?: () => Promise<unknown>; tokenFails?: boolean; externalFirst?: boolean; factsSeen?: boolean; duringFacts?: () => Promise<unknown>; external?: boolean | Record<string, boolean>; inChat?: boolean; members?: string[]; pages?: number; membersFail?: boolean; sendFails?: boolean; lapseOnce?: boolean; chats?: string[]; chatsUnsure?: boolean };
 /** Messages the stand-in was asked to send, as Feishu would have them: to which chat, of what kind, with what content. */
 const sent: { chat: string; type: string; content: any }[] = [];
 function feishuFake(over: Fake = {}) {
@@ -103,6 +104,8 @@ function feishuFake(over: Fake = {}) {
       if (over.lapseOnce) return (over.lapseOnce = false), Response.json({ code: 99991663, msg: "token invalid" }, { status: 400 });
       const message = JSON.parse(String(init.body));
       sent.push({ chat: message.receive_id, type: message.msg_type, content: JSON.parse(message.content) });
+      // (Sent, and something done before the sender hears so.)
+      if (over.duringSend) await over.duringSend();
       return Response.json({ code: 0, data: { message_id: `om_sent_${sent.length}` } });
     }
     if (url.pathname === "/open-apis/im/v1/chats") {
@@ -187,6 +190,7 @@ describe("turning listening on and off, as an operator", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_untold", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_untold", true);
+    await registry().setFeishuAmbientAnnounce("cli_untold", true);
     feishuFake({ members: ["ou_alice"], sendFails: true });
     const answer = await admin("POST", ["feishu-apps", "cli_untold", "chats", "oc_untold", "ambient"], { on: true });
     expect(answer.status).toBe(409);
@@ -269,7 +273,7 @@ describe("recording on by default, where the operator says so for the app", () =
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     feishuFake({ members: ["ou_alice", "ou_bob"], chats, external });
-    const answer = await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, default_on: defaultOn });
+    const answer = await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, default_on: defaultOn, announce: true });
     expect(answer.status).toBe(200);
     forgetListened(name);
     return { answer: await answer.json(), app: (await registry().feishuApp(name)) as FeishuApp };
@@ -314,6 +318,7 @@ describe("recording on by default, where the operator says so for the app", () =
     await registry().setFeishuApp("acme", { app_id: "cli_def_fill", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     // A group where it was on and was turned off: someone decided for it.
     await registry().setFeishuAmbient("cli_def_fill", true);
+    await registry().setFeishuAmbientAnnounce("cli_def_fill", true);
     await registry().enableChatAmbient("cli_def_fill", "oc_decided", "(operator)");
     await registry().disableChatAmbient("cli_def_fill", "oc_decided");
     feishuFake({ members: ["ou_alice"], chats: ["oc_fresh", "oc_outside", "oc_decided"], external: { oc_outside: true } });
@@ -362,6 +367,7 @@ describe("after review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
   }
   const turnOnByHand = (app: string, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], body);
 
@@ -425,6 +431,7 @@ describe("after Codex's review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -514,6 +521,7 @@ describe("after Codex's second review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -562,6 +570,7 @@ describe("after Codex's third review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_fresh_gen", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_fresh_gen", true, true);
+    await registry().setFeishuAmbientAnnounce("cli_fresh_gen", true);
     const a = (await registry().feishuApp("cli_fresh_gen")) as FeishuApp;
     const added = () => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: "im.chat.member.bot.added_v1", app_id: a.app_id, tenant_key: "t", create_time: String(Date.now()) }, event: { chat_id: "oc_fresh_gen" } });
     const brain = (env as any).BRAIN.getByName("acme:chat:oc_fresh_gen");
@@ -587,6 +596,7 @@ describe("after the outside review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
@@ -646,6 +656,7 @@ describe("after the outside review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_link_told", app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
     await registry().setFeishuAmbient("cli_link_told", true);
+    await registry().setFeishuAmbientAnnounce("cli_link_told", true);
     const link = (env as any).FEISHU_LINKS.getByName("cli_link_told");
     const before = (await link.status()).listening_forgotten ?? 0;
     feishuFake({ members: ["ou_alice"] });
@@ -660,6 +671,7 @@ describe("after Codex's fourth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -718,6 +730,7 @@ describe("after Codex's fifth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_stale_off", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_stale_off", true);
+    await registry().setFeishuAmbientAnnounce("cli_stale_off", true);
     const on = await registry().enableChatAmbient("cli_stale_off", "oc_stale_off", "(operator)");
     await registry().markAmbientAnnounced("cli_stale_off", "oc_stale_off", on.gen);
     // While the old finishing waits on Feishu, recording is turned off and on again, and that is done; Feishu's answer to the old one is stale.
@@ -739,6 +752,7 @@ describe("after Codex's fifth review of #172, in the connector", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: "cli_conf", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient("cli_conf", true);
+    await registry().setFeishuAmbientAnnounce("cli_conf", true);
     const on = await registry().enableChatAmbient("cli_conf", "oc_conf", "(operator)", 2 * 3_600_000);
     const again = await registry().setAmbientRetention("cli_conf", "oc_conf", on.gen, 3 * 3_600_000);
     expect(again.conf).toBeGreaterThan(on.conf);
@@ -774,6 +788,7 @@ describe("after Codex's sixth review of #172: nothing done on what was read befo
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
@@ -834,6 +849,7 @@ describe("after Codex's seventh review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true, defaultOn);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -864,6 +880,7 @@ describe("after Codex's eighth review of #172", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
 
@@ -919,6 +936,7 @@ describe("after the external review of #172 at 738759e", () => {
     await registry().createTenant("acme", "Acme");
     await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
     await registry().setFeishuAmbient(name, true);
+    await registry().setFeishuAmbientAnnounce(name, true);
     return (await registry().feishuApp(name)) as FeishuApp;
   }
   const on = (a: FeishuApp, chat: string, body: Record<string, unknown> = { on: true }) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], body);
@@ -976,5 +994,309 @@ describe("after the external review of #172 at 738759e", () => {
     expect(answer.status).toBe(200);
     expect(answer.body.retention_ms).toBe(3_600_000);
     expect((await brainOf("oc_finish_retention").inspect()).listening).toMatchObject({ on: true, retention_ms: 3_600_000 });
+  });
+});
+
+describe("recording turned on without a card, as the app says (the default)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const on = (a: FeishuApp, chat: string) => admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], { on: true });
+
+  it("turns it on all the way, posting nothing in the chat, unless the app is set to", async () => {
+    const a = await app("cli_quiet");
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await on(a, "oc_quiet")).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_quiet")).toEqual([]);
+    const now = await registry().chatAmbient(a.app_id, "oc_quiet");
+    expect(now).toMatchObject({ on: true, announced_gen: now.gen, ready_gen: now.gen });
+    expect((await (env as any).BRAIN.getByName("acme:chat:oc_quiet").inspect()).listening).toMatchObject({ on: true, gen: now.gen });
+  });
+
+  it("is not turned off where a card could not have been sent, as none is", async () => {
+    const a = await app("cli_quiet_nosend");
+    feishuFake({ members: ["ou_alice"], sendFails: true });
+    expect((await on(a, "oc_quiet_nosend")).status).toBe(200);
+    expect(await registry().chatAmbient(a.app_id, "oc_quiet_nosend")).toMatchObject({ on: true });
+  });
+
+  it("posts the card once the app is set to, and only that is changed by setting it", async () => {
+    const a = await app("cli_loud");
+    feishuFake({ members: ["ou_alice"] });
+    const set = await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true });
+    expect(set.status).toBe(200);
+    expect(await set.json()).toEqual({ announce: true });
+    expect(await registry().feishuApp(a.app_id)).toMatchObject({ ambient: 1, ambient_announce: 1 });
+    sent.length = 0;
+    expect((await on(a, "oc_loud")).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_loud" && each.type === "interactive")).toHaveLength(1);
+    expect((await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: "yes" })).status).toBe(400);
+    expect((await admin("POST", ["feishu-apps", "cli_nobody", "ambient"], { announce: false })).status).toBe(404);
+  });
+});
+
+describe("after Codex's review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const adminIn = async (where: any, path: string[], body: Record<string, unknown>) => (await feishuConnector.admin!({ method: "POST", path, url: new URL("https://agent.test/"), body: async () => body }, where))!;
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("saves allowed and announce together, as one: never one request's half with another's (1)", async () => {
+    const a = await app("cli_one_save");
+    feishuFake({ members: ["ou_alice"] });
+    // While one save is under way, an opposite one is made, whole.
+    const meanwhile = racing("setFeishuAmbientAnnounce", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false, announce: false }));
+    const meanwhileToo = racing("setFeishuAmbient", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false, announce: false }));
+    for (const where of [meanwhile, meanwhileToo]) {
+      expect((await adminIn(where, ["feishu-apps", a.app_id, "ambient"], { allowed: true, announce: true })).status).toBe(200);
+      const now = (await registry().feishuApp(a.app_id)) as FeishuApp;
+      expect(Boolean(now.ambient)).toBe(Boolean(now.ambient_announce));
+    }
+  });
+
+  it("decides whether the group is told as the generation is made, and keeps to it when turning on is finished later (2)", async () => {
+    const a = await app("cli_decided_at_gen");
+    // Set to post a card while this turning on is checking the chat: the generation it makes is told of it.
+    feishuFake({ members: ["ou_alice"], duringFacts: () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true }) });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_at_gen", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_at_gen" && each.type === "interactive")).toHaveLength(1);
+    // A generation made to post a card, cut short before it went out, still posts it when finished after the app stopped posting.
+    const b = await app("cli_kept_at_gen");
+    await admin("POST", ["feishu-apps", b.app_id, "ambient"], { announce: true });
+    const first = await registry().enableChatAmbient(b.app_id, "oc_kept_at_gen", "(operator)");
+    await admin("POST", ["feishu-apps", b.app_id, "ambient"], { announce: false });
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", b.app_id, "chats", "oc_kept_at_gen", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_kept_at_gen" && each.type === "interactive")).toHaveLength(1);
+    expect(await registry().chatAmbient(b.app_id, "oc_kept_at_gen")).toMatchObject({ gen: first.gen, announce: true });
+  });
+
+  it("refuses what it would not do: on-by-default settings without allowed (P2)", async () => {
+    const a = await app("cli_combo");
+    for (const body of [{ announce: true, default_on: true }, { announce: true, backfill: false }, { announce: false, cursor: "x" }]) {
+      const answer = await admin("POST", ["feishu-apps", a.app_id, "ambient"], body);
+      expect(answer.status).toBe(400);
+    }
+    expect(await registry().feishuApp(a.app_id)).toMatchObject({ ambient_announce: 0, ambient_default: 0 });
+  });
+});
+
+describe("after Codex's second review of #177: generations from before the setting", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  // A chat's row as the version before wrote it, which never named announce (and always sent the card).
+  const asBefore = (app: string, chat: string, over: Record<string, number>) =>
+    runInDurableObject((env as any).REGISTRY.getByName("global"), (_i: unknown, state: DurableObjectState) =>
+      state.storage.sql.exec("INSERT INTO chat_ambient (app_id, chat, tenant, on_, gen, by_, at, retention_ms, decided, announced_gen, ready_gen) VALUES (?, ?, 'acme', 1, 1, '(operator)', ?, ?, 1, ?, ?)", app, chat, Date.now(), 24 * 3_600_000, over.announced_gen ?? 0, over.ready_gen ?? 0),
+    );
+  async function app(name: string) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+
+  it("says a generation on and ready from before was announced on a card", async () => {
+    const a = await app("cli_upgraded_ready");
+    await asBefore(a.app_id, "oc_upgraded_ready", { announced_gen: 1, ready_gen: 1 });
+    expect(await registry().chatAmbient(a.app_id, "oc_upgraded_ready")).toMatchObject({ on: true, announce: true });
+  });
+
+  it("finishes a generation from before, cut short before its card, with the card", async () => {
+    const a = await app("cli_upgraded_cut");
+    await asBefore(a.app_id, "oc_upgraded_cut", {});
+    feishuFake({ members: ["ou_alice"] });
+    sent.length = 0;
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_upgraded_cut", "ambient"], { on: true })).status).toBe(200);
+    expect(sent.filter((each) => each.chat === "oc_upgraded_cut" && each.type === "interactive")).toHaveLength(1);
+  });
+});
+
+describe("turning off says nothing in a group that was not told on a card that recording was on", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const offLines = (chat: string) =>
+    runInDurableObject((env as any).BRAIN.getByName(`acme:chat:${chat}`), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+
+  for (const announce of [false, true])
+    it(`${announce ? "says" : "does not say"} it was turned off, by an operator or the app, where the generation was ${announce ? "" : "not "}announced`, async () => {
+      const a = await app(`cli_off_line_${announce}`, announce);
+      feishuFake({ members: ["ou_alice"] });
+      for (const chat of [`oc_off_op_${announce}`, `oc_off_app_${announce}`]) expect((await admin("POST", ["feishu-apps", a.app_id, "chats", chat, "ambient"], { on: true })).status).toBe(200);
+      await admin("POST", ["feishu-apps", a.app_id, "chats", `oc_off_op_${announce}`, "ambient"], { on: false });
+      await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+      for (const chat of [`oc_off_op_${announce}`, `oc_off_app_${announce}`]) {
+        expect((await (env as any).BRAIN.getByName(`acme:chat:${chat}`).inspect()).listening).toMatchObject({ on: false });
+        expect(await offLines(chat)).toHaveLength(announce ? 1 : 0);
+      }
+    });
+});
+
+describe("after Codex's third review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const offLines = (chat: string) => runInDurableObject(brainOf(chat), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+
+  it("says it is off where the card went out, though its Brain was not yet told it was on, and once only (P2a)", async () => {
+    const a = await app("cli_card_then_off", true);
+    feishuFake({ members: ["ou_alice"] });
+    const meanwhile = racing("markAmbientAnnounced", () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false }));
+    expect((await turnOn(meanwhile, a.app_id, "oc_card_then_off", "(operator)")).status).toBe(409);
+    expect(await offLines("oc_card_then_off")).toHaveLength(1);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offLines("oc_card_then_off")).toHaveLength(1);
+  });
+
+  it("says nothing where the generation ending sent no card, whatever its Brain still has of one before (P2b)", async () => {
+    const a = await app("cli_no_card_sent", false);
+    feishuFake({ members: ["ou_alice"] });
+    expect((await admin("POST", ["feishu-apps", a.app_id, "chats", "oc_no_card_sent", "ambient"], { on: true })).status).toBe(200);
+    // Off in the registry, its Brain not told; then on again under a generation that is to post a card, cut short before it did.
+    await registry().disableChatAmbient(a.app_id, "oc_no_card_sent", true);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { announce: true });
+    await registry().enableChatAmbient(a.app_id, "oc_no_card_sent", "(operator)");
+    expect((await brainOf("oc_no_card_sent").inspect()).listening).toMatchObject({ on: true });
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offLines("oc_no_card_sent")).toHaveLength(0);
+  });
+});
+
+describe("after Codex's fourth review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  async function app(name: string, announce: boolean) {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: name, app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", name, "ambient"], { allowed: true, announce })).status).toBe(200);
+    return (await registry().feishuApp(name)) as FeishuApp;
+  }
+  const brainOf = (chat: string) => (env as any).BRAIN.getByName(`acme:chat:${chat}`);
+  const outbox = (chat: string) => runInDurableObject(brainOf(chat), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem, text FROM outbox WHERE idem LIKE 'listening:%'").toArray());
+
+  it("says it is off where the card went out and the generation was ended before its sending was heard back, once (3)", async () => {
+    const a = await app("cli_sent_unheard", true);
+    feishuFake({ members: ["ou_alice"], duringSend: () => admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false }) });
+    expect((await turnOn(env as any, a.app_id, "oc_sent_unheard", "(operator)")).status).toBe(409);
+    const offs = async () => (await outbox("oc_sent_unheard")).filter((each: any) => /:off$/.test(each.idem));
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", a.app_id, "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
+  });
+});
+
+describe("after Codex's fifth review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("keeps the off line owed for a card heard back late until its Brain took it, where telling it failed (once, however often asked again)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_late_told_fail", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"], duringSend: () => admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false }) });
+    // This turning on's own word to the chat's Brain fails, once.
+    let failed = false;
+    const real = (env as any).BRAIN;
+    const brainDown = Object.defineProperty(Object.create(env as any), "BRAIN", {
+      value: {
+        getByName: (name: string) =>
+          new Proxy(real.getByName(name), {
+            get(target, key) {
+              if (key === "ambient" && !failed)
+                return async () => {
+                  failed = true;
+                  throw new Error("the Brain could not be reached just then");
+                };
+              return target[key];
+            },
+          }),
+      },
+    });
+    await turnOn(brainDown, "cli_late_told_fail", "oc_late_told_fail", "(operator)").catch(() => undefined);
+    expect(failed).toBe(true);
+    const offs = () => runInDurableObject(real.getByName("acme:chat:oc_late_told_fail"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(await offs()).toHaveLength(0);
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "ambient"], { allowed: false });
+    await admin("POST", ["feishu-apps", "cli_late_told_fail", "chats", "oc_late_told_fail", "ambient"], { on: false });
+    expect(await offs()).toHaveLength(1);
+  });
+});
+
+describe("after Codex's seventh review of #177", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("does not let a silent ending's late confirmation settle the off line a card heard back since owes (once, however often asked again)", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_late_confirm", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"] });
+    // Turned on to post a card; the card is on its way.
+    await registry().enableChatAmbient("cli_late_confirm", "oc_late_confirm", "(operator)");
+    // The app is disallowed. Its Brain takes the ending silently; before its confirmation is written back,
+    // the card is heard back as gone out (and its Brain could not be told of that just then).
+    const real = (env as any).REGISTRY;
+    let fired = false;
+    const delayed = Object.defineProperty(Object.create(env as any), "REGISTRY", {
+      value: {
+        getByName: (name: string) =>
+          new Proxy(real.getByName(name), {
+            get(target, key) {
+              if (key !== "markAmbientCleared" || fired) return target[key];
+              return async (...args: unknown[]) => {
+                fired = true;
+                expect(await registry().markAmbientAnnouncedEnded("cli_late_confirm", "oc_late_confirm", 1)).not.toBeNull();
+                return target[key](...args);
+              };
+            },
+          }),
+      },
+    });
+    await feishuConnector.admin!({ method: "POST", path: ["feishu-apps", "cli_late_confirm", "ambient"], url: new URL("https://agent.test/"), body: async () => ({ allowed: false }) }, delayed);
+    expect(fired).toBe(true);
+    const offs = () => runInDurableObject((env as any).BRAIN.getByName("acme:chat:oc_late_confirm"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(await offs()).toHaveLength(0);
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: false });
+    expect(await offs()).toHaveLength(1);
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "ambient"], { allowed: false });
+    await admin("POST", ["feishu-apps", "cli_late_confirm", "chats", "oc_late_confirm", "ambient"], { on: false });
+    expect(await offs()).toHaveLength(1);
+  });
+});
+
+describe("after the outside review of #177 at 768a376", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("records a card heard back late for an ended generation once: a second receipt changes nothing settled", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_twice_late", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    expect((await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: true, announce: true })).status).toBe(200);
+    feishuFake({ members: ["ou_alice"] });
+    await registry().enableChatAmbient("cli_twice_late", "oc_twice_late", "(operator)");
+    await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: false });
+    const first = await registry().markAmbientAnnouncedEnded("cli_twice_late", "oc_twice_late", 1);
+    expect(first).toMatchObject({ announced_gen: 1, gen: 2 });
+    await admin("POST", ["feishu-apps", "cli_twice_late", "ambient"], { allowed: false });
+    expect(await registry().chatAmbient("cli_twice_late", "oc_twice_late")).toMatchObject({ cleared_gen: 2 });
+    expect(await registry().markAmbientAnnouncedEnded("cli_twice_late", "oc_twice_late", 1)).toBeNull();
+    expect(await registry().chatAmbient("cli_twice_late", "oc_twice_late")).toMatchObject({ cleared_gen: 2 });
+    const offs = await runInDurableObject((env as any).BRAIN.getByName("acme:chat:oc_twice_late"), (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off'").toArray());
+    expect(offs).toHaveLength(1);
   });
 });
