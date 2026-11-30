@@ -57,6 +57,8 @@ const world = {
   deleted: new Set<number>(),
   /** Issues and comments GitHub answers 404 for although they are there (it does that at times), by "repo#number" or comment id. */
   hidden: new Set<string>(),
+  /** GitHub no longer takes the token as an issue is closed or a comment deleted. */
+  refuseWrite: false,
   comments: [] as { repo: string; number: number; id: number; html_url: string; body: string; user: { id: number } }[],
   /** Every comment asked of GitHub. */
   commentWrites: [] as { repo: string; number: number; body: any; bearer: string }[],
@@ -119,6 +121,7 @@ function installWorld() {
   world.searchLeaks = false;
   world.deleted.clear();
   world.hidden.clear();
+  world.refuseWrite = false;
   world.noInline = false;
   world.searchRefused = "";
   world.searchHalf = undefined;
@@ -314,6 +317,7 @@ function installWorld() {
       const where = world.repos.get(name);
       const found = world.comments.find((each) => each.repo === name && each.id === id && !world.deleted.has(id) && !world.hidden.has(String(id)));
       if (!where || !found || (!tenant && where.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+      if ((init?.method ?? "GET") === "DELETE" && world.refuseWrite) return Response.json({ message: "Bad credentials" }, { status: 401 });
       if ((init?.method ?? "GET") === "DELETE") {
         if (found.user.id !== user?.account) return Response.json({ message: "Must have admin rights" }, { status: 403 });
         world.deleted.add(id);
@@ -333,6 +337,7 @@ function installWorld() {
       if (!one[3] && world.looked.has(`${name}#${number}`)) return new Response(null, { status: world.looked.get(`${name}#${number}`)!, headers: { location: "https://api.github.com/repositories/1/issues/1" } });
       // Closed by whoever wrote it (or one who may write there).
       if (!one[3] && world.hidden.has(`${name}#${number}`)) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (!one[3] && init?.method === "PATCH" && world.refuseWrite) return Response.json({ message: "Bad credentials" }, { status: 401 });
       if (!one[3] && init?.method === "PATCH") {
         if (issue.user.id !== user?.account) return Response.json({ message: "Must have push access" }, { status: 403 });
         Object.assign(issue, JSON.parse(String(init.body)));
@@ -4775,6 +4780,51 @@ describe("taking back what was done on GitHub as the person who asked (github_un
     await alone.says("再撤回一次");
     expect(theOne().error).toContain("cannot see that repository");
     expect(JSON.stringify(theOne())).not.toContain("acme/core/issues");
+  });
+
+  it("does not take back what was made under an earlier giving of her authorisation, also as the same account, nor say it was taken back before", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    model.replies([opens(PUBLIC, "上次授权建的", "正文")], ...done("建好了"));
+    await alone.says(`在 ${PUBLIC} 提个 issue：上次授权建的`);
+    const made = world.issues.find((each) => each.title === "上次授权建的")!;
+    model.replies([opens(PUBLIC, "撤回过的那个", "正文")], ...done("建好了"));
+    await alone.says(`在 ${PUBLIC} 提个 issue：撤回过的那个`);
+    const undone = world.issues.find((each) => each.title === "撤回过的那个")!;
+    model.replies([undo(undone.html_url)], ...done("关了"));
+    await alone.says("撤回刚才那个 issue");
+    expect(theOne()).toMatchObject({ undone: true });
+    // She gives it anew, as the same account: another giving (its mark is another), the same count of givings.
+    await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+      const kept = (await state.storage.get<any>("grant"))!;
+      await state.storage.put("grant", { ...kept, grant: { ...kept.grant, mark: "another-giving-mark" } });
+    });
+    for (const url of [made.html_url, undone.html_url]) {
+      model.replies([undo(url)], ...done("不行"));
+      await alone.says("撤回那个 issue");
+      expect(theOne().error).toContain("authorisation it was made under");
+    }
+    expect(made.state).toBeUndefined();
+  });
+
+  it("says the authorisation changed, and changes nothing, where GitHub no longer takes it as the issue is closed or the comment deleted", async () => {
+    const ann = await (async (p) => (await authorised(p), p))(someone());
+    const alone = ann.at();
+    reported(PUBLIC, 7, "提醒的时区不对");
+    model.replies([opens(PUBLIC, "关闭时被拒", "正文")], ...done("建好了"));
+    await alone.says(`在 ${PUBLIC} 提个 issue：关闭时被拒`);
+    const issue = world.issues.find((each) => each.title === "关闭时被拒")!;
+    model.replies([comments(PUBLIC, 7, "删除时被拒")], ...done("评论了"));
+    await alone.says(`在 ${PUBLIC}#7 评论：删除时被拒`);
+    const comment = world.comments.at(-1)!;
+    world.refuseWrite = true;
+    for (const url of [issue.html_url, comment.html_url]) {
+      model.replies([undo(url)], ...done("不行"));
+      await alone.says("撤回");
+      expect(theOne().error).toContain("authorisation it was made under");
+    }
+    expect(issue.state).toBeUndefined();
+    expect(world.deleted.has(comment.id)).toBe(false);
   });
 
   it("makes what is asked for after she has authorised as another account as that account, and does not take back what was made as the earlier one", async () => {
