@@ -32,16 +32,17 @@ const clip = (text: unknown) => {
 };
 const ok = (status: number) => status >= 200 && status < 300;
 /**
- * Not known just now, with which step it was (no words of what was asked or read): said to the model, and logged for
- * whoever operates this, so that "not just now" can be told apart from step to step.
+ * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
+ * that one "not just now" can be told from another; the model is told only what it was told before, since a step
+ * can say something of a repository the asker has not yet been shown to be able to read.
  */
-const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, step });
+const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER });
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
-function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[]): Record<string, unknown> {
+function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
   if (first.status === 404 || first.status === 410) return { error: asked.what === "file" ? "there is no such file there" : asked.what === "issue" ? "there is no issue or pull request of that number there" : "nothing was found" };
-  if (!ok(first.status)) return later(`answer ${first.status}`);
+  if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
   const body = first.body as Record<string, any> | null;
   if (asked.what === "search") {
     const rows = Array.isArray(body?.items) ? (body!.items as any[]) : undefined;
@@ -156,7 +157,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (open === "later") return later("public probe");
   if (open) {
     const answers = await readWith(undefined, paths);
-    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers));
+    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
   // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
   if (scope.kind === "chat" && repository !== "not_connected") {
@@ -169,7 +170,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
       const answers = await readWith(token.token, paths);
       if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
-      return bounded(shaped(repo, asked, answers));
+      return bounded(shaped(repo, asked, answers, "installation"));
     }
   }
   // Otherwise as the person who asked, with their own authorisation: in their private chat, or in a chat that is the
@@ -195,7 +196,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     } catch {
       // Not known.
     }
-    if (is !== "internal") return { error: is === "external" ? "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" : LATER, ...(is === "external" ? {} : later("chat")) };
+    if (is === "unknown") return later("chat");
+    if (is !== "internal") return { error: is === "external" ? "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" : LATER };
   }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
   const name = await grantName(who);
@@ -230,7 +232,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
-  return bounded(shaped(repo, asked, done.answers));
+  return bounded(shaped(repo, asked, done.answers, "person"));
 }
 
 export const githubRead: ConnectorTool = {
