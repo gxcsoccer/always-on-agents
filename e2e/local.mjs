@@ -135,11 +135,14 @@ const scenarios = {
     async run(base) {
       const p = await person(base);
       const m = mark();
-      const sent = await p.says(`20 秒后提醒我，提醒的话里带上这个标记：${m}。现在先只回一个字：好，不要带标记`);
+      const sent = await p.says(`20 秒后提醒我一次，定时器的备注和提醒的话里都带上这个标记：${m}。现在先只回一个字：好，不要带标记`);
       // A timer set for later, and a message bearing the mark that the Worker made once it was due: not one said at once.
       let timer;
       for (const end = Date.now() + 60_000; Date.now() < end && !timer; ) {
-        timer = ((await p.scope()).timers ?? []).find((t) => t.due_at >= sent + 10_000);
+        // (This run's own: the one, set once, whose note bears its mark.)
+        const mine = ((await p.scope()).timers ?? []).filter((t) => String(t.note ?? "").includes(m) && t.every_s == null);
+        if (mine.length > 1) return { ok: false, timers: mine.length };
+        timer = mine.find((t) => t.due_at >= sent + 10_000);
         if (!timer) await new Promise((done) => setTimeout(done, 1_000));
       }
       const found = timer ? await p.hears((each) => each.text.includes(m) && each.at >= timer.due_at, { within: 120_000 }) : undefined;
