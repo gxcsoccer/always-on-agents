@@ -968,9 +968,23 @@ describe("the outbox, by itself", () => {
         // Begun under the earlier version: attempted, with no word back, and no encoding on record.
         set("msg:old", { started: 1, uncertain: 1, wire: null });
         await outbox.flush();
-        expect(delivered.map((each) => [each.message.idem, each.message.encoding])).toEqual([["msg:new", 3], ["msg:old", 0]]);
-        expect(row("msg:new").wire).toBe(3);
+        expect(delivered.map((each) => [each.message.idem, each.message.encoding])).toEqual([["msg:new", 4], ["msg:old", 0]]);
+        expect(row("msg:new").wire).toBe(4);
         expect(row("msg:old").wire).toBe(0);
+      });
+    });
+
+    it("keeps a message begun under the third encoding at the third, every attempt, while a new one is sent under the fourth", async () => {
+      await within(async ({ outbox, row, set, delivered, store }) => {
+        outbox.enqueue("msg:third", SESSION, null, "已建好 <at user_id=\"all\"></at>", undefined, undefined, {});
+        set("msg:third", { started: 1, uncertain: 1, wire: 3 });
+        await outbox.flush();
+        store.sql.exec("UPDATE outbox SET status = 'pending', next_at = 0 WHERE idem = 'msg:third'");
+        await outbox.flush();
+        outbox.enqueue("msg:fourth", SESSION, null, "已建好 <at user_id=\"all\"></at>", undefined, undefined, {});
+        await outbox.flush();
+        expect(delivered.map((each) => [each.message.idem, each.message.encoding])).toEqual([["msg:third", 3], ["msg:third", 3], ["msg:fourth", 4]]);
+        expect(row("msg:third").wire).toBe(3);
       });
     });
 

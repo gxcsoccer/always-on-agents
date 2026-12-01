@@ -925,7 +925,11 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   const toRemind = scope.kind === "chat" && chatId && !only && !card && current ? [...new Set(message.mention ?? [])].filter((id) => /^[A-Za-z0-9_-]{1,100}$/.test(id) && id.toLowerCase() !== "all") : [];
   const at = (id: string) => `<at user_id="${id}"></at>`;
   // (From the second encoding on, emphasis that full-width punctuation would have kept from holding is made to hold.)
-  let words = current && message.authored ? quiet((message.encoding ?? 0) >= 2 ? emphasised(message.text) : message.text) : message.text;
+  // Every mention in the words is made inert: the agent's, and from the fourth encoding on the system's fixed words too,
+  // which can carry text from outside (a GitHub title, a repository's name). Only then is whom it reminds put in. (A
+  // message begun under an earlier encoding is sent as it was, so that every attempt sends the very same thing.)
+  const inert = (message.encoding ?? 0) >= 4 || (current && message.authored);
+  let words = inert ? quiet(current && message.authored && (message.encoding ?? 0) >= 2 ? emphasised(message.text) : message.text) : message.text;
   // From the third encoding on: where the words name someone it reminds by the very name the one
   // who asked wrote for them, the mention stands there, once, and not before the words as well.
   // Not where anything in the words is shown as code: a mention inside that is shown as it is
