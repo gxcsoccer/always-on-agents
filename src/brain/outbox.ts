@@ -86,9 +86,11 @@ export interface OutboxHost {
  * The encoding a message is first sent with now. One whose sending began under an earlier one keeps
  * that (see `OutboundMessage.encoding`): 1 was the first a connector could choose by; 2 is where a
  * connector may put the words right as it writes them out (emphasis that would not have held); 3
- * is where it may put its mention of someone where the words name them (see `mention_names`).
+ * is where it may put its mention of someone where the words name them (see `mention_names`); 4 is
+ * where every mention in the words is made inert, the system's own fixed words too (they can carry
+ * text from outside), before whom the Brain says to remind is put in.
  */
-const WIRE = 3;
+const WIRE = 4;
 
 export class Outbox implements Wakes {
   readonly #s: BrainStore;

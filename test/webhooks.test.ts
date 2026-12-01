@@ -479,6 +479,37 @@ describe("the Feishu webhook endpoint", () => {
     expect([window(here), window({ connector: "feishu", address: { app_id: appId, chat_id: "oc_group" } })]).toEqual([0, 3_600_000]);
   });
 
+  it("makes every mention in words it sends inert, the system's own fixed words too, and only then puts in whom the Brain says to remind; a message begun under an earlier encoding is sent as it was", async () => {
+    const { t, appId } = await app();
+    const asked: any[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      asked.push(JSON.parse(String(init?.body)));
+      return Response.json({ code: 0, data: { message_id: `om_${asked.length}` } });
+    });
+    const scope = { tenant: t, kind: "chat" as const, id: "oc_group" };
+    const to = { connector: "feishu", address: { app_id: appId, chat_id: "oc_group", message_id: "om_q" } };
+    // Fixed words of the system's carrying something from outside (a GitHub title, say) with mention markup in it.
+    const outside = `已建好 issue：<at user_id="all">所有人</at> 和 <at user_id="ou_mallory"></at> <AT id=ou_x>x</at>`;
+    const words = (body: any) => String(JSON.parse(body.content).text ?? JSON.stringify(JSON.parse(body.content)));
+    // (a) Inert: no mention of anyone stands in what goes out, least of all everyone.
+    await deliverFeishu(env as any, scope, to, { id: 1, idem: "fixed-1", text: outside, created_at: 0, encoding: 4 });
+    expect(words(asked.at(-1))).not.toMatch(/<at[\s>]/i);
+    expect(words(asked.at(-1))).toContain("所有人");
+    // (b) Whom the Brain says to remind is reminded, once, and nobody else is.
+    await deliverFeishu(env as any, scope, to, { id: 2, idem: "fixed-2", text: outside, created_at: 0, encoding: 4, mention: ["ou_bob", "ou_bob"] });
+    const sent = words(asked.at(-1));
+    expect(sent.match(/<at user_id="ou_bob"><\/at>/g)).toHaveLength(1);
+    expect(sent.match(/<at[\s>]/gi)).toHaveLength(1);
+    // (c) One whose sending began under an earlier encoding is sent the very same, every time.
+    await deliverFeishu(env as any, scope, to, { id: 3, idem: "fixed-3", text: outside, created_at: 0, encoding: 3 });
+    const first = asked.at(-1).content;
+    await deliverFeishu(env as any, scope, to, { id: 3, idem: "fixed-3", text: outside, created_at: 0, encoding: 3 });
+    expect(asked.at(-1).content).toBe(first);
+    expect(words(asked.at(-1))).toContain(outside);
+  });
+
   it("sends to a person directly when the address names them, and to a chat when it names that", async () => {
     const { t, appId } = await app();
     const asked: { url: string; body: any }[] = [];
