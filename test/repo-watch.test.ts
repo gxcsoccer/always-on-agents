@@ -33,6 +33,8 @@ const world = {
   /** Chats the bot is not in, chats with people from outside in them, and whether the chat service answers. */
   left: new Set<string>(),
   external: new Set<string>(),
+  /** Chats the chat service says are another organisation's. */
+  foreign: new Set<string>(),
   chatsDown: false,
   githubDown: false,
   /** GitHub holds every read off with its rate limit. */
@@ -48,8 +50,11 @@ const world = {
   installationGone: false,
   /** What the App itself asks for (its registration), apart from what its installation accepted. */
   appLevel: { events: ["issues", "pull_request", "issue_comment"], permissions: { issues: "write", pull_requests: "write", metadata: "read", contents: "write" } as Record<string, string> },
-  /** Cards written over, by message id, with what they say now. */
+  /** Cards written over, by message id, with what they say now; and whether writing one over fails. */
   patched: new Map<string, string>(),
+  patchDown: false,
+  /** GitHub does not answer for the App itself. */
+  appDown: false,
   /** Every request made of GitHub, as method and path. */
   asked: [] as string[],
   /** How often the chat service was asked about a chat. */
@@ -75,6 +80,7 @@ function installWorld() {
   world.chatAsks = 0;
   world.left.clear();
   world.external.clear();
+  world.foreign.clear();
   world.chatsDown = false;
   world.githubDown = false;
   world.rateLimited = false;
@@ -86,6 +92,8 @@ function installWorld() {
   world.installationGone = false;
   world.appLevel = { events: ["issues", "pull_request", "issue_comment"], permissions: { issues: "write", pull_requests: "write", metadata: "read", contents: "write" } };
   world.patched.clear();
+  world.patchDown = false;
+  world.appDown = false;
   forgetAppSetup();
   world.items.clear();
   world.repos.clear();
@@ -94,6 +102,7 @@ function installWorld() {
   world.repos.set("acme/core", { id: 502, full_name: "acme/core", private: true, owner: 7, created_at: old, installation: INSTALLATION });
   world.repos.set("acme/vault", { id: 503, full_name: "acme/vault", private: true, owner: 7, created_at: old, installation: INSTALLATION });
   // (Reached only through the App: no test gives it a webhook of its own.)
+  world.repos.set("acme/site2", { id: 506, full_name: "acme/site2", private: false, owner: 7, created_at: old, installation: INSTALLATION });
   world.repos.set("acme/board", { id: 505, full_name: "acme/board", private: false, owner: 7, created_at: old, installation: INSTALLATION });
   world.repos.set("solo/hooked", { id: 601, full_name: "solo/hooked", private: false, owner: 9, created_at: old });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -106,8 +115,9 @@ function installWorld() {
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat) world.chatAsks++;
-      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: world.foreign.has(chat[1]) ? "elsewhere" : ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       const patch = /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname);
+      if (patch && method === "PATCH" && world.patchDown) return Response.json({ code: 99991400, msg: "busy" }, { status: 500 });
       if (patch && method === "PATCH") {
         world.patched.set(patch[1], String(body.content ?? ""));
         return Response.json({ code: 0, data: {} });
@@ -149,6 +159,7 @@ function installWorld() {
       const to = wanted.permissions?.issues && wanted.permissions?.pull_requests ? "read" : wanted.permissions?.issues ? "issues" : wanted.permissions?.pull_requests ? "pulls" : "public";
       return Response.json({ token: `ghs_${minted[1]}_${to}_${covered[0].id}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private, visibility: each.private ? "private" : "public" })) }, { status: 201 });
     }
+    if (asApp && url.pathname === "/app" && world.appDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (asApp && url.pathname === "/app") return Response.json({ slug: "watch-app", owner: { login: "acme-ops", type: "Organization" }, events: world.appLevel.events, permissions: world.appLevel.permissions });
     if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) {
       if (world.installationGone) return Response.json({ message: "Not Found" }, { status: 404 });
@@ -373,7 +384,7 @@ describe("a new issue or pull request said in a chat that watches the repository
 });
 
 describe("whether a chat may still be told, looked at afresh as each thing is said", () => {
-  it("goes on for a public repository in a chat that takes in outsiders, and ends for a private one there", async () => {
+  it("ends, public or not, in a chat that has come to take in outsiders: nothing more is said there", async () => {
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
     expect((await watch(chat, "acme/site")).ok).toBe(true);
@@ -384,10 +395,59 @@ describe("whether a chat may still be told, looked at afresh as each thing is sa
     await signed(open.event, open.payload);
     await signed(closed.event, closed.payload);
     await settle(chat);
-    expect(textsTo(chat)).toEqual([expect.stringContaining(open.item.title)]);
-    const kept = await registry().repoWatches(TENANT, chat);
-    expect(kept.find((each: any) => each.repo_id === 501)).toMatchObject({ status: "active" });
-    expect(kept.find((each: any) => each.repo_id === 502)).toMatchObject({ status: "ended", ended_reason: expect.any(String) });
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended", "ended", "ended"]);
+  });
+
+  it("ends every watch of the chat at once, when one thing being said finds it has come to take in outsiders", async () => {
+    const chat = newChat();
+    world.repos.set("acme/docs", { id: 515, full_name: "acme/docs", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    expect((await watch(chat, "acme/docs")).ok).toBe(true);
+    const one = opened("acme/site", "issue");
+    await signed(one.event, one.payload);
+    world.external.add(chat);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended", "ended", "ended"]);
+  });
+
+  it("decides nothing, and ends nothing, where the chat service says the chat is another organisation's", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.foreign.add(chat);
+    const unseen = await watch(chat, "acme/no-such-repo");
+    for (const outsiders of [false, true]) {
+      if (outsiders) world.external.add(chat);
+      expect(await watch(chat, "acme/site")).toEqual(JSON.parse(JSON.stringify(unseen).replaceAll("acme/no-such-repo", "acme/site")));
+      const one = opened("acme/site", "issue");
+      await signed(one.event, one.payload);
+      await settle(chat);
+      expect(textsTo(chat)).toEqual([]);
+      expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["active", "active"]);
+    }
+  });
+
+  it("says a chat that never watched anything watches nothing", async () => {
+    const chat = newChat();
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_empty", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual(["这个群目前没有关注任何仓库。"]);
+  });
+
+  it("is not set, nor its list given, in a chat with outsiders in it, and says why: whatever it had there has ended", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.external.add(chat);
+    const asked = await watch(chat, "solo/hooked");
+    expect(asked.ok).not.toBe(true);
+    expect(asked.error).toMatch(/organisation's own/);
+    const stopped = (await githubWatchRepo.run(context(chat, "@bot 不再关注 acme/site"), { action: "unwatch", repository: "acme/site", kinds: null })) as any;
+    expect(stopped).toEqual(asked);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended"]);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_outside", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining("组织外")]);
   });
 
   it("does not say what was waiting once a public repository has been made private and the chat is not linked to it", async () => {
@@ -1129,7 +1189,7 @@ describe("after Codex's review of #204 at 5d82e75", () => {
     world.githubDown = true;
     const answer = await stop(chat, "acme/gone1");
     expect(answer.ok).not.toBe(true);
-    expect(answer.error).toMatch(/nothing was set or stopped/);
+    expect(answer.error).toMatch(/cannot be made out from here just now/);
     expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
   });
 
@@ -1392,6 +1452,209 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
       expect(await rows(chat)).toEqual([]);
       expect(textsTo(chat).at(-1)).toMatch(/没有设成/);
     }
+  });
+
+  it("does not start a watch whose repository its installation no longer covers, and keeps it waiting (Codex's review of 4c45f52, 1)", async () => {
+    lacking();
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    // Taken off the installation meanwhile: the App's word of it would not reach here, whatever it is sent.
+    world.repos.get("acme/board")!.installation = undefined;
+    ticked();
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect(await rows(chat)).toEqual(["acme/board:issue:waiting", "acme/board:pr:waiting"]);
+    expect(textsTo(chat).join("\n")).not.toMatch(/已开始关注/);
+  });
+
+  it("says a watch started once, though handing it to the chat failed at first (Codex's review of 4c45f52, 2)", async () => {
+    lacking();
+    const chat = newChat();
+    await watch(chat, "acme/board", ["issue"]);
+    await settleAll(chat);
+    ticked();
+    await installationEvent("new_permissions_accepted");
+    // The chat's Brain cannot be reached as the watch starts: what is to be said of it is kept with the start, and said later.
+    const real = (env as any).BRAIN.getByName.bind((env as any).BRAIN);
+    const spy = vi.spyOn((env as any).BRAIN, "getByName").mockImplementation((name: unknown) => (String(name).endsWith(`:chat:${chat}`) ? { watchState: async () => { throw new Error("not reached"); } } : real(name)));
+    await registryNow();
+    spy.mockRestore();
+    expect(await rows(chat)).toEqual(["acme/board:issue:active"]);
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE watch_notices SET next_at = 0"));
+    await settleAll(chat);
+    expect(textsTo(chat).filter((each) => /已开始关注/.test(each))).toHaveLength(1);
+  });
+
+  it("says a kind's wait ran out though another kind of the repository is watched, and only of the kinds still waiting (Codex's review of 4c45f52, 3)", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/board", ["issue"]);
+    world.appEvents = ["issues", "issue_comment"];
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    await watch(chat, "acme/board", ["issue", "pr"]);
+    await settleAll(chat);
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE chat_repo_watches SET until = 1 WHERE status = 'waiting'"));
+    await settleAll(chat);
+    expect(textsTo(chat).at(-1)).toMatch(/PR/);
+    expect(textsTo(chat).at(-1)).toMatch(/不再等/);
+    // Both waiting, then only the pull requests wanted, before what is missing is said: it is said of them alone.
+    const other = newChat();
+    lacking();
+    await watch(other, "acme/board");
+    await watch(other, "acme/board", ["pr"]);
+    await settleAll(other);
+    const said = textsTo(other).find((each) => /最多等 7 天/.test(each));
+    expect(said).toMatch(/的 PR，/);
+    expect(said).not.toMatch(/issue/);
+  });
+
+  it("puts cards only before whoever is a contact now, and says the operator was told only of them (Codex's review of 4c45f52, 4)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    // Replaced before the card went: it goes to the new one only.
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: "ou_ops2" }]);
+    await settleAll(chat);
+    expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(0);
+    expect(world.sent.filter((each) => each.to === "ou_ops2")).toHaveLength(1);
+    // Nobody now: the chat is not told that anyone was.
+    await registry().setOperatorContacts([]);
+    const other = newChat();
+    await watch(other, "acme/board");
+    await settleAll(other);
+    expect(textsTo(other).at(-1)).not.toMatch(/已通知部署方/);
+    expect(textsTo(other).at(-1)).toMatch(/请转告/);
+  });
+
+  it("counts no chats on the card once it is done, and says when it looks again (Codex's review of 4c45f52, 5)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await watch(chat, "acme/site2");
+    await settleAll(chat);
+    const card = world.sent.find((each) => each.to === OPS)!.text;
+    expect(card).toMatch(/1 个群在等/);
+    expect(card).toMatch(/下次自动检查/);
+    ticked();
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    const done = [...world.patched.values()].at(-1)!;
+    expect(done).toMatch(/已生效/);
+    expect(done).not.toMatch(/\d+ 个群/);
+  });
+
+  it("stops a chat's watches, waiting ones too, once it has people from outside in it, and says nothing late of them (#224)", async () => {
+    world.installPermissions = { issues: "read", metadata: "read" };
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core");
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:waiting"]);
+    world.external.add(chat);
+    await settleAll(chat);
+    expect((await registry().repoWatches(TENANT, chat)).every((each: any) => each.status === "ended")).toBe(true);
+    world.installPermissions = { issues: "read", pull_requests: "read", metadata: "read" };
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect(textsTo(chat).join("\n")).not.toMatch(/已开始关注|最多等 7 天|installations/);
+  });
+
+  it("writes the card over once nobody waits, though the first try fails, and sends a new one for the same gap later (review of 4c45f52, 1)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(1);
+    world.patchDown = true;
+    await githubWatchRepo.run(context(chat, "@bot 别再提醒 acme/board 了"), { action: "unwatch", repository: "acme/board", kinds: null });
+    await registryNow();
+    expect([...world.patched.values()].join("\n")).not.toMatch(/已无群在等/);
+    world.patchDown = false;
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE setup_cards SET next_at = 0"));
+    await registryNow();
+    expect([...world.patched.values()].at(-1)).toMatch(/已无群在等/);
+    // Let go once it said so: another chat waiting on the same is told afresh, and the operator sent a new card.
+    const other = newChat();
+    await watch(other, "acme/board");
+    await settleAll(other);
+    expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(2);
+  });
+
+  it("names no repository of a wait it can no longer see, and says nothing where the bot has left (review of 4c45f52, 2)", async () => {
+    world.installPermissions = { issues: "read", metadata: "read" };
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core", ["pr"]);
+    await settleAll(chat);
+    await registry().unlinkChatRepo(TENANT, chat, "acme/core");
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE chat_repo_watches SET until = 1 WHERE status = 'waiting'"));
+    await settleAll(chat);
+    expect(textsTo(chat).slice(1).join("\n")).not.toMatch(/acme\/core/);
+    const gone = newChat();
+    await registry().linkChatRepo(TENANT, gone, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(gone, "acme/core", ["pr"]);
+    world.left.add(gone);
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE chat_repo_watches SET until = 1 WHERE status = 'waiting'"));
+    await settleAll(gone);
+    expect(textsTo(gone)).toEqual([]);
+  });
+
+  it("says each layer of what is missing apart, and puts before the operator only what the App itself lacks (review of 4c45f52, 3)", async () => {
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    // The App asks for issues (this installation has not taken them up); it is not sent pull requests at all.
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    world.appEvents = ["issue_comment"];
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    const said = textsTo(chat).at(-1)!;
+    expect(said).toMatch(/Pull requests：已通知部署方/);
+    expect(said).toMatch(/Issues：需要 acme 的 GitHub 所有者/);
+    const card = world.sent.find((each) => each.to === OPS)!.text;
+    expect(card).toMatch(/缺少 Pull requests 事件/);
+    expect(card).not.toMatch(/Issues/);
+  });
+
+  it("tells the first chat the operator was told, where the card went out before its words did (review of 4c45f52, 4)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    expect(textsTo(chat).at(-1)).toMatch(/已通知部署方/);
+  });
+
+  it("sets nothing where the App itself cannot be asked, rather than guess who can turn it on (review of 4c45f52, 6)", async () => {
+    lacking();
+    world.appDown = true;
+    const chat = newChat();
+    const answer = await watch(chat, "acme/board");
+    expect(answer.error).toMatch(/could not be found out/);
+    expect(await rows(chat)).toEqual([]);
+  });
+
+  it("leaves the back-off where it was for a look GitHub brought forward, and keeps no call that set nothing (review of 4c45f52, 7)", async () => {
+    lacking();
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    const tries = () => runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT tries FROM installation_checks").one().tries as number);
+    await installationEvent("new_permissions_accepted");
+    await registryNow(1);
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE installation_checks SET checked_at = 0"));
+    await installationEvent("new_permissions_accepted");
+    await registryNow(1);
+    expect(await tries()).toBe(0);
+    const full = newChat();
+    for (let i = 0; i < 20; i++) {
+      const name = `acme/fill${i}`;
+      world.repos.set(name, { id: 900 + i, full_name: name, private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+      await watch(full, name);
+    }
+    const refused = context(full, "@bot 关注一下 acme/board 的新 issue 和 PR");
+    expect(((await githubWatchRepo.run(refused, { action: "watch", repository: "acme/board", kinds: null })) as any).error).toMatch(/20/);
+    expect(await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_calls WHERE call = ?", refused.callId).one().n)).toBe(0);
   });
 
   it("takes whom to put the card before from whoever runs the service, and may be told nobody", async () => {

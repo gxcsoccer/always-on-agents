@@ -158,8 +158,8 @@ export type AppSetup = { events: string[]; permissions: Record<string, string>; 
 let appSetupKept: { app: string; at: number; setup: AppSetup } | undefined;
 /** Forgets what was kept of the App (for tests, where the App changes between them). */
 export const forgetAppSetup = () => void (appSetupKept = undefined);
-export async function appSetup(env: Env): Promise<AppSetup | undefined> {
-  if (appSetupKept && appSetupKept.app === env.GITHUB_APP_ID && Date.now() - appSetupKept.at < 10 * 60_000) return appSetupKept.setup;
+export async function appSetup(env: Env, fresh = false): Promise<AppSetup | undefined> {
+  if (!fresh && appSetupKept && appSetupKept.app === env.GITHUB_APP_ID && Date.now() - appSetupKept.at < 10 * 60_000) return appSetupKept.setup;
   const found = await asApp(env, "/app").catch(() => undefined);
   const body = (found?.ok ? await found.json().catch(() => null) : null) as { slug?: unknown; events?: unknown; permissions?: unknown; owner?: { login?: unknown; type?: unknown } } | null;
   if (!body || !Array.isArray(body.events) || typeof body.permissions !== "object" || body.permissions === null) return undefined;

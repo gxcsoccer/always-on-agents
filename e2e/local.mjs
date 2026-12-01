@@ -697,7 +697,8 @@ const scenarios = {
         const now = await watches();
         if (now.some((each) => each.status === "waiting")) waiting = now;
       }
-      const told = await f.sent((each) => each.to === chat && /Issues/.test(each.text) && /最多等 7 天/.test(each.text), 120_000);
+      // (The card goes out before the chat's words do: the chat is told whoever runs the service was told.)
+      const told = await f.sent((each) => each.to === chat && /Issues/.test(each.text) && /已通知部署方/.test(each.text) && /最多等 7 天/.test(each.text), 120_000);
       const card = await f.sent((each) => each.to === ops.openId && each.type === "interactive", 120_000);
       // The events are ticked on the App and accepted on the installation; GitHub says so.
       stood.state.app = { events: ["issues", "pull_request", "issue_comment"], permissions: stood.state.app.permissions };
