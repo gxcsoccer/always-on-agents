@@ -86,14 +86,18 @@ async function repositoryAs(path: string, token?: string): Promise<Repository | 
 
 /**
  * The bot is in the chat, and the chat is the organisation's own, as the chat service says now: "outside" where it
- * says the chat has people from outside the organisation in it (repositories are watched only in its own groups).
+ * says the chat, of this organisation, has people from outside it in it (repositories are watched only in its own
+ * groups), and then every watch the chat has is ended, at once, whichever way this was asked. What the chat service
+ * says counts only of a chat it says is of the organisation the chat's watches were set up in (`tenantKey`, or as
+ * they keep it): of any other, or with none to go by, nothing is decided.
  */
-async function present(env: Env, tenant: string, dest: Dest): Promise<"yes" | "no" | "outside" | "unknown"> {
+async function present(env: Env, tenant: string, dest: Dest, tenantKey?: string | null): Promise<"yes" | "no" | "outside" | "unknown"> {
   if ((await registry(env).feishuApp(dest.app_id))?.tenant !== tenant) return "no";
   try {
+    const key = tenantKey ?? (await registry(env).repoWatches(tenant, dest.chat)).find((each) => each.tenant_key)?.tenant_key;
     const facts = await chatFactsFor(env, dest.app_id, dest.chat);
-    if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean") return "unknown";
-    if (facts.info.external) return "outside";
+    if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean" || !key || facts.info.tenant_key !== key) return "unknown";
+    if (facts.info.external) return (await registry(env).endChatWatches(tenant, dest.chat, OUTSIDE_REASON), "outside");
     if (facts.member.status !== 200 || facts.member.code !== 0) return "unknown";
     return facts.member.is_in_chat === true ? "yes" : facts.member.is_in_chat === false ? "no" : "unknown";
   } catch {
@@ -271,11 +275,13 @@ export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: nu
  */
 export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise<Notice> {
   // (Whether the bot is there is asked once, for every repository: where it is not, nothing is said.)
+  // (Of a chat that never watched anything there is nothing to keep from it, and nothing to tell its organisation by.)
+  const all = await registry(env).repoWatches(tenant, dest.chat);
+  if (all.length === 0) return { say: "这个群目前没有关注任何仓库。" };
   const here = await present(env, tenant, dest);
   if (here === "no") return { drop: true };
   if (here === "unknown") return { hold: true };
-  if (here === "outside") return (await endAll(env, tenant, dest.chat), { say: "这个群有组织外的成员，不能在这里关注仓库；这个群原有的关注都已停止。" });
-  const all = await registry(env).repoWatches(tenant, dest.chat);
+  if (here === "outside") return { say: "这个群有组织外的成员，不能在这里关注仓库；这个群原有的关注都已停止。" };
   const repos = [...new Set(all.map((each) => each.repo_id))];
   const shown: string[] = [];
   let hidden = 0;
@@ -308,12 +314,6 @@ const OUTSIDE_REASON = "the chat has people from outside the organisation in it"
 /** Said in a chat with people from outside the organisation in it, which it may know of itself. */
 const OUTSIDE =
   "repositories are watched only in the organisation's own groups, and this one has people from outside it in it: nothing can be watched here, and whatever this chat watched has ended. Tell them so";
-
-/** Ends every watch a chat has (one that may no longer be told anything). */
-async function endAll(env: Env, tenant: string, chat: string): Promise<void> {
-  const active = (await registry(env).repoWatches(tenant, chat)).filter((each) => each.status === "active");
-  for (const id of new Set(active.map((each) => each.repo_id))) await registry(env).endRepoWatch(tenant, chat, id, OUTSIDE_REASON);
-}
 
 /** The repository a name means, by GitHub's number for it and whether anyone may read it, as whatever can read it here finds: none, or not known. */
 async function numberOf(env: Env, tenant: string, name: string): Promise<{ id: number; public: boolean } | "none" | "unknown"> {
@@ -382,8 +382,8 @@ export const githubWatchRepo: ConnectorTool = {
     // Whether this chat may see it now comes first, for watching and stopping alike, and is the same answer every way it
     // is not shown: what is said after it (stopped or not, what reaches here, the places left) is only of one it may see.
     const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };
-    const here = await present(env, scope.tenant, dest);
-    if (here === "outside") return (await endAll(env, scope.tenant, scope.id), { error: OUTSIDE });
+    const here = await present(env, scope.tenant, dest, origin.tenant_key ?? null);
+    if (here === "outside") return { error: OUTSIDE };
     if (here !== "yes") return { error: UNSEEN };
     const found = await numberOf(env, scope.tenant, name);
     const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, true) : undefined;

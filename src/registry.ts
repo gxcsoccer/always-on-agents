@@ -1236,6 +1236,11 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", reason.slice(0, 200), Date.now(), tenant, chat, repoId);
   }
 
+  /** Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository). */
+  async endChatWatches(tenant: string, chat: string, reason: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND status = 'active'", reason.slice(0, 200), Date.now(), tenant, chat);
+  }
+
   /** The name a watched repository goes by now, as GitHub said it on reading it by its number. */
   async renameWatchedRepo(tenant: string, repoId: number, name: string): Promise<void> {
     if (/^[\w.-]+\/[\w.-]+$/.test(name)) this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET repo = ? WHERE tenant = ? AND repo_id = ? AND repo != ?", name.toLowerCase(), tenant, repoId, name.toLowerCase());
