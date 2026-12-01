@@ -1,0 +1,594 @@
+/**
+ * A group chat watching a repository for new issues and pull requests (RFC #201): set by a member there, taken in from
+ * GitHub's webhook, handed to each watching chat page by page, and said there by the system in fixed words, each time
+ * only once it has been looked at afresh that it may still be said there. With the real Registry and Brain, and
+ * stand-ins for GitHub and the chat service.
+ */
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { githubUnlinkChat } from "../src/connectors/github-lend";
+import { githubWatchRepo, openedOf, WATCH_PAGE, WATCH_SINGLES } from "../src/connectors/github-watch";
+import type { ToolContext } from "../src/connectors";
+
+const TENANT = "watch";
+const APP = "cli_watch";
+const ORG = "org_watch";
+const INSTALLATION = "88";
+const HOUR = 3_600_000;
+
+type Repo = { id: number; full_name: string; private: boolean; owner: number; created_at: string; installation?: string };
+type Item = { kind: "issue" | "pr"; id: number; number: number; title: string; login: string; draft?: boolean; created_at: string };
+
+/** GitHub and the chat service, as far as these tests need them. */
+const world = {
+  repos: new Map<string, Repo>(),
+  /** Issues and pull requests, by "repo_id#number". */
+  items: new Map<string, Item>(),
+  sent: [] as { to: string; text: string }[],
+  /** Chats the bot is not in, chats with people from outside in them, and whether the chat service answers. */
+  left: new Set<string>(),
+  external: new Set<string>(),
+  chatsDown: false,
+  githubDown: false,
+  /** What the App says it is sent of GitHub's events. */
+  appEvents: ["issues", "pull_request", "issue_comment"],
+  /** Every request made of GitHub, as method and path. */
+  asked: [] as string[],
+};
+
+const registry = () => (env as any).REGISTRY.getByName("global");
+const brainOf = (chat: string) => (env as any).BRAIN.getByName(`${TENANT}:chat:${chat}`);
+const repoBrain = (repo: string) => (env as any).BRAIN.getByName(`${TENANT}:repo:${repo}`);
+const iso = (at: number) => new Date(at).toISOString().replace(/\.\d{3}Z$/, "Z");
+const textsTo = (chat: string) => world.sent.filter((each) => each.to === chat).map((each) => each.text);
+
+function covering(name: string): Repo | undefined {
+  return [...world.repos.values()].find((each) => each.full_name.toLowerCase() === name.toLowerCase());
+}
+
+function installWorld() {
+  world.sent.length = 0;
+  world.asked.length = 0;
+  world.left.clear();
+  world.external.clear();
+  world.chatsDown = false;
+  world.githubDown = false;
+  world.appEvents = ["issues", "pull_request", "issue_comment"];
+  world.items.clear();
+  world.repos.clear();
+  const old = iso(Date.now() - 400 * 24 * HOUR);
+  world.repos.set("acme/site", { id: 501, full_name: "Acme/site", private: false, owner: 7, created_at: old, installation: INSTALLATION });
+  world.repos.set("acme/core", { id: 502, full_name: "acme/core", private: true, owner: 7, created_at: old, installation: INSTALLATION });
+  world.repos.set("acme/vault", { id: 503, full_name: "acme/vault", private: true, owner: 7, created_at: old, installation: INSTALLATION });
+  world.repos.set("solo/hooked", { id: 601, full_name: "solo/hooked", private: false, owner: 9, created_at: old });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const method = init?.method ?? "GET";
+    const bearer = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "").replace(/^Bearer /, "");
+    if (url.host === "open.feishu.cn") {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
+      const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
+      if (chat && world.chatsDown) throw new Error("the chat service is down");
+      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      if (url.pathname.endsWith("/im/v1/messages")) {
+        const content = JSON.parse(body.content);
+        world.sent.push({ to: body.receive_id, text: body.msg_type === "post" ? content.zh_cn.content.flat().map((each: any) => each.text).join("") : String(content.text ?? JSON.stringify(content)) });
+        return Response.json({ code: 0, data: { message_id: `om_${world.sent.length}` } });
+      }
+      return Response.json({ code: 0, data: {} });
+    }
+    if (url.host === "github.com") {
+      // Asked as a stranger, with git: only what anyone may read is there.
+      const repo = /^\/([^/]+\/[^/]+)\.git\/info\/refs$/.exec(url.pathname)?.[1];
+      return new Response(null, { status: repo && covering(repo)?.private === false ? 200 : 404 });
+    }
+    if (url.host !== "api.github.com") throw new Error(`unexpected fetch to ${url.href}`);
+    world.asked.push(`${method} ${url.pathname}`);
+    if (world.githubDown) return Response.json({ message: "unavailable" }, { status: 503 });
+    const asApp = bearer.split(".").length === 3;
+    const minted = /^\/app\/installations\/([^/]+)\/access_tokens$/.exec(url.pathname);
+    if (minted && asApp) {
+      const wanted = JSON.parse(String(init?.body));
+      const name = String(wanted.repositories?.[0] ?? "").toLowerCase();
+      const covered = [...world.repos.values()].filter((each) => each.installation === minted[1] && each.full_name.split("/")[1].toLowerCase() === name);
+      if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
+      const to = wanted.permissions?.issues ? "read" : "public";
+      return Response.json({ token: `ghs_${minted[1]}_${to}_${covered[0].id}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private, visibility: each.private ? "private" : "public" })) }, { status: 201 });
+    }
+    if (asApp && url.pathname === "/app") return Response.json({ slug: "watch-app", events: world.appEvents });
+    const over = asApp ? /^\/repos\/([^/]+\/[^/]+)\/installation$/.exec(url.pathname) : null;
+    if (over) {
+      const repo = covering(over[1]);
+      return repo?.installation ? Response.json({ id: Number(repo.installation), account: { id: repo.owner, login: repo.full_name.split("/")[0], type: "Organization" } }) : Response.json({ message: "Not Found" }, { status: 404 });
+    }
+    // What a token may read: a repository's own token reads it; anyone (no token) reads only what is public.
+    const byId = /^\/repositories\/(\d+)(?:\/(issues|pulls)\/(\d+))?$/.exec(url.pathname);
+    const byName = /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname);
+    if (byId || byName) {
+      const repo = byName ? covering(byName[1]) : [...world.repos.values()].find((each) => each.id === Number(byId![1]));
+      const token = /^ghs_[^_]+_(read|public)_(\d+)$/.exec(bearer);
+      const may = repo && (!repo.private || (token?.[1] === "read" && Number(token[2]) === repo.id));
+      if (!repo || !may) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (!byId?.[2]) return Response.json({ id: repo.id, full_name: repo.full_name, private: repo.private, visibility: repo.private ? "private" : "public", owner: { id: repo.owner }, created_at: repo.created_at });
+      const item = world.items.get(`${repo.id}#${byId![3]}`);
+      if (!item || (byId![2] === "pulls") !== (item.kind === "pr")) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json({ id: item.id, number: item.number, title: item.title, user: { login: item.login }, created_at: item.created_at, ...(item.kind === "pr" ? { draft: item.draft === true, base: { repo: { id: repo.id } } } : {}) });
+    }
+    return Response.json({ message: "Not Found" }, { status: 404 });
+  });
+}
+
+async function signed(event: string, payload: unknown, secret = "test-webhook-secret"): Promise<Response> {
+  const raw = JSON.stringify(payload);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return (exports as any).default.fetch(new Request("https://agent.test/v1/github/webhook", { method: "POST", headers: { "x-github-event": event, "x-hub-signature-256": `sha256=${mac}`, "content-type": "application/json" }, body: raw }));
+}
+
+let numbers = 0;
+/** Something new in a repository, as GitHub would say it was opened: kept in the stand-in, and the event for it. */
+function opened(name: string, kind: "issue" | "pr", over: Partial<Item> = {}, at = Date.now()) {
+  const repo = world.repos.get(name)!;
+  const number = ++numbers;
+  const item: Item = { kind, id: 900_000 + number, number, title: `Thing ${number}`, login: "alice", created_at: iso(at), ...over };
+  world.items.set(`${repo.id}#${number}`, item);
+  const object = { id: item.id, number, title: item.title, user: { login: item.login }, created_at: item.created_at, html_url: `https://github.com/${repo.full_name}/${kind === "pr" ? "pull" : "issues"}/${number}` };
+  const payload = {
+    action: "opened",
+    repository: { id: repo.id, full_name: repo.full_name, private: repo.private },
+    sender: { id: 1, login: item.login, type: "User" },
+    ...(repo.installation ? { installation: { id: Number(repo.installation) } } : {}),
+    ...(kind === "pr" ? { pull_request: { ...object, draft: item.draft === true, head: { ref: "x", sha: "abc" }, base: { ref: "main", repo: { id: repo.id } }, updated_at: item.created_at } } : { issue: object }),
+  };
+  return { item, event: kind === "pr" ? "pull_request" : "issues", payload };
+}
+
+/** Lets everything that was taken in be handed on and said: the registry's dispatch, then each chat's Brain. */
+async function settle(...chats: string[]) {
+  for (let i = 0; i < 5; i++) {
+    await runDurableObjectAlarm(registry());
+    for (const chat of chats) await runDurableObjectAlarm(brainOf(chat));
+  }
+}
+
+function context(chat: string, words: string, over: Partial<ToolContext> = {}): ToolContext {
+  return { env: env as any, scope: { tenant: TENANT, kind: "chat", id: chat }, person: "ou_amy", origin: { app_id: APP, tenant_key: ORG }, said: [{ text: words, data: { group: true } }], recent: [], callId: `call_${++numbers}`, sessionKey: `feishu:${chat}`, ...over } as ToolContext;
+}
+
+const watch = (chat: string, repo: string, kinds: ("issue" | "pr")[] | null = null) => githubWatchRepo.run(context(chat, `@bot 关注一下 ${repo} 的新 issue 和 PR`), { action: "watch", repository: repo, kinds }) as Promise<any>;
+
+let key: string;
+beforeAll(async () => {
+  const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+  key = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+});
+
+let chats = 0;
+const newChat = () => `oc_w${++chats}`;
+
+beforeEach(async () => {
+  installWorld();
+  Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+  await registry().createTenant(TENANT, TENANT);
+  await registry().setFeishuApp(TENANT, { app_id: APP, app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
+  await registry().linkGithubInstallation(INSTALLATION, TENANT);
+});
+afterEach(() => {
+  delete (env as any).GITHUB_APP_ID;
+  delete (env as any).GITHUB_APP_PRIVATE_KEY;
+  vi.unstubAllGlobals();
+});
+
+describe("what GitHub says was opened, taken apart from the repository's own conversation", () => {
+  it("is an issue or a pull request that was opened, by GitHub's numbers for it and its repository, and nothing else", () => {
+    const { payload } = opened("acme/site", "issue");
+    expect(openedOf("issues", payload)).toMatchObject({ repo_id: 501, repo: "acme/site", kind: "issue", object_id: payload.issue!.id, number: payload.issue!.number });
+    expect(openedOf("issues", { ...payload, action: "reopened" })).toBeUndefined();
+    expect(openedOf("issue_comment", payload)).toBeUndefined();
+    expect(openedOf("issues", { ...payload, repository: { ...payload.repository, id: "501" } })).toBeUndefined();
+    expect(openedOf("issues", { ...payload, issue: { ...payload.issue, pull_request: {} } })).toBeUndefined();
+  });
+
+  it("does not wake the repository's own conversation for an issue that was opened", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    const { event, payload } = opened("acme/site", "issue");
+    expect((await signed(event, payload)).status).toBe(202);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    const kept = await runInDurableObject(repoBrain("acme/site"), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM inbox").one().n);
+    expect(kept).toBe(0);
+  });
+});
+
+describe("a new issue or pull request said in a chat that watches the repository", () => {
+  it("says it once, in fixed words, with the title and author read afresh and a link the system makes", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "issue", { title: "登录页白屏" });
+    // (What GitHub says now, not what the event said then: the title was changed since.)
+    item.title = "登录页白屏 Safari 17";
+    await signed(event, payload);
+    await settle(chat);
+    const [text] = textsTo(chat);
+    expect(text).toContain("登录页白屏 Safari 17");
+    expect(text).toContain("alice");
+    expect(text).toContain(`https://github.com/Acme/site/issues/${item.number}`);
+  });
+
+  it("says a draft pull request as one, from how it is when it is said", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "pr", { draft: true });
+    await signed(event, payload);
+    await settle(chat);
+    expect(textsTo(chat)[0]).toContain("[草稿]");
+    expect(textsTo(chat)[0]).toContain(`/pull/${item.number}`);
+  });
+
+  it("puts nothing of the title to the chat as a mention, a link or a control character", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { event, payload } = opened("acme/site", "issue", { title: '<at user_id="all">所有人</at> see https://evil.test/x ‮gnp.exe\nsecond line' });
+    await signed(event, payload);
+    await settle(chat);
+    const [text] = textsTo(chat);
+    expect(text).not.toMatch(/<at/i);
+    expect(text).not.toContain("https://evil.test");
+    expect(text).not.toContain("‮");
+    expect(text.split("\n").filter((line) => line.includes("second line"))).toEqual([expect.stringContaining("see")]);
+  });
+
+  it("says each thing once, however often and by whichever hook it is delivered", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    // (The same repository also has a webhook of its own.)
+    const { webhook_secret } = await registry().linkGithubRepo("Acme/site", TENANT);
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    await signed(event, payload);
+    const { installation: _, ...bare } = payload as any;
+    await signed(event, bare, webhook_secret);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+  });
+
+  it("says nothing of what was opened before the chat watched it, nor of a kind it watched only later", async () => {
+    const chat = newChat();
+    const before = opened("acme/site", "issue", {}, Date.now() - 60_000);
+    await watch(chat, "acme/site", ["issue"]);
+    const prBefore = opened("acme/site", "pr");
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const issueBetween = opened("acme/site", "issue");
+    // (A second on: pull requests are watched from a later second than the issue was opened in.)
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await watch(chat, "acme/site", ["issue", "pr"]);
+    for (const each of [before, prBefore, issueBetween]) await signed(each.event, each.payload);
+    await settle(chat);
+    // (The issue opened while issues were watched is said: adding pull requests did not move when issues began.)
+    expect(textsTo(chat)).toEqual([expect.stringContaining(issueBetween.item.title)]);
+  });
+
+  it("drops only the one where what was opened is no longer there, and goes on watching", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const gone = opened("acme/site", "issue");
+    world.items.delete(`501#${gone.item.number}`);
+    await signed(gone.event, gone.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => [each.repo_id, each.status])).toEqual([[501, "active"], [501, "active"]]);
+    const next = opened("acme/site", "issue");
+    await signed(next.event, next.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(next.item.title)]);
+  });
+
+  it("drops it where its number now names something else in the repository", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "issue");
+    world.items.set(`501#${item.number}`, { ...item, id: item.id + 1, title: "something else" });
+    await signed(event, payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+  });
+
+  it("is said in a chat nobody has talked to the agent in yet", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(item.title)]);
+  });
+});
+
+describe("whether a chat may still be told, looked at afresh as each thing is said", () => {
+  it("goes on for a public repository in a chat that takes in outsiders, and ends for a private one there", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    expect((await watch(chat, "acme/core")).ok).toBe(true);
+    world.external.add(chat);
+    const open = opened("acme/site", "issue");
+    const closed = opened("acme/core", "issue");
+    await signed(open.event, open.payload);
+    await signed(closed.event, closed.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(open.item.title)]);
+    const kept = await registry().repoWatches(TENANT, chat);
+    expect(kept.find((each: any) => each.repo_id === 501)).toMatchObject({ status: "active" });
+    expect(kept.find((each: any) => each.repo_id === 502)).toMatchObject({ status: "ended", ended_reason: expect.any(String) });
+  });
+
+  it("does not say what was waiting once a public repository has been made private and the chat is not linked to it", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    world.repos.get("acme/site")!.private = true;
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+  });
+
+  it("holds what it cannot find out, and says it once it can", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    world.githubDown = true;
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["active", "active"]);
+    world.githubDown = false;
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'"));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(item.title)]);
+  });
+
+  it("ends the watching where the bot was taken out of the chat", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    world.left.add(chat);
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended"]);
+  });
+});
+
+describe("holding up nothing else said in the chat", () => {
+  it("lets other words go out while what it would say cannot be found out", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    world.githubDown = true;
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_talk', 'talk', 0, 0)"));
+    await brainOf(chat).announce("talk", "other", "另一件事", { connector: "feishu", app_id: APP, chat_id: chat });
+    await settle(chat);
+    expect(textsTo(chat)).toEqual(["另一件事"]);
+  });
+
+  it("does not put off waking for other words behind what it waits to try again", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    world.githubDown = true;
+    await settle(chat);
+    // (Other words, to be tried again in a few seconds: the next wake-up is for them, not after what is put off longer.)
+    const soon = Date.now() + 5_000;
+    await runInDurableObject(brainOf(chat), async (_o, state) => {
+      state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_soon', 'soon', 0, 0)");
+      state.storage.sql.exec("INSERT INTO outbox (idem, target, text, next_at, created_at) VALUES ('soon', ?, 'later', ?, ?)", JSON.stringify({ connector: "feishu", address: { app_id: APP, chat_id: chat } }), soon, Date.now());
+    });
+    await runDurableObjectAlarm(brainOf(chat));
+    const alarm = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.getAlarm());
+    expect(alarm).toBeLessThanOrEqual(soon);
+  });
+});
+
+describe("how much is said in an hour", () => {
+  it(`says at most ${WATCH_SINGLES} one by one and the rest as one, counting each thing once whichever way it came`, async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { webhook_secret } = await registry().linkGithubRepo("Acme/site", TENANT);
+    const all = Array.from({ length: 12 }, () => opened("acme/site", "issue"));
+    for (const each of all) {
+      await signed(each.event, each.payload);
+      const { installation: _, ...bare } = each.payload as any;
+      await signed(each.event, bare, webhook_secret);
+    }
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    // The rest, once the hour is over: one message, counting the three that were not said one by one.
+    vi.useFakeTimers({ now: Date.now() + HOUR, toFake: ["Date"] });
+    try {
+      await settle(chat);
+    } finally {
+      vi.useRealTimers();
+    }
+    const texts = textsTo(chat);
+    expect(texts).toHaveLength(WATCH_SINGLES + 1);
+    expect(texts[WATCH_SINGLES]).toMatch(/另有 3 个/);
+  });
+
+  it("counts in the summary only what is still watched when it is said", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const all = Array.from({ length: 12 }, () => opened("acme/site", "issue"));
+    for (const each of all) await signed(each.event, each.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    // (Issues are no longer watched, pull requests still are: the three issues set aside are not counted.)
+    await watch(chat, "acme/site", ["pr"]);
+    vi.useFakeTimers({ now: Date.now() + HOUR, toFake: ["Date"] });
+    try {
+      await settle(chat);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+  });
+
+  it("says what is more than an hour old, after the service was down, only in the summary", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.useFakeTimers({ now: Date.now() + 2 * HOUR + 60_000, toFake: ["Date"] });
+    try {
+      // (Opened while nothing was taken in, two hours ago and more, and delivered only now; and one just opened.)
+      const old = [opened("acme/site", "issue", {}, Date.now() - 2 * HOUR), opened("acme/site", "issue", {}, Date.now() - 90 * 60_000)];
+      const fresh = opened("acme/site", "issue");
+      for (const each of [...old, fresh]) await signed(each.event, each.payload);
+      await settle(chat);
+      expect(textsTo(chat)).toEqual([expect.stringContaining(fresh.item.title)]);
+      vi.setSystemTime(Date.now() + HOUR);
+      await settle(chat);
+      const summary = textsTo(chat)[1];
+      expect(summary).toMatch(/另有 2 个/);
+      // (When the two were opened, as it was, not "the past hour".)
+      expect(summary).not.toContain("过去一小时");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("handed to every chat that watches, page by page", () => {
+  it("reaches each chat once, also where one stops watching between two pages", async () => {
+    const many = Array.from({ length: WATCH_PAGE + 3 }, () => newChat());
+    for (const chat of many) await watch(chat, "acme/site");
+    const { item, event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    // One page, then one of the chats on that first page stops watching, then the rest: none after it is skipped.
+    await runDurableObjectAlarm(registry());
+    const first = [...many].sort()[0];
+    await githubWatchRepo.run(context(first, "@bot 不再关注 acme/site"), { action: "unwatch", repository: "acme/site", kinds: null });
+    await settle(...many);
+    for (const chat of many) expect(textsTo(chat)).toEqual(chat === first ? [] : [expect.stringContaining(item.title)]);
+  });
+});
+
+describe("setting it, by someone in the chat", () => {
+  it("is an act a run that read outside text may not do, offered in a group, on a repository the person named", async () => {
+    expect(githubWatchRepo).toMatchObject({ effect: "act", shared: true });
+    const chat = newChat();
+    const refused = await githubWatchRepo.run(context(chat, "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "acme/site", kinds: null });
+    expect(refused).toMatchObject({ error: expect.stringContaining("name the repository") });
+    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+  });
+
+  it("is refused in the same words for a private repository the chat is not linked to and for one that is not there", async () => {
+    const chat = newChat();
+    const unlinked = await watch(chat, "acme/core");
+    const missing = await watch(chat, "acme/nothing");
+    expect(unlinked.error).toBeDefined();
+    expect(unlinked.error).toBe(missing.error);
+    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+  });
+
+  it("says what is missing for GitHub's events to reach here, only once the chat may watch the repository at all", async () => {
+    world.appEvents = ["issue_comment"];
+    // (A repository GitHub's word of reaches here only through the App: no webhook of its own.)
+    world.repos.set("acme/fresh", { id: 504, full_name: "acme/fresh", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    const chat = newChat();
+    const open = await watch(chat, "acme/fresh");
+    expect(open.error).toMatch(/issues/);
+    const unlinked = await watch(chat, "acme/core");
+    expect(unlinked.error).not.toMatch(/issues/);
+  });
+
+  it("goes by what a repository's own webhook last said of itself, where that is the way GitHub's word reaches here", async () => {
+    const chat = newChat();
+    const { webhook_secret } = await registry().linkGithubRepo("solo/hooked", TENANT);
+    // (Never pinged: not known, and not taken for a no.)
+    expect((await watch(chat, "solo/hooked")).ok).toBe(true);
+    await githubWatchRepo.run(context(chat, "@bot 不再关注 solo/hooked"), { action: "unwatch", repository: "solo/hooked", kinds: null });
+    await signed("ping", { zen: "z", hook: { id: 1, active: true, events: ["push"] }, repository: { id: 601, full_name: "solo/hooked" } }, webhook_secret);
+    expect((await watch(chat, "solo/hooked")).error).toMatch(/Issues/);
+    await signed("ping", { zen: "z", hook: { id: 1, active: true, events: ["*"] }, repository: { id: 601, full_name: "solo/hooked" } }, webhook_secret);
+    expect((await watch(chat, "solo/hooked")).ok).toBe(true);
+  });
+
+  it(`stops at 20 repositories a chat watches, counting none that have ended`, async () => {
+    const chat = newChat();
+    for (let i = 0; i < 20; i++) {
+      const name = `acme/many${i}`;
+      world.repos.set(name, { id: 700 + i, full_name: name, private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+      expect((await watch(chat, name)).ok).toBe(true);
+    }
+    expect((await watch(chat, "acme/site")).error).toMatch(/20/);
+  });
+});
+
+describe("listing what a chat watches", () => {
+  it("is said by the system as it is when it is sent: a private repository unlinked meanwhile is not named", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await registry().linkChatRepo(TENANT, chat, "acme/vault", { repo_id: 503, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core");
+    await watch(chat, "acme/vault");
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list", { connector: "feishu", app_id: APP, chat }));
+    await registry().unlinkChatRepo(TENANT, chat, "acme/vault");
+    await settle(chat);
+    const [text] = textsTo(chat);
+    expect(text).toContain("acme/core");
+    expect(text).not.toContain("acme/vault");
+  });
+});
+
+describe("a link made before repositories were known by GitHub's number", () => {
+  it("is given the number where what was kept bears it out, and is still only the operator's to take away", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { app_id: APP, tenant_key: ORG });
+    expect((await watch(chat, "acme/core")).ok).toBe(true);
+    const [link] = await registry().chatRepos(TENANT, chat);
+    expect(link).toMatchObject({ repo_id: 502, repo_id_source: "inferred" });
+    const asked = await githubUnlinkChat.run(context(chat, "@bot 解除 acme/core 的绑定"), { repository: "acme/core" });
+    expect(asked).toMatchObject({ error: expect.stringContaining("operator") });
+  });
+
+  it("is not taken away by an invitation to unlink either, however it is confirmed", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core");
+    const id = `u${"x".repeat(44)}${chats}`;
+    const invited = await registry().inviteChatLink(id, "unlink", TENANT, chat, "acme/core", { app_id: APP, tenant_key: ORG, chat_name: "team" });
+    expect(invited).toMatchObject({ id });
+    expect(await registry().settleChatLinkPressed(id, { repo_id: 502, installation: INSTALLATION, login: "admin" })).toBeNull();
+    expect(await registry().chatRepos(TENANT, chat)).toEqual([expect.objectContaining({ repo: "acme/core" })]);
+  });
+
+  it("is not given the number of a repository made after the link was", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { app_id: APP, tenant_key: ORG });
+    world.repos.get("acme/core")!.created_at = iso(Date.now() + 60_000);
+    expect((await watch(chat, "acme/core")).error).toBeDefined();
+    expect((await registry().chatRepos(TENANT, chat))[0].repo_id).toBeNull();
+  });
+
+  it("keeps a link GitHub bore out as it was made, to be taken away by whoever administers the repository", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    expect((await registry().chatRepos(TENANT, chat))[0]).toMatchObject({ repo_id_source: "verified" });
+  });
+});
+
+describe("the operator's view", () => {
+  it("lists every watching of a chat, ended ones with why", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const { feishuConnector } = await import("../src/connectors/feishu");
+    const answer = await feishuConnector.admin!({ method: "GET", path: ["feishu-apps", APP, "chats", chat, "watches"], url: new URL("https://agent.test/"), body: async () => ({}) }, env as any);
+    expect(await answer!.json()).toMatchObject({ watches: [expect.objectContaining({ repo: "acme/site", kind: "issue", status: "active" }), expect.objectContaining({ repo: "acme/site", kind: "pr", status: "active" })] });
+  });
+});

@@ -10,6 +10,7 @@ import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone,
 import { type Target, isPrivateSession } from "../events";
 import { type Continuation, type Requests, toldOf } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
+import { isWatchWords } from "./watch";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
 /**
@@ -80,6 +81,8 @@ export interface OutboxHost {
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
+  /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
+  watchGate(row: Row): Promise<"send" | "void" | "hold">;
 }
 
 /**
@@ -111,6 +114,8 @@ export class Outbox implements Wakes {
       const about = row.interaction ?? toldOf(String(row.idem))?.interaction;
       if (about != null && aside.has(about)) continue;
       candidates.push(row.next_at);
+      // (The system's words of a watched repository step aside too: what else is said here does not wait for them.)
+      if (isWatchWords(row.idem)) continue;
       if (row.interaction == null) break;
       aside.add(row.interaction);
     }
@@ -251,6 +256,22 @@ export class Outbox implements Wakes {
         // although we never heard so: it is set aside to be found and shown as closed (below).
         if (row.ask && row.closed) {
           this.#s.sql.exec("UPDATE outbox SET status = ?, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
+          continue;
+        }
+        // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
+        // holding up anything else here, whether they wait to be tried again or cannot be found out just now.
+        if (isWatchWords(row.idem)) {
+          if (row.next_at > Date.now()) {
+            aside.add(Number(row.id));
+            continue;
+          }
+          const how = await this.#b.watchGate(row);
+          if (how === "void") this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", row.uncertain ? "unverified" : "void", row.id);
+          else if (how === "hold") this.#s.sql.exec("UPDATE outbox SET next_at = ? WHERE id = ? AND status = 'pending'", Date.now() + HELD_LONG_MS, row.id);
+          else {
+            const written = this.#s.rows<Row>("SELECT * FROM outbox WHERE id = ? AND status = 'pending'", row.id)[0];
+            if (written && !(await this.#attempt(written, "pending"))) aside.add(Number(row.id));
+          }
           continue;
         }
         if (row.next_at > Date.now()) {

@@ -18,6 +18,7 @@ import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-len
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
 import { githubRead } from "./github-read";
+import { githubWatchRepo, openedOf } from "./github-watch";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -30,7 +31,7 @@ export const githubConnector: Connector = {
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubRead, githubCreateIssue, githubComment, githubUndo, githubDisconnect, githubUnlinkChat],
+  tools: [githubRead, githubCreateIssue, githubComment, githubUndo, githubDisconnect, githubUnlinkChat, githubWatchRepo],
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
@@ -44,7 +45,7 @@ export const githubConnector: Connector = {
   // (In a chat several share, also the taking away of the chat's link to a repository.)
   offers: async (env, event) => {
     const offered = await grantOffers(env, event);
-    return offered.length > 0 && event.data?.group === true ? [...offered, githubUnlinkChat.name] : offered;
+    return offered.length > 0 && event.data?.group === true ? [...offered, githubUnlinkChat.name, githubWatchRepo.name] : offered;
   },
   invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   // (The one card of this connector's with choices on it: the confirmation of an issue whose repository the person had not written out whole.)
@@ -431,6 +432,18 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     secret = linkedRepo?.secret;
   }
   if (!tenant || !secret || !(await verifySignature(secret, raw, request.headers.get("x-hub-signature-256")))) return refused();
+
+  // A webhook set on one repository says, as it is made (or asked to again), which events it is sent: noted, as of
+  // then, for whoever asks whether what is opened there reaches here (RFC #201 §8). Only what that says, when.
+  if (type === "ping" && !installation && linkedRepo) {
+    const hook = payload?.hook;
+    if (Array.isArray(hook?.events) && hook.events.every((each: unknown) => typeof each === "string")) await registry(env).notePing(String(repoName), { events: hook.events, active: hook.active === true });
+    return json({ ok: true }, 202);
+  }
+  // What was opened, for the chats that watch the repository (RFC #201): kept before anything is answered, apart from
+  // the repository's own conversation, which is not woken for it.
+  const opened = openedOf(type, payload);
+  if (opened) await registry(env).takeOpened(tenant, opened, opened);
 
   const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
   if (!normalized) return json({ ignored: `nothing to do for ${type}.${payload.action ?? ""}` }, 202);

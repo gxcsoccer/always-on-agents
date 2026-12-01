@@ -258,7 +258,7 @@ export async function judged(env: Env, invitation: ChatLinkInvitation, token: st
     // to take away.
     if (invitation.kind === "unlink") {
       const link = (await registry(env).chatRepos(invitation.tenant, invitation.chat)).find((each) => each.repo === invitation.repo);
-      return link && link.version === invitation.link_version && link.repo_id !== null && link.repo_id === theirs.id ? { repo_id: theirs.id, name: theirs.full_name } : "link_changed";
+      return link && link.version === invitation.link_version && link.repo_id !== null && link.repo_id_source === "verified" && link.repo_id === theirs.id ? { repo_id: theirs.id, name: theirs.full_name } : "link_changed";
     }
     const ours = await repositoryOf(env, invitation.tenant, invitation.repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
     if (typeof ours === "object") return ours.id === theirs.id ? { repo_id: ours.id, name: ours.name, ...(ours.installation ? { installation: ours.installation } : {}) } : "repo_moved";

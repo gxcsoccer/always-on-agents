@@ -506,6 +506,11 @@ export const MIGRATIONS: string[] = [
   // on, each with the asker's message it was lent their authorisation on), kept for as long as the work is: given to
   // work that goes on from it, whether or not it has started yet.
   `CREATE TABLE IF NOT EXISTS task_handed (task_id TEXT PRIMARY KEY, handed TEXT NOT NULL);`,
+  // 55: a chat's watching of repositories (RFC #201, see watch.ts): what is to be said of what was opened, by the
+  // outbox row that says it; what was said one by one in each hour; and what waits for the hour's summary.
+  `CREATE TABLE IF NOT EXISTS watch_out (idem TEXT PRIMARY KEY, kind TEXT NOT NULL, item TEXT NOT NULL, dest TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_counted (idem TEXT PRIMARY KEY, hour INTEGER NOT NULL, repo_id INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, dest TEXT NOT NULL, at INTEGER NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

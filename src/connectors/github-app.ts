@@ -106,6 +106,13 @@ export async function installationOver(env: Env, repo: string): Promise<{ id: st
   return body && typeof body.id === "number" && account && typeof account.id === "number" && typeof account.login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(account.login) ? { id: String(body.id), account: { id: account.id, login: account.login, personal: account.type === "User" } } : undefined;
 }
 
+/** Which of GitHub's events the App is sent, as GitHub says to the App itself now. None where that could not be found out. */
+export async function appEvents(env: Env): Promise<string[] | undefined> {
+  const found = await asApp(env, "/app").catch(() => undefined);
+  const events = ((found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown } | null)?.events;
+  return Array.isArray(events) && events.every((each) => typeof each === "string") ? events : undefined;
+}
+
 const installedFrom = new Map<string, string>();
 /** Where on GitHub the App is installed, or given more repositories: by the App's own name there, which GitHub tells it. None where that could not be found out. */
 export async function installAddress(env: Env): Promise<string | undefined> {
