@@ -21,6 +21,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json
+      - run: node design/build-tokens.mjs --check
       # Runs inside the Workers runtime with the model and the sandbox replaced by stand-ins:
       # no Docker, no keys, no network.
       - run: pnpm test

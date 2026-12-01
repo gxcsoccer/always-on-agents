@@ -43,7 +43,7 @@ What it reacts to:
 1. Create a GitHub App.
    - Webhook URL: `$B/v1/github/webhook`, with a webhook secret.
    - Repository permissions: Contents (read and write), Pull requests (read and write), Issues (read and write), Checks (read), Metadata (read).
-   - Subscribe to: Pull request, Issue comment, Check run.
+   - Subscribe to: Pull request, Issue comment, Check run, Issues (for chats watching a repository, below).
 2. Set the secrets (see [Operations](operations.md)): `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_HANDLE` (the App's slug), `GITHUB_BOT_EMAIL` (`<bot user id>+<slug>[bot]@users.noreply.github.com`, so commits are credited to the bot).
 3. Install the App on the repositories it should work in, then link the installation to a tenant:
 
@@ -67,6 +67,23 @@ curl -X POST $B/v1/admin/tenants/acme/github-repos -H "authorization: Bearer $AD
 ```
 
 Each repository gets its own secret, so knowing one does not let anyone forge events for another. To post comments and push without an App, set `GITHUB_TOKEN`; that token is used for every repository, which makes it suitable for local development only.
+
+### A group chat watching a repository (RFC #201)
+
+A member asks the bot in a group ("tell us here when acme/app gets a new issue or PR"): the chat watches that repository (`github_watch_repo`), until someone asks it to stop. What the chat watches is said by the system itself (`list_repo_watches`).
+
+- **What may be watched**: a public repository, from any chat (one with outsiders too). One that is not public only from a chat of the organisation's own that is linked to it. Every repository a chat may not watch is answered in the same words, which do not say whether it exists or has the App. At most 20 repositories a chat.
+- **How it is said**: GitHub's `issues.opened` and `pull_request.opened` are kept as they arrive, then handed page by page to each chat that watches. No model is called, and the repository's own conversation is not woken. Just before each is said, the system checks again:
+  - the chat still watches that kind;
+  - it was opened after that kind was watched and after the chat could see the repository;
+  - the bot is still in the chat;
+  - the chat may still see the repository.
+
+  The title and author are also read at that moment.
+- **How much**: for one repository in one chat, at most 9 a clock hour are said one by one. The rest, and anything more than an hour old (after the service was down), go into one summary at the end of the hour. The summary gives only how many, between when and when, and a link to the repository's list.
+- **On GitHub**: the App has to be sent the **Issues** and **Pull request** events. On an App that exists already, only its owner can tick them, in its settings; it already has Issues permission, so installations are not asked again. A repository's own webhook needs Issues and Pull requests ticked; what GitHub's ping of it says is noted. Setting a watch checks these and says what is missing.
+- **Operators**: `GET $B/v1/admin/feishu-apps/$APP/chats/$CHAT/watches` lists each repository and kind a chat watches, who set it, and ended ones with why.
+- **Older links**: a link made before repositories were known by GitHub's number is given the number the first time it is watched. If the link records when it was made, the repository must be older than that. If it records an installation, that installation must match. If it records neither, the repository's owner must be the account the current installation is on. A number given this way is used for watching only, and the link stays the operator's to take away.
 
 ### Who is who
 

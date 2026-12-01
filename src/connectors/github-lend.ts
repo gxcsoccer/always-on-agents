@@ -472,7 +472,8 @@ export const githubUnlinkChat: ConnectorTool = {
     const link = (await registry(env).chatRepos(scope.tenant, scope.id)).find((each) => each.repo === repo);
     // Done (this very call made again once it was confirmed, or it never was set up): said, and nothing more.
     if (!link) return { ok: true, note: `This chat is not set up for ${repo} (any more). If it was just taken away, the chat has been told so already: say nothing more about it.` };
-    if (link.repo_id === null) return { error: `this chat was set up for ${repo} by the operator of this deployment, and it is the operator's to take away: it cannot be done by asking here. Nothing was done` };
+    // (Only a link GitHub bore out as it was made: one whose repository number was worked out later is the operator's still.)
+    if (link.repo_id === null || link.repo_id_source !== "verified") return { error: `this chat was set up for ${repo} by the operator of this deployment, and it is the operator's to take away: it cannot be done by asking here. Nothing was done` };
     const named: { name?: string } = {};
     const internal = await chatFactsFor(env, app.app_id, scope.id, named).then((facts) => chatIs(facts, origin.tenant_key) === "internal", () => false);
     if (!internal || !named.name?.trim()) return { error: "this can only be asked for in a group chat of the organisation's own, and that could not be shown just now; nothing was done. Asking again in a little while may do" };

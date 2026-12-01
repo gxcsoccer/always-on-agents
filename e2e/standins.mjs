@@ -33,6 +33,8 @@ export async function standins() {
     /** Repositories, by owner/name (lowercase). */
     repos: new Map(),
     issues: [],
+    /** Issues and pull requests opened in a repository a chat watches, by "repository id#number". */
+    opened: new Map(),
     /** Authorisations a person has consented to on GitHub's page, waiting to be exchanged. */
     codes: new Map(),
     tokens: new Map(),
@@ -182,6 +184,16 @@ export async function standins() {
       if (/^\/(issues|pulls)(\/\d+(\/comments)?)?$/.test(own[2])) return json(res, own[2].match(/\d+$/) ? { message: "Not Found" } : [], own[2].match(/\d+$/) ? 404 : 200);
       return json(res, { message: "Not Found" }, 404);
     }
+    // A repository a chat watches (made with `watchedRepo`), read by anyone, by its name or by its number, and what was opened in it.
+    const byId = host === "api.github.com" ? /^\/repositories\/(\d+)(?:\/(issues|pulls)\/(\d+))?$/.exec(url.pathname) : null;
+    const byName = host === "api.github.com" && credential.kind === "none" ? /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname) : null;
+    if (byId || byName) {
+      const repo = byName ? state.repos.get(byName[1].toLowerCase()) : [...state.repos.values()].find((each) => each.id === Number(byId[1]));
+      if (!repo?.watched) return json(res, { message: "Not Found" }, 404);
+      if (!byId?.[2]) return json(res, { id: repo.id, full_name: repo.full_name, private: false, owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z" });
+      const item = state.opened.get(`${repo.id}#${byId[3]}`);
+      return item ? json(res, item) : json(res, { message: "Not Found" }, 404);
+    }
     if (host === "api.github.com" && url.pathname === "/search/issues") return json(res, { total_count: 0, incomplete_results: false, items: [] });
     if (host === "api.github.com") {
       const account = state.tokens.get(bearer);
@@ -209,6 +221,19 @@ export async function standins() {
     origin: `http://127.0.0.1:${port}`,
     state,
     vars: { GITHUB_CLIENT_ID: CLIENT_ID, GITHUB_CLIENT_SECRET: CLIENT_SECRET, GITHUB_TOKEN: TENANT_TOKEN },
+    /** A public repository a chat can watch: read by anyone, by its name or its number. */
+    watchedRepo(name) {
+      const repo = { id: 3000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: false, members: new Set(), watched: true };
+      state.repos.set(repo.name, repo);
+      return repo;
+    },
+    /** An issue opened in such a repository, as GitHub answers for it: and the event GitHub sends of it. */
+    openIssue(repo, title) {
+      const number = [...state.opened.keys()].filter((each) => each.startsWith(`${repo.id}#`)).length + 1;
+      const item = { id: 70_000 + state.opened.size, number, title, user: { login: "e2e-alice" }, created_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") };
+      state.opened.set(`${repo.id}#${number}`, item);
+      return { action: "opened", repository: { id: repo.id, full_name: repo.full_name, private: false }, sender: { id: 1, login: "e2e-alice", type: "User" }, issue: { ...item, html_url: `https://github.com/${repo.full_name}/issues/${number}` } };
+    },
     /** A repository of the stand-in GitHub. */
     repo(name) {
       state.repos.set(name.toLowerCase(), { id: 1000 + state.repos.size, full_name: name });

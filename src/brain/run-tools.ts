@@ -63,7 +63,9 @@ export interface RunToolsHost {
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
   readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
-  readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice">;
+  readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice" | "whereTo">;
+  /** What a group watches, to be said there by the system (see Watch.list). */
+  watchList(name: string, dest: { connector: string; app_id: string; chat: string }): void;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed" | "asked">;
@@ -551,6 +553,14 @@ export class RunTools {
           if (answer.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: answer.action });
         });
         return { ok: decided.outcome !== "stale", changed: decided.outcome === "applied", scope: decided.shown ?? "default", ...(again ? { again: true } : {}), note: SETTLED_NOTE };
+      },
+      listRepoWatches: async (callId) => {
+        // Decided where it is carried out: in a group, where this run answers, through the app it answers through.
+        const where = this.#s.scope().kind === "chat" ? this.#b.outbox.whereTo(run.session_id, { run: run.id }).target : undefined;
+        const address = where ? (JSON.parse(where) as { connector?: string; address?: { app_id?: unknown; chat_id?: unknown } }) : undefined;
+        if (!address?.connector || typeof address.address?.app_id !== "string" || address.address.chat_id !== this.#s.scope().id) throw new Error('there is no tool "list_repo_watches" in this run');
+        this.#b.watchList(callId, { connector: address.connector, app_id: address.address.app_id, chat: this.#s.scope().id });
+        return { ok: true, note: "The list is being said here by the system itself, as it stands when it is sent: do not repeat it, and do not say what is on it." };
       },
       readHistory: (ask) => {
         // Decided where it is carried out, as for any tool a run may not have: not by what was offered.

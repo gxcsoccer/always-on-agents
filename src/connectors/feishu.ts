@@ -82,6 +82,12 @@ export const feishuConnector: Connector = {
       return json(announce === undefined || answer.status !== 200 ? answer.body : { ...answer.body, announce }, answer.status);
     }
     // Listening in one chat: how it stands, and turning it on or off.
+    // The repositories a chat watches (RFC #201): every kind, ended ones with why. Set and taken away by members there.
+    if (path[0] === "feishu-apps" && path[1] && path[2] === "chats" && path[3] && path[4] === "watches" && path.length === 5 && method === "GET") {
+      const app = await registry(env).feishuApp(path[1]);
+      if (!app) return json({ error: "no such app" }, 404);
+      return json({ watches: (await registry(env).repoWatches(app.tenant, path[3])).filter((each) => each.app_id === app.app_id) });
+    }
     if (path[0] === "feishu-apps" && path[1] && path[2] === "chats" && path[4] === "ambient" && path.length === 5) {
       if (!/^oc_[A-Za-z0-9_-]{1,100}$/.test(path[3])) return json({ error: "not a chat id" }, 400);
       if (method === "GET") {
