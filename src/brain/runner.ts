@@ -25,7 +25,7 @@ import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
-import { READ_HISTORY, READ_SIDE_CHAT, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
@@ -1619,6 +1619,24 @@ export class Runner {
     return people.size === 1 ? [...people][0] : undefined;
   }
 
+  /**
+   * The one person whose own words alone started this run, where those mention the agent as the connector verified
+   * (`mentioned_agent`), with what they wrote of their own in this run (`own_text`), the app it came through and the
+   * first of those messages: what a change of the scope of proactive replies is taken from, and nothing else.
+   */
+  scopeAsker(runId: string): { person: string; app: string; source: string; message: string; words: string } | undefined {
+    const person = this.soleAsker(runId);
+    if (person === undefined) return undefined;
+    const mine = this.#s
+      .rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId)
+      .map((event) => ({ event, data: event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {} }))
+      .filter(({ data }) => data.mentioned_agent === true && typeof data.own_text === "string" && data.own_text !== "");
+    const first = mine[0];
+    const app = (first?.data.origin as { app_id?: unknown } | undefined)?.app_id;
+    if (!first || typeof app !== "string") return undefined;
+    return { person, app, source: first.event.source, message: first.event.source_id, words: mine.map(({ data }) => String(data.own_text)).join("\n").slice(0, 2_000) };
+  }
+
   #sessionKeyOf(runId: string): string {
     return this.#s.rows<{ session_key: string }>("SELECT s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0]?.session_key ?? "";
   }
@@ -1640,7 +1658,9 @@ export class Runner {
     // (Where several people talk, what one person had read for them is in what was said there: see docs/design/history-on-demand.zh-CN.md.)
     // What was heard here, where listening is on: only for the one person whose own words started the run.
     const side = this.#s.scope().kind === "chat" && this.#b.listening() && this.soleAsker(runId) !== undefined ? [READ_SIDE_CHAT] : [];
-    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...handing];
+    // Changing when the agent speaks up here: only for the one person whose own words, mentioning it, started the run.
+    const scoping = this.#s.scope().kind === "chat" && this.#b.listening() && this.scopeAsker(runId) !== undefined ? [REPLY_SCOPE_SET] : [];
+    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOf).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it

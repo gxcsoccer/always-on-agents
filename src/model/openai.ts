@@ -104,6 +104,44 @@ async function once(request: ModelRequest): Promise<ModelResponse> {
   };
 }
 
+/**
+ * One call that answers with a value of the given shape, for a small decision made apart from any run: no
+ * tools, no transcript, the lowest reasoning effort, one attempt within `timeoutMs`. Throws where the answer is
+ * not a value of that shape (as the provider checks it, and as JSON here).
+ */
+export async function structured<T>(request: { baseUrl: string; apiKey: string; model: string; instructions: string; input: string; name: string; schema: Record<string, unknown>; timeoutMs: number }): Promise<{ value: T; usage: ModelUsage }> {
+  let response: Response;
+  try {
+    response = await fetch(`${request.baseUrl.replace(/\/$/, "")}/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${request.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: request.model,
+        instructions: request.instructions,
+        input: [{ role: "user", content: request.input }],
+        store: false,
+        reasoning: { effort: "low" },
+        text: { format: { type: "json_schema", name: request.name, strict: true, schema: request.schema } },
+      }),
+      signal: AbortSignal.timeout(request.timeoutMs),
+    });
+  } catch (err) {
+    throw new ModelError(`model request did not complete: ${String(err)}`, 0, true);
+  }
+  const text = await response.text();
+  if (!response.ok) throw new ModelError(`model returned ${response.status}: ${text.slice(0, 500)}`, response.status, response.status === 429 || response.status >= 500);
+  const body = JSON.parse(text) as { status?: string; output?: Item[]; usage?: any };
+  if (body.status !== "completed" || !Array.isArray(body.output)) throw new ModelError(`model response was ${body.status}`, 200, false);
+  const said = body.output.map(messageText).join("");
+  let value: T;
+  try {
+    value = JSON.parse(said) as T;
+  } catch {
+    throw new ModelError("the model's answer was not of the shape asked for", 200, false);
+  }
+  return { value, usage: { input_tokens: body.usage?.input_tokens ?? 0, output_tokens: body.usage?.output_tokens ?? 0, cached_tokens: body.usage?.input_tokens_details?.cached_tokens ?? 0, total_tokens: body.usage?.total_tokens ?? 0 } };
+}
+
 /** The text of an assistant message item, or "" if it has none. */
 export function messageText(item: Item): string {
   if (item.type !== "message" || !Array.isArray(item.content)) return "";

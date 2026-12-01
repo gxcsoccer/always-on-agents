@@ -40,6 +40,8 @@ export interface ToolHost {
   /** What stands further back in this conversation than the run is shown: see History. */
   readHistory(ask: { query?: string; from?: string; before?: string; limit?: number }): unknown;
   readSideChat(callId: string, ask: { query?: string; before?: string; limit?: number }): unknown;
+  /** The scope of proactive replies here, as the one who asked in this run would have it: see reply-scope.ts. */
+  replyScopeSet(callId: string): Promise<unknown>;
 }
 
 /** The longest message the Brain can send. */
@@ -88,6 +90,12 @@ export const READ_SIDE_CHAT: ToolDefinition = tool(
     before: { ...nullable("string"), description: "Only what stands before this: a time (2026-11-30T12:00:00Z), or what an earlier call gave as `earlier`. Null for the latest." },
     limit: { ...nullable("integer"), description: "How many at most, up to 30. Null for 30." },
   },
+);
+
+export const REPLY_SCOPE_SET: ToolDefinition = tool(
+  "reply_scope_set",
+  "Change when you speak up in this group without being mentioned (the scope of your proactive replies), as the person who mentioned you here asks: for example \"only chime in on deployment questions\", or \"go back to the default\". Call it only when what they asked of you is that. You give nothing: the system works out the new scope from their own words, changes it, and tells the group in its own words, so do not repeat it.",
+  {},
 );
 
 /** A connector's tool, as the model is told about it. */
@@ -320,6 +328,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
         ...(a.before == null || a.before === "" ? {} : { before: text(a.before, "before", 60) }),
         ...(a.limit == null ? {} : { limit: integer(a.limit, "limit") }),
       });
+    case "reply_scope_set":
+      return host.replyScopeSet(call.call_id);
     case "cancel_request":
       return host.cancelRequest(call.call_id, text(a.request_id, "request_id", 200), typeof a.ask === "string" ? a.ask.slice(0, 300) : "");
     default:

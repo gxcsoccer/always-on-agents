@@ -6,6 +6,8 @@
  * is told about them and how a call is dispatched.
  */
 import type { SideChat } from "./side-chat";
+import { scopeLine, workOutScope } from "./reply-scope";
+import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
@@ -46,6 +48,8 @@ export interface RunToolsHost {
   instructionEditors(runId: string): string[];
   /** The one person whose own words alone started this run, if there is one: see Runner.soleAsker. */
   soleAsker(runId: string): string | undefined;
+  /** The one person whose own words, mentioning the agent, alone started this run, with those words: see Runner.scopeAsker. */
+  scopeAsker(runId: string): { person: string; app: string; source: string; message: string; words: string } | undefined;
   /** What was heard here where listening is on. */
   readonly sideChat: Pick<SideChat, "listening" | "read">;
   /** A connector's tools. */
@@ -510,6 +514,30 @@ export class RunTools {
         const given = this.#b.sideChat.read(asker, String(session?.session_key ?? ""), ask);
         this.#b.outside.add(callId);
         return given;
+      },
+      replyScopeSet: async () => {
+        // Decided where it is carried out, as for any tool a run may not have: this chat, recording on, and this run's
+        // own request, mentioning the agent, by the one person who made it (and nothing else of the conversation).
+        const asker = this.#s.scope().kind === "chat" && this.#b.sideChat.listening() ? this.#b.scopeAsker(run.id) : undefined;
+        if (!asker) throw new Error('there is no tool "reply_scope_set" in this run');
+        const chat = this.#s.scope().id;
+        const kept = registry(this.#b.env);
+        const now = await kept.ambientConfig(asker.app, chat);
+        if (!now?.on) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
+        // Asked for once in this message: what was done then, and nothing again.
+        if (await kept.goalChangedBy(asker.app, chat, asker.message)) return { ok: true, scope: now.goal ?? "default", again: true, note: SETTLED_NOTE };
+        const { change, tokens } = await workOutScope(this.#b.env, now.goal, asker.words);
+        await kept.recordUsage(this.#s.scope().tenant, tokens).catch(() => undefined);
+        const zh = /[\u4e00-\u9fff]/.test(asker.words);
+        if (change.action === "keep") {
+          this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine("keep", now.goal, zh));
+          return { ok: true, scope: now.goal ?? "default", changed: false, note: SETTLED_NOTE };
+        }
+        const done = await kept.setChatGoalBy(asker.app, chat, asker.message, change.action === "set" ? change.goal : null);
+        if (!done) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
+        this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: change.action });
+        this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine(change.action, done.config.goal, zh));
+        return { ok: true, scope: done.config.goal ?? "default", changed: true, note: SETTLED_NOTE };
       },
       readHistory: (ask) => {
         // Decided where it is carried out, as for any tool a run may not have: not by what was offered.
