@@ -104,6 +104,45 @@ async function once(request: ModelRequest): Promise<ModelResponse> {
   };
 }
 
+/**
+ * One call that answers with a value of the given shape, for a small decision made apart from any run: no
+ * tools, no transcript, the lowest reasoning effort, one attempt within `timeoutMs`. The value as parsed (undefined
+ * where it is not JSON), for the caller to check, and what the call spent, whatever it answered.
+ */
+export async function structured(request: { baseUrl: string; apiKey: string; model: string; instructions: string; input: string; name: string; schema: Record<string, unknown>; timeoutMs: number }): Promise<{ value: unknown; usage: ModelUsage }> {
+  let response: Response;
+  try {
+    response = await fetch(`${request.baseUrl.replace(/\/$/, "")}/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${request.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: request.model,
+        instructions: request.instructions,
+        input: [{ role: "user", content: request.input }],
+        store: false,
+        reasoning: { effort: "low" },
+        text: { format: { type: "json_schema", name: request.name, strict: true, schema: request.schema } },
+      }),
+      signal: AbortSignal.timeout(request.timeoutMs),
+    });
+  } catch (err) {
+    throw new ModelError(`model request did not complete: ${String(err)}`, 0, true);
+  }
+  const text = await response.text();
+  if (!response.ok) throw new ModelError(`model returned ${response.status}: ${text.slice(0, 500)}`, response.status, response.status === 429 || response.status >= 500);
+  const body = JSON.parse(text) as { status?: string; output?: Item[]; usage?: any };
+  // (An answer that did not come whole is no answer; what it spent is said all the same.)
+  const said = body.status === "completed" && Array.isArray(body.output) ? body.output.map(messageText).join("") : "";
+  // (What it answered is the caller's to judge; what it spent is said either way, to be counted.)
+  let value: unknown;
+  try {
+    value = JSON.parse(said);
+  } catch {
+    value = undefined;
+  }
+  return { value, usage: { input_tokens: body.usage?.input_tokens ?? 0, output_tokens: body.usage?.output_tokens ?? 0, cached_tokens: body.usage?.input_tokens_details?.cached_tokens ?? 0, total_tokens: body.usage?.total_tokens ?? 0 } };
+}
+
 /** The text of an assistant message item, or "" if it has none. */
 export function messageText(item: Item): string {
   if (item.type !== "message" || !Array.isArray(item.content)) return "";

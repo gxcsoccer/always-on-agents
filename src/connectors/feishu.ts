@@ -26,6 +26,7 @@ import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOa
 import { grantOf } from "./feishu-grant";
 import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
 import { listeningCommand } from "../brain/side-chat";
+import { MAX_OWN_TEXT } from "../brain/reply-scope";
 import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
@@ -362,6 +363,8 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
   let handles: string[] = [];
   /** Which of the fixed words about recording the message is, from the sender's own ordinary words alone (#178). */
   let words: "off" | "status" | undefined;
+  /** The sender's own ordinary words, and nothing else of the message (see ownWords); undefined where there is anything else in it. */
+  let own: string | undefined;
   /** Every mention of the chat's own that the words show, but the agent's: the name it is shown by, and whose the chat says it is, if it says. */
   const shown: { name: string; of?: any }[] = [];
   if (message.message_type === "text") {
@@ -380,6 +383,8 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
     // no word of it can be read as part of the message ("Alice Approve" must not supply an "approve").
     text = named(text, mentions, [app.bot_open_id], (name, of) => shown.push({ name, of }));
     words = listeningCommand(text);
+    // (Their own words only where no one but this bot is mentioned in them, as for a post: a name shown for someone is not theirs.)
+    own = mentions.some((m) => m.id?.open_id !== app.bot_open_id) ? undefined : text;
   } else if (message.message_type === "post") {
     // Words with formatting, links or pictures among them: the words and links are read as they
     // are for a message replied to; a picture is marked where it stands and named for fetching.
@@ -390,7 +395,8 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
       return undefined;
     }
     text = flat(content, mentions, [app.bot_open_id], (name, of) => shown.push({ name, of }));
-    words = listeningCommand(ownWords(content, mentions, [app.bot_open_id]));
+    own = ownWords(content, mentions, [app.bot_open_id]);
+    words = listeningCommand(own);
     handles = [...mentionsOf(typed(content))].slice(0, 50);
     documents = linkedIn(content);
     pictures = picturesIn(content, message.message_id);
@@ -460,6 +466,10 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
         ...(group ? { group: true } : {}),
         // The fixed words about recording, where these are all the sender wrote of their own: for the chat's Brain to answer.
         ...(group && words ? { listening_words: words } : {}),
+        // Said where it mentioned this very bot, as Feishu's verified event says, with what the sender wrote of
+        // their own: what a change of how the agent speaks up here is taken from (see reply_scope_set).
+        // (Whole or not at all: words cut short could leave out what they said last, a correction say.)
+        ...(group && mentions.some((m) => m.id?.open_id === app.bot_open_id) ? { mentioned_agent: true, ...(own && own.length <= MAX_OWN_TEXT ? { own_text: own } : {}) } : {}),
         // Which documents this message links to, for a tool that reads what the person pointed at.
         ...(documents.length ? { documents } : {}),
         ...(pictures.length ? { pictures } : {}),

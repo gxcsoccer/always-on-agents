@@ -18,6 +18,7 @@ import { placeOfTimer } from "./timers";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
+import { MAX_OWN_TEXT } from "./reply-scope";
 import type { Outbox } from "./outbox";
 import { type Reminders, placeOf } from "./reminders";
 import { buildInstructions } from "./prompt";
@@ -25,7 +26,7 @@ import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
-import { READ_HISTORY, READ_SIDE_CHAT, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
@@ -1619,6 +1620,28 @@ export class Runner {
     return people.size === 1 ? [...people][0] : undefined;
   }
 
+  /**
+   * The one person whose own words alone started this run, where those mention the agent as the connector verified
+   * (`mentioned_agent`), with what they wrote of their own in this run (`own_text`), the app it came through and the
+   * first of those messages: what a change of the scope of proactive replies is taken from, and nothing else.
+   */
+  scopeAsker(runId: string): { person: string; app: string; source: string; message: string; words: string } | undefined {
+    const person = this.soleAsker(runId);
+    if (person === undefined) return undefined;
+    const mine = this.#s
+      .rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId)
+      .map((event) => ({ event, data: event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {} }))
+      .filter(({ data }) => data.mentioned_agent === true);
+    // (Every one of them whole: one that does not carry all they wrote could be the one that takes it back.)
+    if (mine.some(({ data }) => typeof data.own_text !== "string" || data.own_text === "")) return undefined;
+    const first = mine[0];
+    const app = (first?.data.origin as { app_id?: unknown } | undefined)?.app_id;
+    const words = mine.map(({ data }) => String(data.own_text)).join("\n");
+    // (Whole or not at all, as each message's own words are.)
+    if (!first || typeof app !== "string" || words.length > MAX_OWN_TEXT) return undefined;
+    return { person, app, source: first.event.source, message: first.event.source_id, words };
+  }
+
   #sessionKeyOf(runId: string): string {
     return this.#s.rows<{ session_key: string }>("SELECT s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0]?.session_key ?? "";
   }
@@ -1640,7 +1663,9 @@ export class Runner {
     // (Where several people talk, what one person had read for them is in what was said there: see docs/design/history-on-demand.zh-CN.md.)
     // What was heard here, where listening is on: only for the one person whose own words started the run.
     const side = this.#s.scope().kind === "chat" && this.#b.listening() && this.soleAsker(runId) !== undefined ? [READ_SIDE_CHAT] : [];
-    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...handing];
+    // Changing when the agent speaks up here: only for the one person whose own words, mentioning it, started the run.
+    const scoping = this.#s.scope().kind === "chat" && this.#b.listening() && this.scopeAsker(runId) !== undefined ? [REPLY_SCOPE_SET] : [];
+    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOf).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it
@@ -1769,6 +1794,30 @@ export class Runner {
   }
 
   /** Counts tokens against this scope's daily budget, at once: the count the run loop checks. */
+  /**
+   * One call of the model made apart from a run's own steps (working out a change of scope, say), within the same
+   * allowance as every other: the tenant's share reserved before it and trued up after, and this scope's day counted.
+   * "spent" where either is used up, and then the call is not made.
+   */
+  async charged<T>(call: () => Promise<{ value: T; tokens: number }>): Promise<T | "spent"> {
+    const tenant = await this.#b.registry().recordUsage(this.#s.scope().tenant, MODEL_CALL_RESERVE);
+    const adjust = (by: number) => this.#b.registry().adjustUsage(this.#s.scope().tenant, by, tenant.day).catch(() => undefined);
+    if (!tenant.allowed || this.tokensToday() >= limitsFrom((tenant as { limits?: unknown }).limits).scope_daily_tokens) {
+      await adjust(-MODEL_CALL_RESERVE);
+      return "spent";
+    }
+    let done: { value: T; tokens: number };
+    try {
+      done = await call();
+    } catch (err) {
+      await adjust(-MODEL_CALL_RESERVE);
+      throw err;
+    }
+    this.spend(done.tokens);
+    await adjust(done.tokens - MODEL_CALL_RESERVE);
+    return done.value;
+  }
+
   spend(tokens: number): void {
     this.#s.setMeta(`tokens:${today()}`, String(this.tokensToday() + tokens));
   }

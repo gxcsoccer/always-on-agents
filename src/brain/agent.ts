@@ -171,6 +171,8 @@ export class BrainAgent extends DurableObject<Env> {
       history: new History(this.#store, { stillStands: (event) => this.#revisions.stillStands(event) }),
       instructionEditors: (runId) => this.#instructionEditors(runId),
       soleAsker: (runId) => this.#runner.soleAsker(runId),
+      scopeAsker: (runId) => this.#runner.scopeAsker(runId),
+      charged: (call) => this.#runner.charged(call),
       sideChat: this.#side,
       toolsOf,
       direct,
