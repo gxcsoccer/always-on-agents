@@ -17,6 +17,10 @@ const CLIENT_SECRET = "e2e-client-secret";
 export const TENANT_TOKEN = "e2e-tenant-token";
 /** The GitHub App of the stand-in, for runs that are lent through installations (see `appVars`). */
 const APP_ID = "424242";
+/** The secret the App's deliveries are signed with, in runs through the App. */
+export const APP_WEBHOOK_SECRET = "e2e-app-webhook-secret";
+const ALL_EVENTS = ["issues", "pull_request", "issue_comment"];
+const ALL_PERMISSIONS = { issues: "write", pull_requests: "write", contents: "write", metadata: "read" };
 /** Where git's own server program is: what serves clones of the stand-in repositories. */
 const GIT_HTTP_BACKEND = join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
 /** The API paths sandbox work may read with a person's own authorisation (as src/workers/sandbox/outbound.ts allows), and the Worker's own checks with it. */
@@ -44,6 +48,9 @@ export async function standins() {
     issued: new Map(),
     /** Every request made to GitHub (API and git), in order: when, where, and with what credential. */
     github: [],
+    /** What the App itself is sent and asks for, and what each installation accepted of it (by id; none: all of it). */
+    app: { events: [...ALL_EVENTS], permissions: { ...ALL_PERMISSIONS } },
+    accepted: new Map(),
   };
   const gitRoot = mkdtempSync(join(tmpdir(), "aoa-e2e-git-"));
   const raw = (req) => new Promise((done) => { const parts = []; req.on("data", (c) => parts.push(c)); req.on("end", () => done(Buffer.concat(parts))); });
@@ -156,7 +163,12 @@ export async function standins() {
     }
     if (host === "api.github.com" && credential.kind === "app") {
       let m;
-      if (url.pathname === "/app") return json(res, { id: Number(APP_ID), slug: "e2e-app" });
+      if (url.pathname === "/app") return json(res, { id: Number(APP_ID), slug: "e2e-app", owner: { login: "e2e-ops", type: "Organization" }, events: state.app.events, permissions: state.app.permissions });
+      if (req.method === "GET" && (m = /^\/app\/installations\/([^/]+)$/.exec(url.pathname))) {
+        if (!state.installations.has(m[1])) return json(res, { message: "Not Found" }, 404);
+        const accepted = state.accepted.get(m[1]) ?? { events: [...ALL_EVENTS], permissions: { ...ALL_PERMISSIONS } };
+        return json(res, { id: Number(m[1]), events: accepted.events, permissions: accepted.permissions, suspended_at: null, html_url: `https://github.com/organizations/e2e/settings/installations/${m[1]}`, account: { login: "e2e", type: "Organization" } });
+      }
       if ((m = /^\/repos\/([^/]+\/[^/]+)\/installation$/.exec(url.pathname))) {
         const repo = state.repos.get(m[1].toLowerCase());
         return repo?.installation ? json(res, { id: Number(repo.installation), account: { id: 9000, login: repo.name.split("/")[0], type: "Organization" } }) : json(res, { message: "Not Found" }, 404);
@@ -167,6 +179,9 @@ export async function standins() {
         const asked = JSON.parse(raw_ || "{}");
         const repo = [...state.repos.values()].find((each) => covered.has(each.name) && each.name.split("/")[1] === String(asked.repositories?.[0] ?? "").toLowerCase());
         if (!repo) return json(res, { message: "There is at least one repository that does not exist or is not accessible to the parent installation." }, 422);
+        // (A permission the installation did not accept is refused, as GitHub refuses it.)
+        const granted = (state.accepted.get(m[1]) ?? { permissions: ALL_PERMISSIONS }).permissions;
+        if (Object.keys(asked.permissions ?? {}).some((each) => !granted[each])) return json(res, { message: "The permissions requested are not granted to this installation." }, 422);
         const token = `ghs_${randomBytes(10).toString("hex")}`;
         state.issued.set(token, { installation: m[1], repo: repo.name, permissions: asked.permissions ?? {} });
         return json(res, { token, expires_at: new Date(Date.now() + 3_600_000).toISOString(), repositories: [{ id: repo.id, full_name: repo.full_name, private: repo.private }] }, 201);
@@ -222,10 +237,18 @@ export async function standins() {
     state,
     vars: { GITHUB_CLIENT_ID: CLIENT_ID, GITHUB_CLIENT_SECRET: CLIENT_SECRET, GITHUB_TOKEN: TENANT_TOKEN },
     /** A public repository a chat can watch: read by anyone, by its name or its number. */
-    watchedRepo(name) {
-      const repo = { id: 3000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: false, members: new Set(), watched: true };
+    watchedRepo(name, { installation } = {}) {
+      const repo = { id: 3000 + state.repos.size, name: name.toLowerCase(), full_name: name, private: false, members: new Set(), watched: true, installation };
       state.repos.set(repo.name, repo);
+      if (installation) {
+        if (!state.installations.has(installation)) state.installations.set(installation, new Set());
+        state.installations.get(installation).add(repo.name);
+      }
       return repo;
+    },
+    /** What an installation accepted of the App's events and permissions (as its owner left it, or ticked it later). */
+    accept(installation, events, permissions = ALL_PERMISSIONS) {
+      state.accepted.set(installation, { events: [...events], permissions: { ...permissions } });
     },
     /** An issue opened in such a repository, as GitHub answers for it: and the event GitHub sends of it. */
     openIssue(repo, title) {
@@ -264,7 +287,7 @@ export async function standins() {
     /** What a run lent through the App's installations sets: an App and its key (one line: the Worker reads it without its line breaks). */
     appVars() {
       const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-      return { GITHUB_APP_ID: APP_ID, GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).replace(/\n/g, "") };
+      return { GITHUB_APP_ID: APP_ID, GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).replace(/\n/g, ""), GITHUB_WEBHOOK_SECRET: APP_WEBHOOK_SECRET };
     },
     /** A person of the organisation, with a GitHub account of their own. */
     person(openId) {
