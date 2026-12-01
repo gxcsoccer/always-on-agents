@@ -141,7 +141,7 @@ export class Outbox implements Wakes {
     return { target: own ?? this.#s.meta("default_target") ?? undefined, own: own !== undefined };
   }
 
-  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null }): { ok: true } {
+  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null; private?: boolean }): { ok: true } {
     const { target, own } = this.whereTo(sessionId, { ...bound, run: bound?.run ?? runId });
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
@@ -170,7 +170,9 @@ export class Outbox implements Wakes {
     if (mention.length > 0) this.#s.sql.exec("INSERT OR IGNORE INTO outbox_reminds (idem, mention) VALUES (?, ?)", idem, JSON.stringify(mention));
     // (With the names some of them were named by, kept beside it, for a channel that puts its mention where the words name the person.)
     if (mention.length > 0) this.names(idem, mention, bound?.names?.() ?? {});
-    if (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
+    // Private by what the words carry: what a run read from outside or did for one person, or the system's own words of
+    // something not every reader of the chat's record may see (a repository's, say), however they were kept.
+    if (bound?.private || (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined))) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
     if (runId) this.#b.requests.stampGuards(runId);
     return { ok: true };
   }

@@ -91,7 +91,7 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
-      enqueue: (idem, sessionId, text, target) => void this.#outbox.enqueue(idem, sessionId, null, text, undefined, undefined, { target }),
+      enqueue: (idem, sessionId, text, target) => void this.#outbox.enqueue(idem, sessionId, null, text, undefined, undefined, { target, private: true }),
     });
     this.#timers = new Timers(this.#store);
     this.#reminders = new Reminders(this.#store, {
@@ -749,7 +749,8 @@ export class BrainAgent extends DurableObject<Env> {
     // one message's, one thread's or one person's. Anything else is said nowhere.
     const scope = this.#store.scope();
     if (!session || scope.kind !== "chat" || chat.chat_id !== scope.id) return { ok: false };
-    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }) });
+    // (A connector's words of something set up outside: a repository's name, say, which not every reader of the record may see.)
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }), private: true });
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

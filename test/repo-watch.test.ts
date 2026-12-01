@@ -43,6 +43,8 @@ const world = {
   appEvents: ["issues", "pull_request", "issue_comment"],
   /** Every request made of GitHub, as method and path. */
   asked: [] as string[],
+  /** How often the chat service was asked about a chat. */
+  chatAsks: 0,
   /** What the chat service took, by the uuid it was sent with, and when: a repeat within an hour is dropped, as Feishu does. */
   uuids: new Map<string, number>(),
 };
@@ -61,6 +63,7 @@ function installWorld() {
   world.sent.length = 0;
   world.asked.length = 0;
   world.uuids.clear();
+  world.chatAsks = 0;
   world.left.clear();
   world.external.clear();
   world.chatsDown = false;
@@ -85,6 +88,7 @@ function installWorld() {
       if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
+      if (chat) world.chatAsks++;
       if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       if (url.pathname.endsWith("/im/v1/messages")) {
         if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
@@ -802,13 +806,16 @@ describe("offered, and answered, by what the chat may do", () => {
     expect((await watch(chat, "acme/site")).ok).toBe(true);
   });
 
-  it("says the same on stopping, whether or not the chat was watching", async () => {
+  it("says the same on stopping a repository not anyone may read, whether or not the chat was watching it", async () => {
     const chat = newChat();
-    await watch(chat, "acme/site");
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core");
+    await registry().unlinkChatRepo(TENANT, chat, "acme/core");
     const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
-    const was = await stop("acme/site");
-    const never = await stop("acme/core");
-    expect(was.note.replace("acme/site", "X")).toBe(never.note.replace("acme/core", "X"));
+    const was = await stop("acme/core");
+    const never = await stop("acme/vault");
+    expect(was.note.replace("acme/core", "X")).toBe(never.note.replace("acme/vault", "X"));
+    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
   });
 });
 
@@ -971,5 +978,67 @@ describe("independent review of notification delivery timing", () => {
     expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
     const waiting = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM outbox WHERE idem LIKE 'watch-summary:%' AND status = 'pending'").one().n);
     expect(waiting).toBe(0);
+  });
+});
+
+describe("after a review of #204 at 5dd3e1f", () => {
+  it("keeps nothing of a private repository's words once they are sent, nor shows them to an operator", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await watch(chat, "acme/core");
+    const { item, event, payload } = opened("acme/core", "issue", { title: "内部安全问题 X" });
+    await signed(event, payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(item.title)]);
+    const kept = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT private, text FROM outbox WHERE idem LIKE 'watch:%'").toArray());
+    expect(kept).toEqual([{ private: 1, text: "" }]);
+    const shown = JSON.stringify(await brainOf(chat).inspect());
+    expect(shown).not.toContain("acme/core");
+    expect(shown).not.toContain("内部安全问题");
+  });
+
+  it("keeps the system's other words of a linked repository as private as these", async () => {
+    const chat = newChat();
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_link', 'link', 0, 0)"));
+    await brainOf(chat).announce("link", "chat-link:x", "这个群绑定了 GitHub 仓库 acme/core", { connector: "feishu", app_id: APP, chat_id: chat });
+    expect(await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT private FROM outbox WHERE idem = 'announce:chat-link:x'").one().private)).toBe(1);
+  });
+
+  it("stops watching a repository by its new name once it was renamed, and says so only where something was stopped", async () => {
+    const chat = newChat();
+    world.repos.set("acme/old", { id: 505, full_name: "acme/old", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    await watch(chat, "acme/old");
+    world.repos.get("acme/old")!.full_name = "acme/new";
+    const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
+    const stopped = await stop("acme/new");
+    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+    const again = await stop("acme/new");
+    expect(stopped.note).not.toBe(again.note);
+  });
+
+  it("asks about the chat once to list what it watches, and says nothing where the bot is no longer there", async () => {
+    const chat = newChat();
+    for (const name of ["acme/site", "acme/l1", "acme/l2"]) {
+      if (!world.repos.has(name)) world.repos.set(name, { id: 800 + name.length, full_name: name, private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+      await watch(chat, name);
+    }
+    world.chatAsks = 0;
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_once", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    expect(world.chatAsks).toBeLessThanOrEqual(2);
+    world.left.add(chat);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_gone", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+  });
+
+  it("hands what was opened only to the chats that watch that kind", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site", ["pr"]);
+    const { event, payload } = opened("acme/site", "issue");
+    await signed(event, payload);
+    await settle(chat);
+    expect(await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM outbox").one().n)).toBe(0);
   });
 });

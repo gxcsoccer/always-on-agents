@@ -300,7 +300,7 @@ export class Registry extends DurableObject<Env> {
       tenant TEXT NOT NULL, chat TEXT NOT NULL, connector TEXT NOT NULL, app_id TEXT NOT NULL, tenant_key TEXT,
       repo_id INTEGER NOT NULL, repo TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER NOT NULL, by_ TEXT NOT NULL,
       status TEXT NOT NULL, ended_reason TEXT, ended_at INTEGER, PRIMARY KEY (tenant, chat, repo_id, kind))`);
-    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS chat_repo_watchers ON chat_repo_watches (tenant, repo_id, status, chat)");
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS chat_repo_watchers_by_kind ON chat_repo_watches (tenant, repo_id, kind, status, chat)");
     // What was opened, kept as GitHub's word for it came, and handed on to each watching chat page by page from
     // `cursor` (the last chat handed, by its id); each chat's handing kept by itself until its Brain has it.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_intake (key TEXT PRIMARY KEY, tenant TEXT NOT NULL, repo_id INTEGER NOT NULL, opened TEXT NOT NULL, received_at INTEGER NOT NULL, cursor TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0)");
@@ -1213,9 +1213,15 @@ export class Registry extends DurableObject<Env> {
     return row ? { events: JSON.parse(row.events) as string[], active: row.active === 1, at: row.at } : null;
   }
 
-  /** Takes a chat's watching of a repository away, every kind of it. Says how many kinds there were. */
-  async unwatchRepo(tenant: string, chat: string, repo: string): Promise<number> {
-    return this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo = ? RETURNING kind", tenant, chat, repo.toLowerCase()).toArray().length;
+  /**
+   * Takes a chat's watching of a repository away, every kind of it: by GitHub's number for it where that is known (a
+   * name kept here may be one it no longer goes by), else by the name it is kept under. Says how many kinds there were.
+   */
+  async unwatchRepo(tenant: string, chat: string, repo: { id?: number; name: string }): Promise<number> {
+    const sql = this.ctx.storage.sql;
+    return repo.id !== undefined
+      ? sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND (repo_id = ? OR repo = ?) RETURNING kind", tenant, chat, repo.id, repo.name.toLowerCase()).toArray().length
+      : sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo = ? RETURNING kind", tenant, chat, repo.name.toLowerCase()).toArray().length;
   }
 
   /** Everything a chat watches, ended or not, each kind by itself. */
@@ -1260,11 +1266,12 @@ export class Registry extends DurableObject<Env> {
     sql.exec("DELETE FROM watch_intake WHERE done = 1 AND received_at < ?", now - WATCH_KEPT_MS);
     sql.exec("DELETE FROM watch_handoffs WHERE key NOT IN (SELECT key FROM watch_intake)");
     let pages = 0;
-    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; cursor: string }>("SELECT key, tenant, repo_id, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
+    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string }>("SELECT key, tenant, repo_id, json_extract(opened, '$.kind') AS kind, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
       // (No more pages this time; what was handed already is still tried below.)
       if (pages >= WATCH_PAGES_AT_ONCE) break;
       pages++;
-      const page = sql.exec<{ chat: string }>("SELECT DISTINCT chat FROM chat_repo_watches WHERE tenant = ? AND repo_id = ? AND status = 'active' AND chat > ? ORDER BY chat LIMIT ?", intake.tenant, intake.repo_id, intake.cursor, WATCH_PAGE).toArray();
+      // (Only the chats that watch this kind: no other is woken for it.)
+      const page = sql.exec<{ chat: string }>("SELECT DISTINCT chat FROM chat_repo_watches WHERE tenant = ? AND repo_id = ? AND kind = ? AND status = 'active' AND chat > ? ORDER BY chat LIMIT ?", intake.tenant, intake.repo_id, intake.kind, intake.cursor, WATCH_PAGE).toArray();
       this.ctx.storage.transactionSync(() => {
         for (const each of page) sql.exec("INSERT OR IGNORE INTO watch_handoffs (key, chat, next_at) VALUES (?, ?, ?)", intake.key, each.chat, now);
         if (page.length < WATCH_PAGE) sql.exec("UPDATE watch_intake SET done = 1, cursor = ? WHERE key = ?", page.at(-1)?.chat ?? intake.cursor, intake.key);
@@ -1274,8 +1281,9 @@ export class Registry extends DurableObject<Env> {
     for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
       const dest = sql.exec<{ connector: string; app_id: string }>("SELECT connector, app_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? LIMIT 1", due.tenant, due.chat, (JSON.parse(due.opened) as { repo_id: number }).repo_id).toArray()[0];
       // (With when it was taken in here: everything said of it, by itself or in a summary, is held to a day from then.)
-      const handed = dest ? await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, { ...JSON.parse(due.opened), received_at: due.received_at }).then(() => true, () => false) : true;
-      if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES || now - due.received_at > WATCH_DEADLINE_MS) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
+      // (Past its day, nothing of it is said: not handed on.)
+      const handed = !dest || now - due.received_at > WATCH_DEADLINE_MS ? true : await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, { ...JSON.parse(due.opened), received_at: due.received_at }).then(() => true, () => false);
+      if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
       else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
     }
     return sql.exec("SELECT 1 FROM watch_intake WHERE done = 0 LIMIT 1").toArray().length > 0 && pages >= WATCH_PAGES_AT_ONCE;
