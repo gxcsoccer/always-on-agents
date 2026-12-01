@@ -46,16 +46,20 @@
   --aoa-space-label-column: 72px;
   --aoa-space-row: 30px;
   --aoa-space-row-two-line: 44px;
-  --aoa-radius-control: 6px;
+  --aoa-radius-tag: 4px;
   --aoa-radius-row: 6px;
+  --aoa-radius-control: 8px;
   --aoa-radius-popover: 10px;
-  --aoa-radius-panel: 12px;
-  --aoa-shadow-popover: 0px 8px 24px 0px rgb(0 0 0 / 8%);
+  --aoa-radius-panel: 14px;
+  --aoa-shadow-raise: 0px 1px 2px 0px rgb(0 0 0 / 4%), 0px 12px 32px -22px rgb(30 25 20 / 30%);
+  --aoa-shadow-pop: 0px 8px 24px 0px rgb(0 0 0 / 8%);
+  --aoa-shadow-popover: var(--aoa-shadow-pop);
   --aoa-motion-hover: 120ms;
   --aoa-motion-state: 200ms;
   --aoa-motion-reorder: 280ms;
   --aoa-easing: cubic-bezier(0.2,0,0,1);
   --aoa-focus-ring: 2px;
+  --aoa-type-badge: 500 11px/16px var(--aoa-mono);
   --aoa-type-caption: 400 12px/16px var(--aoa-ui);
   --aoa-type-body: 400 13px/20px var(--aoa-ui);
   --aoa-type-prose: 400 15px/24px var(--aoa-ui);
@@ -91,7 +95,9 @@
     --aoa-home-grey: #25282D;
     --aoa-home-blue: #233B50;
     --aoa-warm-core-peak: 0.62;
-    --aoa-shadow-popover: 0px 8px 24px 0px rgb(0 0 0 / 40%);
+    --aoa-shadow-raise: 0px 1px 2px 0px rgb(0 0 0 / 20%), 0px 12px 32px -22px rgb(0 0 0 / 50%);
+    --aoa-shadow-pop: 0px 8px 24px 0px rgb(0 0 0 / 40%);
+    --aoa-shadow-popover: var(--aoa-shadow-pop);
   }
 }
 @media (prefers-reduced-motion: reduce) {
