@@ -257,7 +257,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         generation: invitation.generation,
         until: invitation.expires_at,
         interaction: `github.${name}.${invitation.nonce}`,
-        ...(scope.kind === "chat" ? { privately: true as const } : {}),
+        privately: true as const,
         request: { repo, ...asked },
       },
     };

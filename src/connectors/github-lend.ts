@@ -278,7 +278,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       invitation = undefined;
     }
     if (invitation === undefined || invitation === "superseded" || invitation === "full") return refused(LATER);
-    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, ...(group ? { privately: true as const } : {}) } };
+    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, privately: true as const } };
   }
   // Last, whether they can read each one that is the tenant's and not public. Anything short of "yes" for any is said as
   // for every other name that cannot be read.

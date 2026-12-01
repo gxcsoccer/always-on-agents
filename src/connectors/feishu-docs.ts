@@ -393,7 +393,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     const invitation = await grant.invite(who, redirect, needed, { generation, ...(refused ? { refused } : {}) }, { brain: scopeName(context.scope), key: `${asking}|${target.kind}:${target.token}`, label: canonical, place: place.name });
     if (invitation === "superseded") return superseded;
     const condition = `asked|${name}|${invitation.nonce}|${app.app_id}|${place.turn}|${[...needed].sort().join(" ")}`;
-    return { waiting: { on: "authorisation", subject: name, condition, generation: invitation.generation, until: invitation.expires_at, interaction: `${name}.${invitation.nonce}`, request: { document: canonical }, privately: place.mode === "topic" ? true : "here" } } satisfies Waiting;
+    return { waiting: { on: "authorisation", subject: name, condition, generation: invitation.generation, until: invitation.expires_at, interaction: `${name}.${invitation.nonce}`, request: { document: canonical }, privately: true as const } } satisfies Waiting;
   };
   // Not authorised at all, or for documents and not for wiki pages: ask for what this needs.
   // A token that is held but can no longer be read (the key changed, say) is reported as refused,

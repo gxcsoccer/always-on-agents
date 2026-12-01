@@ -227,17 +227,13 @@ export interface Waiting {
     handed?: true;
     request: Record<string, unknown>;
     /**
-     * The way in is for the person alone: it is put before them directly, not where the request
-     * was made (a conversation several people share is not the place for it). The tool only says
-     * so. Where "directly" is, the connector's channel works out from where the request
-     * verifiably came and who made it (`channel.direct`); the tool names no address. The
-     * conversation the request was made in is told only how that went, once it is known.
-     *
-     * "here": for the person alone all the same, but where they asked if the channel can show
-     * something there to one person only (`channel.aside`); directly otherwise. It is never put
-     * where the others would see it.
+     * The way in is for the person alone. The tool only says so; where it goes is the Brain's, the
+     * same for every connector: in a conversation several people share, shown there to them alone
+     * where the channel can (`channel.aside`), and directly to them otherwise (`channel.direct`,
+     * worked out from where the request verifiably came and who made it); in their own
+     * conversation, there. Never where the others would see it. The tool names no address.
      */
-    privately?: boolean | "here";
+    privately?: boolean;
   };
 }
 
