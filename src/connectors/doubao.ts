@@ -583,7 +583,7 @@ async function ask(context: ToolContext, args: Record<string, unknown>, seen: Se
     const invitation = await grant.invite(who, redirect!, app!, generation, { brain: scopeName(context.scope), call: context.callId, text: context.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || text, where: context.scope.kind === "chat" ? "chat" : "private" });
     if (invitation === "superseded") return (seen.gave_up = "void"), { error: "the person's authorisation changed just now; nothing was sent. They can ask again" };
     if (invitation === "full") return { error: "too many authorisations were begun and not finished in the last hour; nothing was sent. They can ask again later" };
-    return { waiting: { on: "authorisation", subject: name, condition: `doubao|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: Math.min(invitation.expires_at, (op as Op).deadline), interaction: `doubao.${name}.${invitation.nonce}`, ...(handed ? { handed: true as const } : {}), ...(context.scope.kind === "chat" ? { privately: true as const } : {}), request } } satisfies Waiting;
+    return { waiting: { on: "authorisation", subject: name, condition: `doubao|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: Math.min(invitation.expires_at, (op as Op).deadline), interaction: `doubao.${name}.${invitation.nonce}`, ...(handed ? { handed: true as const } : {}), privately: true as const, request } } satisfies Waiting;
   }
 }
 

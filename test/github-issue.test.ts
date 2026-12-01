@@ -465,7 +465,9 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
   };
   /** What they were sent directly, outside any chat they asked in. */
   const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
-  return { openId, account, who, grant, stored, at, directly };
+  /** Cards shown to them alone in a chat several people share, in that chat. */
+  const onlyIn = (chatId: string) => world.sent.filter((each) => each.to === `only:${chatId}:${openId}` && each.type === "interactive").map((each) => each.content);
+  return { openId, account, who, grant, stored, at, directly, onlyIn };
 }
 
 /** Where a card leads: its one button's address; or, where what is pressed on it is a choice, the address in the line under that. */
@@ -626,13 +628,13 @@ describe("opening an issue on GitHub as the person who asked", () => {
     await here.says(`在 ${PUBLIC} 提个 issue：重连后消息重复`);
     expect(offered(modelCalls[0])).toContain("github_create_issue");
     expect(offered(modelCalls[0])).not.toContain("feishu_read_document");
-    // The card goes to her directly, never into the chat.
+    // The card is shown to her alone, in the chat; never where the others see it, and nothing to her elsewhere.
     expect(here.cards()).toEqual([]);
-    expect(ann.directly("interactive")).toHaveLength(1);
-    expect(JSON.stringify(ann.directly("interactive")[0])).toContain("结果会回到那个群里。");
-    expect(JSON.stringify(ann.directly("interactive")[0])).not.toContain("私聊发你");
+    expect(ann.directly("interactive")).toEqual([]);
+    expect(ann.onlyIn("oc_team")).toHaveLength(1);
+    expect(JSON.stringify(ann.onlyIn("oc_team")[0])).not.toContain("私聊发你");
     model.replies(...done("建好了：https://github.com/Acme/site/issues/1"));
-    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn("oc_team")[0]), ann.account)).status).toBe(200);
     await here.settle();
     expect(world.writes).toHaveLength(1);
     // A public repository: the link is said in the chat.
@@ -669,7 +671,7 @@ describe("opening an issue on GitHub as the person who asked", () => {
     await here.says(`在 ${PUBLIC} 提个 issue：重连后消息重复`);
     world.external.add("oc_grows");
     model.replies(...done("这里不行了"));
-    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn("oc_grows")[0]), ann.account)).status).toBe(200);
     await here.settle();
     expect(world.writes).toEqual([]);
   });
@@ -3379,8 +3381,8 @@ describe("doing for a person what they asked to have done once some work has bee
     await his.stub.taskEvent(theirs, 1, "result", { text: FOUND });
     await rest(his.stub);
     expect(world.commentWrites).toEqual([]);
-    expect(bob.directly("interactive")).toHaveLength(1);
-    expect(ann.directly("interactive")).toEqual([]);
+    expect(bob.onlyIn(room)).toHaveLength(1);
+    expect(ann.onlyIn(room)).toEqual([]);
     // Hers: posted as her, and said where she asked.
     model.replies([comments(PRIVATE, 7, "我这边也遇到了。")], ...done("评论好了"));
     await hers.stub.taskEvent(mine, 1, "result", { text: FOUND });
@@ -3391,7 +3393,7 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(ann.directly("text")).toEqual([]);
     // He authorises: his is posted as him.
     model.replies(...done("评论好了"));
-    expect((await consent(linkOn(bob.directly("interactive")[0]), bob.account)).status).toBe(200);
+    expect((await consent(linkOn(bob.onlyIn(room)[0]), bob.account)).status).toBe(200);
     await his.settle();
     expect(world.commentWrites).toHaveLength(2);
     expect(world.tokens.get(world.commentWrites[1].bearer)).toMatchObject({ account: bob.account });
@@ -3602,7 +3604,7 @@ describe("reminding people where several talk", () => {
     await here.says(`在 ${PUBLIC}#7 评论：我这边也遇到了`);
     // (Written over once before it is sent: the last word on whom it reminds is the one that counts.)
     model.replies([call("send_message", { text: "草稿。", notify: ["ou_stranger"] })], [call("send_message", { text: "评论发好了。", notify: [ann.openId] })], [say("")]);
-    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn("oc_remind_later")[0]), ann.account)).status).toBe(200);
     await here.settle();
     expect(world.commentWrites).toHaveLength(1);
     expect(last()).toBe(`<at user_id="${ann.openId}"></at> 评论发好了。`);
@@ -4732,7 +4734,7 @@ describe("acting on GitHub as the person who asked, at once", () => {
     noCard();
   });
 
-  it("says in the chat that the way to authorise went to her directly, and once she has, does it; the run that carries it on answers only that call, having been told to say the rest at once", async () => {
+  it("shows her alone, in the chat, the way to authorise, and once she has, does it; the run that carries it on answers only that call, having been told to say the rest at once", async () => {
     const ann = someone();
     reported(PUBLIC, 9, "本周 todo");
     const here = ann.at("oc_open");
@@ -4742,14 +4744,15 @@ describe("acting on GitHub as the person who asked, at once", () => {
     const told = modelCalls.flatMap((each) => each.input).filter((item: any) => item.type === "function_call_output").map((item: any) => String(JSON.parse(item.output).note ?? ""));
     expect(told.find((each) => each.includes("ends only this request"))).toContain("say it now, with send_message");
     expect(JSON.stringify(world.sent)).toContain("已经有 #9，跳过了");
-    // The link to authorise by is hers alone, sent to her directly; and the chat, under what she asked, is told that it was.
-    expect(ann.directly("interactive")).toHaveLength(1);
+    // The link to authorise by is hers alone, shown to her in the chat; nothing to her elsewhere, and nothing about it said in the chat.
+    expect(ann.onlyIn("oc_open")).toHaveLength(1);
+    expect(ann.directly("interactive")).toEqual([]);
     const replies = world.sent.filter((each) => each.type === "text" && String(each.to).startsWith(`reply:om_oc_open_${ann.openId}_`)).map((each) => each.content.text);
-    expect(replies.filter((each) => /\([2-9A-Z]{4}\)$/.test(each))).toHaveLength(1);
+    expect(replies.filter((each) => /\([2-9A-Z]{4}\)$/.test(each))).toHaveLength(0);
     expect(created()).toEqual([]);
     // She authorises: it is done, once, and said in the chat.
     model.replies(...done("建好了：https://github.com/gxcsoccer/always-on-agents/issues/2"));
-    expect((await consent(linkOn(ann.directly("interactive")[0]), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn("oc_open")[0]), ann.account)).status).toBe(200);
     await here.settle();
     expect(created()).toHaveLength(1);
     const input = modelCalls.at(-1).input;
@@ -5488,7 +5491,7 @@ describe("reading a repository's issues and files (github_read)", () => {
     await group.replies(reminder, "这个仓库里有没有相关的 issue？");
     expect(toolOutputs()[0]).toMatchObject({ waiting: true });
     model.replies(...done("有一条"));
-    expect((await consent(linkOn(ann.directly("interactive").at(-1)), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn("oc_read_reply_wait").at(-1)), ann.account)).status).toBe(200);
     await group.settle();
     expect(toolOutputs()[0]).toMatchObject({ items: [{ number: 7 }] });
     const bound = (await rowsOf(group.stub, "SELECT events FROM continuations")).map((each: any) => JSON.parse(each.events).bound);
@@ -5741,16 +5744,17 @@ describe("a request that waits, asked again as things are now", () => {
 
   it("waits on the asker's authorisation instead, where that is what it needs now: the wait is that, and the card is theirs alone", async () => {
     const ann = someone();
-    const { hers, request, subject } = await keptOnLink(ann);
+    const { room, hers, request, subject } = await keptOnLink(ann);
     const cards = hers.cards().length;
-    const direct = ann.directly("interactive").length;
+    const direct = ann.onlyIn(room).length;
     model.replies([say("")]);
     await hers.stub.conditionReported("feishu", subject, "nothing-new");
     await rest(hers.stub);
     const now = (await rowsOf(hers.stub, "SELECT status, condition FROM continuations WHERE id = ?", request))[0];
     expect(now).toMatchObject({ status: "waiting", condition: expect.stringMatching(/^github\|auth\|/) });
     expect(hers.cards()).toHaveLength(cards);
-    expect(ann.directly("interactive")).toHaveLength(direct + 1);
+    expect(ann.onlyIn(room)).toHaveLength(direct + 1);
+    expect(ann.directly("interactive")).toEqual([]);
     expect(await tasksOf(hers.stub)).toEqual([]);
   });
 
@@ -5784,9 +5788,9 @@ describe("a request that waits, asked again as things are now", () => {
 
   it("ends where the person turned the authorisation down, and sends no second card (review of 2de133e, 1)", async () => {
     const ann = someone();
-    const { hers, request, subject } = await keptOnAuthorisation(ann);
-    expect(ann.directly("interactive")).toHaveLength(1);
-    const authorize = linkOn(ann.directly("interactive")[0]);
+    const { room, hers, request, subject } = await keptOnAuthorisation(ann);
+    expect(ann.onlyIn(room)).toHaveLength(1);
+    const authorize = linkOn(ann.onlyIn(room)[0]);
     const back = new URL(authorize.searchParams.get("redirect_uri")!);
     back.searchParams.set("state", authorize.searchParams.get("state")!);
     back.searchParams.set("error", "access_denied");
@@ -5795,7 +5799,7 @@ describe("a request that waits, asked again as things are now", () => {
     await hers.stub.conditionReported("feishu", subject, "after-denied");
     await rest(hers.stub);
     expect((await statusOf(hers.stub, request)).status).not.toBe("waiting");
-    expect(ann.directly("interactive")).toHaveLength(1);
+    expect(ann.onlyIn(room)).toHaveLength(1);
     expect(await tasksOf(hers.stub)).toEqual([]);
   });
 
@@ -5813,14 +5817,14 @@ describe("a request that waits, asked again as things are now", () => {
 
   it("keeps another piece of work the person asks for on the same repository as its own request, with its own brief (review of 2de133e, 3)", async () => {
     const ann = someone();
-    const { hers } = await keptOnAuthorisation(ann, "诊断构建。");
+    const { room, hers } = await keptOnAuthorisation(ann, "诊断构建。");
     model.replies([call("hand_over", { worker: "sandbox", title: "发布说明", brief: "整理发布说明。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")]);
     await hers.says(`另外帮我整理一下 ${PRIVATE} 的发布说明`);
     const ids = (await rowsOf(hers.stub, "SELECT id FROM continuations WHERE status = 'waiting'")).map((each) => each.id);
     expect(ids).toHaveLength(2);
     // Authorised: each starts, with its own brief.
     model.replies(...done("开始了"), ...done("开始了"));
-    expect((await consent(linkOn(ann.directly("interactive").at(-1)), ann.account)).status).toBe(200);
+    expect((await consent(linkOn(ann.onlyIn(room).at(-1)), ann.account)).status).toBe(200);
     await hers.settle();
     await rest(hers.stub);
     expect((await rowsOf(hers.stub, "SELECT brief FROM tasks ORDER BY created_at")).map((each) => each.brief).sort()).toEqual(["整理发布说明。", "诊断构建。"]);
@@ -5828,12 +5832,12 @@ describe("a request that waits, asked again as things are now", () => {
 
   it("changes nothing, and sends no card, when asked again while the person has not authorised yet (review of 2de133e, 4)", async () => {
     const ann = someone();
-    const { hers, request, subject, condition } = await keptOnAuthorisation(ann);
-    const cards = ann.directly("interactive").length;
+    const { room, hers, request, subject, condition } = await keptOnAuthorisation(ann);
+    const cards = ann.onlyIn(room).length;
     await hers.stub.conditionReported("feishu", subject, "nothing-yet");
     await rest(hers.stub);
     expect(await statusOf(hers.stub, request)).toEqual({ status: "waiting", condition });
-    expect(ann.directly("interactive")).toHaveLength(cards);
+    expect(ann.onlyIn(room)).toHaveLength(cards);
   });
 
   it("is not taken up where its time ran out while the tool was being asked, however that came out (review of 83aa27c)", async () => {
@@ -5858,4 +5862,28 @@ describe("a request that waits, asked again as things are now", () => {
     expect(await tasksOf(hers.stub)).toEqual([]);
     model.keep(left);
   }, 20_000);
+
+  /** Cards shown to one person in a chat, in that chat: Feishu's card only they see there. */
+  const onlyTo = (room: string, person: ReturnType<typeof someone>) => world.sent.filter((each) => each.to === `only:${room}:${person.openId}` && each.type === "interactive").map((each) => each.content);
+
+  it("shows the asker alone the authorisation card in the group itself, as every connector does: nothing to them elsewhere, and nothing more in the group", async () => {
+    const ann = someone();
+    const { room, hers } = await keptOnAuthorisation(ann);
+    expect(onlyTo(room, ann)).toHaveLength(1);
+    expect(JSON.stringify(onlyTo(room, ann)[0])).toContain("github.com/login/oauth/authorize");
+    expect(ann.directly("interactive")).toEqual([]);
+    expect(hers.cards()).toEqual([]);
+    expect(hers.heard().join("\n")).not.toContain("私聊");
+  });
+
+  it("puts the card for an issue to be opened as the asker in the same place: in the group, for them alone", async () => {
+    const ann = someone();
+    const room = `oc_again_${++rooms}`;
+    const hers = ann.at(room);
+    model.replies([opens(PRIVATE)], [say("")]);
+    await hers.says(`在 ${PRIVATE} 提个 issue：重连后消息重复`);
+    expect(onlyTo(room, ann)).toHaveLength(1);
+    expect(ann.directly("interactive")).toEqual([]);
+    expect(hers.cards()).toEqual([]);
+  });
 });

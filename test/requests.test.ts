@@ -822,9 +822,73 @@ describe("keeping a request that has to wait", () => {
       within(async (all) => {
         set(all);
         const said = all.message("总结一下", {}, "r1");
-        all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: "here" });
+        all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: true });
         await use(all, () => all.sent("invite:grant_1.nonce"));
       });
+
+    it("takes nothing but a boolean for whom a way in is: the old \"here\" is not one of its words (review of 7f6c5e7, 1)", async () => {
+      const { isWaiting } = await import("../src/connectors/types");
+      expect(isWaiting({ waiting: { ...waiting, privately: true } })).toBe(true);
+      expect(isWaiting({ waiting: { ...waiting, privately: "here" } })).toBe(false);
+    });
+
+    it("goes where it was asked only in the asker's own conversation; elsewhere, an address of the same shape is not taken for theirs (review of 7f6c5e7, 2)", async () => {
+      const bare = JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_1" } });
+      // In a conversation that is not the asker's own, with an address that names only a chat, which the channel cannot
+      // show anything to one member in: to them directly, never to that chat.
+      await within((all) => {
+        all.settings.noAside = "1";
+        const said = all.message("总结一下", {}, "r1");
+        all.store.sql.exec("UPDATE inbox SET reply_to = ? WHERE id = ?", bare, said);
+        all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: true });
+        expect(all.sent("invite:grant_1.nonce").target).toBe(DIRECT);
+      });
+      // In the asker's own conversation (the scope is theirs), the same shape of address is theirs: it goes there.
+      await runInDurableObject(env.BRAIN.getByName(`acme:user:ou_1`), (_i: unknown, state: DurableObjectState) => {
+        const all = bench(state);
+        all.settings.noAside = "1";
+        const said = all.message("总结一下", {}, "r1");
+        all.store.sql.exec("UPDATE inbox SET reply_to = ? WHERE id = ?", bare, said);
+        all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: true });
+        expect(all.sent("invite:grant_1.nonce").target).toBe(bare);
+      });
+    });
+
+    it("stays told of once its way in was seen to arrive there, also when it comes to wait again on another (review of 7f6c5e7, 3)", async () => {
+      await asking(({ requests, store, kept, sent }, invite) => {
+        expect(requests.told("call_1")).toBe(false);
+        store.sql.exec("UPDATE outbox SET status = 'sent', sent_at = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "reached");
+        expect(requests.told("call_1")).toBe(true);
+        // Carried on, and waiting again on a new way in, not yet arrived: still told.
+        store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
+        const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
+        requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: true });
+        expect(sent("invite:grant_1.next")).toMatchObject({ status: "pending" });
+        expect(requests.told("call_1")).toBe(true);
+      });
+      // One never seen to arrive is not.
+      await asking(({ requests }) => expect(requests.told("call_1")).toBe(false));
+    });
+
+    it("counts a second request as told where it comes to wait on a way in already seen to arrive there for the same person in the same place, and not otherwise (review of abbe63f, 1)", async () => {
+      await asking(({ requests, store, run, message }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', sent_at = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "reached");
+        const said = message("再读一篇", {}, "r2");
+        requests.wait(run("r2"), { ...acting, events: { said: [said], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, privately: true });
+        expect(requests.told("call_2")).toBe(true);
+      });
+      // The same way in, arrived somewhere else than where this one would be shown (another chat): not told by it.
+      await asking(({ requests, store, run, message }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', sent_at = 1, target = ? WHERE idem = 'invite:grant_1.nonce'", JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", visible_to: "ou_1" } }));
+        requests.shown({ ...invite(), target: JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", visible_to: "ou_1" } }) } as never, "reached");
+        expect(requests.told("call_1")).toBe(false);
+        const said = message("再读一篇", {}, "r2");
+        requests.wait(run("r2"), { ...acting, events: { said: [said], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, privately: true });
+        expect(requests.told("call_2")).toBe(false);
+      });
+    });
 
     it("drops whom a draft was to remind with the draft's words, whoever writes in their place", async () => {
       await asking(({ requests, store, kept }) => {
@@ -886,9 +950,11 @@ describe("keeping a request that has to wait", () => {
     });
 
     it("says how the next way in went when the same request, carried on, waits again on one sent to them directly", async () => {
-      await asking(({ requests, store, kept, sent }) => {
+      await asking(({ requests, store, kept, sent, settings }) => {
         // Shown where they asked, with where they are reached directly kept beside it.
         expect(JSON.parse(kept("call_1").events).directly).toBeDefined();
+        // (Where they asked can no longer show it to them alone by the time it waits again: a topic, say.)
+        settings.noAside = "1";
         // Taken up (they confirmed there), and the tool says it has to wait once more: on a way in that goes to them directly.
         store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
         const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
@@ -914,7 +980,7 @@ describe("keeping a request that has to wait", () => {
           settings.noAside = "";
           store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");
           const active = store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0];
-          requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: "here" });
+          requests.wait(active, { ...acting, events: JSON.parse(kept("call_1").events) }, "call_1", "feishu_read_document", { ...waiting, interaction: "grant_1.next", privately: true });
           expect(kept("call_1")).toMatchObject({ direct: 2 });
           expect(JSON.parse(kept("call_1").events).directly).toEqual(JSON.parse(DIRECT));
         },
@@ -1100,7 +1166,7 @@ describe("keeping a request that has to wait", () => {
         store.sql.exec("UPDATE outbox SET status = 'dead', attempts = 1, started = 1, uncertain = 0 WHERE idem = 'invite:grant_1.nonce'");
         requests.shown(invite() as never, "failed");
         store.sql.exec("UPDATE outbox SET status = 'sent' WHERE idem = 'invite:grant_1.nonce:direct'");
-        requests.wait(run("r2"), { ...acting, events: { said: [message("再读一篇", {}, "r2")], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, request: { document: "another" }, privately: "here" });
+        requests.wait(run("r2"), { ...acting, events: { said: [message("再读一篇", {}, "r2")], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, request: { document: "another" }, privately: true });
         expect(invite()).toMatchObject({ status: "dead" });
         expect(sent(told("grant_1.nonce", "call_2"))).toMatchObject({ text: expect.stringMatching(/^notice:invitedElsewhere \([2-9A-Z]{4}\)$/) });
       });
@@ -1230,7 +1296,7 @@ describe("keeping a request that has to wait", () => {
       await asking(({ requests, store, kept, hints }) => {
         const before = hints().length;
         const said = (JSON.parse(kept("call_1").events) as { said: number[] }).said;
-        const again = requests.wait(store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0], { ...acting, events: { said, recent: [] } }, "call_1b", "feishu_read_document", { ...waiting, privately: "here" });
+        const again = requests.wait(store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0], { ...acting, events: { said, recent: [] } }, "call_1b", "feishu_read_document", { ...waiting, privately: true });
         expect(again).toMatchObject({ waiting: true, request: "call_1" });
         // Kept, so that the second call has this for its answer if it is made again after an interruption.
         expect(JSON.parse(store.meta("waited:call_1b")!)).toEqual({ request: "call_1", run: "r1" });
@@ -1238,7 +1304,7 @@ describe("keeping a request that has to wait", () => {
         expect(store.rows("SELECT idem FROM outbox")).toHaveLength(1);
         expect(hints().length).toBe(before);
         // Something else asked for by the same messages is its own request.
-        requests.wait(store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0], { ...acting, events: { said, recent: [] } }, "call_other", "feishu_read_document", { ...waiting, request: { document: "another" }, privately: "here" });
+        requests.wait(store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0], { ...acting, events: { said, recent: [] } }, "call_other", "feishu_read_document", { ...waiting, request: { document: "another" }, privately: true });
         expect(store.rows("SELECT id FROM continuations ORDER BY rowid")).toEqual([{ id: "call_1" }, { id: "call_other" }]);
       });
     });
@@ -1248,7 +1314,7 @@ describe("keeping a request that has to wait", () => {
         all.settings.noAside = "1";
         all.settings.noDirect = "1";
         const said = all.message("总结一下", {}, "r1");
-        expect(() => all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: "here" })).toThrow(/cannot be reached directly/);
+        expect(() => all.requests.wait(all.run("r1"), { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: true })).toThrow(/cannot be reached directly/);
         expect(all.store.rows("SELECT 1 FROM outbox")).toEqual([]);
       });
     });
@@ -1275,6 +1341,8 @@ describe("keeping a request that has to wait", () => {
     const acting = { connector: "feishu", person: "ou_1", origin: { app_id: "cli_1", tenant_key: "org_1" } };
     const asking = (use: (bench_: ReturnType<typeof bench>, invite: () => Record<string, unknown>) => void | Promise<void>, privately = true) =>
       within(async (all) => {
+        // (Where it was asked cannot show it to them alone, as in a topic: so it goes to them directly.)
+        all.settings.noAside = "1";
         const active = all.run("r1");
         const said = all.message("总结一下", {}, "r1");
         all.requests.wait(active, { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, ...(privately ? { privately: true } : {}) });
@@ -1389,7 +1457,8 @@ describe("keeping a request that has to wait", () => {
       expect(sent(told("grant_1.nonce", "call_2"))).toMatchObject({ status: "pending", text: expect.stringMatching(/^notice:invitedElsewhere \([2-9A-Z]{4}\)$/) });
     });
     // A request's id may hold any character: which request a line is about is not read off punctuation.
-    await within(async ({ requests, run, message, sent }) => {
+    await within(async ({ requests, run, message, sent, settings }) => {
+      settings.noAside = "1";
       const active = run("r1");
       requests.wait(active, { ...acting, events: { said: [message("总结一下", {}, "r1")], recent: [] } }, "call:step1", "feishu_read_document", { ...waiting, interaction: "grant:1.nonce", privately: true });
       requests.shown(sent("invite:grant:1.nonce") as never, "reached");
@@ -1398,7 +1467,8 @@ describe("keeping a request that has to wait", () => {
       expect(await requests.gate(line as never)).toBe("send");
     });
     // Two questions in one batch, each replied to where it was asked: the line and the answer go to the one the tool tied the request to.
-    await within(({ requests, store, run, message, kept, sent }) => {
+    await within(({ requests, store, run, message, kept, sent, settings }) => {
+      settings.noAside = "1";
       const active = run("r1");
       const a = message("读 A", {}, "r1");
       const b = message("读 B", {}, "r1");
@@ -1423,6 +1493,7 @@ describe("keeping a request that has to wait", () => {
     // A connector that cannot address the person directly: nothing is kept, and the tool's answer is not used.
     await within(({ requests, store, run, message, settings }) => {
       settings.noDirect = "1";
+      settings.noAside = "1";
       const active = run("r1");
       const said = message("总结一下", {}, "r1");
       expect(() => requests.wait(active, { ...acting, events: { said: [said], recent: [] } }, "call_1", "feishu_read_document", { ...waiting, privately: true })).toThrow(/cannot be reached directly/);

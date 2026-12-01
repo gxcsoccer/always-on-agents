@@ -250,16 +250,20 @@ export class Requests implements Wakes {
       // A way in meant for the person alone goes to them directly: where that is, the connector
       // says from where the request verifiably came and who made it. The tool names no address.
       const existing = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
-      // "here": in the conversation the request was made in, for their eyes only, where the
-      // connector can; directly otherwise. Never where the others would see it.
+      // One placement for every connector's. In the asker's own conversation (this scope is theirs: nobody else is in
+      // it), where they asked. Elsewhere, only somewhere only they see: where they asked, shown to them alone, where the
+      // channel says it can show it so there (not in a topic, say, nor where it cannot tell), and directly to them
+      // otherwise. Never where the others would see it, and never an address taken for theirs by its shape.
       // (`made`: the person's messages a request was made in, where the run that keeps it is not the one they started.)
+      const scope = this.#s.scope();
+      const alone = waiting.privately === true && !(scope.kind === "user" && scope.id === acting.person);
       const from = existing?.target ?? this.#anchor(made ?? this.basis(run.id), acting.events.bound ?? []).target;
-      const here = waiting.privately === "here" && from ? this.#b.aside(acting.connector, acting.origin, acting.person, JSON.parse(from) as Target) : undefined;
+      const here = alone && from ? this.#b.aside(acting.connector, acting.origin, acting.person, JSON.parse(from) as Target) : undefined;
       // Where they are reached directly: used at once where it cannot be shown where they asked,
       // and kept beside the request for the one case that it could, and then certainly was not.
-      const directly = waiting.privately ? this.#b.direct(acting.connector, acting.origin, acting.person) : undefined;
-      const aside = waiting.privately ? (here ?? directly) : undefined;
-      if (waiting.privately && !aside) throw new Error("the person cannot be reached directly through this connector, so the way in was not sent and nothing waits");
+      const directly = alone ? this.#b.direct(acting.connector, acting.origin, acting.person) : undefined;
+      const aside = alone ? (here ?? directly) : undefined;
+      if (alone && !aside) throw new Error("the person cannot be reached directly through this connector, so the way in was not sent and nothing waits");
       // 1: put before them somewhere else than they asked. 2: where they asked, for them alone.
       const where = here ? 2 : aside ? 1 : 0;
       if (existing && existing.status !== "resuming") throw new Error("that request has ended");
@@ -268,8 +272,8 @@ export class Requests implements Wakes {
         // (And what kind of thing it waits on now, for the words it is spoken of in: see `#line`.)
         // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
         // otherwise than the one before it was.)
-        const { directly: _before, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
-        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), on: waiting.on });
+        const { directly: _before, here: _was, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
+        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
         this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
@@ -283,7 +287,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), on: waiting.on }),
+          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -318,7 +322,7 @@ export class Requests implements Wakes {
       // arrived. One that may have (kept as unverified) is not sent a second time. A time it
       // was told not to be sent before still holds.
       // (Not one that has since gone to the person directly: that one stands for it from then on.)
-      const moved = this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", `invite:${waiting.interaction}:direct`)[0];
+      const moved = this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}:direct`)[0];
       if (moved && aside) this.#s.sql.exec("UPDATE continuations SET direct = 1 WHERE id = ?", id);
       const again = !moved && this.#s.rows("UPDATE outbox SET status = 'pending', attempts = 0, next_at = MAX(next_at, ?), error = NULL WHERE idem = ? AND status IN ('void', 'dead') AND uncertain = 0 RETURNING id", Date.now(), `invite:${waiting.interaction}`).length > 0;
       // It is being tried again: word of how the earlier try went is no longer true, and is
@@ -328,11 +332,11 @@ export class Requests implements Wakes {
       if (again) this.#s.sql.exec("UPDATE outbox SET status = CASE WHEN uncertain = 0 THEN 'void' ELSE 'unverified' END WHERE idem LIKE 'invited:%' AND status = 'pending' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[0]') = ?", waiting.interaction);
       // The way in may be one already sent for an earlier request: how that went is known, and is said now.
       if (aside) {
-        const sent = moved?.status ?? this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0]?.status;
+        const sent = moved ?? this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0];
         if (moved) now.direct = 1;
-        if (sent === "sent") this.#tell(now, "reached");
-        else if (sent === "dead") this.#tell(now, "failed");
-        else if (sent === "unverified") this.#tell(now, "unknown");
+        if (sent?.status === "sent") this.#tell(now, "reached", sent.target);
+        else if (sent?.status === "dead") this.#tell(now, "failed", sent.target);
+        else if (sent?.status === "unverified") this.#tell(now, "unknown", sent.target);
       }
       // The condition may already hold (the person used an earlier invitation a moment ago): ask.
       this.hint(now, `asked:${waiting.interaction}`);
@@ -379,7 +383,7 @@ export class Requests implements Wakes {
         continue;
       }
       if (original && waiting.direct === 1 && directly(waiting)) continue;
-      this.#tell(waiting, how);
+      this.#tell(waiting, how, String(row.target));
     }
     // It may now be before nobody at all (certainly not arrived, and on its way to them nowhere else): looked at.
     if (how === "failed") this.#b.waitUntil(this.#mayBeUnshown(row.interaction));
@@ -527,7 +531,12 @@ export class Requests implements Wakes {
     return ({ invite: "confirm", invitedElsewhere: "confirmElsewhere", inviteNotSent: "confirmNotSent", inviteNotShown: "confirmNotShown", inviteUnknownHere: "confirmUnknownHere", inviteUnknown: "confirmUnknown" } as const)[which];
   }
 
-  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown"): void {
+  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
+    // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
+    // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).
+    if (how === "reached" && waiting.direct === 2 && (JSON.parse(waiting.events) as { here?: string }).here === target) {
+      this.#s.sql.exec("UPDATE continuations SET events = json_set(events, '$.told', 1) WHERE id = ?", waiting.id);
+    }
     // Put under the message that asked, where that can be told; under a guess, not at all.
     const on = JSON.parse(waiting.events) as { said: number[]; bound?: number[] };
     const said = on.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${on.said.map(() => "?").join(",")}) ORDER BY id`, ...on.said);
@@ -746,7 +755,9 @@ export class Requests implements Wakes {
     // Also the word that the person was sent a way in for it: said there while it still waits for them.
     return (
       this.#s.rows("SELECT 1 FROM outbox WHERE status = 'sent' AND ((idem >= ? AND idem < ?) OR idem = ?) LIMIT 1", `underway:${id}:`, `underway:${id};`, `answer:${id}`).length > 0 ||
-      this.#s.rows("SELECT 1 FROM outbox WHERE status = 'sent' AND idem LIKE 'invited:%' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[1]') = ? LIMIT 1", id).length > 0
+      this.#s.rows("SELECT 1 FROM outbox WHERE status = 'sent' AND idem LIKE 'invited:%' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[1]') = ? LIMIT 1", id).length > 0 ||
+      // Or a way in shown there to them alone, seen to arrive: that is the conversation telling them (see shown).
+      this.#s.rows("SELECT 1 FROM continuations WHERE id = ? AND json_extract(events, '$.told') = 1", id).length > 0
     );
   }
 

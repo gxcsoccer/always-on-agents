@@ -86,6 +86,12 @@ function installWorld() {
         world.sent.push({ to: body.receive_id ?? `reply:${/\/messages\/([^/]+)\/reply$/.exec(url.pathname)?.[1] ?? ""}`, type: words ? "text" : body.msg_type, content: body.msg_type === "post" ? { text: content.zh_cn.content.flat().map((each: any) => each.text).join("") } : content });
         return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
       }
+      // A card shown to one member of a chat, there (and taken away once it is over).
+      if (url.pathname.endsWith("/ephemeral/v1/send")) {
+        world.sent.push({ to: `only:${body.chat_id}:${body.open_id}`, type: body.msg_type, content: body.card });
+        return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
+      }
+      if (url.pathname.endsWith("/ephemeral/v1/delete")) world.closed.push({ id: body.message_id });
       if (init?.method === "PATCH") world.closed.push(JSON.parse(body.content));
       // Reactions and the like: taken, and of no interest here.
       return Response.json({ code: 0, data: {} });
@@ -678,20 +684,18 @@ describe("handing work to Doubao Work", () => {
     // Offered, though the operator has not turned document reading on for chats: the two are not tied.
     expect(workersOffered(modelCalls[0])).toContain("doubao");
     expect(modelCalls[0].tools.map((t: any) => t.name)).not.toContain("feishu_read_document");
-    // The way in goes to her directly, never into the chat: a card that says which piece of work it is for and who will see what comes of it.
-    const direct = () => world.sent.filter((each) => each.to === ann.openId && each.type === "interactive").map((each) => each.content);
+    // The way in is shown to her alone, in the chat (as every connector's is), never where the others see it: a card
+    // that says which piece of work it is for. Nothing to her elsewhere, and nothing about it said in the chat.
+    const direct = () => world.sent.filter((each) => each.to === `only:${chat}:${ann.openId}` && each.type === "interactive").map((each) => each.content);
     expect(direct()).toHaveLength(1);
+    expect(world.sent.filter((each) => each.to === ann.openId)).toEqual([]);
     expect(here.everyone()).toEqual([]);
     // In her own words, not the agent's rendering of them.
     expect(JSON.stringify(direct()[0])).toContain("调研一下 A");
-    expect(JSON.stringify(direct()[0])).toContain("那里所有人都能看到");
     expect(JSON.stringify(direct()[0])).toContain("其他正在等授权的交办也会一起继续");
-    // The chat is told only that she was sent it.
-    expect(here.heard()).toHaveLength(1);
-    const mark = /^需要你先授权，我才能继续。授权卡片已私聊发你。 \(([2-9A-Z]{4})\)$/.exec(here.heard()[0])?.[1];
-    // The same mark is on the card she was sent, so that she can tell which card goes with which request.
-    expect(mark).toBeDefined();
-    expect(direct()[0].header.title.content).toBe(`需要你的授权 · ${mark}`);
+    expect(here.heard()).toEqual([]);
+    // With a mark of its own, so that she can tell which card goes with which request.
+    expect(direct()[0].header.title.content).toMatch(/^需要你的授权 · [2-9A-Z]{4}$/);
     // While it waits for her it is hers to ask about and to stop there: listed for her runs (the chat was told of it), and for nobody else's.
     model.replies([call("work_status", { work_id: "x" })], [say("")]);
     await here.says("怎么样了");
@@ -757,16 +761,16 @@ describe("handing work to Doubao Work", () => {
     await one.says("调研一下群里的事");
     model.replies([asks("群里的事")], [say("")]);
     await two.says("调研一下群里的事");
-    // A card for each piece of work, each saying which it is for: one in her private chat, two sent to her directly.
-    const cards = [...ann.cards(), ...direct()];
+    // A card for each piece of work, each saying which it is for: one in her private chat, one shown to her in each chat.
+    const inChat = (id: string) => world.sent.filter((each) => each.to === `only:${id}:${ann.openId}` && each.type === "interactive").map((each) => each.content);
+    const cards = [...ann.cards(), ...inChat("oc_one"), ...inChat("oc_two")];
     expect(cards).toHaveLength(3);
     expect(cards.map((each) => ["私聊里的事", "群里的事"].find((text) => JSON.stringify(each).includes(text)))).toEqual(["私聊里的事", "群里的事", "群里的事"]);
     expect(new Set(cards.map((each) => linkOn(each).searchParams.get("state"))).size).toBe(3);
     // And told apart by her: each has its own mark, the one said in the chat it was asked in.
     expect(new Set(cards.map((each) => each.header.title.content)).size).toBe(3);
-    for (const place of [one, two]) expect(cards.map((each) => each.header.title.content)).toContain(`需要你的授权 · ${/\(([2-9A-Z]{4})\)$/.exec(place.heard()[0])?.[1]}`);
     // She goes through one of them; the same link again changes nothing.
-    const link = linkOn(direct()[0]);
+    const link = linkOn(inChat("oc_one")[0]);
     expect((await consent(link, ann)).status).toBe(200);
     expect((await consent(link, ann)).status).toBe(400);
     await ann.settle();
@@ -816,7 +820,7 @@ describe("handing work to Doubao Work", () => {
     const here = inGroup("oc_team2", ann);
     model.replies([asks("调研 A")], [say("")]);
     await here.says("调研一下 A");
-    const direct = () => world.sent.filter((each) => each.to === ann.openId && each.type === "interactive").map((each) => each.content);
+    const direct = () => world.sent.filter((each) => each.to === `only:oc_team2:${ann.openId}` && each.type === "interactive").map((each) => each.content);
     expect((await consent(linkOn(direct()[0]), ann)).status).toBe(200);
     await here.settle();
     const session = [...world.sessions.keys()][0];
