@@ -106,11 +106,16 @@ export async function installationOver(env: Env, repo: string): Promise<{ id: st
   return body && typeof body.id === "number" && account && typeof account.id === "number" && typeof account.login === "string" && /^[A-Za-z0-9-]{1,39}$/.test(account.login) ? { id: String(body.id), account: { id: account.id, login: account.login, personal: account.type === "User" } } : undefined;
 }
 
-/** Which of GitHub's events the App is sent, as GitHub says to the App itself now. None where that could not be found out. */
-export async function appEvents(env: Env): Promise<string[] | undefined> {
-  const found = await asApp(env, "/app").catch(() => undefined);
-  const events = ((found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown } | null)?.events;
-  return Array.isArray(events) && events.every((each) => typeof each === "string") ? events : undefined;
+/**
+ * Which of GitHub's events an installation of the App takes, and what it may do, as GitHub says to the App itself now
+ * (an installation accepts what the App asks for: until it has, it is not sent the events). None where that could not
+ * be found out.
+ */
+export async function installationAllows(env: Env, installation: string): Promise<{ events: string[]; permissions: Record<string, string> } | undefined> {
+  const found = await asApp(env, `/app/installations/${encodeURIComponent(installation)}`).catch(() => undefined);
+  const body = (found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown; permissions?: unknown } | null;
+  if (!Array.isArray(body?.events) || !body.events.every((each) => typeof each === "string") || typeof body.permissions !== "object" || body.permissions === null) return undefined;
+  return { events: body.events, permissions: body.permissions as Record<string, string> };
 }
 
 const installedFrom = new Map<string, string>();

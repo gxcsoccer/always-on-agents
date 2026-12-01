@@ -9,6 +9,8 @@ import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { githubUnlinkChat } from "../src/connectors/github-lend";
+import { judged } from "../src/connectors/github-link";
+import { githubConnector } from "../src/connectors/github";
 import { githubWatchRepo, openedOf, WATCH_PAGE, WATCH_SINGLES } from "../src/connectors/github-watch";
 import type { ToolContext } from "../src/connectors";
 
@@ -32,10 +34,17 @@ const world = {
   external: new Set<string>(),
   chatsDown: false,
   githubDown: false,
+  /** GitHub holds every read off with its rate limit. */
+  rateLimited: false,
+  /** The chat service says, of each message, not now (429); or takes it and the answer is lost. */
+  busy: false,
+  loseAnswers: false,
   /** What the App says it is sent of GitHub's events. */
   appEvents: ["issues", "pull_request", "issue_comment"],
   /** Every request made of GitHub, as method and path. */
   asked: [] as string[],
+  /** What the chat service took, by the uuid it was sent with, and when: a repeat within an hour is dropped, as Feishu does. */
+  uuids: new Map<string, number>(),
 };
 
 const registry = () => (env as any).REGISTRY.getByName("global");
@@ -51,10 +60,14 @@ function covering(name: string): Repo | undefined {
 function installWorld() {
   world.sent.length = 0;
   world.asked.length = 0;
+  world.uuids.clear();
   world.left.clear();
   world.external.clear();
   world.chatsDown = false;
   world.githubDown = false;
+  world.rateLimited = false;
+  world.busy = false;
+  world.loseAnswers = false;
   world.appEvents = ["issues", "pull_request", "issue_comment"];
   world.items.clear();
   world.repos.clear();
@@ -74,7 +87,15 @@ function installWorld() {
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       if (url.pathname.endsWith("/im/v1/messages")) {
+        if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
         const content = JSON.parse(body.content);
+        const took = world.uuids.get(body.uuid);
+        if (took !== undefined && Date.now() - took < HOUR) return Response.json({ code: 0, data: { message_id: `om_again` } });
+        world.uuids.set(body.uuid, Date.now());
+        if (world.loseAnswers) {
+          world.sent.push({ to: body.receive_id, text: String(content.text ?? "") });
+          throw new Error("the connection dropped before the answer came");
+        }
         world.sent.push({ to: body.receive_id, text: body.msg_type === "post" ? content.zh_cn.content.flat().map((each: any) => each.text).join("") : String(content.text ?? JSON.stringify(content)) });
         return Response.json({ code: 0, data: { message_id: `om_${world.sent.length}` } });
       }
@@ -88,6 +109,7 @@ function installWorld() {
     if (url.host !== "api.github.com") throw new Error(`unexpected fetch to ${url.href}`);
     world.asked.push(`${method} ${url.pathname}`);
     if (world.githubDown) return Response.json({ message: "unavailable" }, { status: 503 });
+    if (world.rateLimited && url.pathname.startsWith("/repositories/")) return new Response(JSON.stringify({ message: "API rate limit exceeded" }), { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 600) } });
     const asApp = bearer.split(".").length === 3;
     const minted = /^\/app\/installations\/([^/]+)\/access_tokens$/.exec(url.pathname);
     if (minted && asApp) {
@@ -98,7 +120,8 @@ function installWorld() {
       const to = wanted.permissions?.issues ? "read" : "public";
       return Response.json({ token: `ghs_${minted[1]}_${to}_${covered[0].id}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: covered.map((each) => ({ id: each.id, full_name: each.full_name, private: each.private, visibility: each.private ? "private" : "public" })) }, { status: 201 });
     }
-    if (asApp && url.pathname === "/app") return Response.json({ slug: "watch-app", events: world.appEvents });
+    if (asApp && url.pathname === "/app") return Response.json({ slug: "watch-app" });
+    if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) return Response.json({ id: Number(INSTALLATION), events: world.appEvents, permissions: { issues: "write", pull_requests: "write", metadata: "read" } });
     const over = asApp ? /^\/repos\/([^/]+\/[^/]+)\/installation$/.exec(url.pathname) : null;
     if (over) {
       const repo = covering(over[1]);
@@ -110,9 +133,10 @@ function installWorld() {
     if (byId || byName) {
       const repo = byName ? covering(byName[1]) : [...world.repos.values()].find((each) => each.id === Number(byId![1]));
       const token = /^ghs_[^_]+_(read|public)_(\d+)$/.exec(bearer);
-      const may = repo && (!repo.private || (token?.[1] === "read" && Number(token[2]) === repo.id));
+      const admin = bearer === "ghu_admin";
+      const may = repo && (!repo.private || admin || (token?.[1] === "read" && Number(token[2]) === repo.id));
       if (!repo || !may) return Response.json({ message: "Not Found" }, { status: 404 });
-      if (!byId?.[2]) return Response.json({ id: repo.id, full_name: repo.full_name, private: repo.private, visibility: repo.private ? "private" : "public", owner: { id: repo.owner }, created_at: repo.created_at });
+      if (!byId?.[2]) return Response.json({ ...(admin ? { permissions: { admin: true } } : {}), id: repo.id, full_name: repo.full_name, private: repo.private, visibility: repo.private ? "private" : "public", owner: { id: repo.owner }, created_at: repo.created_at });
       const item = world.items.get(`${repo.id}#${byId![3]}`);
       if (!item || (byId![2] === "pulls") !== (item.kind === "pr")) return Response.json({ message: "Not Found" }, { status: 404 });
       return Response.json({ id: item.id, number: item.number, title: item.title, user: { login: item.login }, created_at: item.created_at, ...(item.kind === "pr" ? { draft: item.draft === true, base: { repo: { id: repo.id } } } : {}) });
@@ -149,7 +173,12 @@ function opened(name: string, kind: "issue" | "pr", over: Partial<Item> = {}, at
 /** Lets everything that was taken in be handed on and said: the registry's dispatch, then each chat's Brain. */
 async function settle(...chats: string[]) {
   for (let i = 0; i < 5; i++) {
-    await runDurableObjectAlarm(registry());
+    // (Every chat earlier tests left watching is handed what is opened too: until the registry has nothing left due.)
+    for (let j = 0; j < 40; j++) {
+      await runDurableObjectAlarm(registry());
+      const left = await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT (SELECT COUNT(*) FROM watch_intake WHERE done = 0) + (SELECT COUNT(*) FROM watch_handoffs WHERE next_at <= ?) AS n", Date.now()).one().n);
+      if (left === 0) break;
+    }
     for (const chat of chats) await runDurableObjectAlarm(brainOf(chat));
   }
 }
@@ -590,5 +619,213 @@ describe("the operator's view", () => {
     const { feishuConnector } = await import("../src/connectors/feishu");
     const answer = await feishuConnector.admin!({ method: "GET", path: ["feishu-apps", APP, "chats", chat, "watches"], url: new URL("https://agent.test/"), body: async () => ({}) }, env as any);
     expect(await answer!.json()).toMatchObject({ watches: [expect.objectContaining({ repo: "acme/site", kind: "issue", status: "active" }), expect.objectContaining({ repo: "acme/site", kind: "pr", status: "active" })] });
+  });
+});
+
+describe("after Codex's review of #204", () => {
+  const at = (ms: number) => vi.setSystemTime(ms);
+  const nudge = async (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'"));
+  let hour0: number;
+  beforeEach(() => {
+    hour0 = (Math.floor(Date.now() / HOUR) + 1) * HOUR;
+    vi.useFakeTimers({ now: hour0 + 50 * 60_000, toFake: ["Date"] });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it(`keeps to ${WATCH_SINGLES} one by one in the hour something put off from the hour before is said in`, async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const late = opened("acme/site", "issue");
+    world.busy = true;
+    await signed(late.event, late.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    world.busy = false;
+    at(hour0 + HOUR + 10 * 60_000);
+    const fresh = Array.from({ length: WATCH_SINGLES }, () => opened("acme/site", "issue"));
+    for (const each of fresh) await signed(each.event, each.payload);
+    await nudge(chat);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    at(hour0 + 2 * HOUR + 60_000);
+    // (The one left over is said in the next hour, by itself or in its summary: never as a tenth in this one.)
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES + 1);
+  });
+
+  it("says one summary for what was set aside over hours it could not be said in", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    for (const each of Array.from({ length: WATCH_SINGLES + 3 }, () => opened("acme/site", "issue"))) await signed(each.event, each.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    world.githubDown = true;
+    at(hour0 + HOUR + 55 * 60_000);
+    // (Three more, opened after the chat began watching and already more than an hour old as they arrive: set aside without asking GitHub.)
+    for (const each of Array.from({ length: 3 }, () => opened("acme/site", "issue", {}, Date.now() - 64 * 60_000))) await signed(each.event, each.payload);
+    await settle(chat);
+    at(hour0 + 2 * HOUR + 5 * 60_000);
+    await settle(chat);
+    world.githubDown = false;
+    await nudge(chat);
+    await settle(chat);
+    const summaries = textsTo(chat).slice(WATCH_SINGLES);
+    expect(summaries).toEqual([expect.stringMatching(/另有 6 个/)]);
+  });
+
+  it("does not say again, nor count in a summary, what the chat service may have taken while its answer was lost", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const one = opened("acme/site", "issue");
+    world.loseAnswers = true;
+    await signed(one.event, one.payload);
+    await settle(chat);
+    world.loseAnswers = false;
+    at(hour0 + 2 * HOUR);
+    await nudge(chat);
+    await settle(chat);
+    at(hour0 + 3 * HOUR + 60_000);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(one.item.title)]);
+  });
+
+  it("says nothing of what was opened more than a day ago, nor of what could not be said within a day of arriving", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    // (Opened while it was watched, and delivered only more than a day later.)
+    at(hour0 + 30 * HOUR);
+    const old = opened("acme/site", "issue", {}, Date.now() - 29 * HOUR);
+    await signed(old.event, old.payload);
+    await settle(chat);
+    at(hour0 + 31 * HOUR + 60_000);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    const held = opened("acme/site", "issue");
+    world.githubDown = true;
+    await signed(held.event, held.payload);
+    await settle(chat);
+    at(hour0 + 56 * HOUR);
+    world.githubDown = false;
+    await nudge(chat);
+    await settle(chat);
+    at(hour0 + 57 * HOUR + 60_000);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+  });
+
+  it("does not set aside for the summary what may have reached the chat already", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const first = opened("acme/site", "issue");
+    // (Held a while by GitHub, then taken by the chat service with its answer lost; tried again over an hour after it
+    // was opened, while the chat service would still drop a repeat of it.)
+    world.githubDown = true;
+    await signed(first.event, first.payload);
+    await settle(chat);
+    at(Date.now() + 20 * 60_000);
+    world.githubDown = false;
+    world.loseAnswers = true;
+    await nudge(chat);
+    await settle(chat);
+    world.loseAnswers = false;
+    at(Date.now() + 45 * 60_000);
+    await nudge(chat);
+    await settle(chat);
+    at(hour0 + 3 * HOUR);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(first.item.title)]);
+  });
+
+  it("does not say a summary again that may have reached the chat, once the chat service would no longer drop it", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    for (const each of Array.from({ length: WATCH_SINGLES + 2 }, () => opened("acme/site", "issue"))) await signed(each.event, each.payload);
+    await settle(chat);
+    at(hour0 + HOUR + 60_000);
+    world.loseAnswers = true;
+    await settle(chat);
+    world.loseAnswers = false;
+    at(hour0 + 3 * HOUR);
+    await nudge(chat);
+    await settle(chat);
+    expect(textsTo(chat).filter((text) => /另有 2 个/.test(text))).toHaveLength(1);
+  });
+
+  it("says a second summary in an hour only once the hour is over", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    for (const each of Array.from({ length: WATCH_SINGLES + 2 }, () => opened("acme/site", "issue"))) await signed(each.event, each.payload);
+    await settle(chat);
+    // (One said already in the hour the summary falls in, as a summary still being tried again would be.)
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES ('watch-summary:other', ?, 501, 'summary')", Math.floor((hour0 + HOUR) / HOUR)));
+    at(hour0 + HOUR + 60_000);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    at(hour0 + 2 * HOUR + 60_000);
+    await settle(chat);
+    expect(textsTo(chat)[WATCH_SINGLES]).toMatch(/另有 2 个/);
+  });
+
+  it("holds, and goes on watching, where GitHub holds it off with its rate limit", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const one = opened("acme/site", "issue");
+    world.rateLimited = true;
+    await signed(one.event, one.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["active", "active"]);
+    world.rateLimited = false;
+    await nudge(chat);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining(one.item.title)]);
+  });
+});
+
+describe("offered, and answered, by what the chat may do", () => {
+  it("is offered in a group of the tenant's chat app, whether or not anyone there may act on GitHub as themselves", async () => {
+    const client = (env as any).GITHUB_CLIENT_ID;
+    delete (env as any).GITHUB_CLIENT_ID;
+    try {
+      expect(await githubConnector.offers!(env as any, { data: { group: true, origin: { app_id: APP } } } as any)).toContain("github_watch_repo");
+      expect(await githubConnector.offers!(env as any, { data: { direct: true, origin: { app_id: APP } } } as any)).not.toContain("github_watch_repo");
+    } finally {
+      (env as any).GITHUB_CLIENT_ID = client;
+    }
+  });
+
+  it("is set through a repository's own webhook where the App's installation does not take the events", async () => {
+    world.appEvents = ["issue_comment"];
+    const chat = newChat();
+    const { webhook_secret } = await registry().linkGithubRepo("acme/site", TENANT);
+    await signed("ping", { zen: "z", hook: { id: 2, active: true, events: ["issues", "pull_request"] }, repository: { id: 501, full_name: "Acme/site" } }, webhook_secret);
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+  });
+
+  it("says the same on stopping, whether or not the chat was watching", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
+    const was = await stop("acme/site");
+    const never = await stop("acme/core");
+    expect(was.note.replace("acme/site", "X")).toBe(never.note.replace("acme/core", "X"));
+  });
+});
+
+describe("taking a link away in a browser, after its number was worked out", () => {
+  it("is refused for a link whose number was worked out, and goes for one GitHub bore out", async () => {
+    const inferred = newChat();
+    await registry().linkChatRepo(TENANT, inferred, "acme/core", { app_id: APP, tenant_key: ORG });
+    // (Asked for before the number was worked out, as an invitation from before this change was.)
+    const before = `b${"y".repeat(44)}${chats}`;
+    await registry().inviteChatLink(before, "unlink", TENANT, inferred, "acme/core", { app_id: APP, tenant_key: ORG, chat_name: "team" });
+    await watch(inferred, "acme/core");
+    expect((await registry().chatRepos(TENANT, inferred))[0]).toMatchObject({ repo_id_source: "inferred" });
+    expect(await judged(env as any, (await registry().chatLinkInvitation(before))!, "ghu_admin")).toBe("link_changed");
+    const verified = newChat();
+    await registry().linkChatRepo(TENANT, verified, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    const asked = `c${"z".repeat(44)}${chats}`;
+    await registry().inviteChatLink(asked, "unlink", TENANT, verified, "acme/core", { app_id: APP, tenant_key: ORG, chat_name: "team" });
+    expect(await judged(env as any, (await registry().chatLinkInvitation(asked))!, "ghu_admin")).toMatchObject({ repo_id: 502 });
   });
 });

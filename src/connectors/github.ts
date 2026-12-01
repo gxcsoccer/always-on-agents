@@ -45,7 +45,10 @@ export const githubConnector: Connector = {
   // (In a chat several share, also the taking away of the chat's link to a repository.)
   offers: async (env, event) => {
     const offered = await grantOffers(env, event);
-    return offered.length > 0 && event.data?.group === true ? [...offered, githubUnlinkChat.name, githubWatchRepo.name] : offered;
+    // (Watching a repository is the chat's, not one person's authorisation: offered in a group of a chat app of the tenant's, whatever else is.)
+    const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
+    const group = event.data?.group === true && typeof appId === "string" && (await registry(env).feishuApp(appId)) !== null;
+    return [...offered, ...(offered.length > 0 && group ? [githubUnlinkChat.name] : []), ...(group ? [githubWatchRepo.name] : [])];
   },
   invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   // (The one card of this connector's with choices on it: the confirmation of an issue whose repository the person had not written out whole.)

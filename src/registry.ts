@@ -1240,9 +1240,11 @@ export class Registry extends DurableObject<Env> {
    * Takes in what GitHub said was opened, once: kept before anything is answered, and handed on to the chats that
    * watch it afterwards (see #handOn). The same thing said again, by either hook, is the same row.
    */
-  async takeOpened(tenant: string, opened: { repo_id: number; kind: WatchKind; object_id: number }, whole: Record<string, unknown>): Promise<void> {
+  async takeOpened(tenant: string, opened: { repo_id: number; kind: WatchKind; object_id: number; opened_at: number }, whole: Record<string, unknown>): Promise<void> {
     const key = `${tenant}:${opened.repo_id}:${opened.kind}:${opened.object_id}`;
     const now = Date.now();
+    // (Only what was opened within the last day: anything older, delivered again or late, is not said anywhere.)
+    if (now - opened.opened_at > WATCH_DEADLINE_MS) return;
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at) VALUES (?, ?, ?, ?, ?)", key, tenant, opened.repo_id, JSON.stringify(whole), now);
     await this.#seeTo(now);
   }
@@ -1259,7 +1261,8 @@ export class Registry extends DurableObject<Env> {
     sql.exec("DELETE FROM watch_handoffs WHERE key NOT IN (SELECT key FROM watch_intake)");
     let pages = 0;
     for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; cursor: string }>("SELECT key, tenant, repo_id, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
-      if (pages >= WATCH_PAGES_AT_ONCE) return true;
+      // (No more pages this time; what was handed already is still tried below.)
+      if (pages >= WATCH_PAGES_AT_ONCE) break;
       pages++;
       const page = sql.exec<{ chat: string }>("SELECT DISTINCT chat FROM chat_repo_watches WHERE tenant = ? AND repo_id = ? AND status = 'active' AND chat > ? ORDER BY chat LIMIT ?", intake.tenant, intake.repo_id, intake.cursor, WATCH_PAGE).toArray();
       this.ctx.storage.transactionSync(() => {
@@ -1270,7 +1273,8 @@ export class Registry extends DurableObject<Env> {
     }
     for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
       const dest = sql.exec<{ connector: string; app_id: string }>("SELECT connector, app_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? LIMIT 1", due.tenant, due.chat, (JSON.parse(due.opened) as { repo_id: number }).repo_id).toArray()[0];
-      const handed = dest ? await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, JSON.parse(due.opened)).then(() => true, () => false) : true;
+      // (With when it was taken in here: everything said of it, by itself or in a summary, is held to a day from then.)
+      const handed = dest ? await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, { ...JSON.parse(due.opened), received_at: due.received_at }).then(() => true, () => false) : true;
       if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES || now - due.received_at > WATCH_DEADLINE_MS) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
       else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
     }

@@ -13,9 +13,10 @@
  */
 import type { Env } from "../env";
 import { scopeName } from "../events";
-import { MAX_WATCHED_REPOS, type ChatRepoLink, type WatchKind, registry } from "../registry";
+import { MAX_WATCHED_REPOS, WATCH_DEADLINE_MS, type ChatRepoLink, type WatchKind, registry } from "../registry";
 import { chatFactsFor } from "./feishu-api";
-import { appEvents, githubTokenFor, installAddress, installationOver, linkedNow } from "./github-app";
+import { githubTokenFor, installAddress, installationAllows, installationOver, linkedNow } from "./github-app";
+import { retryAt } from "./github";
 import { reposIn } from "./github-grant";
 import type { ConnectorTool } from "./types";
 
@@ -26,7 +27,13 @@ export const WATCH_SINGLES = 9;
 const API = "https://api.github.com";
 
 /** What GitHub said was opened, by its numbers for it and its repository. */
-export type Opened = { repo_id: number; repo: string; kind: WatchKind; object_id: number; number: number; opened_at: number };
+export type Opened = { repo_id: number; repo: string; kind: WatchKind; object_id: number; number: number; opened_at: number; received_at?: number };
+
+/**
+ * Whether what was opened is still to be said at all: taken in no more than a day ago (RFC #201 §4.6). One rule, for
+ * each thing said by itself and for each counted in a summary alike.
+ */
+export const stillDue = (item: { received_at?: number }, now = Date.now()) => item.received_at !== undefined && now - item.received_at <= WATCH_DEADLINE_MS;
 
 /** An issue or a pull request that was opened, from GitHub's signed word of it; nothing for anything else. */
 export function openedOf(type: string, payload: any): Opened | undefined {
@@ -56,10 +63,20 @@ async function ask(path: string, token?: string): Promise<Response | undefined> 
   }
 }
 
+/**
+ * Whether GitHub's answer says outright that there is nothing there for whoever asked: not there (404), not theirs to
+ * see (403 that is not a rate limit), or withheld (451). A rate limit, a server's trouble, no answer: not known.
+ */
+async function saysNo(answer: Response | undefined): Promise<boolean> {
+  if (!answer) return false;
+  if (answer.status === 404 || answer.status === 410 || answer.status === 451) return true;
+  return answer.status === 403 && retryAt(answer, await answer.clone().text().catch(() => "")) === undefined;
+}
+
 /** A repository as GitHub says it is to whoever holds this token (none: anyone): "gone" where it says there is none for them. */
 async function repositoryAs(path: string, token?: string): Promise<Repository | "gone" | "unknown"> {
   const answer = await ask(path, token);
-  if (answer?.status === 404 || answer?.status === 403 || answer?.status === 451) return "gone";
+  if (await saysNo(answer)) return "gone";
   if (!answer?.ok) return "unknown";
   const body = (await answer.json().catch(() => null)) as { id?: unknown; full_name?: unknown; private?: unknown; owner?: { id?: unknown }; created_at?: unknown } | null;
   const created = Date.parse(String(body?.created_at ?? ""));
@@ -161,7 +178,7 @@ async function bearsOut(env: Env, link: ChatRepoLink, repo: Repository, installa
 /** What is opened in a repository, as GitHub says it is now: there (and how), no longer there (or not that), or not known. */
 async function itemNow(stand: Extract<Standing, { state: "open" }>, kind: WatchKind, number: number, objectId: number): Promise<{ title: string; login: string; draft: boolean } | "gone" | "unknown"> {
   const answer = await ask(`/repositories/${stand.repo.id}/${kind === "pr" ? "pulls" : "issues"}/${number}`, stand.token);
-  if (answer?.status === 404 || answer?.status === 410) return "gone";
+  if (await saysNo(answer)) return "gone";
   if (!answer?.ok) return "unknown";
   const body = (await answer.json().catch(() => null)) as { id?: unknown; title?: unknown; user?: { login?: unknown }; draft?: unknown } | null;
   // (Asked of the repository by its number, and held to the thing's own number: another thing under that number is not it.)
@@ -225,13 +242,13 @@ export async function noticeOf(env: Env, tenant: string, dest: Dest, item: Opene
  * names nothing of any of them (no title, author or number): only how many, between when and when, and the
  * repository's own list.
  */
-export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: number, items: { kind: WatchKind; opened_at: number }[]): Promise<Notice> {
+export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: number, items: { kind: WatchKind; opened_at: number; received_at?: number }[]): Promise<Notice> {
   const kinds = await watched(env, tenant, dest.chat, repoId);
   if (kinds.length === 0) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, kinds[0].repo);
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return { end: stand.reason };
-  const counted = items.filter((each) => kinds.some((kind) => kind.kind === each.kind && covers(each.opened_at, kind.enabled_at, stand.since)));
+  const counted = items.filter((each) => stillDue(each) && kinds.some((kind) => kind.kind === each.kind && covers(each.opened_at, kind.enabled_at, stand.since)));
   if (counted.length === 0) return { drop: true };
   const first = Math.min(...counted.map((each) => each.opened_at));
   const last = Math.max(...counted.map((each) => each.opened_at));
@@ -288,25 +305,26 @@ async function numberOf(env: Env, tenant: string, name: string): Promise<number 
  */
 async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[]): Promise<{ ok: true; note?: string } | { missing: string }> {
   const wanted = kinds.map((each) => (each === "pr" ? "pull_request" : "issues"));
-  const covered = await githubTokenFor(env, tenant, name, "public").catch(() => undefined) ?? (await githubTokenFor(env, tenant, name, "read").catch(() => undefined));
-  if (covered && env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY) {
-    const events = await appEvents(env);
-    if (events === undefined) return { missing: "it could not be found out from GitHub just now which events the App is sent; nothing was set. Asking again in a little while may do" };
-    const lacking = wanted.filter((each) => !events.includes(each));
-    if (lacking.length === 0) return { ok: true };
-    if ((await registry(env).githubRepo(name))?.tenant !== tenant) return { missing: `the GitHub App is not sent GitHub's "${lacking.join('", "')}" events, so nothing opened there would reach here; nothing was set. Whoever owns the App has to tick ${lacking.map((each) => (each === "issues" ? "Issues" : "Pull requests")).join(" and ")} under its events on GitHub` };
-  }
+  const ticks = (events: string[]) => events.map((each) => (each === "issues" ? "Issues" : "Pull requests")).join(" and ");
+  // Through the App: the tenant's installation covering it has taken, for itself, the events and what reading them needs.
+  const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? ((await githubTokenFor(env, tenant, name, "public").catch(() => undefined)) ?? (await githubTokenFor(env, tenant, name, "read").catch(() => undefined))) : undefined;
+  const allows = covered?.installation ? await installationAllows(env, covered.installation) : undefined;
+  const lacking = allows ? wanted.filter((each) => !allows.events.includes(each) || !(allows.permissions[each === "issues" ? "issues" : "pull_requests"] === "read" || allows.permissions[each === "issues" ? "issues" : "pull_requests"] === "write")) : wanted;
+  if (allows && lacking.length === 0) return { ok: true };
+  // Through a webhook of the repository's own: by what its last ping said, as of then (no ping is not a no).
   if ((await registry(env).githubRepo(name))?.tenant === tenant) {
-    // (What its last ping said, as of then: it says nothing of now, and no ping is not a no.)
     const ping = await registry(env).repoPing(name);
-    const lacking = ping ? wanted.filter((each) => !ping.events.includes(each) && !ping.events.includes("*")) : [];
-    if (ping && ping.active && lacking.length === 0) return { ok: true, note: `GitHub's word reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent these events. If nothing arrives, whoever administers the repository should look at that webhook.` };
-    if (ping && (!ping.active || lacking.length > 0)) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${ping.active ? `not sent GitHub's "${lacking.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${ping.active ? `tick ${lacking.map((each) => (each === "issues" ? "Issues" : "Pull requests")).join(" and ")} on it` : "turn it on"}, and can then have GitHub ping it again` };
-    return { ok: true, note: "GitHub's word reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick Issues and Pull requests on it and have GitHub ping it again." };
+    const missing = ping ? wanted.filter((each) => !ping.events.includes(each) && !ping.events.includes("*")) : [];
+    if (ping && ping.active && missing.length === 0) return { ok: true, note: `GitHub's word reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent these events. If nothing arrives, whoever administers the repository should look at that webhook.` };
+    if (!ping) return { ok: true, note: "GitHub's word reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick Issues and Pull requests on it and have GitHub ping it again." };
+    if (!covered) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${ping.active ? `not sent GitHub's "${missing.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${ping.active ? `tick ${ticks(missing)} on it` : "turn it on"}, and can then have GitHub ping it again` };
   }
+  if (covered?.installation && !allows) return { missing: "it could not be found out from GitHub just now which events the App's installation takes; nothing was set. Asking again in a little while may do" };
+  if (covered) return { missing: `the GitHub App's installation over that repository does not take GitHub's "${lacking.join('", "')}" events, so nothing opened there would reach here; nothing was set. Whoever owns the App has to tick ${ticks(lacking)} under its events (and its installations accept that), or a webhook of the repository's own can be set up` };
   const install = await installAddress(env).catch(() => undefined);
   return { missing: `GitHub's word of that repository does not reach here (the App is not installed over it for this organisation); nothing was set.${install ? ` Whoever administers it can install the App at ${install}; an organisation's first installation is then connected here by whoever runs this service.` : ""}` };
 }
+
 
 /**
  * Asked for in a group chat, outright, by someone there: that the chat watch a repository for new issues and pull
@@ -333,7 +351,9 @@ export const githubWatchRepo: ConnectorTool = {
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
     if (args.action === "unwatch") {
       const gone = await registry(env).unwatchRepo(scope.tenant, scope.id, name);
-      return { ok: true, note: gone > 0 ? `This chat no longer watches ${name}.` : `This chat was not watching ${name}.` };
+      // (The same either way: whether it was watched, and so whether it was there to be watched, is not said.)
+      void gone;
+      return { ok: true, note: `This chat does not watch ${name} now.` };
     }
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
     const kinds: WatchKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is WatchKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
