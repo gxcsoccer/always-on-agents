@@ -32,7 +32,7 @@ import { Revisions } from "./revisions";
 import { quotes } from "./approval";
 import { Tasks } from "./tasks";
 import { Marks } from "./marks";
-import { type Listening, SideChat, listeningCommand, listeningLine } from "./side-chat";
+import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { type Continuation, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
@@ -396,8 +396,8 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /**
-   * Where recording was turned off here (a member's fixed words) and the registry could not be told
-   * then, the connector, going by the registry, still passes on what it hears under that generation:
+   * Where recording was turned off here and the registry could not be told then (a member's fixed words,
+   * as a Brain from before #179 took them), the connector, going by the registry, still passes on what it hears under that generation:
    * that is the sign to tell the registry again. At most once a minute; and here it stays off whatever
    * the registry answers (see SideChat.set: never back on under a generation it was off under).
    */
@@ -440,48 +440,36 @@ export class BrainAgent extends DurableObject<Env> {
     return answered && !asked;
   }
 
-  /** Which of the fixed words about listening a message is, where it counts as such: a member's own ordinary message, in a chat that was ever told of listening. */
+  /**
+   * Which of the fixed words about listening a message is, as its connector found them in the sender's own
+   * ordinary words, where it counts as such: a member's own ordinary message, in a chat that was ever told
+   * of listening.
+   */
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
     if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
     const data = event.data ?? {};
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
-    return listeningCommand(event.text);
+    return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
   }
 
   /**
-   * Turns listening off, or says how it stands, in answer to a member's fixed words. Off is made so
-   * in the registry first, where the connector reads it; and here whatever the registry answered,
-   * since off is the direction that is never wrong to go. The answer is the system's own words.
+   * Answers a member's fixed words about listening, in the system's own words. Turning off is not done
+   * here: the connector did it in the registry, under the generation the words arrived under, and told
+   * this Brain before passing them on (see wordsOff); what it found comes with them (`listening_off`).
+   * Words it ended nothing by are answered with how it stands.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
     const state = this.#side.state()!;
     const zh = this.#speaksChinese();
     const answerAt = event.reply_to ?? state.place;
-    if (command === "status" || !state.on) {
-      if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(state.on ? "isOn" : "isOff", zh, state.retention_ms));
-      await this.#wakeBy(Date.now());
-      return;
+    const off = event.data?.listening_off as { gen?: unknown; ended?: unknown } | undefined;
+    if (command === "off" && off?.ended === true && off.gen === state.gen && !state.on) {
+      this.#store.audit(event.principal.id, "listening.off", { gen: state.gen });
+      if (answerAt) this.#sayFixed(`listening:${state.gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
+    } else if (answerAt) {
+      this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(state.on ? "isOn" : "isOff", zh, state.retention_ms));
     }
-    const app = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
-    let gen = state.gen;
-    // Off here first, before the registry is asked: cut short while it is, it is off all the same, and the
-    // registry is told again by what is heard next (#registryOffToo).
-    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
-    if (typeof app === "string") {
-      try {
-        const ended = await registry(this.env).disableChatAmbient(app, this.#store.scope().id, true);
-        if (ended && ended.gen > gen) gen = ended.gen;
-      } catch {
-        // Off here all the same: the connector stops passing on what it hears once the registry is told.
-        this.#store.log("listening_off_unregistered", {});
-      }
-    }
-    this.#side.set({ on: false, gen, retention_ms: state.retention_ms });
-    this.#store.audit(event.principal.id, "listening.off", { gen });
-    // (Emptied here, as the registry is told: so that turning off is not asked of this Brain again.)
-    if (typeof app === "string") await registry(this.env).markAmbientCleared(app, this.#store.scope().id, gen).catch(() => undefined);
-    if (answerAt) this.#sayFixed(`listening:${gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
     await this.#wakeBy(Date.now());
   }
 

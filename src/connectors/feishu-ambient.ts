@@ -272,6 +272,34 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
   return state;
 }
 
+/** How far Feishu's clock may be behind the registry's: words dated this little before a turning on may still have been written after it. */
+const FEISHU_CLOCK_LAG_MS = 5_000;
+
+/**
+ * A member's fixed words to stop recording, written to the agent in a group: settled here, against the
+ * registry, which owns the generation, before the chat's Brain hears of them (#179). Off under the very
+ * generation on when they arrived, whether or not its Brain was told of it yet; a turning on still under
+ * way then ends as overtaken. Not where they are dated before that generation was turned on (delivered
+ * late, or again): they were for an earlier one, over already. What it found, for the Brain to answer
+ * with: the generation it is off under, and whether these words ended it; undefined where it is on and
+ * stays on, or was never turned on. Where the registry cannot be asked, that is thrown: nothing is taken
+ * as off, and Feishu delivers the words again.
+ */
+export async function wordsOff(env: Env, appId: string, chat: string, writtenAt?: number): Promise<{ gen: number; ended: boolean } | undefined> {
+  const state = await registry(env).chatAmbient(appId, chat);
+  if (!state) return undefined;
+  if (!state.on) {
+    if (state.cleared_gen < state.gen) await retellOff(env, state);
+    return { gen: state.gen, ended: false };
+  }
+  if (writtenAt !== undefined && state.at !== null && writtenAt < state.at - FEISHU_CLOCK_LAG_MS) return undefined;
+  const ended = await turnOff(env, appId, chat, true, state.gen);
+  if (ended) return { gen: ended.gen, ended: true };
+  // (Changed meanwhile: off by another, said as it is; on again since, that is newer than these words.)
+  const now = await registry(env).chatAmbient(appId, chat);
+  return now && !now.on ? { gen: now.gen, ended: false } : undefined;
+}
+
 /**
  * Whether an app may record, and whether it does so by itself (`defaultOn`) in a group of the
  * organisation's own as the bot is added to it. Turned off, recording ends in every chat of the app,

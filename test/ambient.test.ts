@@ -115,26 +115,44 @@ describe("listening in a group, in the chat's Brain", () => {
     expect((await rows(stub, "SELECT person FROM side_chat_members WHERE left_at IS NULL OR joined_at > left_at ORDER BY person")).map((each: any) => each.person)).toEqual(["ou_carol"]);
   });
 
-  it("is turned off by a member's fixed words, without the model: in the registry, here, and with what was heard emptied", async () => {
+  it("answers a member's fixed words to stop as its connector settled them, without the model, and empties what was heard", async () => {
     const { stub, app, chat, gen } = await listening();
     await stub.hear(heard("om_1", "something said", gen));
-    const off = message(" 关闭群聊记录 ", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" } } });
+    // (The connector turned it off in the registry and told this Brain, before passing the words on: see wordsOff.)
+    const ended = await registry().disableChatAmbient(app, chat, true, gen);
+    await stub.ambient({ on: false, gen: ended.gen, retention_ms: AMBIENT_RETENTION_MS }, []);
+    const off = message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_off: { gen: gen + 1, ended: true } } });
     await stub.ingest(off);
     await wake(stub);
     expect(modelCalls).toHaveLength(0);
-    expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: false, gen: gen + 1 });
     expect((await stub.inspect()).heard).toEqual({ heard: 1, with_words: 0 });
-    expect(await stub.hear(heard("om_2", "after", gen))).toEqual({ heard: false });
-    const [said] = await rows(stub, "SELECT text, status FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
+    const [said] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
     expect(String(said.text)).toMatch(/群聊记录已关闭/);
     expect((await rows(stub, "SELECT status FROM inbox WHERE source_id = ?", off.source_id))[0].status).toBe("done");
-    // And the registry is told this Brain emptied what it kept under that generation.
-    expect(await registry().chatAmbient(app, chat)).toMatchObject({ cleared_gen: gen + 1 });
+  });
+
+  it("does not turn itself off on the words alone: the connector, going by the registry, decides that (#179)", async () => {
+    const { stub, app, chat, gen } = await listening();
+    await stub.ingest(message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off" } }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(0);
+    expect((await stub.inspect()).listening).toMatchObject({ on: true, gen });
+    expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: true, gen });
+    expect((await stub.inspect()).outbox.some((each: any) => /群聊记录开着/.test(each.text))).toBe(true);
+  });
+
+  it("takes the fixed words only as its connector found them, not from the text it was given (#178)", async () => {
+    const { stub, gen } = await listening();
+    model.replies([say("")]);
+    await stub.ingest(message("stop recording", { session_key: "chat", user: "ou_bob", data: { group: true } }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(1);
+    expect((await stub.inspect()).listening).toMatchObject({ on: true, gen });
   });
 
   it("answers its fixed words for how it stands, without the model", async () => {
     const { stub } = await listening();
-    await stub.ingest(message("群聊记录状态", { session_key: "chat", user: "ou_bob", data: { group: true } }));
+    await stub.ingest(message("群聊记录状态", { session_key: "chat", user: "ou_bob", data: { group: true, listening_words: "status" } }));
     await wake(stub);
     expect(modelCalls).toHaveLength(0);
     expect((await stub.inspect()).outbox.some((each: any) => /群聊记录开着/.test(each.text))).toBe(true);
