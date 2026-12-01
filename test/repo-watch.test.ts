@@ -32,6 +32,8 @@ const world = {
   /** Chats the bot is not in, chats with people from outside in them, and whether the chat service answers. */
   left: new Set<string>(),
   external: new Set<string>(),
+  /** Chats the chat service says are another organisation's. */
+  foreign: new Set<string>(),
   chatsDown: false,
   githubDown: false,
   /** GitHub holds every read off with its rate limit. */
@@ -66,6 +68,7 @@ function installWorld() {
   world.chatAsks = 0;
   world.left.clear();
   world.external.clear();
+  world.foreign.clear();
   world.chatsDown = false;
   world.githubDown = false;
   world.rateLimited = false;
@@ -89,7 +92,9 @@ function installWorld() {
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat) world.chatAsks++;
-      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      // (As Feishu does: of a chat the bot is not in, only whether it is in it is answered; its information is refused.)
+      if (chat && method === "GET" && !chat[2] && world.left.has(chat[1])) return Response.json({ code: 232025, msg: "bot is not in the chat" }, { status: 400 });
+      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: world.foreign.has(chat[1]) ? "elsewhere" : ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       if (url.pathname.endsWith("/im/v1/messages")) {
         if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
         const content = JSON.parse(body.content);
@@ -342,7 +347,7 @@ describe("a new issue or pull request said in a chat that watches the repository
 });
 
 describe("whether a chat may still be told, looked at afresh as each thing is said", () => {
-  it("goes on for a public repository in a chat that takes in outsiders, and ends for a private one there", async () => {
+  it("ends, public or not, in a chat that has come to take in outsiders: nothing more is said there", async () => {
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
     expect((await watch(chat, "acme/site")).ok).toBe(true);
@@ -353,10 +358,69 @@ describe("whether a chat may still be told, looked at afresh as each thing is sa
     await signed(open.event, open.payload);
     await signed(closed.event, closed.payload);
     await settle(chat);
-    expect(textsTo(chat)).toEqual([expect.stringContaining(open.item.title)]);
-    const kept = await registry().repoWatches(TENANT, chat);
-    expect(kept.find((each: any) => each.repo_id === 501)).toMatchObject({ status: "active" });
-    expect(kept.find((each: any) => each.repo_id === 502)).toMatchObject({ status: "ended", ended_reason: expect.any(String) });
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended", "ended", "ended"]);
+  });
+
+  it("ends every watch of the chat at once, when one thing being said finds it has come to take in outsiders", async () => {
+    const chat = newChat();
+    world.repos.set("acme/docs", { id: 515, full_name: "acme/docs", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    expect((await watch(chat, "acme/docs")).ok).toBe(true);
+    const one = opened("acme/site", "issue");
+    await signed(one.event, one.payload);
+    world.external.add(chat);
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended", "ended", "ended"]);
+  });
+
+  it("decides nothing, and ends nothing, where the chat service says the chat is another organisation's", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.foreign.add(chat);
+    const unseen = await watch(chat, "acme/no-such-repo");
+    for (const outsiders of [false, true]) {
+      if (outsiders) world.external.add(chat);
+      expect(await watch(chat, "acme/site")).toEqual(JSON.parse(JSON.stringify(unseen).replaceAll("acme/no-such-repo", "acme/site")));
+      const one = opened("acme/site", "issue");
+      await signed(one.event, one.payload);
+      await settle(chat);
+      expect(textsTo(chat)).toEqual([]);
+      expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["active", "active"]);
+    }
+  });
+
+  it("says nothing in a chat with outsiders that the bot has left", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.external.add(chat);
+    world.left.add(chat);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_left", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
+  });
+
+  it("says a chat that never watched anything watches nothing", async () => {
+    const chat = newChat();
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_empty", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual(["这个群目前没有关注任何仓库。"]);
+  });
+
+  it("is not set, nor its list given, in a chat with outsiders in it, and says why: whatever it had there has ended", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.external.add(chat);
+    const asked = await watch(chat, "solo/hooked");
+    expect(asked.ok).not.toBe(true);
+    expect(asked.error).toMatch(/organisation's own/);
+    const stopped = (await githubWatchRepo.run(context(chat, "@bot 不再关注 acme/site"), { action: "unwatch", repository: "acme/site", kinds: null })) as any;
+    expect(stopped).toEqual(asked);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended"]);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_outside", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining("组织外")]);
   });
 
   it("does not say what was waiting once a public repository has been made private and the chat is not linked to it", async () => {
@@ -1096,7 +1160,7 @@ describe("after Codex's review of #204 at 5d82e75", () => {
     world.githubDown = true;
     const answer = await stop(chat, "acme/gone1");
     expect(answer.ok).not.toBe(true);
-    expect(answer.error).toMatch(/nothing was set or stopped/);
+    expect(answer.error).toMatch(/cannot be made out from here just now/);
     expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
   });
 
