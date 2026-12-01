@@ -606,7 +606,8 @@ const scenarios = {
         private_otherwise: w.fetches(ghB, infra.name).filter((each) => !asEve(each)).length,
         earlier_answered: Boolean(slowEnded),
       };
-      const ok = a.card_to.length === 1 && a.card_to[0] === `only:${w.chat}:${eve.openId}` && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
+      // (Her card alone: shown to her in the group, or sent to her directly, as for any GitHub authorisation: see group-sandbox-first-auth.)
+      const ok = a.card_to.length === 1 && (a.card_to[0] === `only:${w.chat}:${eve.openId}` || a.card_to[0] === eve.openId) && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
       return { ok, a, b, work: (await w.tasks()).map((each) => each.status) };
     },
   },
