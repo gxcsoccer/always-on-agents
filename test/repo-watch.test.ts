@@ -1042,3 +1042,49 @@ describe("after a review of #204 at 5dd3e1f", () => {
     expect(await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM outbox").one().n)).toBe(0);
   });
 });
+
+describe("after Codex's review of #204 at 5d82e75", () => {
+  const stop = (chat: string, name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
+
+  it("stops only the repository the name means now, where its old name has gone to another one the chat watches too", async () => {
+    const chat = newChat();
+    world.repos.set("acme/was", { id: 511, full_name: "acme/was", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    await watch(chat, "acme/was");
+    world.repos.get("acme/was")!.full_name = "acme/now";
+    world.repos.set("acme/was2", { id: 512, full_name: "acme/was", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    await watch(chat, "acme/was");
+    // (Asked by the old name, which now means the other repository: that one is stopped, the renamed one is not.)
+    await stop(chat, "acme/was");
+    expect([...new Set((await registry().repoWatches(TENANT, chat)).map((each: any) => each.repo_id))]).toEqual([511]);
+  });
+
+  it("stops nothing, and says so, where what the name means cannot be found out", async () => {
+    const chat = newChat();
+    world.repos.set("acme/gone1", { id: 513, full_name: "acme/gone1", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    await watch(chat, "acme/gone1");
+    world.githubDown = true;
+    const answer = await stop(chat, "acme/gone1");
+    expect(answer.ok).not.toBe(true);
+    expect(answer.error).toMatch(/nothing was stopped/);
+    expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
+  });
+
+  it("marks the connector's words of a chat's link kept before this as private: those still to go keep their words, the rest lose them", async () => {
+    const chat = newChat();
+    const { migrate } = await import("../src/brain/schema");
+    const target = JSON.stringify({ connector: "feishu", address: { app_id: APP, chat_id: chat } });
+    const kept = await runInDurableObject(brainOf(chat), async (_o, state) => {
+      const sql = state.storage.sql;
+      sql.exec("INSERT INTO outbox (idem, target, text, status, next_at, created_at, private) VALUES ('announce:chat-link:a', ?, '这个群绑定了 GitHub 仓库 acme/core', 'pending', 0, 0, 0), ('announce:chat-link:b', ?, '这个群与 GitHub 仓库 acme/core 的绑定被解除了', 'sent', 0, 0, 0), ('announce:chat-link:c', ?, '这个群绑定了 GitHub 仓库 acme/core', 'dead', 0, 0, 0)", target, target, target);
+      sql.exec("UPDATE outbox SET error = 'Feishu returned 400 code 1: 这个群绑定了 GitHub 仓库 acme/core' WHERE idem = 'announce:chat-link:c'");
+      sql.exec("UPDATE meta SET value = '54' WHERE key = 'schema_version'");
+      migrate(state.storage);
+      return sql.exec("SELECT idem, private, text, error FROM outbox WHERE idem LIKE 'announce:%' ORDER BY idem").toArray();
+    });
+    expect(kept).toEqual([
+      { idem: "announce:chat-link:a", private: 1, text: "这个群绑定了 GitHub 仓库 acme/core", error: null },
+      { idem: "announce:chat-link:b", private: 1, text: "", error: null },
+      { idem: "announce:chat-link:c", private: 1, text: "", error: "delivery failed; the details are not kept" },
+    ]);
+  });
+});

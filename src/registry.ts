@@ -1214,14 +1214,11 @@ export class Registry extends DurableObject<Env> {
   }
 
   /**
-   * Takes a chat's watching of a repository away, every kind of it: by GitHub's number for it where that is known (a
-   * name kept here may be one it no longer goes by), else by the name it is kept under. Says how many kinds there were.
+   * Takes a chat's watching of a repository away, every kind of it, by GitHub's number for it alone: a name kept here
+   * may be one it no longer goes by, and another repository may go by it now. Says how many kinds there were.
    */
-  async unwatchRepo(tenant: string, chat: string, repo: { id?: number; name: string }): Promise<number> {
-    const sql = this.ctx.storage.sql;
-    return repo.id !== undefined
-      ? sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND (repo_id = ? OR repo = ?) RETURNING kind", tenant, chat, repo.id, repo.name.toLowerCase()).toArray().length
-      : sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo = ? RETURNING kind", tenant, chat, repo.name.toLowerCase()).toArray().length;
+  async unwatchRepo(tenant: string, chat: string, repoId: number): Promise<number> {
+    return this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length;
   }
 
   /** Everything a chat watches, ended or not, each kind by itself. */

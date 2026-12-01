@@ -359,13 +359,14 @@ export const githubWatchRepo: ConnectorTool = {
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
     if (args.action === "unwatch") {
-      // By GitHub's number for what the name means now, where that can be found out (the chat may have watched it under
-      // the name it had before), and by the name as kept here besides.
+      // By GitHub's number for what the name means now, and by nothing else (the chat may have watched it under the name it
+      // had before, and another repository may go by that one now). Where that cannot be found out, nothing is stopped.
       const id = await numberOf(env, scope.tenant, name);
-      const gone = await registry(env).unwatchRepo(scope.tenant, scope.id, { ...(typeof id === "object" ? { id: id.id } : {}), name });
+      if (typeof id !== "object") return { error: `what ${name} names could not be found out from GitHub just now (it may not be there, or GitHub did not answer), so nothing was stopped. Asking again in a little while may do; one that was renamed is stopped by its new name` };
+      const gone = await registry(env).unwatchRepo(scope.tenant, scope.id, id.id);
       // What was done is said as it was only of a repository anyone may read: of any other, the same words either way
       // (true either way), so that whether it was watched here, and so whether it is there, is not told.
-      if (typeof id !== "object" || !id.public) return { ok: true, note: `This chat does not watch ${name} now.` };
+      if (!id.public) return { ok: true, note: `This chat does not watch ${name} now.` };
       return { ok: true, note: gone > 0 ? `This chat no longer watches ${name}: stopped now.` : `This chat was not watching ${name}; nothing was stopped.` };
     }
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
