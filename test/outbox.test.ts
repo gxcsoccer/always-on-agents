@@ -32,6 +32,8 @@ function bench(state: DurableObjectState) {
   const stamped: string[] = [];
   const ended: { id: string; status: string; why: string }[] = [];
   const closed: string[] = [];
+  /** Questions whose cards were given up on, and how certainly not delivered. */
+  const undelivered: [string, string][] = [];
   const outside = new Set<string>();
   /** What the channel does with a message, by its key: the default is to take it. */
   const channel: Record<string, (message: OutboundMessage) => Receipt | void> = {};
@@ -46,6 +48,7 @@ function bench(state: DurableObjectState) {
     sawOutside: (runId) => outside.has(runId),
     showClosed: (ask) => void closed.push(ask),
     actedFor: (runId) => (settings.acted.includes(runId) ? "ou_1" : undefined),
+    questionUndelivered: (ask, how) => void undelivered.push([ask, how]),
     requests: {
       stampGuards: (runId) => void stamped.push(runId),
       gate: async (row) => gates[row.idem as string] ?? "send",
@@ -69,7 +72,7 @@ function bench(state: DurableObjectState) {
   const said = (text: string) => void store.sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, status, received_at) VALUES ('feishu', ?, 'message', 'dm', '{}', ?, 'done', 1)", `om_${text}`, text);
   /** What was recorded as said to the person, in order. */
   const kept = () => store.rows<Record<string, any>>("SELECT outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person FROM said ORDER BY outbox_id").map(({ sent_at, ...rest }) => ({ ...rest, reads: JSON.parse(rest.reads) }));
-  return { store, host, outbox, delivered, shown, stamped, ended, closed, outside, channel, gates, settings, run, row, set, sent, said, kept };
+  return { store, host, outbox, delivered, shown, stamped, ended, closed, undelivered, outside, channel, gates, settings, run, row, set, sent, said, kept };
 }
 
 const fails = (err: Error) => () => {
@@ -214,6 +217,15 @@ describe("the outbox, by itself", () => {
         // Nothing is left to do: a second pass sends nothing again.
         await outbox.flush();
         expect(sent()).toEqual(["m1", "m2"]);
+      });
+    });
+
+    it("says of a question's card given up on whether it was certainly not delivered or perhaps was (review of e2db1fa, 1)", async () => {
+      await within(async ({ outbox, channel, undelivered }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        channel.q1 = fails(new DeliveryGone("the chat is gone"));
+        await outbox.flush();
+        expect(undelivered).toEqual([["q1", "certainly"]]);
       });
     });
 

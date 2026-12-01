@@ -80,6 +80,8 @@ export interface OutboxHost {
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
+  /** A question's card given up on (see Tasks.questionUndelivered). */
+  questionUndelivered(ask: string, how: "certainly" | "perhaps"): void;
 }
 
 /**
@@ -431,6 +433,8 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
+      // A question's card given up on: certainly not delivered, or perhaps (see Tasks.questionUndelivered).
+      if (dead && row.ask) this.#b.questionUndelivered(String(row.idem), uncertain ? "perhaps" : "certainly");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
         if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());

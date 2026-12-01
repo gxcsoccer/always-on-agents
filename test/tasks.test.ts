@@ -2568,6 +2568,41 @@ describe("tasks, by themselves", () => {
       });
     });
 
+    it("end the refusal owed for a question with the question: withdrawn, it is owed no more, and nothing wakes for it (review of e2db1fa, 3)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      await within(async ({ tasks, task, settings, worker, store, kept }) => {
+        (settings as { noAside?: boolean }).noAside = true;
+        (settings as { noDirect?: boolean }).noDirect = true;
+        task("t1");
+        worker.answer = async () => ({ ok: false, error: "the worker is restarting" });
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(store.rows("SELECT question_id FROM task_refusals")).toEqual([{ question_id: "q1" }]);
+        await tasks.event("t1", 2, "withdrawn", { id: "q1" });
+        expect(kept("t1").status).toBe("running");
+        expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+        expect(tasks.nextWakeAt(Date.now())).toBeNull();
+      });
+    });
+
+    it("owe a refusal to the work for a push whose card was certainly not delivered, as for one that had nowhere to go; not for one that may have been (review of e2db1fa, 1)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      await within(async ({ tasks, task, store }) => {
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+        // The outbox gives the card up as certainly not delivered: owed, as if it had had nowhere to go.
+        tasks.questionUndelivered("ask:t1:1", "certainly");
+        expect(store.rows("SELECT question_id FROM task_refusals")).toEqual([{ question_id: "q1" }]);
+      });
+      await within(async ({ tasks, task, store }) => {
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        // Given up on while it may have arrived: as ever (no refusal; how it stands is not known).
+        tasks.questionUndelivered("ask:t1:1", "perhaps");
+        expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+      });
+    });
+
     it("show a question too long to show in full as one that can only be refused", async () => {
       await within(async ({ tasks, task, question, pendingOf }) => {
         task("t1");

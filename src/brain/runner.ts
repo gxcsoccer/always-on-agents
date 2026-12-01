@@ -186,9 +186,14 @@ export class Runner {
    * not work's or a timer's.
    */
   #placeOf(event: InboxRow): string | null | undefined {
+    const ofTask = (task: string) => this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", task)[0]?.target ?? null;
+    // A press on a question's card: where that question was asked, by the record of the work that asked it (wherever the
+    // card was pressed, and wherever the conversation has gone since).
+    const question = event.data ? (JSON.parse(event.data) as { card?: unknown; question?: unknown }) : undefined;
+    const asking = question?.card === true && typeof question.question === "string" ? /^ask:(.+):\d+$/.exec(question.question)?.[1] : undefined;
+    if (asking) return ofTask(asking);
     if (event.source !== "worker" && event.source !== "timer") return undefined;
     const id = (JSON.parse(event.principal) as Principal).id;
-    const ofTask = (task: string) => this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", task)[0]?.target ?? null;
     if (event.source === "worker") return ofTask(id);
     const watched = event.data ? (JSON.parse(event.data) as { task_id?: unknown }).task_id : undefined;
     if (typeof watched === "string") return ofTask(watched);

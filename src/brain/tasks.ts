@@ -1640,9 +1640,7 @@ export class Tasks implements Wakes {
           // wait for an answer that cannot come. Said in words where it was asked (nothing of the push itself).
           if (asked && !where && body.source === "proxy") {
             refusing = { question: String(body.id ?? "") };
-            this.#b.enqueue(`refused:${ask}`, session.id, null, NOT_SHOWN_PUSH, undefined, undefined, { target: asked });
-            // (Owed to the work until it has it: tried now, and again in its time. See #refuseOwed.)
-            this.#s.sql.exec("INSERT OR IGNORE INTO task_refusals (task_id, question_id, reason, next_at) VALUES (?, ?, ?, ?)", taskId, refusing.question, NOT_SHOWN_REASON, Date.now());
+            this.#owePushRefusal(taskId, refusing.question, String(ask), session.id, asked);
           }
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
           else {
@@ -1736,6 +1734,31 @@ export class Tasks implements Wakes {
    * worker's record of a decision is the truth: it is what the guest was told. If the worker
    * cannot be reached, or still has the question open, it is asked again later.
    */
+  /**
+   * A push whose card can reach nobody (nowhere to put it before the asker alone, or the card given up on as certainly not
+   * delivered) cannot be approved: refused to its work, owed until the work has it (see #refuseOwed), and said in words
+   * where it was asked (nothing of the push itself). The same, whichever way it came to that.
+   */
+  #owePushRefusal(taskId: string, question: string, ask: string, sessionId: string, asked: string): void {
+    this.#b.enqueue(`refused:${ask}`, sessionId, null, NOT_SHOWN_PUSH, undefined, undefined, { target: asked });
+    this.#s.sql.exec("INSERT OR IGNORE INTO task_refusals (task_id, question_id, reason, next_at) VALUES (?, ?, ?, ?)", taskId, question, NOT_SHOWN_REASON, Date.now());
+  }
+
+  /**
+   * The outbox gave up on a question's card. Certainly not delivered, a push's is as one that had nowhere to go (see
+   * #owePushRefusal), while that question is still the one open; perhaps delivered, nothing here: how it stands is not known.
+   */
+  questionUndelivered(ask: string, how: "certainly" | "perhaps"): void {
+    if (how !== "certainly") return;
+    const task = this.#s.rows<{ id: string; session_key: string; pending: string }>("SELECT id, session_key, pending FROM tasks WHERE status = 'needs_input' AND json_extract(pending, '$.ask') = ?", ask)[0];
+    const pending = task ? (JSON.parse(task.pending) as { id?: string; source?: string }) : undefined;
+    const session = task ? this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0] : undefined;
+    const asked = task ? this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", task.id)[0]?.target : undefined;
+    if (!task || !pending?.id || pending.source !== "proxy" || !session || !asked) return;
+    this.#owePushRefusal(task.id, pending.id, ask, session.id, asked);
+    void this.#b.wakeBy(Date.now() + 50);
+  }
+
   /**
    * Pushes refused because they could be put before nobody alone, owed to their work: each told to its worker as refused,
    * for that push alone, until the worker has it (the same answer each time, by the question's id); only then does the

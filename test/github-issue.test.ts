@@ -5967,6 +5967,9 @@ describe("a request that waits, asked again as things are now", () => {
     // Pressed in her own chat with the app (as where a topic's card goes): the press goes to the chat it was asked in.
     const pressed = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `press-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
     expect(pressed.scope).toMatchObject({ kind: "chat", id: room });
+    // She says something else in the chat meanwhile: the conversation's place moves there, as ever.
+    model.replies([say("")]);
+    await hers.says("顺便说一句");
     const before = await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key");
     // A press that is not of the card that was sent here (another question's id, or a code that is not this one's): it
     // changes nothing, and wakes nothing (review of 3af64e8, 1).
@@ -5986,7 +5989,10 @@ describe("a request that waits, asked again as things are now", () => {
     expect(answered).toEqual([expect.objectContaining({ args: expect.objectContaining({ decision: "allow" }) })]);
     // Where the conversation lives, and where the run that took the press up says things, is the chat's still: not her own chat (review of 3af64e8, 1).
     expect(await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key")).toEqual(before);
-    const places = (await rowsOf(hers.stub, "SELECT target FROM run_place")).map((each) => JSON.parse(each.target).address);
-    expect(places.every((address: any) => address.chat_id === room && address.open_id === undefined)).toBe(true);
+    // And the run that took the press up says things where the question was asked, by the task's own record of that
+    // (not where the conversation has moved to since, nor her own chat) (review of e2db1fa, 2).
+    const asked = (await rowsOf(hers.stub, "SELECT target FROM task_where WHERE task_id = ?", id))[0].target;
+    const pressRun = (await rowsOf(hers.stub, "SELECT run_id FROM inbox WHERE source_id = ?", pressed.event.source_id))[0].run_id;
+    expect((await rowsOf(hers.stub, "SELECT target FROM run_place WHERE run_id = ?", pressRun))[0]?.target).toBe(asked);
   });
 });

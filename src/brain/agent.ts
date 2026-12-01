@@ -194,6 +194,7 @@ export class BrainAgent extends DurableObject<Env> {
     this.#outbox = new Outbox(this.#store, {
       deliver: (target, message) => deliver(this.env, this.#store.scope(), target, message),
       sawOutside: (runId) => this.#runner.sawOutside(runId),
+      questionUndelivered: (ask, how) => this.#tasks.questionUndelivered(ask, how),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       // Built after this part: read when it is used.
