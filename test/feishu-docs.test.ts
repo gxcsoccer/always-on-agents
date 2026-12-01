@@ -2457,16 +2457,17 @@ describe("a request that waits and is carried on", () => {
     expect(await abe.requests()).toMatchObject([{ id: a, status: "cancelled" }, { id: b, status: "done" }]);
   });
 
-  it("lets a wait run out without a word, and reads nothing for an authorisation that comes too late (F18)", async () => {
+  it("says once that a wait ran out and nothing was done, and reads nothing for an authorisation that comes too late (F18)", async () => {
     const bea = owner("DocBea000000000000001");
     const id = await asksFor(bea, "DocBea000000000000001");
-    const sent = feishu.sent.length;
+    const before = bea.heard().length;
     // (Its time passes: there is no way to wait ten minutes here, so the record's deadline is moved.)
     await rowsOf(bea.stub, "UPDATE continuations SET until = ?", Date.now() - 1);
     await bea.quiet();
     expect(await bea.requests()).toMatchObject([{ id, status: "expired" }]);
     expect(await bea.audit("request.ended")).toMatchObject([{ request: id, as: "expired" }]);
-    expect(feishu.sent.length).toBe(sent);
+    expect(bea.heard().slice(before)).toEqual([expect.stringMatching(/^(刚才要做的事一直在等你授权，已经超时|What you just asked for was waiting for your authorisation and ran out of time)/)]);
+    const sent = feishu.sent.length;
     // She authorises after that. (The card itself has not run out in this test.)
     await authorises(bea);
     expect(feishu.reads).toEqual([]);
@@ -2496,7 +2497,7 @@ describe("a request that waits and is carried on", () => {
     carriesOn("文档");
     await cy.cutOff(false);
     await cy.settle();
-    expect(cy.heard()).toEqual(["文档"]);
+    expect(cy.heard()).toEqual(["文档", expect.stringMatching(/ran out of time|已经超时/)]);
     expect(await cy.requests()).toMatchObject([{ id: a, status: "done" }, { id: b, status: "expired" }]);
     expect(read()).toEqual(["DocCy0000000000000001"]);
   });

@@ -531,14 +531,17 @@ export class Requests implements Wakes {
    * either way; nothing of the tool's own is said.
    */
   #line(waiting: Continuation, which: "invite" | "invitedElsewhere" | "inviteNotSent" | "inviteNotShown" | "inviteUnknownHere" | "inviteUnknown"): NoticeKey {
-    let on: unknown;
-    try {
-      on = (JSON.parse(waiting.events) as { on?: unknown }).on;
-    } catch {
-      // Not told: spoken of as ever.
-    }
-    if (on !== "confirmation") return which;
+    if (this.#on(waiting) !== "confirmation") return which;
     return ({ invite: "confirm", invitedElsewhere: "confirmElsewhere", inviteNotSent: "confirmNotSent", inviteNotShown: "confirmNotShown", inviteUnknownHere: "confirmUnknownHere", inviteUnknown: "confirmUnknown" } as const)[which];
+  }
+
+  /** What a request waits on, as the tool said in `Waiting.on` and it was kept: none where that cannot be told. */
+  #on(waiting: Continuation): unknown {
+    try {
+      return (JSON.parse(waiting.events) as { on?: unknown }).on;
+    } catch {
+      return undefined;
+    }
   }
 
   #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
@@ -677,7 +680,8 @@ export class Requests implements Wakes {
       if (!now || now.status !== "waiting" || now.condition !== before.condition || now.generation !== before.generation || now.until !== before.until) return drop();
       // Someone who was told that a thing was under way hears once that it is no longer waited for: whatever it was waiting on last.
       const promised = () => this.promised(id);
-      const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target }));
+      const say = (which: NoticeKey) => void this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target });
+      const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && say(which));
       if (answer.state === "gone") {
         this.endRequest(id, "void", "what it waited for was taken away");
         tell(answer.refused ? "underWayRefused" : "underWayGone");
@@ -690,7 +694,10 @@ export class Requests implements Wakes {
       if (!going && (answer.state !== "holds" || !(answer.since < now.until))) {
         if (Date.now() >= now.until) {
           this.endRequest(id, "expired", "it was not done in time");
-          tell("underWayOver");
+          // Out of time, either way it is said, once, where it was asked: of what was under way, that it is no longer
+          // waited for; of what was never begun (it waited on the person, or on something to be set up), that it was not done.
+          const on = this.#on(now);
+          say(promised() ? "underWayOver" : on === "authorisation" ? "waitOver" : on === "confirmation" ? "confirmOver" : "setupOver");
         }
         // Nobody will come and say when this holds: asked again when its owner says it is worth it, within bounds.
         else if (answer.state === "not_yet" && typeof answer.again_in_ms === "number" && Number.isFinite(answer.again_in_ms)) {

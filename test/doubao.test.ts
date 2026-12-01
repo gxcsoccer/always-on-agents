@@ -257,6 +257,7 @@ function inGroup(chatId: string, person: Person) {
   const everyone = () => world.sent.filter((each) => (each.to === chatId || each.to.startsWith(`reply:om_${chatId}_`)) && each.type === "interactive");
   return { stub, says, quiet, settle, later, heard, everyone };
 }
+const WAIT_OVER = "刚才要做的事一直在等你授权，已经超时，所以没有做。还需要的话，请再跟我说一遍。";
 const linkOn = (card: any) => new URL(card.elements.find((e: any) => e.tag === "action").actions[0].url);
 /** The person goes through Doubao's consent page as some account, and comes back. */
 async function consent(authorize: URL, as: { unionId: string; openId?: string; org?: string }): Promise<Response> {
@@ -834,6 +835,48 @@ describe("handing work to Doubao Work", () => {
     expect(here.heard()).not.toContain("A 的结论。");
     expect(here.heard().at(-1)).toContain("不再等了");
     expect(await rowsOf(here.stub, "SELECT state FROM work")).toEqual([{ state: "void" }]);
+  });
+
+  it("tells the person where they asked, once, that what waited on their authorisation ran out of time and was not done", async () => {
+    await pair();
+    const ann = someone();
+    const here = inGroup("oc_team3", ann);
+    model.replies([asks("review 下这个 issue")], [say("")]);
+    await here.says("让豆包 review 下这个 issue");
+    // Only she was shown the way in; nothing else was said in the chat.
+    expect(world.sent.filter((each) => each.to === `only:oc_team3:${ann.openId}` && each.type === "interactive")).toHaveLength(1);
+    expect(here.heard()).toEqual([]);
+    // Its time runs out before she authorises.
+    await rowsOf(here.stub, "UPDATE continuations SET until = ?, check_at = ? WHERE status = 'waiting'", Date.now() - 1, Date.now() - 1);
+    await here.quiet();
+    expect((await rowsOf(here.stub, "SELECT status FROM continuations")).map((each) => each.status)).toEqual(["expired"]);
+    expect(here.heard()).toEqual([WAIT_OVER]);
+    // Looked at again, nothing more is said.
+    await rowsOf(here.stub, "UPDATE continuations SET check_at = ?", Date.now() - 1);
+    await here.quiet();
+    expect(here.heard()).toEqual([WAIT_OVER]);
+  });
+
+  it("says what it was waiting on: a confirmation, or something to be set up", async () => {
+    await pair();
+    for (const [on, line] of [["confirmation", "刚才要做的事一直在等你确认，已经超时，所以没有做。还需要的话，请再跟我说一遍。"], ["link", "刚才要做的事一直在等相关设置完成，已经超时，所以没有做。还需要的话，请再跟我说一遍。"]]) {
+      const cy = someone();
+      model.replies([asks("写周报")], [say("")]);
+      await cy.says("让豆包写周报");
+      await rowsOf(cy.stub, "UPDATE continuations SET events = json_set(events, '$.on', ?), until = ?, check_at = ? WHERE status = 'waiting'", on, Date.now() - 1, Date.now() - 1);
+      await cy.quiet();
+      expect(cy.heard()).toEqual([line]);
+    }
+  });
+
+  it("says the same, in the person's own conversation, in the language they wrote in", async () => {
+    await pair();
+    const bo = someone();
+    model.replies([asks("research A")], [say("")]);
+    await bo.says("Ask Doubao to research A");
+    await rowsOf(bo.stub, "UPDATE continuations SET until = ?, check_at = ? WHERE status = 'waiting'", Date.now() - 1, Date.now() - 1);
+    await bo.quiet();
+    expect(bo.heard()).toEqual(["What you just asked for was waiting for your authorisation and ran out of time, so it was not done. If you still want it, ask me again."]);
   });
 
   it("asks for a token for this work only, whatever else the person has allowed the app before", async () => {
