@@ -507,6 +507,22 @@ describe("handing work to Doubao Work", () => {
     expect(workersOffered(modelCalls.at(-1))).toContain("doubao");
   });
 
+  it("still brings back what was handed over before it was turned off, and gives it to the person", async () => {
+    await pair();
+    const gus = someone();
+    const session = await handsOver(gus, "调研 C");
+    (env as any).CONNECTORS_OFF = "doubao";
+    try {
+      doubaoReplies(session, "C 的结论。");
+      model.replies([call("send_message", { text: "C 的结论。" })], [say("")]);
+      await gus.later();
+      expect(gus.heard().at(-1)).toBe("C 的结论。");
+      expect(await rowsOf(gus.stub, "SELECT state FROM work")).toEqual([{ state: "done" }]);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+  });
+
   it("is not offered, nor taken, for a message that came in while it was on and is taken up after it was turned off", async () => {
     await pair();
     const fay = someone();

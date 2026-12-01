@@ -240,9 +240,11 @@ export class RunTools {
         // follow the task is done for them here all the same, on the strength of that request.
         const after = this.#b.actingFor(run.id) ? undefined : this.#b.following(run.id);
         const acting = this.#b.actingFor(run.id) ?? after?.acting;
-        const found = acting && toolsIn(acting, this.#b.toolsOn).find((each) => each.name === name && (!after || after.tools.includes(name)));
-        if (!acting || !found) throw new Error(`there is no tool "${name}" in this run`);
+        // Something new is asked of a tool only while its connector is on; a request already kept, carried on to its
+        // end, is carried on by the tool it was kept with, whatever the deployment has turned off since.
         const carried = this.#b.requests.continuationOf(run.id);
+        const found = acting && toolsIn(acting, carried ? this.#b.toolsOf : this.#b.toolsOn).find((each) => each.name === name && (!after || after.tools.includes(name)));
+        if (!acting || !found) throw new Error(`there is no tool "${name}" in this run`);
         // One thing is done in a person's name for one request, however many tasks it handed over
         // and however often their results come: every such call is the same one, by the request.
         const slot = after ? `then:${after.request}` : callId;
