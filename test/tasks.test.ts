@@ -133,7 +133,7 @@ function bench(state: DurableObjectState) {
     saysWhoWrites: () => settings.writes !== undefined,
     // As a chat's channel does: shown to one person where they asked, unless a test says it cannot be there (a topic); and directly to them.
     aside: (connector, origin, person, from) => ((settings as { noAside?: boolean }).noAside ? undefined : { connector, address: { app_id: origin.app_id, chat_id: from.address.chat_id, visible_to: person } }),
-    direct: (connector, origin, person) => ({ connector, address: { app_id: origin.app_id, open_id: person } }),
+    direct: (connector, origin, person) => ((settings as { noDirect?: boolean }).noDirect ? undefined : { connector, address: { app_id: origin.app_id, open_id: person } }),
     stillIs: async (_event, principal) => settings.stillIs?.(principal.id) ?? true,
     writes: (_event, principal, repo) => (settings.writes ? (settings.writesAsked.push([principal.id, repo]), Promise.resolve().then(() => settings.writes!(principal.id, repo))) : undefined),
     // As the outbox's own does, as far as the row goes.
@@ -2513,12 +2513,34 @@ describe("tasks, by themselves", () => {
         task("t1");
         await tasks.event("t1", 1, "needs_input", push);
         expect(targetOf(store).address).toEqual({ app_id: JSON.parse(TARGET).address.app_id, open_id: "alice" });
+        // (Sent to them directly, it carries where it was asked: pressed there, it answers this question in this chat.)
+        expect(JSON.parse(store.rows("SELECT ask FROM outbox WHERE idem = 'ask:t1:1'")[0].ask).home).toEqual({ chat: store.scope().id, session: SESSION_KEY });
       });
       await within(async ({ tasks, task, store }) => {
         task("t1");
         await tasks.event("t1", 1, "needs_input", push);
         expect(targetOf(store)).toEqual(JSON.parse(TARGET));
       }, "user:alice");
+    });
+
+    it("refuse at once a push that can be put before nobody alone, say why where the asker is, and let the work go on (review of fc786bc, 3)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      await within(async ({ tasks, task, store, settings, worker, kept }) => {
+        (settings as { noAside?: boolean }).noAside = true;
+        (settings as { noDirect?: boolean }).noDirect = true;
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        // Refused, now: the worker is told so, of that push, and the work goes on.
+        expect(worker.answered).toEqual([["deny", expect.stringMatching(/cannot be shown to/), "q1", false]]);
+        expect(kept("t1").status).toBe("running");
+        // No card anywhere; said in words where it was asked, naming nothing of the push.
+        expect(store.rows("SELECT ask FROM outbox WHERE ask IS NOT NULL")).toEqual([]);
+        const said = store.rows<{ text: string; target: string }>("SELECT text, target FROM outbox");
+        expect(said).toHaveLength(1);
+        expect(said[0].target).toBe(TARGET);
+        expect(said[0].text).toMatch(/not pushed/);
+        expect(said[0].text).not.toContain("acme/app");
+      });
     });
 
     it("show a question too long to show in full as one that can only be refused", async () => {

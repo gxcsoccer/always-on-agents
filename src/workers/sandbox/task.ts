@@ -35,8 +35,10 @@ export interface Published {
   sha?: string;
   /** That GitHub's report said so ("ok"); one kept before this was said is not sure. */
   sure?: boolean;
-  /** A push sent and not settled by a report: the commit it would have moved the branch to. Not known. */
-  pending?: string;
+  /** Pushes sent and not yet heard of, by the id of each try: the commit each would move the branch to. */
+  tries?: Record<string, string>;
+  /** Pushes sent and never settled by a report (the connection dropped, a gateway's error): each commit, not known, until GitHub is asked. */
+  unsettled?: string[];
 }
 
 /** A branch named for a piece of work: `<prefix><its short id>-<a slug of its title>` (just the short id where the title has no letters to make one of). */
@@ -1161,30 +1163,43 @@ export class TaskSandbox extends DurableObject<Env> {
     return { branch: state.branches[repo] };
   }
 
-  /** A push to its branch about to be sent: on record as tried, and not known, until GitHub's report of it says (see pushed). */
-  async pushing(repo: string, sha: string): Promise<void> {
+  /**
+   * A push to its branch about to be sent: on record as tried, and so not known, until GitHub's report of that very try
+   * says (see pushed). Its own id: what is said of it is said of it and no other try.
+   */
+  async pushing(repo: string, sha: string): Promise<string> {
     const state = this.#state();
     const branch = state?.branches?.[repo];
-    if (!state || !branch) return;
-    state.published = { ...state.published, [repo]: { ...(state.published?.[repo] ?? { branch }), branch, pending: sha } };
+    const id = crypto.randomUUID();
+    if (!state || !branch) return id;
+    const was = state.published?.[repo];
+    state.published = { ...state.published, [repo]: { ...(was ?? { branch }), branch, tries: { ...was?.tries, [id]: sha } } };
     this.#save(state);
+    return id;
   }
 
   /**
-   * What became of it, as GitHub's report said of that ref: taken ("ok": the commit the branch is at, as sure), refused
-   * ("ng": as it was before), or not known (kept as tried: `pending`). One record for each repository.
+   * What became of one try, as GitHub's report said of that ref: taken ("ok": the commit the branch is at, as sure),
+   * refused ("ng": that try ends, and nothing else), or not known (kept, unsettled). One record for each repository.
    *
-   * Nothing done after a push may take a record for more than it is: what is not sure (or is still pending, or was kept
-   * before there was `sure`) is asked of GitHub first, and even a sure one is checked against the branch's head as it
-   * is then (the repository, the full ref, the commit expected) before a pull request is opened on it.
+   * Nothing done after a push may take a record for more than it is: whatever is not sure (a try never heard of, one
+   * unsettled, or a record kept before there was `sure`) is asked of GitHub first, and even a sure one is checked
+   * against the branch's head as it is then (the repository, the full ref, the commit expected) before a pull request
+   * is opened on it.
    */
-  async pushed(repo: string, result: { sha: string; said: "ok" | "ng" | "unknown" }): Promise<void> {
+  async pushed(repo: string, attempt: string, said: "ok" | "ng" | "unknown"): Promise<void> {
     const state = this.#state();
     const branch = state?.branches?.[repo];
     const was = state?.published?.[repo];
-    if (!state || !branch || was?.pending !== result.sha || result.said === "unknown") return;
-    const { pending: _tried, ...before } = was;
-    state.published = { ...state.published, [repo]: result.said === "ok" ? { branch, sha: result.sha, sure: true } : before };
+    const sha = was?.tries?.[attempt];
+    if (!state || !branch || !was || sha === undefined) return;
+    // That try alone is settled; any other not known stays so, to be asked of GitHub (it may well have been taken).
+    const { [attempt]: _settled, ...tries } = was.tries ?? {};
+    const unsettled = said === "unknown" ? [...(was.unsettled ?? []), sha] : (was.unsettled ?? []);
+    state.published = {
+      ...state.published,
+      [repo]: { branch, ...(said === "ok" ? { sha, sure: true } : was.sha !== undefined ? { sha: was.sha, ...(was.sure ? { sure: true } : {}) } : {}), ...(Object.keys(tries).length > 0 ? { tries } : {}), ...(unsettled.length > 0 ? { unsettled } : {}) },
+    };
     this.#save(state);
   }
 

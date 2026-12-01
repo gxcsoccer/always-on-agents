@@ -139,9 +139,10 @@ export class FakeTask extends DurableObject {
   /** As the real task: a push to its branch about to be sent, and what became of it as GitHub's report said, kept to be looked at. */
   async pushing(repo: string, sha: string) {
     this.#record("pushing", { repo, sha });
+    return `try-${sha.slice(0, 4)}`;
   }
-  async pushed(repo: string, result: { sha: string; said: "ok" | "ng" | "unknown" }) {
-    this.#record("pushed", { repo, ...result });
+  async pushed(repo: string, attempt: string, said: "ok" | "ng" | "unknown") {
+    this.#record("pushed", { repo, attempt, said });
   }
   async tokenAsks() {
     return (this.ctx.storage.kv.get("token_asks") as number | undefined) ?? 0;

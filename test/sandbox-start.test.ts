@@ -1225,17 +1225,22 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     expect(await made.task.pushToken("acme/core")).toBe(false);
     // What GitHub took goes with what it left, to work that goes on from it.
     const branch = "bot-work/fixture-fix-the-flaky-clock-test";
-    await made.task.pushing("acme/core", "b".repeat(40));
-    await made.task.pushed("acme/core", { sha: "b".repeat(40), said: "ok" });
+    const first = await made.task.pushing("acme/core", "b".repeat(40));
+    await made.task.pushed("acme/core", first, "ok");
     expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
-    // Sent, and never heard back from: on record as tried, the branch still where GitHub last said it was.
-    await made.task.pushing("acme/core", "c".repeat(40));
-    await made.task.pushed("acme/core", { sha: "c".repeat(40), said: "unknown" });
-    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true, pending: "c".repeat(40) } });
-    // Refused: as it was before.
-    await made.task.pushing("acme/core", "d".repeat(40));
-    await made.task.pushed("acme/core", { sha: "d".repeat(40), said: "ng" });
-    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
+    // Sent, and never heard back from: on record as not known, the branch still where GitHub last said it was.
+    const lost = await made.task.pushing("acme/core", "c".repeat(40));
+    await made.task.pushed("acme/core", lost, "unknown");
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true, unsettled: ["c".repeat(40)] } });
+    // The same commit tried again and refused this time: that try ends; the one not known stays, to be asked of GitHub
+    // (it may well have been taken) (review of fc786bc, 4).
+    const again = await made.task.pushing("acme/core", "c".repeat(40));
+    await made.task.pushed("acme/core", again, "ng");
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true, unsettled: ["c".repeat(40)] } });
+    // Another, taken: the branch is there now; what is not known of before stays not known.
+    const next = await made.task.pushing("acme/core", "d".repeat(40));
+    await made.task.pushed("acme/core", next, "ok");
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "d".repeat(40), sure: true, unsettled: ["c".repeat(40)] } });
     // Its commits are by the person who asked, as GitHub knows them.
     expect(made.records.get("state").author).toEqual({ name: "ann", email: "5+ann@users.noreply.github.com" });
   });

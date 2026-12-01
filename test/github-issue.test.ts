@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
-import { MAX_CARD_BYTES, normalize, receiveFeishu } from "../src/connectors/feishu";
+import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -5948,5 +5948,29 @@ describe("a request that waits, asked again as things are now", () => {
     expect(onlyTo(room, ann)).toHaveLength(1);
     expect(ann.directly("interactive")).toEqual([]);
     expect(hers.cards()).toEqual([]);
+  });
+
+  it("takes the asker's press on a push's card, wherever it was shown to them, as their answer to it in the chat it was asked in (review of fc786bc, 2)", async () => {
+    const ann = someone();
+    const room = `oc_again_${++rooms}`;
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+    await hers.says(`看下 ${PUBLIC}`);
+    const id = toolOutputs()[0].work_id as string;
+    // Its push, put to her alone.
+    model.replies([say("")]);
+    await hers.stub.taskEvent(id, 1, "needs_input", { id: "q1", source: "proxy", summary: "push to acme/site", resource: PUBLIC, action: "push", refs: [{ ref: "refs/heads/agent/x", old: "a".repeat(40), new: "b".repeat(40) }] });
+    await rest(hers.stub);
+    const card = world.sent.find((each) => each.to === `only:${room}:${ann.openId}` && each.type === "interactive")!.content;
+    const value = card.elements.find((e: any) => e.tag === "action").actions[0].value;
+    expect(value.home).toEqual({ chat: room, session: "chat" });
+    // Pressed in her own chat with the app (as where a topic's card goes): the press goes to the chat it was asked in.
+    const pressed = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `press-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
+    expect(pressed.scope).toMatchObject({ kind: "chat", id: room });
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")]);
+    await hers.stub.ingest(pressed.event);
+    await rest(hers.stub);
+    const answered = ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "answer");
+    expect(answered).toEqual([expect.objectContaining({ args: expect.objectContaining({ decision: "allow" }) })]);
   });
 });

@@ -515,6 +515,26 @@ describe("the Feishu webhook endpoint", () => {
     expect(words(asked.at(-1))).toContain(outside);
   });
 
+  it("shows a push to approve to the asker alone in the chat, as a card for them only, through Feishu's own send for that (review of fc786bc, 1)", async () => {
+    const { t, appId } = await app();
+    const asked: { url: string; body: any }[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-1", expire: 7200 });
+      asked.push({ url: url.replace("https://open.feishu.cn/open-apis", ""), body: JSON.parse(String(init?.body)) });
+      return Response.json({ code: 0, data: { message_id: `om_${asked.length}` } });
+    });
+    const scope = { tenant: t, kind: "chat" as const, id: "oc_group" };
+    const ask = { id: "ask:11111111-2222-3333-4444-555555555555:1", code: "K7PW", title: "fix", kind: "push" as const, detail: "push to acme/app: move branch agent/x", can_approve: true, resource: "acme/app", refs: [{ ref: "refs/heads/agent/x", old: "a".repeat(40), new: "b".repeat(40) }], standing_offered: false };
+    await deliverFeishu(env as any, scope, { connector: "feishu", address: { app_id: appId, chat_id: "oc_group", visible_to: "ou_frank" } }, { id: 1, idem: "ask:1", text: "needs approval", created_at: 0, ask });
+    expect(asked).toHaveLength(1);
+    expect(asked[0].url).toBe("/ephemeral/v1/send");
+    expect(asked[0].body).toMatchObject({ chat_id: "oc_group", open_id: "ou_frank", msg_type: "interactive" });
+    expect(JSON.stringify(asked[0].body.card)).toContain("K7PW");
+    // Words alone are still never shown to one person in a chat.
+    await expect(deliverFeishu(env as any, scope, { connector: "feishu", address: { app_id: appId, chat_id: "oc_group", visible_to: "ou_frank" } }, { id: 2, idem: "m", text: "hello", created_at: 0 })).rejects.toThrow(/only a card/);
+  });
+
   it("sends to a person directly when the address names them, and to a chat when it names that", async () => {
     const { t, appId } = await app();
     const asked: { url: string; body: any }[] = [];

@@ -737,6 +737,8 @@ export interface CodeReview {
 export interface ApprovalQuestion {
   /** Names this one question for good, across scopes. A code is unique only within its scope. */
   id: string;
+  /** Where it was asked, where it is shown somewhere else (the asker's own chat): the chat, and the conversation there. */
+  home?: { chat: string; session: string };
   code: string;
   /** The task's title. */
   title: string;

@@ -182,13 +182,13 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       headers.set("authorization", `Basic ${btoa(`x-access-token:${current}`)}`);
       // Written down before it is sent: a push that went out and was never heard back from is on record as not known,
       // never as taken (what is done after it, a pull request say, asks GitHub first: see TaskSandbox.pushed).
-      await this.#task.pushing(repo, refs[0].new);
+      const attempt = await this.#task.pushing(repo, refs[0].new);
       const answer = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
       // What GitHub took, by its report of that very ref: "ok" (and the pack unpacked), taken; "ng", refused; anything else
       // (no report, an answer that is not GitHub's report, a gateway's error), not known (see reportStatus).
       const report = answer.ok ? reportStatus(new Uint8Array(await answer.clone().arrayBuffer().catch(() => new ArrayBuffer(0)))) : undefined;
       const said = report?.get(branch);
-      await this.#task.pushed(repo, { sha: refs[0].new, said: said === "ok" && report?.get("unpack") === "ok" ? "ok" : said === "ng" ? "ng" : "unknown" });
+      await this.#task.pushed(repo, attempt, said === "ok" && report?.get("unpack") === "ok" ? "ok" : said === "ng" ? "ng" : "unknown");
       return answer;
     };
     const verdict = await this.#authorize(git.repo, refs);

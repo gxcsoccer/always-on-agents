@@ -147,6 +147,10 @@ function countsOnly(reads: Record<string, unknown>): Record<string, unknown> {
   return { ...reads, search: { ...(search as object), each: Object.fromEntries(Object.values(each as object).map((group, index) => [`s${index + 1}`, group])) } };
 }
 
+/** Why a push is refused that could be put before nobody alone: said to the work, and, in words, where it was asked. */
+const NOT_SHOWN_REASON = "this push cannot be shown to the person who asked, for them alone, here or directly; it is not pushed";
+const NOT_SHOWN_PUSH = "A push of this work could not be shown to the person who asked for them alone to approve (here, or directly), so it was not pushed. The work goes on.";
+
 /** Of what a call gave, the options that are this worker's own. */
 /** The verified origin a target was reached through, as far as the target says it: the app it is of. */
 const originOf = (target: Target): Record<string, string> => (typeof target.address.app_id === "string" ? { app_id: target.address.app_id } : {});
@@ -1544,6 +1548,8 @@ export class Tasks implements Wakes {
     const guard = gone ? undefined : await this.guardOf(taskId);
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
     if (Array.isArray(body.notes_not_read)) body = { ...body, notes_not_read: (body.notes_not_read as { id?: unknown; at?: unknown }[]).map((note) => ({ id: String(note?.id ?? ""), ...(typeof note?.at === "number" ? { at: note.at } : {}) })) };
+    /** A push that could be put before nobody alone: refused at once, once this is written (see below). */
+    let refusing: { question: string } | undefined;
     const outcome: { known: boolean; wake: boolean; terminal: boolean; spent?: number } = this.#s.transaction(() => {
       const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
       if (!task) return { known: false, wake: false, terminal: false };
@@ -1619,6 +1625,9 @@ export class Tasks implements Wakes {
             ...(body.source === "proxy"
               ? { resource: String(body.resource ?? ""), refs: Array.isArray(body.refs) ? (body.refs as ApprovalQuestion["refs"]) : [], standing_offered: false }
               : {}),
+            // (A push asked about in a chat several people share, which may be shown to the asker elsewhere: where it was
+            // asked goes with it, for a press wherever it is shown to answer it here.)
+            ...(body.source === "proxy" && this.#s.scope().kind === "chat" ? { home: { chat: this.#s.scope().id, session: String(task.session_key) } } : {}),
           };
           // (Asked where the work was asked for. Of work that has no such place kept, it is asked nowhere, rather than of
           // whoever spoke last: noted, and the work is left to run out of its time.)
@@ -1627,6 +1636,12 @@ export class Tasks implements Wakes {
           // forAskerAlone), in a conversation others share; where they asked, in their own. Nobody else sees it.
           const place = asked && body.source === "proxy" && this.#s.scope().kind !== "user" ? (task.requested_by ? forAskerAlone(this.#b, (JSON.parse(asked) as Target).connector, originOf(JSON.parse(asked) as Target), String(task.requested_by), asked).aside : undefined) : undefined;
           const where = asked && body.source === "proxy" && this.#s.scope().kind !== "user" ? (place ? JSON.stringify(place) : undefined) : asked;
+          // Nowhere to put it before them alone: this push cannot be approved by anyone, so it is refused now, not left to
+          // wait for an answer that cannot come. Said in words where it was asked (nothing of the push itself).
+          if (asked && !where && body.source === "proxy") {
+            refusing = { question: String(body.id ?? "") };
+            this.#b.enqueue(`refused:${ask}`, session.id, null, NOT_SHOWN_PUSH, undefined, undefined, { target: asked });
+          }
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)
@@ -1678,6 +1693,11 @@ export class Tasks implements Wakes {
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });
+    if (refusing) {
+      // Refused to the work, for that push alone: it goes on, and is not waiting on anyone.
+      const answered = await (async () => this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? "")).answer?.(this.#b.env, taskId, "deny", NOT_SHOWN_REASON, refusing.question, false))().catch(() => undefined);
+      if (answered?.ok) this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?", Date.now(), taskId, refusing.question);
+    }
     if (outcome.spent) await this.#b.registry().recordUsage(this.#s.scope().tenant, outcome.spent).catch(() => undefined);
     if (outcome.terminal) await this.#b.registry().releaseTaskSlot(taskId);
     if (outcome.wake) await this.#b.wakeBy(Date.now() + 300);

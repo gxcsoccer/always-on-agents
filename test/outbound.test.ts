@@ -336,7 +336,7 @@ describe("git over the proxy", () => {
     await push(send, "acme/demo", pushBody(`${B} ${"c".repeat(40)} ${own}`));
     // Each attempt is written down before it is sent, and settled by GitHub's report of that ref: taken, refused, or not known.
     expect(await recorded("pushing")).toEqual([{ repo: "acme/demo", sha: B }, { repo: "acme/demo", sha: A }, { repo: "acme/demo", sha: "c".repeat(40) }]);
-    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", sha: B, said: "ok" }, { repo: "acme/demo", sha: A, said: "ng" }, { repo: "acme/demo", sha: "c".repeat(40), said: "unknown" }]);
+    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", attempt: `try-${B.slice(0, 4)}`, said: "ok" }, { repo: "acme/demo", attempt: `try-${A.slice(0, 4)}`, said: "ng" }, { repo: "acme/demo", attempt: "try-cccc", said: "unknown" }]);
   });
 
   it("keeps a push it sent and never heard back from, or heard only a gateway's error of, as not known: never as taken (review of d14f3f7, 2)", async () => {
