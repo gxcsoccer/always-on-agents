@@ -6,7 +6,7 @@
  * is told about them and how a call is dispatched.
  */
 import type { SideChat } from "./side-chat";
-import { scopeLine, workOutScope } from "./reply-scope";
+import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type WorkEnd, workIs } from "./work";
@@ -524,24 +524,29 @@ export class RunTools {
         if (!asker) throw new Error('there is no tool "reply_scope_set" in this run');
         const chat = this.#s.scope().id;
         const kept = registry(this.#b.env);
-        const now = await kept.ambientConfig(asker.app, chat);
-        if (!now?.on) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
-        // One decision per message, made once against how things stood, and only ever answered from again: also where
-        // this comes back after it was made (a run carried on, the Brain started again) and before the group was told.
+        // The decision on record is what everything is answered from: one per message, made once. Coming back to it (a
+        // run carried on, the Brain started again) answers from it alone, whatever changed since.
         let decided = await kept.goalDecision(asker.app, chat, asker.message);
+        if (decided && decided.person !== asker.person) throw new Error("that request was someone else's: nothing is answered from it here");
         const again = decided !== null;
         if (!decided) {
-          const change = await this.#b.charged(async () => {
-            const worked = await workOutScope(this.#b.env, now.goal, asker.words);
-            return { value: worked.change, tokens: worked.tokens };
+          const now = await kept.ambientConfig(asker.app, chat);
+          if (!now?.on) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
+          // (What the call spent is counted whatever it answered: it is judged only after.)
+          const answer = await this.#b.charged(async () => {
+            const asked = await askScope(this.#b.env, now.goal, asker.words);
+            return { value: asked.answer, tokens: asked.tokens };
           });
-          if (change === "spent") throw new Error("today's allowance for this conversation is used up, so their words could not be worked out; nothing was changed");
-          decided = await kept.decideChatGoal(asker.app, chat, asker.message, change, now);
-          if (decided.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: decided.action });
+          if (answer === "spent") throw new Error("today's allowance for this conversation is used up, so their words could not be worked out; nothing was changed");
+          decided = await kept.decideChatGoal(asker.app, chat, asker.message, scopeChangeOf(answer), now, asker.person);
         }
-        const scope = (await kept.ambientConfig(asker.app, chat))?.goal ?? null;
-        this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine(decided.outcome, decided.outcome === "applied" ? decided.goal ?? scope : scope, /[\u4e00-\u9fff]/.test(asker.words)));
-        return { ok: decided.outcome !== "stale", changed: decided.outcome === "applied", scope: scope ?? "default", ...(again ? { again: true } : {}), note: SETTLED_NOTE };
+        // Told, and recorded, once for the message: from what was decided.
+        const idem = `reply-scope:${asker.source}:${asker.message}`;
+        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length === 0) {
+          if (decided.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: decided.action });
+          this.#b.outbox.notify(idem, run.session_id, run.id, scopeLine(decided.outcome, decided.shown, /[\u4e00-\u9fff]/.test(asker.words)));
+        }
+        return { ok: decided.outcome !== "stale", changed: decided.outcome === "applied", scope: decided.shown ?? "default", ...(again ? { again: true } : {}), note: SETTLED_NOTE };
       },
       readHistory: (ask) => {
         // Decided where it is carried out, as for any tool a run may not have: not by what was offered.

@@ -1631,7 +1631,9 @@ export class Runner {
     const mine = this.#s
       .rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId)
       .map((event) => ({ event, data: event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {} }))
-      .filter(({ data }) => data.mentioned_agent === true && typeof data.own_text === "string" && data.own_text !== "");
+      .filter(({ data }) => data.mentioned_agent === true);
+    // (Every one of them whole: one that does not carry all they wrote could be the one that takes it back.)
+    if (mine.some(({ data }) => typeof data.own_text !== "string" || data.own_text === "")) return undefined;
     const first = mine[0];
     const app = (first?.data.origin as { app_id?: unknown } | undefined)?.app_id;
     const words = mine.map(({ data }) => String(data.own_text)).join("\n");

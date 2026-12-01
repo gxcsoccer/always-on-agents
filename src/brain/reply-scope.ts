@@ -30,9 +30,9 @@ const SCHEMA = {
   additionalProperties: false,
 };
 
-/** Works out what a member's own words come to, against the scope in force. Throws where the answer is not one. */
-export async function workOutScope(env: Env, current: string | null, words: string): Promise<{ change: ScopeChange; tokens: number }> {
-  const { value, usage } = await structured<{ action?: unknown; goal?: unknown }>({
+/** Asks what a member's own words come to, against the scope in force: what it answered, as it is, and what it spent. */
+export async function askScope(env: Env, current: string | null, words: string): Promise<{ answer: unknown; tokens: number }> {
+  const { value, usage } = await structured({
     baseUrl: env.OPENAI_BASE_URL,
     apiKey: env.OPENAI_API_KEY,
     model: env.BRAIN_MODEL,
@@ -42,10 +42,15 @@ export async function workOutScope(env: Env, current: string | null, words: stri
     schema: SCHEMA,
     timeoutMs: 30_000,
   });
-  const tokens = usage.total_tokens;
-  if (value.action === "keep") return { change: { action: "keep" }, tokens };
-  if (value.action === "default") return { change: { action: "default" }, tokens };
-  if (value.action === "set" && typeof value.goal === "string" && value.goal.trim() !== "" && value.goal.length <= AMBIENT_GOAL_MAX) return { change: { action: "set", goal: value.goal.trim() }, tokens };
+  return { answer: value, tokens: usage.total_tokens };
+}
+
+/** What an answer to askScope comes to. Throws where it is not one. */
+export function scopeChangeOf(answer: unknown): ScopeChange {
+  const value = (answer ?? {}) as { action?: unknown; goal?: unknown };
+  if (value.action === "keep") return { action: "keep" };
+  if (value.action === "default") return { action: "default" };
+  if (value.action === "set" && typeof value.goal === "string" && value.goal.trim() !== "" && value.goal.length <= AMBIENT_GOAL_MAX) return { action: "set", goal: value.goal.trim() };
   throw new Error("the scope worked out from their words was not one");
 }
 

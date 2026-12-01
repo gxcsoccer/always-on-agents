@@ -106,10 +106,10 @@ async function once(request: ModelRequest): Promise<ModelResponse> {
 
 /**
  * One call that answers with a value of the given shape, for a small decision made apart from any run: no
- * tools, no transcript, the lowest reasoning effort, one attempt within `timeoutMs`. Throws where the answer is
- * not a value of that shape (as the provider checks it, and as JSON here).
+ * tools, no transcript, the lowest reasoning effort, one attempt within `timeoutMs`. The value as parsed (undefined
+ * where it is not JSON), for the caller to check, and what the call spent, whatever it answered.
  */
-export async function structured<T>(request: { baseUrl: string; apiKey: string; model: string; instructions: string; input: string; name: string; schema: Record<string, unknown>; timeoutMs: number }): Promise<{ value: T; usage: ModelUsage }> {
+export async function structured(request: { baseUrl: string; apiKey: string; model: string; instructions: string; input: string; name: string; schema: Record<string, unknown>; timeoutMs: number }): Promise<{ value: unknown; usage: ModelUsage }> {
   let response: Response;
   try {
     response = await fetch(`${request.baseUrl.replace(/\/$/, "")}/responses`, {
@@ -133,11 +133,12 @@ export async function structured<T>(request: { baseUrl: string; apiKey: string; 
   const body = JSON.parse(text) as { status?: string; output?: Item[]; usage?: any };
   if (body.status !== "completed" || !Array.isArray(body.output)) throw new ModelError(`model response was ${body.status}`, 200, false);
   const said = body.output.map(messageText).join("");
-  let value: T;
+  // (What it answered is the caller's to judge; what it spent is said either way, to be counted.)
+  let value: unknown;
   try {
-    value = JSON.parse(said) as T;
+    value = JSON.parse(said);
   } catch {
-    throw new ModelError("the model's answer was not of the shape asked for", 200, false);
+    value = undefined;
   }
   return { value, usage: { input_tokens: body.usage?.input_tokens ?? 0, output_tokens: body.usage?.output_tokens ?? 0, cached_tokens: body.usage?.input_tokens_details?.cached_tokens ?? 0, total_tokens: body.usage?.total_tokens ?? 0 } };
 }

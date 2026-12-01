@@ -84,9 +84,13 @@ export interface AmbientConfig {
 
 /** What a member's request about a chat's scope came to: what they asked, and whether it was done ("applied"), was no change ("kept"), or came too late ("stale"). */
 export interface GoalDecision {
+  /** Whose request it was. */
+  person: string;
   action: "keep" | "default" | "set";
   goal: string | null;
   outcome: "applied" | "kept" | "stale";
+  /** The scope in force as it was decided (null for the built-in one): what the group is told, whatever changed since. */
+  shown: string | null;
 }
 
 /** The longest scope for proactive replies, in characters. */
@@ -283,7 +287,7 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_ambient", "speak_conf INTEGER NOT NULL DEFAULT 0");
     // What was decided of a member's request about a chat's scope, by the message it was made in, with what it was
     // decided against: made once, and only ever answered from again (see decideChatGoal).
-    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_goal_decisions (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, action TEXT NOT NULL, goal TEXT, outcome TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_goal_decisions (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, person TEXT NOT NULL, action TEXT NOT NULL, goal TEXT, outcome TEXT NOT NULL, shown TEXT, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -498,7 +502,7 @@ export class Registry extends DurableObject<Env> {
 
   /** What was decided of a member's request about a chat's scope, in this message; null where nothing was yet. */
   async goalDecision(appId: string, chat: string, messageId: string): Promise<GoalDecision | null> {
-    return (this.ctx.storage.sql.exec("SELECT action, goal, outcome FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined) ?? null;
+    return (this.ctx.storage.sql.exec("SELECT person, action, goal, outcome, shown FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined) ?? null;
   }
 
   /**
@@ -506,10 +510,10 @@ export class Registry extends DurableObject<Env> {
    * proactive replies stand is still what it was worked out against (`against`: recording on, under that generation and
    * version); otherwise it is kept as "stale" and nothing changes. Asked again for the same message, what was decided then.
    */
-  async decideChatGoal(appId: string, chat: string, messageId: string, decision: { action: "keep" | "default" | "set"; goal?: string }, against: { on: boolean; gen: number; version: string }): Promise<GoalDecision> {
+  async decideChatGoal(appId: string, chat: string, messageId: string, decision: { action: "keep" | "default" | "set"; goal?: string }, against: { on: boolean; gen: number; version: string }, person: string): Promise<GoalDecision> {
     if (decision.action === "set" && (typeof decision.goal !== "string" || decision.goal === "" || decision.goal.length > AMBIENT_GOAL_MAX)) throw new Error(`goal must be text of at most ${AMBIENT_GOAL_MAX} characters`);
     return this.ctx.storage.transactionSync(() => {
-      const kept = this.ctx.storage.sql.exec("SELECT action, goal, outcome FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined;
+      const kept = this.ctx.storage.sql.exec("SELECT person, action, goal, outcome, shown FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined;
       if (kept) return kept;
       const now = this.#ambientConfig(appId, chat);
       const stands = now !== null && now.on && against.on && now.gen === against.gen && now.version === against.version;
@@ -521,8 +525,9 @@ export class Registry extends DurableObject<Env> {
         this.#settleSpeak(appId, before, chat);
       }
       this.ctx.storage.sql.exec("DELETE FROM ambient_goal_decisions WHERE at < ?", Date.now() - 7 * 86_400_000);
-      this.ctx.storage.sql.exec("INSERT INTO ambient_goal_decisions (app_id, message_id, chat, action, goal, outcome, at) VALUES (?, ?, ?, ?, ?, ?, ?)", appId, messageId, chat, decision.action, goal, outcome, Date.now());
-      return { action: decision.action, goal, outcome };
+      const shown = outcome === "stale" ? null : (this.#inForce(appId, chat).get(chat)?.goal ?? null);
+      this.ctx.storage.sql.exec("INSERT INTO ambient_goal_decisions (app_id, message_id, chat, person, action, goal, outcome, shown, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", appId, messageId, chat, person, decision.action, goal, outcome, shown, Date.now());
+      return { person, action: decision.action, goal, outcome, shown };
     });
   }
 

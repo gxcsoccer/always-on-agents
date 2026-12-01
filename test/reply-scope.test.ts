@@ -188,7 +188,7 @@ describe("after Codex's review of #199", () => {
     const { app, chat, stub } = await recorded();
     const now = await registry().ambientConfig(app, chat);
     // (Decided and written, as before the Brain went away.)
-    await registry().decideChatGoal(app, chat, "om_after_recovery", { action: "set", goal: "恢复前定下的范围" }, now);
+    await registry().decideChatGoal(app, chat, "om_after_recovery", { action: "set", goal: "恢复前定下的范围" }, now, "ou_ann");
     model.replies([call("reply_scope_set", {})], [say("")]);
     await stub.ingest(mention(app, "以后只回答恢复前定下的范围", { id: "om_after_recovery" }));
     await wake(stub);
@@ -227,5 +227,54 @@ describe("after Codex's review of #199, in the connector", () => {
   it("takes no own words that would have to be cut short", () => {
     const got = normalize(APP, envelope({ content: JSON.stringify({ text: `@_user_1 ${"范".repeat(2_001)}` }), mentions: [bot] }));
     expect(got?.event.data?.own_text).toBeUndefined();
+  });
+});
+
+describe("after Codex's second review of #199: the decision on record is what every answer comes from", () => {
+  const audits = (stub: any) => rows(stub, "SELECT action FROM audit WHERE action = 'reply_scope.changed'");
+  const receipts = async (stub: any) => (await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'reply-scope:%'")).map((each: any) => String(each.text));
+
+  it("is not offered where any message of theirs in the run that mentions the agent does not carry all they wrote", async () => {
+    const { app, stub } = await recorded();
+    model.replies([say("")]);
+    await stub.ingest(mention(app, "以后只回答部署的事"));
+    await stub.ingest(message("（很长的一段，最后改口说不用改了）", { user: "ou_ann", session_key: "chat", data: { group: true, origin: { app_id: app, tenant_key: "t" }, mentioned_agent: true } }));
+    await wake(stub);
+    expect(offered()).not.toContain("reply_scope_set");
+  });
+
+  it("tells the group, once, from what was decided, with the scope as it was decided, also where recording was turned off since or the scope changed again", async () => {
+    const { app, chat, stub } = await recorded();
+    const now = await registry().ambientConfig(app, chat);
+    await registry().decideChatGoal(app, chat, "om_decided", { action: "set", goal: "只聊日程" }, now, "ou_ann");
+    await registry().decideChatGoal(app, chat, "om_later", { action: "set", goal: "只聊设备" }, await registry().ambientConfig(app, chat), "ou_bob");
+    await registry().disableChatAmbient(app, chat);
+    model.replies([call("reply_scope_set", {})], [call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "以后只聊日程", { id: "om_decided" }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(3);
+    expect(await receipts(stub)).toEqual([expect.stringMatching(/只聊日程/)]);
+    expect(await audits(stub)).toHaveLength(1);
+  });
+
+  it("answers nothing from a decision on record that someone else's message made", async () => {
+    const { app, chat, stub } = await recorded();
+    await registry().decideChatGoal(app, chat, "om_theirs", { action: "set", goal: "别人定的" }, await registry().ambientConfig(app, chat), "ou_bob");
+    model.replies([call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "以后只回答别人定的", { id: "om_theirs", user: "ou_ann" }));
+    await wake(stub);
+    expect(outputs().at(-1).error).toBeDefined();
+    expect(await receipts(stub)).toEqual([]);
+  });
+
+  it("counts what the call spent also where what it answered is refused here", async () => {
+    const { app, chat, stub } = await recorded();
+    model.replies([call("reply_scope_set", {})], [say(JSON.stringify({ action: "set", goal: "长".repeat(501) }))], [say("")]);
+    await stub.ingest(mention(app, "以后范围写长一点"));
+    await wake(stub);
+    expect(await registry().ambientConfig(app, chat)).toMatchObject({ goal: null });
+    const spent = (await rows(stub, "SELECT value FROM meta WHERE key = ?", `tokens:${new Date().toISOString().slice(0, 10)}`))[0]?.value;
+    // (Three calls of 15 each: the run's two and the one that worked it out.)
+    expect(Number(spent)).toBe(45);
   });
 });
