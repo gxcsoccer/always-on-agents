@@ -72,7 +72,7 @@ Each repository gets its own secret, so knowing one does not let anyone forge ev
 
 A member asks the bot in a group ("tell us here when acme/app gets a new issue or PR"): the chat watches that repository (`github_watch_repo`), until someone asks it to stop. What the chat watches is said by the system itself (`list_repo_watches`).
 
-- **What may be watched**: a public repository, from any chat (one with outsiders too). One that is not public only from a chat of the organisation's own that is linked to it. Every repository a chat may not watch is answered in the same words, which do not say whether it exists or has the App. At most 20 repositories a chat.
+- **What may be watched**: only in a group of the organisation's own. A chat with outsiders in it may watch nothing, public repositories included, and is told why; a chat that becomes one has every watch ended. An internal group may watch a public repository, and one that is not public only where it is linked to it. Until the chat is shown it may see the repository, watching and stopping get the same answer (its watch cannot be made out just now; ask again later), which does not say whether it exists or has the App. At most 20 repositories a chat.
 - **How it is said**: GitHub's `issues.opened` and `pull_request.opened` are kept as they arrive, then handed page by page to each chat that watches. No model is called, and the repository's own conversation is not woken. Just before each is said, the system checks again:
   - the chat still watches that kind;
   - it was opened after that kind was watched and after the chat could see the repository;

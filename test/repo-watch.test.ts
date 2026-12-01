@@ -342,7 +342,7 @@ describe("a new issue or pull request said in a chat that watches the repository
 });
 
 describe("whether a chat may still be told, looked at afresh as each thing is said", () => {
-  it("goes on for a public repository in a chat that takes in outsiders, and ends for a private one there", async () => {
+  it("ends, public or not, in a chat that has come to take in outsiders: nothing more is said there", async () => {
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
     expect((await watch(chat, "acme/site")).ok).toBe(true);
@@ -353,10 +353,23 @@ describe("whether a chat may still be told, looked at afresh as each thing is sa
     await signed(open.event, open.payload);
     await signed(closed.event, closed.payload);
     await settle(chat);
-    expect(textsTo(chat)).toEqual([expect.stringContaining(open.item.title)]);
-    const kept = await registry().repoWatches(TENANT, chat);
-    expect(kept.find((each: any) => each.repo_id === 501)).toMatchObject({ status: "active" });
-    expect(kept.find((each: any) => each.repo_id === 502)).toMatchObject({ status: "ended", ended_reason: expect.any(String) });
+    expect(textsTo(chat)).toEqual([]);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended", "ended", "ended"]);
+  });
+
+  it("is not set, nor its list given, in a chat with outsiders in it, and says why: whatever it had there has ended", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.external.add(chat);
+    const asked = await watch(chat, "solo/hooked");
+    expect(asked.ok).not.toBe(true);
+    expect(asked.error).toMatch(/organisation's own/);
+    const stopped = (await githubWatchRepo.run(context(chat, "@bot 不再关注 acme/site"), { action: "unwatch", repository: "acme/site", kinds: null })) as any;
+    expect(stopped).toEqual(asked);
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended"]);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_outside", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([expect.stringContaining("组织外")]);
   });
 
   it("does not say what was waiting once a public repository has been made private and the chat is not linked to it", async () => {
@@ -1096,7 +1109,7 @@ describe("after Codex's review of #204 at 5d82e75", () => {
     world.githubDown = true;
     const answer = await stop(chat, "acme/gone1");
     expect(answer.ok).not.toBe(true);
-    expect(answer.error).toMatch(/nothing was set or stopped/);
+    expect(answer.error).toMatch(/cannot be made out from here just now/);
     expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
   });
 
