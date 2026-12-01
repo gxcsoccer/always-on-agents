@@ -237,10 +237,13 @@ export class Outbox implements Wakes {
     // them (see below), so that what has nothing to do with them is not held behind them.
     const aside = new Set<number>();
     const asideOf = new Set<string>();
+    // Questions' cards taken up in this flush: however each left the queue, see #questionsEnded.
+    const questions = new Set<number>();
     try {
       for (;;) {
         const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
+        if (row.ask) questions.add(Number(row.id));
         // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
         const about = typeof row.interaction === "string" ? row.interaction : toldOf(String(row.idem))?.interaction;
         if (about !== undefined && asideOf.has(about)) {
@@ -321,7 +324,21 @@ export class Outbox implements Wakes {
       // read is of no further use and does not stay on its row.
       // (But for a question's: that is asked about once more should the question be sent again to find where it is, or shown as closed.)
       this.#s.sql.exec("UPDATE outbox SET source = NULL, guard = CASE WHEN ask IS NOT NULL THEN guard ELSE NULL END, reads = NULL WHERE status NOT IN ('pending', 'draft') AND (source IS NOT NULL OR (guard IS NOT NULL AND ask IS NULL) OR reads IS NOT NULL)");
+      this.#questionsEnded(questions);
       await this.#reconcileClosed();
+    }
+  }
+
+  /**
+   * A question's card that has left the queue without being delivered, by whatever way (its right lapsed or could not be
+   * checked before it was sent, or it was given up on), is told of once, from how its row ended: certainly not delivered
+   * where no attempt may have reached the person (none begun, or every one refused), perhaps where one may have. One
+   * closed meanwhile ('withdrawn', 'reconciling') ended with its question and is no one's to tell of.
+   */
+  #questionsEnded(ids: Set<number>): void {
+    if (ids.size === 0) return;
+    for (const row of this.#s.rows<{ idem: string; uncertain: number }>(`SELECT idem, uncertain FROM outbox WHERE id IN (${[...ids].join(",")}) AND status IN ('void', 'dead', 'unverified')`)) {
+      this.#b.questionUndelivered(row.idem, row.uncertain ? "perhaps" : "certainly");
     }
   }
 
@@ -433,8 +450,6 @@ export class Outbox implements Wakes {
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.
       if (dead && row.interaction) this.#b.requests.shown(row, gaveUp === "dead" ? "failed" : "unknown");
-      // A question's card given up on: certainly not delivered, or perhaps (see Tasks.questionUndelivered).
-      if (dead && row.ask) this.#b.questionUndelivered(String(row.idem), uncertain ? "perhaps" : "certainly");
       if (gone) {
         // (Kept, with nothing of the answer: whoever may ask how the thing stands is told that an answer to it was lost.)
         if (row.run_id) this.#s.sql.exec("INSERT OR IGNORE INTO answers_lost (run_id, at) VALUES (?, ?)", row.run_id, Date.now());

@@ -229,6 +229,51 @@ describe("the outbox, by itself", () => {
       });
     });
 
+    it("says the same of a question's card that ends before it is sent: its right lapsed (a), or its owner could not be asked in the end (b) (review of 297277e)", async () => {
+      // (a) The right it was tied to (a group's link, say) is gone before it is sent: it is certainly not delivered.
+      await within(async ({ outbox, gates, undelivered, row, sent }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        gates.q1 = "void";
+        await outbox.flush();
+        expect(row("q1")).toMatchObject({ status: "void", started: 0, uncertain: 0 });
+        expect(sent()).toEqual([]);
+        expect(undelivered).toEqual([["q1", "certainly"]]);
+      });
+      // (b) Whether it may go out could never be found out (a check that keeps timing out): the same, once the re-checks run out.
+      await within(async ({ outbox, gates, undelivered, row, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        gates.q1 = "unasked";
+        await outbox.flush();
+        expect(undelivered).toEqual([]);
+        set("q1", { unasked: 8, next_at: 0 });
+        await outbox.flush();
+        expect(row("q1")).toMatchObject({ status: "void", started: 0 });
+        expect(undelivered).toEqual([["q1", "certainly"]]);
+      });
+    });
+
+    it("says of a question's card that ends after an attempt that may have reached the person only that it perhaps was not delivered (review of 297277e)", async () => {
+      await within(async ({ outbox, gates, undelivered, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        // An attempt was begun and never heard of (the process stopped in between, say); then its right lapses.
+        set("q1", { started: 1, uncertain: 1 });
+        gates.q1 = "void";
+        await outbox.flush();
+        expect(undelivered).toEqual([["q1", "perhaps"]]);
+      });
+      await within(async ({ outbox, channel, undelivered, row, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        // Sent, and nothing heard back, till it is given up: perhaps it arrived.
+        channel.q1 = fails(new Error("socket hang up"));
+        for (let i = 0; i < 20 && row("q1").status === "pending"; i++) {
+          set("q1", { next_at: 0 });
+          await outbox.flush();
+        }
+        expect(row("q1").status).not.toBe("pending");
+        expect(undelivered).toEqual([["q1", "perhaps"]]);
+      });
+    });
+
     it("passes on the question, the review and the interaction a message carries", async () => {
       await within(async ({ outbox, delivered }) => {
         outbox.enqueue("q", SESSION, null, "may I?", { code: "A1" } as never);
