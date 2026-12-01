@@ -23,6 +23,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
+import { type Plan, readPlan } from "./plan";
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
 import { standingEligible, BRAIN_HOST, type Outbound, type RefUpdate, describePush } from "./outbound";
@@ -80,6 +81,10 @@ export interface TaskState {
   phase: Phase;
   prompt?: string;
   repository?: string;
+  /** The other repositories it was given, beside the first: fixed for as long as it runs. */
+  others?: string[];
+  /** How each repository is read: decided as it was handed over, and the one thing its credentials are chosen by (see plan.ts). */
+  plan?: Plan;
   cwd: string;
   created_at: number;
   agent_version?: string;
@@ -156,8 +161,12 @@ export interface TaskState {
       incomplete: number;
       /** Each search by itself (the same query, sorted and paged the same way): which of its pages were read, whether one of them was its last, whether any was not complete. No more than a few dozen are told apart; `others` says there were more. */
       /** `cut`: GitHub found more than it gives, so its pages are not all there is. `unsure`: more pages were read than are kept track of, so it cannot be told that none was left out. */
-      each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true }>;
+      each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true; repo?: string }>;
       others?: true;
+      /** The same, by the repository the searches were of. */
+      others_of?: Record<string, true>;
+      /** Of the searches that were refused, failed or never answered, how many were of each repository. */
+      failed_of?: Record<string, number>;
     };
     other: { by_status: Record<string, number> };
   };
@@ -227,6 +236,10 @@ export interface StartInput {
   id: string;
   prompt?: string;
   repository?: string;
+  /** More repositories the same work needs, each cloned beside the first (see `besideDirectory`). */
+  repositories?: string[];
+  /** How each repository is read, as the worker decided as it was handed over (see plan.ts). */
+  plan?: unknown;
   ref?: string;
   /**
    * The latest moment this task may first be taken, as whoever hands it over fixed it when the
@@ -240,7 +253,7 @@ export interface StartInput {
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
   /** (`material`: what the earlier task left may hold messages that were attached to it, or to one before it.) */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; under?: string; material?: true };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
   /**
@@ -263,6 +276,13 @@ interface CommandResult {
 const WORKSPACE_DIRECTORY = "/workspace/job";
 const REPOSITORY_DIRECTORY = `${WORKSPACE_DIRECTORY}/repo`;
 const SCRATCH_DIRECTORY = `${WORKSPACE_DIRECTORY}/scratch`;
+/** The other repositories given beside the first, each once, by its name (whatever case or ending it was written with), and none that is the first. */
+const onceEach = (first: string, others: string[]): string[] => {
+  const seen = new Set([repositoryNamed(first)]);
+  return others.filter((each) => !seen.has(repositoryNamed(each)) && (seen.add(repositoryNamed(each)), true));
+};
+/** Where another repository given to a task is cloned: beside the first, by its owner and name. */
+const besideDirectory = (repository: string) => `${WORKSPACE_DIRECTORY}/${repositoryNamed(repository).replace("/", "__")}`;
 const TASK_DIRECTORY = `${WORKSPACE_DIRECTORY}/task`;
 const SESSIONS_DIRECTORY = `${TASK_DIRECTORY}/sessions`;
 const STDERR_PATH = `${TASK_DIRECTORY}/stderr.log`;
@@ -451,7 +471,8 @@ export class TaskSandbox extends DurableObject<Env> {
       const chat = readChatLend(input.lend);
       // (Nor together with going on from other work, which names no repository of its own: that brings the right its
       // files came under with it, and the two are not mixed.)
-      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase())) {
+      // (A chat's link is for its one repository: work on several is lent the person's own for each, or nothing.)
+      if (chat && (chat.scope !== input.brain || repositoryNamed(input.repository) !== chat.repo.toLowerCase() || (input.repositories?.length ?? 0) > 0)) {
         this.ctx.storage.kv.put("closed", true);
         return { phase: "failed", error: "what this work was allowed under is not for this conversation and repository" };
       }
@@ -484,6 +505,9 @@ export class TaskSandbox extends DurableObject<Env> {
     if (existing) return { ...existing, token: "(hidden)" };
     const t0 = Date.now();
     const bounds = bounded(input.bounds);
+    // (Going on: the others the earlier work had, then any newly given, which are cloned beside them.)
+    const kept = input.seed?.others ?? [];
+    const others = input.seed ? onceEach(input.seed.repository ?? "", [...kept, ...(input.repositories ?? [])]) : input.repository && input.repositories ? onceEach(input.repository, input.repositories) : [];
     const state: TaskState = {
       id: input.id,
       token: crypto.randomUUID(),
@@ -491,6 +515,8 @@ export class TaskSandbox extends DurableObject<Env> {
       prompt: input.prompt,
       // One that goes on from an earlier task works where that one worked, on what it worked on.
       repository: input.seed ? input.seed.repository : input.repository,
+      ...(others.length > 0 ? { others } : {}),
+      plan: readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others]),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -603,7 +629,11 @@ export class TaskSandbox extends DurableObject<Env> {
         await this.#files.mkdir(TASK_DIRECTORY);
       }
       if (input.seed) {
-        // Nothing to fetch: it is all here.
+        // Nothing to fetch but repositories newly given beside the earlier ones: the rest is all here.
+        for (const other of (state.others ?? []).slice((input.seed.others ?? []).length)) {
+          const beside = await this.#run(["git", "clone", "--depth", "1", "--no-single-branch", "--", other, besideDirectory(other)], WORKSPACE_DIRECTORY, TRUST_ENV);
+          if (beside.exitCode !== 0) throw new Error(`git clone of ${repositoryNamed(other)} failed: ${beside.stderr.slice(-1_000)}`);
+        }
       } else if (input.repository) {
         const t1 = Date.now();
         const branch = input.ref ? ["--branch", input.ref] : [];
@@ -614,8 +644,13 @@ export class TaskSandbox extends DurableObject<Env> {
           WORKSPACE_DIRECTORY,
           TRUST_ENV,
         );
-        state.timings.clone_ms = Date.now() - t1;
         if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.slice(-1_000)}`);
+        // The others, each beside it (read with its own credential, through the same way out).
+        for (const other of state.others ?? []) {
+          const beside = await this.#run(["git", "clone", "--depth", "1", "--no-single-branch", "--", other, besideDirectory(other)], WORKSPACE_DIRECTORY, TRUST_ENV);
+          if (beside.exitCode !== 0) throw new Error(`git clone of ${repositoryNamed(other)} failed: ${beside.stderr.slice(-1_000)}`);
+        }
+        state.timings.clone_ms = Date.now() - t1;
       } else {
         await this.#files.mkdir(SCRATCH_DIRECTORY);
       }
@@ -698,10 +733,10 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; until: number; under?: string; material?: true } | "lent" | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true } | { lent: true; repositories: string[] } | null> {
     const state = this.#state();
-    // What it worked on was lent for that work alone: it is said so, and not that it is no longer kept.
-    if (state?.lend) return "lent";
+    // What it worked on was lent for that work alone: it is said so, with what it was on, and not that it is no longer kept.
+    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string") };
     if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
@@ -713,7 +748,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const under = cameUnder(state);
     // (And whether it may hold messages of the conversation that were attached to it, or to work it went on from:
     // said with what it left, so that it is gone on from only as work that answers for them.)
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
   }
 
   /**
@@ -1001,6 +1036,22 @@ export class TaskSandbox extends DurableObject<Env> {
     return repositoryNamed(this.#state()?.repository);
   }
 
+  /** Every repository this task was given: the first, then the others, as lowercase owner/name. Fixed for as long as it runs. */
+  async repositories(): Promise<string[]> {
+    const state = this.#state();
+    return [state?.repository, ...(state?.others ?? [])].map((each) => repositoryNamed(each)).filter((each) => each !== "");
+  }
+
+  /** What a person's authorisation was lent for this task reads one of its repositories with: asked each time; `false` where it is no longer to be had. */
+  async #lentFor(repo: string): Promise<string | false> {
+    const state = this.#state();
+    const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");
+    if (!state?.lend || !state.brain || !working(state)) return false;
+    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo }).catch(() => undefined);
+    // That took a moment; the task may have ended meanwhile.
+    return (working(this.#state()) && token) || false;
+  }
+
   /**
    * A GitHub token for this task's repository, or nothing.
    *
@@ -1011,7 +1062,16 @@ export class TaskSandbox extends DurableObject<Env> {
    * is a group chat that an operator has linked to one repository, for that repository only.
    */
   async githubToken(): Promise<string | undefined> {
-    return this.#lend("write");
+    const plan = this.#plan();
+    const first = plan.repos[await this.repository()];
+    if (!this.#state()?.brain) return this.#tenant("write");
+    return plan.push && first?.by === "tenant" ? this.#tenant("write", first.right) : undefined;
+  }
+
+  /** The plan as it was kept; a task from before plans read everything as anyone would, and pushed nothing. */
+  #plan(): Plan {
+    const state = this.#state();
+    return state?.plan ?? readPlan(undefined, [state?.repository, ...(state?.others ?? [])]);
   }
 
   /**
@@ -1019,21 +1079,28 @@ export class TaskSandbox extends DurableObject<Env> {
    * from what a push goes out under, so that one can be lent where the other is not. Lent by the
    * same rule today.
    */
-  async githubFetchToken(): Promise<string | false | undefined> {
-    const state = this.#state();
-    // What git reads with can only read: one that can write is lent for a push, and for nothing
-    // else. (Without an App there is no credential that only reads: local development reads with
-    // the one it has.)
-    if (!state?.lend) return (await this.#lend("read")) ?? (this.env.GITHUB_APP_ID || this.env.GITHUB_APP_PRIVATE_KEY ? undefined : this.#lend("write"));
-    // Lent a person's own authorisation: theirs is what it reads with, asked of the connector that
-    // holds it each time and kept nowhere here. Only for this: a push and the API are lent as ever.
-    const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");
-    // Where it is not to be had (any more), the read is not made at all: `false`, which is not
-    // "none, read as a stranger would".
-    if (!state.brain || !working(state)) return false;
-    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo: await this.repository() }).catch(() => undefined);
-    // That took a moment; the task may have ended meanwhile.
-    return (working(this.#state()) && token) || false;
+  async githubFetchToken(repo?: string): Promise<string | false | undefined> {
+    return this.#readWith(repo ?? (await this.repository()), "git");
+  }
+
+  /**
+   * What one of this task's repositories is read with: by its plan, and nothing else. The asker's authorisation, lent for
+   * it (asked each time; `false` once it is no longer to be had, which is not "none, read as anyone would"); a credential
+   * of the tenant's under the one right the plan names, asked about again each time; or nothing. One not in the plan: nothing.
+   */
+  async #readWith(repo: string, by: "git" | "api"): Promise<string | false | undefined> {
+    // (A task with no Brain is a development probe: what development has, or nothing.)
+    if (!this.#state()?.brain) return repo === (await this.repository()) ? ((await this.#tenant("read")) ?? (by === "git" ? this.#tenant("write") : undefined)) : undefined;
+    const source = this.#plan().repos[repo];
+    if (source?.by === "person") return this.#lentFor(repo);
+    if (source?.by !== "tenant") return undefined;
+    // (What git reads with can only read; without an App there is none that only reads, and local development reads with what it has.)
+    return (await this.#tenant("read", source.right)) ?? (by === "git" && !this.env.GITHUB_APP_ID && !this.env.GITHUB_APP_PRIVATE_KEY ? this.#tenant("write", source.right) : undefined);
+  }
+
+  /** Whether a repository of this task's is read with a person's own authorisation (so only what that is lent for, on the API). */
+  async lentToPerson(repo: string): Promise<boolean> {
+    return this.#plan().repos[repo]?.by === "person";
   }
 
   /**
@@ -1068,8 +1135,9 @@ export class TaskSandbox extends DurableObject<Env> {
    * public, now or a minute ago. Where such a one cannot be had, none: the read is anonymous, as
    * it would have been.
    */
-  async githubReadToken(): Promise<string | undefined> {
-    return this.#lend("read");
+  async githubReadToken(repo?: string): Promise<string | false | undefined> {
+    // (`false`: lent a person's for it, no longer to be had: not to be read at all, which is not "as anyone would".)
+    return this.#readWith(repo ?? (await this.repository()), "api");
   }
 
   /** The one that is allowed nothing (see above), for a task that is lent none by right. */
@@ -1088,7 +1156,7 @@ export class TaskSandbox extends DurableObject<Env> {
     if (none && none.repo === repo && Date.now() - none.at < NONE_KEPT_MS) return undefined;
     let lent: string | undefined;
     try {
-      lent = await this.#lend("public");
+      lent = await this.#tenant("public");
     } catch {
       // Could not be asked just now: read with none this time, and asked again the next.
       return undefined;
@@ -1104,19 +1172,26 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** What the proxy saw of one read of GitHub's API. `status` 0: it was never answered. */
-  async noteGithubRead(kind: "search" | "other", status: number, seen: { incomplete?: boolean; read?: boolean; more?: boolean; none?: boolean; of?: string; page?: number; cut?: boolean; rejected?: boolean }): Promise<void> {
+  async noteGithubRead(kind: "search" | "other", status: number, seen: { incomplete?: boolean; read?: boolean; more?: boolean; none?: boolean; of?: string; page?: number; cut?: boolean; rejected?: boolean; repo?: string }): Promise<void> {
     const state = this.#state();
     if (!state) return;
     const reads = state.github_reads ?? { search: { by_status: {}, read: 0, more: 0, none: 0, incomplete: 0 }, other: { by_status: {} } };
     // ("rejected": turned away by the proxy itself as not a query, and never asked of GitHub.)
     const key = seen.rejected ? "rejected" : status === 0 ? "failed" : String(status);
     reads[kind].by_status[key] = (reads[kind].by_status[key] ?? 0) + 1;
+    // (A search refused, failed or never answered, by the repository it was of: it says nothing of another.)
+    if (kind === "search" && key !== "rejected" && !/^2/.test(key) && seen.repo) reads.search.failed_of = { ...reads.search.failed_of, [seen.repo]: (reads.search.failed_of?.[seen.repo] ?? 0) + 1 };
     if (kind === "search") for (const each of ["incomplete", "read", "more", "none"] as const) if (seen[each]) reads.search[each] += 1;
     if (kind === "search" && seen.read && seen.of !== undefined) {
       const each = (reads.search.each ??= {});
-      if (!(seen.of in each) && Object.keys(each).length >= MAX_SEARCHES_TOLD_APART) reads.search.others = true;
+      // (More than can be told apart: of the repository they were of, where that is said.)
+      if (!(seen.of in each) && Object.keys(each).length >= MAX_SEARCHES_TOLD_APART) {
+        if (seen.repo) reads.search.others_of = { ...reads.search.others_of, [seen.repo]: true };
+        else reads.search.others = true;
+      }
       else {
-        const one = (each[seen.of] ??= { pages: [], last: false, incomplete: false });
+        // (Of which repository: what it shows is of that one alone.)
+        const one = (each[seen.of] ??= { pages: [], last: false, incomplete: false, ...(seen.repo ? { repo: seen.repo } : {}) });
         if (!one.pages.includes(seen.page ?? 1)) {
           if (one.pages.length < MAX_PAGES_KEPT) one.pages.push(seen.page ?? 1);
           else one.unsure = true;
@@ -1130,7 +1205,13 @@ export class TaskSandbox extends DurableObject<Env> {
     this.#save(state);
   }
 
-  async #lend(to: "write" | "read" | "public"): Promise<string | undefined> {
+  /**
+   * A credential of the tenant's for the task's repository, under the one right its plan names (or, "public", the one
+   * that is allowed nothing): only the mechanics of issuing one and asking again whether it may be handed over. The right
+   * is the plan's; it is asked each time, as it is handed over too, whether the conversation still stands under that very
+   * right (a link taken away, or made anew, is not that one).
+   */
+  async #tenant(to: "write" | "read" | "public", right?: string): Promise<string | undefined> {
     const kept = to === "write" ? "github_token" : to === "read" ? "github_read_token" : "github_public_token";
     const state = this.#state();
     const repo = await this.repository();
@@ -1143,25 +1224,8 @@ export class TaskSandbox extends DurableObject<Env> {
     const [tenant] = state.brain.split(":");
     // Whether it is lent one is the connector's to say, each time it is asked.
     const task = { scope: state.brain, ...(state.requested_by ? { by: state.requested_by } : {}) };
-    // One that can read the repository's code is lent under a right (the repository's own conversation,
-    // or which link of a chat's), and under one right only for as long as the task is: the one its files
-    // first came to be under, its own or that of the work it goes on from. Where that right is gone, or
-    // another has taken its place (a link taken away and made anew), nothing more is lent to it. Asked
-    // each time, the same for what is held and for what is newly issued.
-    // (A task from before that was written down, whose files may hold what was read under a right
-    // that cannot be told now: lent to only in the repository's own conversation, as it is gone on
-    // from only there. And within one lending the right is the one found first: another found by
-    // the time it is handed over is not that one.)
-    let found: string | undefined;
-    const right = async (): Promise<string | undefined> => {
-      const under = await lentUnder(this.env, task, repo);
-      const now = this.#state();
-      const first = now ? cameUnder(now) : undefined;
-      if (under === undefined || (first === "unknown" ? under !== "repo" : first !== undefined && first !== under)) return undefined;
-      if (found !== undefined && found !== under) return undefined;
-      return (found = under);
-    };
-    const entitled = async () => (to === "public" ? lendsTo(this.env, task, repo, to) : (await right()) !== undefined);
+    const stands = async () => right !== undefined && (await lentUnder(this.env, task, repo)) === right;
+    const entitled = async () => (to === "public" ? lendsTo(this.env, task, repo, to) : stands());
     if (!(await entitled())) return undefined;
     // Looking the link up took a moment; the task may have ended meanwhile.
     const still = this.#state();
@@ -1177,8 +1241,8 @@ export class TaskSandbox extends DurableObject<Env> {
     // (Asked again under what right, whatever time has gone by since it was first: what was found out of a chat is
     // good for a while only, and found out anew once that is over.)
     const hand = async (token: string, installation: string | undefined, keep?: NonNullable<TaskState["github_token"]>): Promise<string | undefined> => {
-      const under = to === "public" ? undefined : await right();
-      if (to !== "public" && under === undefined) return undefined;
+      const under = to === "public" ? undefined : right;
+      if (to !== "public" && !(await stands())) return undefined;
       // Last of all, and in one asking: that the link is still that link (finding that out took a
       // while: the chat was asked about), and that the installation the credential came from is
       // still this tenant's.
@@ -1791,6 +1855,7 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async #launch(state: TaskState, kind: Run["kind"], material?: string): Promise<void> {
     const asked = kind === "resume" ? RESUME_PROMPT : kind === "follow_up" ? `${FOLLOW_UP_PROMPT}\n\n${state.prompt ?? ""}` : (state.prompt ?? "");
+    const besides = state.others ?? [];
     const argv = [
       "pi",
       "--mode",
@@ -1808,7 +1873,7 @@ export class TaskSandbox extends DurableObject<Env> {
       "--session-dir",
       SESSIONS_DIRECTORY,
       "--append-system-prompt",
-      SYSTEM_PROMPT,
+      besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT,
       // Continue the session that was restored with the workspace.
       ...(kind === "resume" || kind === "follow_up" ? ["--continue"] : []),
       "--",

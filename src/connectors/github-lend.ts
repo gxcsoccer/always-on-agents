@@ -9,24 +9,29 @@
  * to the proxy the sandbox's traffic leaves through; nothing of it is in the sandbox, in the
  * task's record, or in what the task leaves behind.
  *
- * Only alone with the agent. Where several people talk, what the work reads, says and asks would
- * be before all of them: nothing is lent there. See docs/design/github-as-the-person.zh-CN.md.
+ * Alone with the agent; and, since RFC #170, in a group chat of the organisation's own too (the
+ * user's decision: "至少内部群，协同效率优先"), for repositories the person who asked named
+ * themselves, with no link of the chat's needed. What such work comes to is said there only while
+ * the authorisation stands, the chat is still the organisation's own and the person still in it, and
+ * each repository is still the one it was (see `lentCondition`). One piece of work may be lent the
+ * person's authorisation for several repositories, each asked for apart (one token per repository,
+ * never one for them all). See docs/design/github-as-the-person.zh-CN.md.
  */
 import type { Env } from "../env";
 import { privateSessionKey, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
-import { chatFactsFor } from "./feishu-api";
+import { chatFactsFor, personInChat } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { covers, linkedNow, standsUnder } from "./github-app";
 import { linkName } from "./github-link";
 import { linkSubject } from "../registry";
-import type { Actor, Prepared } from "../workers/types";
+import type { Actor, Handed, Prepared } from "../workers/types";
 import type { ConnectorTool } from "./types";
 import { grantName, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 
 /** What a piece of work was lent, and on the strength of what: kept with the work, read again by this connector alone. */
 export interface PersonLend {
-  v: 1;
+  v: 1 | 2;
   kind: "github-person";
   /** The object that holds the person's authorisation, by name. */
   grant: string;
@@ -48,7 +53,19 @@ export interface PersonLend {
   account: number;
   generation: number;
   mark: string;
+  /**
+   * v2: the conversation it was lent in, by its Brain's scope name, and, where that is a group chat, which: then said
+   * there only while the chat is the organisation's own and the person in it. (v1: their own conversation.)
+   */
+  brain?: string;
+  chat?: string;
+  /** v2: more repositories the same work is lent it for, each as the first is. */
+  others?: { repo: string; repo_id: number; installation: string; ref: number }[];
 }
+
+/** One repository a record lends for: the first, or one of the others. */
+type Lent = { repo: string; repo_id: number; installation: string };
+export const lentRepos = (lend: PersonLend): Lent[] => [{ repo: lend.repo, repo_id: lend.repo_id, installation: lend.installation }, ...(lend.others ?? [])];
 
 const ORDINARY: Prepared = { kind: "ordinary" };
 const refused = (reason: string): Prepared => ({ kind: "refused", reason });
@@ -75,48 +92,168 @@ async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   }
 }
 
+/** Every repository a piece of work is handed: the first, and any others, as lower-case owner/name, once each. */
+function reposOf(options: Record<string, unknown>): string[] {
+  const first = nameOf(options.repository);
+  const others = Array.isArray(options.repositories) ? options.repositories.map(nameOf) : [];
+  return [...new Set([first, ...others].filter((each) => each !== ""))];
+}
+
 /**
- * A look at a new piece of sandbox work before it is written. As ever, for everything but this:
- * one person, alone with the agent, named a repository. Then, if it is one of the tenant's that
- * is not public and they can read it, the work is bound to their authorisation. If anyone may
- * read it, the work is as ever. Otherwise it is not started (it could read nothing).
+ * A look at a new piece of sandbox work before it is written. One person, alone with the agent or in a group chat of the
+ * organisation's own, named the repositories it is on. In a group, one repository the chat is set up for is worked on
+ * under that (and only where it is the one repository the work is on: work on several is lent the person's own, so that
+ * nothing switches whose right it reads with partway). Otherwise, for each one of the tenant's that is not public and
+ * they can read, the work is lent their authorisation; one anyone may read needs nothing. One that is neither, it is not
+ * started (it could read nothing).
  */
-export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call?: string }): Promise<Prepared> {
+/**
+ * What the work is on, each with the asker's message it was lent their authorisation on (where it was, now or by the
+ * work it goes on from): for the Brain to keep with it, for work that goes on from it in turn (see `continuing`).
+ */
+export function handedOf(about: Parameters<typeof lendForStart>[1], prepared: Prepared): { on: { repo: string; ref?: number }[] } {
+  const earlier = earlierOf(about.earlier);
+  const kept = earlier === "unknown" ? [] : earlier.on;
+  const person = prepared.kind === "bound" ? readLend(prepared.record) : undefined;
+  const lent = person ? lentOn(person) : [];
+  const on = [...new Set([...kept.map((each) => each.repo), ...reposOf(about.options)])].map((repo) => lent.find((each) => each.repo === repo) ?? kept.find((each) => each.repo === repo && each.ref !== undefined) ?? { repo });
+  return { on };
+}
+
+type On = { repo: string; ref?: number };
+/** What a person's lend was lent for: each repository, with the message it was lent on. */
+const lentOn = (lend: PersonLend): On[] => [{ repo: lend.repo, ref: lend.ref }, ...(lend.v === 2 ? (lend.others ?? []).map((each) => ({ repo: each.repo, ref: each.ref })) : [])];
+
+/**
+ * What the work something goes on from is on (each repository, with the asker's message it was lent their authorisation
+ * on, where it was), and whether it read with the asker's: the one place that is read. As
+ * kept with it as it was handed over; for work handed over before that was kept, by what it was bound to (a person's
+ * lend: lent, on what that was lent for; a chat's link: on its repository; nothing: on nothing, and read as anyone would).
+ * Bound to something that cannot be read as either: "unknown", and nothing is started.
+ */
+function earlierOf(earlier: Handed | undefined): { on: On[]; lent: boolean } | "unknown" {
+  const lend = earlier?.lend;
+  const person = readLend(lend);
+  const chat = readChatLend(lend);
+  if (lend !== undefined && !person && !chat) return "unknown";
+  const on = (earlier?.handed as { on?: unknown } | null)?.on;
+  if (on === undefined) return { on: person ? lentOn(person) : chat ? [{ repo: chat.repo }] : [], lent: person !== undefined };
+  const valid = Array.isArray(on) && on.every((each) => typeof each?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(each.repo) && (each.ref === undefined || Number.isSafeInteger(each.ref)));
+  return valid ? { on: on as On[], lent: person !== undefined } : "unknown";
+}
+
+export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call?: string }): Promise<Prepared> {
+  const { scope } = about;
+  const repos = reposOf(about.options);
+  if (!repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each))) return ORDINARY;
+  if (about.continueFrom !== null) return continuing(env, about, repos);
+  if (repos.length === 0) return ORDINARY;
+  if (scope.kind === "chat" && repos.length === 1) {
+    // Set up for it: worked on under that, as ever. Set up on something that no longer stands: said so (not lent another
+    // right in its place). Not known just now: it waits. Not set up for it: the person's own, below; or, where they asked
+    // for the chat to be set up for it lastingly, the way to that.
+    const name = scopeName(scope);
+    const stands = await linkedNow(env, name, repos[0]);
+    if (typeof stands === "object") return { kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo: repos[0], under: stands.under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true };
+    if (stands === "no") return refused(NO_LONGER);
+    if (stands === "unknown") return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repos[0]), condition: `github|link|${repos[0]}`, generation: 0, until: Date.now() + 60 * 60_000 } };
+    if (about.options.link_chat === true) return linkForStart(env, { ...about, repo: repos[0] });
+  }
+  return personForStart(env, about, repos);
+}
+
+/**
+ * Work going on from earlier work: on every repository that had, and those newly asked for. Where the earlier work read
+ * with the asker's own authorisation, or one newly asked for needs it, it is prepared as new work lent theirs over all of
+ * them (the worker then starts it anew, with nothing of what was left: see the sandbox worker), and the model is told so.
+ * Otherwise as ever: what it goes on from is the worker's to look at.
+ */
+async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], asked: string[]): Promise<Prepared> {
+  // What the earlier work is on, as the Brain kept it with that work as it was handed over (with what that inherited in
+  // turn): the same whether it has ended, is under way or waits its turn (work from before that was kept counts as on
+  // nothing, and its own repositories are then read as anyone would). Whether it read with the asker's: by what it was bound to.
+  const found = earlierOf(about.earlier);
+  if (found === "unknown") return refused("what that earlier piece of work was given cannot be told here (it was handed over before that was kept, under something not known now); nothing was started. Hand it over anew as something new, with its repositories, and put what it needs to know in the brief");
+  const { on: kept, lent } = found;
+  const earlier = kept.map((each) => each.repo);
+  const union = [...new Set([...earlier, ...asked])];
+  const added = union.filter((each) => !earlier.includes(each));
+  if (!lent && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
+  // Read with the asker's own authorisation from here on: only for repositories their own words name (what they said, the
+  // message they replied to, their words of the last day), or that were lent theirs on such a message of theirs before
+  // (kept with the earlier work). That earlier work of theirs was on one does not by itself say they meant it to be read
+  // so: it may have been read under a chat's link, or as anyone would. (Those anyone may read need no naming.)
+  const prepared = await personForStart(env, about, union, kept.filter((each) => each.ref !== undefined));
+  if (prepared.kind === "bound") return { ...prepared, note: FRESH };
+  // Every one anyone may read after all, of work that read with the asker's: started anew as anyone would read them.
+  return prepared.kind === "ordinary" && lent ? { kind: "ordinary", note: FRESH_PUBLIC } : prepared;
+}
+
+const FRESH =
+  "This is started as new work, not from what the earlier piece left: it reads with the asker's own GitHub authorisation, and work that does keeps no files. It is on every repository the earlier piece was on, and those newly asked for. Say so to them if it matters, and put in the brief what it needs to know from before.";
+const FRESH_PUBLIC =
+  "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
+
+/** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], inherited?: On[]): Promise<Prepared> {
+  // (Going on from earlier work: `inherited`, which repositories were lent the asker's on a message of theirs, by its reference.)
+  const namedOnlyWhereLent = inherited !== undefined;
   const { scope, actor } = about;
-  const repo = nameOf(about.options.repository);
-  // Work that goes on from earlier work is on what that left, and is lent nothing new.
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || about.continueFrom !== null) return ORDINARY;
-  if (scope.kind === "chat") return linkForStart(env, { ...about, repo });
-  // Their own conversation, and they the one who asked: by what the host established, not by where it looks to be.
-  if (scope.kind !== "user" || !actor || actor.shared) return ORDINARY;
-  if (about.by === null || about.by !== actor.person || scope.id !== actor.person) return ORDINARY;
+  const group = scope.kind === "chat";
+  if ((scope.kind !== "user" && !group) || !actor) return ORDINARY;
+  // The one who asked, by what the host established, not by where it looks to be.
+  if (about.by === null || about.by !== actor.person || (!group && (actor.shared || scope.id !== actor.person))) return ORDINARY;
   // (Verified through the chat connector the grants are kept for: the same names in another connector's origin are other people.)
   if (actor.connector !== "feishu" || !setUp(env) || !actor.origin.app_id || !actor.origin.tenant_key) return ORDINARY;
-  // (The conversation is the private one of that very origin, whole: not merely one that is private.)
-  if (about.sessionKey !== privateSessionKey(actor.connector, { app_id: actor.origin.app_id, tenant_key: actor.origin.tenant_key })) return ORDINARY;
+  // (Alone: the private conversation of that very origin, whole, not merely one that is private.)
+  if (!group && about.sessionKey !== privateSessionKey(actor.connector, { app_id: actor.origin.app_id, tenant_key: actor.origin.tenant_key })) return ORDINARY;
   const app = await registry(env).feishuApp(actor.origin.app_id);
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
-  // Which repository is the person's to say: named whole in their own words.
-  const named = [...actor.said, ...actor.recent].find((each) => reposIn(each.text).includes(repo));
-  if (!named) return ORDINARY;
-  // Whether it is one of this tenant's, and whether anyone may read it, by the tenant's own
-  // credential (one that only reads): that the person can reach a repository does not make it
-  // this tenant's. (One that only reads comes from an installation and nowhere else: which one is
-  // kept, to be asked about again each time.)
-  const repository = await repositoryOf(env, scope.tenant, repo, "read");
-  if (repository === "unknown") return refused(LATER);
-  if (repository !== "not_connected" && !repository.private) return ORDINARY;
-  const connected = repository !== "not_connected" && repository.installation ? { id: repository.id, installation: repository.installation } : undefined;
-  // From here on the name is of nothing that is known to be public. What is said of it is the
-  // same whatever the tenant's own credential saw (one of the tenant's that is not public, one
-  // that is not connected here, no repository at all), and under the same trouble too: so that
-  // nothing of that is told to someone who has not been shown to be able to read it.
-  // First, what a stranger could find out: asked of every such name alike, also of one already
-  // seen to be not public, so that trouble in asking shows the same for all of them.
-  const open = await anyoneReads(repo);
-  if (open === true) return ORDINARY;
-  // Then how the person's own authorisation stands, which has nothing to do with which repository
-  // it is: where that cannot be found out just now, it is to be asked again, whichever was named.
+  // Which repositories are the person's to say: each named whole in their own words.
+  const said = [...actor.said, ...actor.recent];
+  // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
+  // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
+  const named: ({ ref: number } | undefined)[] = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
+  // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
+  // by them is not started on there, rather than read under the chat's link or as no one in particular.)
+  // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
+  if (!namedOnlyWhereLent && named.some((each) => each === undefined)) return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;
+  // First, for every one alike, what a stranger could find out: one anyone may read needs nothing, wherever it is asked.
+  const open = await Promise.all(repos.map((repo) => anyoneReads(repo)));
+  if (open.every((each) => each === true)) return ORDINARY;
+  // Then, where a person's own authorisation would be needed: in a group, only one of the organisation's own, as the chat
+  // service has it now; asked before anything of the organisation's own repositories is.
+  if (group) {
+    let internal = false;
+    try {
+      internal = chatIs(await chatFactsFor(env, app.app_id, scope.id), actor.origin.tenant_key) === "internal";
+    } catch {
+      internal = false;
+    }
+    if (!internal) return refused(NOT_HERE_PERSON);
+  }
+  // Each one a stranger could not read: whether it is one of this tenant's, by the tenant's own credential (one that only
+  // reads): that the person can reach a repository does not make it this tenant's.
+  const looked = await Promise.all(
+    repos.map(async (repo, at) => {
+      if (open[at] === true) return "open" as const;
+      const repository = await repositoryOf(env, scope.tenant, repo, "read");
+      if (repository === "unknown") return "later" as const;
+      if (repository !== "not_connected" && !repository.private) return "open" as const;
+      // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
+      // read it is not held up by that.)
+      return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open[at] === "unknown" } : open[at] === "unknown" ? ("unsure" as const) : ("unreadable" as const);
+    }),
+  );
+  if (looked.includes("later")) return refused(LATER);
+  const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
+  // (Every one anyone may read after all: as ever.)
+  if (looked.every((each) => each === "open")) return ORDINARY;
+  // Every one that would be lent the person's authorisation is one their own words name: a message of theirs, by its
+  // reference, is what it is lent on (going on from earlier work, said which, so that they can be asked for just those).
+  const unnamed = repos.filter((_repo, at) => typeof looked[at] === "object" && named[at] === undefined);
+  if (unnamed.length > 0) return refused(`to go on from that earlier piece of work it has to read ${unnamed.join(", ")} with the asker's own GitHub authorisation, and they have not named ${unnamed.length > 1 ? "these" : "it"} themselves here; nothing was started. Ask them to say ${unnamed.length > 1 ? "each one" : "it"} (as owner/name or by its address), then hand it over again`);
+  // Then how the person's own authorisation stands, which has nothing to do with which repositories they named.
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person });
   const grant = env.GITHUB_GRANTS.getByName(name);
   let authorised: boolean | "later";
@@ -127,33 +264,61 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     authorised = "later";
   }
   if (authorised === "later") return refused(LATER);
-  // They have given no authorisation that stands: they are asked for one, whichever repository
-  // they named (nothing of the repository goes into whether they are asked), and the work waits
-  // for it. Once they have given it, the work is looked at again from the start.
+  // They have given no authorisation that stands: they are asked for one (in a group, shown to them alone), whichever
+  // repositories they named, and the work waits for it. Once they have given it, it is looked at again from the start.
   const redirect = redirectUri(env);
   if (authorised === false && redirect && about.call) {
-    const what = actor.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repo;
+    const what = actor.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repos.join(", ");
     let invitation: Awaited<ReturnType<typeof grant.invite>> | undefined;
     try {
-      invitation = await grant.invite({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person }, redirect, generation, { brain: scopeName(scope), call: about.call, text: what, where: "private", action: `用 git 读取仓库 ${repo}` });
+      invitation = await grant.invite({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person }, redirect, generation, { brain: scopeName(scope), call: about.call, text: what, where: group ? "chat" : "private", action: `用 git 读取仓库 ${repos.join("、")}` });
     } catch {
       invitation = undefined;
     }
     if (invitation === undefined || invitation === "superseded" || invitation === "full") return refused(LATER);
-    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}` } };
+    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, ...(group ? { privately: true as const } : {}) } };
   }
-  // Last, whether they can read this one: only where it is one of the tenant's. Anything short
-  // of "yes" is said as for every other name that cannot be read.
-  if (connected && authorised) {
-    const sees = await grant.sees(repo, connected.id).catch(() => "unreachable" as const);
-    if (typeof sees === "object") {
-      const record: PersonLend = { v: 1, kind: "github-person", grant: name, tenant: scope.tenant, person: actor.person, connector: actor.connector, origin: { app_id: app.app_id, tenant_key: actor.origin.tenant_key }, session: about.sessionKey, ref: named.ref, repo, repo_id: connected.id, installation: connected.installation, account: sees.account, generation: sees.generation, mark: sees.mark };
-      return { kind: "bound", record: record as unknown as Record<string, unknown> };
-    }
+  // Last, whether they can read each one that is the tenant's and not public. Anything short of "yes" for any is said as
+  // for every other name that cannot be read.
+  const lent: (Lent & { ref: number })[] = [];
+  let as: { account: number; generation: number; mark: string } | undefined;
+  for (const [at, each] of looked.entries()) {
+    if (each === "open") continue;
+    if (typeof each !== "object" || !authorised) return refused(unsure ? LATER : UNREADABLE);
+    const sees = await grant.sees(each.repo, each.id).catch(() => "unreachable" as const);
+    if (typeof sees !== "object" || (as && (sees.account !== as.account || sees.mark !== as.mark || sees.generation !== as.generation))) return refused(unsure ? LATER : UNREADABLE);
+    as = sees;
+    lent.push({ repo: each.repo, repo_id: each.id, installation: each.installation, ref: named[at]!.ref });
   }
-  // Not shown to be theirs to read. Where even a stranger's look could not be made, that is all that is said.
-  return refused(open === "unknown" ? LATER : UNREADABLE);
+  if (!as || lent.length === 0) return ORDINARY;
+  const [first, ...others] = lent;
+  const record: PersonLend = {
+    v: group || others.length > 0 ? 2 : 1,
+    kind: "github-person",
+    grant: name,
+    tenant: scope.tenant,
+    person: actor.person,
+    connector: actor.connector,
+    origin: { app_id: app.app_id, tenant_key: actor.origin.tenant_key },
+    session: about.sessionKey,
+    ref: first.ref,
+    repo: first.repo,
+    repo_id: first.repo_id,
+    installation: first.installation,
+    account: as.account,
+    generation: as.generation,
+    mark: as.mark,
+    ...(group || others.length > 0 ? { brain: scopeName(scope) } : {}),
+    ...(group ? { chat: scope.id } : {}),
+    ...(others.length > 0 ? { others } : {}),
+  };
+  return { kind: "bound", record: record as unknown as Record<string, unknown> };
 }
+
+const UNNAMED =
+  "work on several repositories is started here only on repositories the person who asked named themselves (each as owner/name or by its address), and read with their own GitHub authorisation; nothing was started. Ask them to name each repository, or hand over one at a time";
+const NOT_HERE_PERSON =
+  "that repository cannot be read from here: it is not one anyone may read, and a person's own GitHub authorisation is lent to work only in their own chat with the agent or in a group chat of the organisation's own, with nobody from outside in it, and this chat is not known to be one just now (if it is, asking again in a little while may do); nothing was started";
 
 const NOT_HERE =
   "that repository cannot be read from here, and this chat cannot be set up for it by asking here; nothing was started. It is not one anyone may read. Setting a chat up for a repository is for a group chat of the organisation's own, with nobody from outside in it: this is not known to be one just now (if it is, asking again in a little while may do)";
@@ -311,11 +476,15 @@ export const githubUnlinkChat: ConnectorTool = {
 /** A record of this kind, as it was kept; nothing for anything else. */
 export function readLend(value: unknown): PersonLend | undefined {
   const lend = value as Partial<PersonLend> | null;
-  if (typeof lend !== "object" || lend === null || lend.v !== 1 || lend.kind !== "github-person") return undefined;
+  if (typeof lend !== "object" || lend === null || (lend.v !== 1 && lend.v !== 2) || lend.kind !== "github-person") return undefined;
   const text = (each: unknown) => typeof each === "string" && each !== "";
   const whole = (each: unknown) => Number.isSafeInteger(each);
   if (![lend.grant, lend.tenant, lend.person, lend.connector, lend.session, lend.repo, lend.installation, lend.mark, lend.origin?.app_id, lend.origin?.tenant_key].every(text)) return undefined;
   if (![lend.ref, lend.repo_id, lend.account, lend.generation].every(whole)) return undefined;
+  if (lend.v === 2) {
+    if (!text(lend.brain) || (lend.chat !== undefined && !text(lend.chat))) return undefined;
+    if (lend.others !== undefined && (!Array.isArray(lend.others) || !lend.others.every((each) => text(each?.repo) && text(each?.installation) && whole(each?.repo_id) && whole(each?.ref)))) return undefined;
+  } else if (lend.brain !== undefined || lend.chat !== undefined || lend.others !== undefined) return undefined;
   return lend as PersonLend;
 }
 
@@ -327,12 +496,83 @@ export function readLend(value: unknown): PersonLend | undefined {
  * or cannot be found out.
  */
 export async function lentToken(env: Env, lend: PersonLend, task: { id: string; brain: string; repo: string }): Promise<string | undefined> {
-  if (task.brain !== scopeName({ tenant: lend.tenant, kind: "user", id: lend.person }) || task.repo !== lend.repo) return undefined;
-  // An installation can be given to another tenant, a repository taken out of it, and a name can
-  // come to mean another repository: what was so when the work began is asked about again.
-  if ((await registry(env).tenantForGithubInstallation(lend.installation)) !== lend.tenant) return undefined;
-  if ((await covers(env, lend.installation, lend.repo, lend.repo_id)) !== true) return undefined;
+  // In the conversation it was lent in, and for one of the repositories it was lent for (each with its own token).
+  if (task.brain !== (lend.brain ?? scopeName({ tenant: lend.tenant, kind: "user", id: lend.person }))) return undefined;
+  const one = lentRepos(lend).find((each) => each.repo === task.repo);
+  if (!one) return undefined;
+  // In a group: still the organisation's own, and the person still in it, asked now.
+  if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
+  // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
+  // what the work comes to is said).
+  if ((await reposStand(env, lend, lentRepos(lend))) !== "yes") return undefined;
   return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+}
+
+/**
+ * Whether each of the repositories something was lent for still stands as it did: its installation still the tenant's
+ * and still covering it, the name still meaning that repository (by GitHub's number), and the person still able to see
+ * it themselves, as the same account under the same giving of their authorisation. Asked of every one, each time: for a
+ * token, and before what the work comes to is said. "unknown" where that cannot be found out just now.
+ */
+async function reposStand(env: Env, lend: { tenant: string; grant: string; account: number; generation: number; mark: string }, repos: Lent[]): Promise<"yes" | "no" | "unknown"> {
+  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
+  for (const one of repos) {
+    if ((await registry(env).tenantForGithubInstallation(one.installation)) !== lend.tenant) return "no";
+    const covered = await covers(env, one.installation, one.repo, one.repo_id);
+    if (covered === "unknown") return "unknown";
+    if (covered !== true) return "no";
+    const sees = await grant.sees(one.repo, one.repo_id).catch(() => "unreachable" as const);
+    if (sees === "later" || sees === "unreachable") return "unknown";
+    if (typeof sees !== "object" || sees.account !== lend.account || sees.generation !== lend.generation || sees.mark !== lend.mark) return "no";
+  }
+  return "yes";
+}
+
+/** Whether the group chat something was lent in is still the organisation's own with the person in it, as far as can be told now. */
+async function stillThere(env: Env, lend: PersonLend): Promise<"yes" | "no" | "unknown"> {
+  if (lend.chat === undefined) return "yes";
+  try {
+    const is = chatIs(await chatFactsFor(env, lend.origin.app_id, lend.chat), lend.origin.tenant_key);
+    if (is !== "internal") return is === "unknown" ? "unknown" : "no";
+    const there = await personInChat(env, lend.origin.app_id, lend.chat, lend.person);
+    return there === "unknown" ? "unknown" : there ? "yes" : "no";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The condition what work lent a person's authorisation in a group comes to may be said under (see Worker.guard): the
+ * same giving of the authorisation, each repository still the organisation's and still the one, and the chat still the
+ * organisation's own with the person in it. Nothing for work lent in their own conversation (said only to them).
+ */
+export function lentCondition(lend: PersonLend): string | undefined {
+  if (lend.chat === undefined) return undefined;
+  return `github|lent|${lend.grant}|${lend.generation}|${lend.account}|${lend.mark}|${lentRepos(lend).map((each) => `${each.repo}@${each.repo_id}@${each.installation}`).join(",")}`;
+}
+
+/** Whether such a condition holds, for the group chat it was set in. Throws where that cannot be found out just now. */
+export async function lentHolds(env: Env, scope: Scope, condition: string): Promise<{ state: "holds"; since: number } | { state: "gone" }> {
+  const found = /^github\|lent\|([0-9a-f]{64})\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)\|(.+)$/.exec(condition);
+  if (!found || scope.kind !== "chat") return { state: "gone" };
+  const [, name, generation, account, mark, list] = found;
+  const repos = list.split(",").map((each) => /^([\w.-]+\/[\w.-]+)@(\d+)@([\w-]+)$/.exec(each));
+  if (repos.some((each) => each === null)) return { state: "gone" };
+  const grant = env.GITHUB_GRANTS.getByName(name);
+  if (!(await grant.holds({ generation: Number(generation), mark, account: Number(account) }))) return { state: "gone" };
+  const who = await grant.whose();
+  // (Answered for the chat it was set in, of that very tenant.)
+  if (!who || who.tenant !== scope.tenant) return { state: "gone" };
+  const is = chatIs(await chatFactsFor(env, who.chat_app_id, scope.id), who.tenant_key);
+  if (is === "unknown") throw new Error("whether this chat is still the organisation's own could not be found out just now");
+  if (is !== "internal") return { state: "gone" };
+  const there = await personInChat(env, who.chat_app_id, scope.id, who.open_id);
+  if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
+  if (!there) return { state: "gone" };
+  const stand = await reposStand(env, { tenant: scope.tenant, grant: name, account: Number(account), generation: Number(generation), mark }, repos.map((each) => ({ repo: each![1], repo_id: Number(each![2]), installation: each![3] })));
+  if (stand === "unknown") throw new Error("whether those repositories are still the organisation's, and the asker's to see, could not be found out just now");
+  if (stand === "no") return { state: "gone" };
+  return { state: "holds", since: 0 };
 }
 
 /**
@@ -343,5 +583,13 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
 export async function lendHolds(env: Env, record: unknown): Promise<"holds" | "gone"> {
   const lend = readLend(record);
   if (!lend) return "gone";
-  return (await env.GITHUB_GRANTS.getByName(lend.grant).holds({ generation: lend.generation, mark: lend.mark, account: lend.account })) ? "holds" : "gone";
+  if (!(await env.GITHUB_GRANTS.getByName(lend.grant).holds({ generation: lend.generation, mark: lend.mark, account: lend.account }))) return "gone";
+  // Lent in a group: and that chat is still the organisation's own with the person in it (throws where that cannot be told now).
+  const there = await stillThere(env, lend);
+  if (there === "unknown") throw new Error("whether the chat this was lent in is still the organisation's own, with the person in it, could not be found out just now");
+  if (there === "no") return "gone";
+  // And every repository it was lent for still stands as it did.
+  const stand = await reposStand(env, lend, lentRepos(lend));
+  if (stand === "unknown") throw new Error("whether the repositories this was lent for are still the organisation's, and the asker's to see, could not be found out just now");
+  return stand === "yes" ? "holds" : "gone";
 }

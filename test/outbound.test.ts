@@ -224,6 +224,65 @@ describe("git over the proxy", () => {
     expect(await pushAsks()).toBe(1);
   });
 
+  it("reads each of the repositories a task was given with that one's own credential, pushes to none but the first, and reads no other", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra", "acme/open"], otherTokens: { "acme/infra": "token-for-infra" } } as never);
+    await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
+    await send("https://github.com/acme/open.git/info/refs?service=git-upload-pack");
+    await send("https://github.com/acme/secret.git/info/refs?service=git-upload-pack");
+    expect(forwarded.map((each) => each.headers.get("authorization"))).toEqual([`Basic ${btoa("x-access-token:token-for-infra")}`, null, null]);
+    // Its API, with its own; another's, refused.
+    expect(await (await send("https://api.github.com/repos/acme/infra/issues/7")).text()).toBe("upstream ok");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    expect((await send("https://api.github.com/repos/acme/secret/issues/7")).status).toBe(403);
+    // A search held to the one its query names, if it is one of them; otherwise the first.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send("https://api.github.com/search/issues?q=repo:acme/infra+loop");
+    expect(new URL(forwarded.at(-1)!.url).searchParams.get("q")).toBe("repo:acme/infra loop");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    // A push to another of them: refused.
+    expect((await send("https://github.com/acme/infra.git/info/refs?service=git-receive-pack")).status).toBe(403);
+  });
+
+  it("reads with a person's lent credential only what it is lent for on the API: issues, pull requests, their comments and the search of them", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" }, personal: ["acme/infra"] } as never);
+    for (const path of ["issues?state=all", "issues/7", "issues/7/comments", "pulls/3", "pulls/3/comments"]) {
+      await send(`https://api.github.com/repos/acme/infra/${path}`);
+      expect(forwarded.at(-1)!.headers.get("authorization"), path).toBe("Bearer token-for-infra");
+    }
+    const before = forwarded.length;
+    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/files", "actions/secrets"]) {
+      const answered = await send(`https://api.github.com/repos/acme/infra${path ? `/${path}` : ""}`);
+      expect(answered.status, path).toBe(403);
+    }
+    expect(forwarded).toHaveLength(before);
+    // (Git, what cloning needs, is as ever.)
+    await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:token-for-infra")}`);
+  });
+
+  it("reads nothing on the API with a person's credential that is no longer to be had: not as anyone, nor with the one that is allowed nothing", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", readWithdrawn: true } as never);
+    const refused = await send("https://api.github.com/repos/acme/demo/issues/7");
+    expect(refused.status).toBe(403);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("holds a search to the repository its query names as the search itself takes it, also after quoted words", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" } } as never);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send(`https://api.github.com/search/issues?q=${encodeURIComponent('"loop"repo:acme/infra')}`);
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    expect(new URL(forwarded.at(-1)!.url).searchParams.get("q")).toContain("repo:acme/infra");
+  });
+
+  it("counts a read turned away for the person's credential among those refused", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" }, personal: ["acme/infra"] } as never);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send("https://api.github.com/search/issues?q=repo:acme/infra+loop");
+    expect((await send("https://api.github.com/repos/acme/infra/contents/README.md")).status).toBe(403);
+    expect((await recorded("noteGithubRead")).filter((each: any) => each.status === 403)).toHaveLength(1);
+  });
+
   it("offers nothing on github.com except git", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     expect((await send("https://github.com/acme/demo/settings")).status).toBe(403);
@@ -611,6 +670,8 @@ describe("GitHub's API over the proxy", () => {
     expect(await (await send(search("nothing like it"))).json()).toEqual({ total_count: 0, incomplete_results: false, items: [] });
     // Which search each page was of, and which page: the same search for the pages of "dst", another for the other words.
     const pages = await recorded("searchPage");
+    // (Each said to be of the repository searched: what it shows is of that one alone.)
+    expect(new Set(pages.map((each: any) => each.repo))).toEqual(new Set(["acme/demo"]));
     expect(pages.map((each: any) => [each.of.split("\n")[0], each.page, each.more])).toEqual([["repo:acme/demo dst", 1, true], ["repo:acme/demo dst", 2, false], ["repo:acme/demo dst", 3, false], ["repo:acme/demo dst", 1, false], ["repo:acme/demo nothing like it", 2, false], ["repo:acme/demo common word", 1, false], ["repo:acme/demo nothing like it", 1, false]]);
     // The first page, with more after it; the last; and one that was all there is and held nothing.
     expect(await recorded("noteGithubRead")).toEqual([

@@ -288,11 +288,14 @@ describe("timers and memory", () => {
     const kept = await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT id, status FROM tasks ORDER BY created_at").toArray());
     expect(kept).toEqual([{ id: first, status: "succeeded" }, { id: second.work_id, status: "running" }]);
 
-    // Another repository is other work: refused by the worker, and said.
+    // Another repository asked for too is added beside the first: gone on from with both (refused before plans).
     model.replies([call("hand_over", { worker: "sandbox", title: "Elsewhere", brief: "x", continue_from: first, repository: "https://github.com/acme/other" })], [say("")]);
     await stub.ingest(message("and the same over there"));
     await wake(stub);
-    expect(toolOutputs().at(-1).error).toContain("to go on with it leave repository null");
+    const third = toolOutputs().at(-1);
+    expect(third).toMatchObject({ status: "running" });
+    const also = (await task(third.work_id).calls()).find((each: any) => each.method === "start").args;
+    expect(also).toMatchObject({ seed: { from: first }, repositories: ["https://github.com/acme/other"] });
   });
 
   it("says that it is not known whether work began when the sandbox did not answer, keeps saying so, and finds out by itself", async () => {
@@ -333,7 +336,7 @@ describe("timers and memory", () => {
     // The console has no worker that acts as a person: one worker, its own option, no way to replace a request.
     const tool = modelCalls[0].tools.find((t: any) => t.name === "hand_over");
     expect(tool.parameters.properties.worker.enum).toEqual(["sandbox"]);
-    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository"]);
+    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "link_chat"]);
     // Beside each worker's own description in the tool: the deployment's guidance on choosing between them, as it is written.
     expect(modelCalls[0].instructions).toContain("Where to hand work (this deployment's guidance)\nWhich worker for what");
     expect(modelCalls[0].instructions.indexOf("Where to hand work")).toBeLessThan(modelCalls[0].instructions.indexOf("Standing instructions from the people here"));

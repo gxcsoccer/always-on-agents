@@ -2,7 +2,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
-import { fromTheirs } from "../src/connectors/github-app";
+import { fromTheirs, lentUnder, repositoryNamed } from "../src/connectors/github-app";
+import { planFor } from "../src/workers/sandbox/plan";
 
 /** A task that is running, as the real object would have stored it. */
 async function runningTask(brain?: string) {
@@ -152,11 +153,15 @@ describe("pushes a task holds for approval", () => {
 describe("the repository credential a task is lent", () => {
   const registry = () => (env as any).REGISTRY.getByName("global");
   /** A running task that says which conversation started it and which repository it works on. */
+  /** A task handed over in that conversation, on that repository: with the plan the worker would give it then (see plan.ts). */
   async function taskFrom(brain: string, repository: string) {
     const { stub } = await runningTask();
+    // (Under the right the conversation stands under for it as it is handed over: its own, or the chat's link then; or none.)
+    const right = await lentUnder(env as never, { scope: brain }, repositoryNamed(repository));
+    const plan = planFor([repository], [], right);
     await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
       const task = state.storage.kv.get("state") as any;
-      state.storage.kv.put("state", { ...task, brain, repository });
+      state.storage.kv.put("state", { ...task, brain, repository, plan });
     });
     return stub;
   }

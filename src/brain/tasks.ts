@@ -14,7 +14,7 @@ import type { registry } from "../registry";
 import { type RefUpdate, standingEligible } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
-import type { Actor, Prepared } from "../workers/types";
+import type { Actor, Handed, Prepared } from "../workers/types";
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
@@ -238,10 +238,20 @@ export class Tasks implements Wakes {
    * where it may not. Looked at before a worker is asked anything about the new work (nothing of
    * an earlier piece that is not the asker's is said to it), and again as the task is written.
    */
-  #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string): Row {
+  /**
+   * What was kept of a piece of work as it was handed over, and what it was bound to: from the Brain's own record, so the
+   * same whether or not it has started (see Handed). Work from before this was kept gives nothing of the first.
+   */
+  #handed(from: string): Handed {
+    const kept = this.#s.rows<{ handed: string }>("SELECT handed FROM task_handed WHERE task_id = ?", from)[0];
+    const lend = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", from)[0];
+    return { ...(kept ? { handed: JSON.parse(kept.handed) as unknown } : {}), ...(lend ? { lend: JSON.parse(lend.record) as unknown } : {}) };
+  }
+
+  #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string, people: string[]): Row {
     const earlier = this.#s.rows<Row>("SELECT worker, session_key, status, requested_by FROM tasks WHERE id = ?", from)[0];
     // Whose it was: the one person who asked for it, and it is theirs alone to go on from. Being in the same conversation is not enough.
-    const people = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+    // (Whose call this is, as dispatch has it: the run's own people, or, made again after a wait, the one it was kept for.)
     const asker = people.length === 1 ? people[0] : null;
     if (!offered?.goes_on) throw new Error(`the worker "${offered?.name ?? name}" cannot go on with an earlier piece of work; hand this over as something new, and say in the brief what it follows`);
     // (Work nobody in particular asked for, or a run that is not one person's, has nobody whose it is: it is not gone on from.)
@@ -345,6 +355,11 @@ export class Tasks implements Wakes {
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
     // run) is looked at once it is back, with nothing awaited before the task is written.
     let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
+    /** What the worker said of it for the model, as it looked at it: told with how it stands. */
+    let said: string | undefined;
+    /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
+    let handed: string | undefined;
+    const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
       offered.accepts?.(mine, scope);
@@ -352,12 +367,12 @@ export class Tasks implements Wakes {
       // had here at all, and what this is to go on from, which has to be the asker's own before a
       // word of it reaches the worker. (Both are looked at again as the task is written.)
       if (this.#limits().scope_active_tasks === 0) throw new Error(NONE_HERE);
-      if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from);
+      if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from, asked());
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(actor ? { actor } : {}), call: callId });
+        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -387,6 +402,8 @@ export class Tasks implements Wakes {
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
+      if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
+      if ((prepared as { handed?: unknown }).handed !== undefined) handed = JSON.stringify((prepared as { handed: unknown }).handed);
 
       if (prepared.kind === "bound") {
         // (Something may be named to follow work that is bound, as any other: it is done by the run that brings the
@@ -421,7 +438,7 @@ export class Tasks implements Wakes {
     // one that ended well; and the worker has to be one that goes on at all. Whoever asks, and
     // whatever was approved then, are this new piece's own: nothing of the earlier one's is carried.
     if (!task && from !== null) {
-      const earlier = this.#goesOnFrom(run, sessionKey, offered, name, from);
+      const earlier = this.#goesOnFrom(run, sessionKey, offered, name, from, asked());
       // Not ended yet: this is put after it, to be started when it has ended well. One line, with no branches: a piece
       // of work has one waiting behind it, and the next goes behind that one. (Looked at and written with nothing awaited between.)
       if (!TERMINAL_TASK.has(String(earlier.status))) {
@@ -491,6 +508,8 @@ export class Tasks implements Wakes {
         this.#s.sql.exec("INSERT OR IGNORE INTO task_run (task_id, run_id) VALUES (?, ?)", id, run.id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
+        // (And what its worker said to keep of it, for work that may go on from it: see #handed.)
+        if (handed !== undefined) this.#s.sql.exec("INSERT OR IGNORE INTO task_handed (task_id, handed) VALUES (?, ?)", id, handed);
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.
         if (from !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_follows (task_id, from_id) VALUES (?, ?)", id, from);
         // The messages attached to it, and whether what it goes on from was given any: kept with it, and
@@ -523,7 +542,7 @@ export class Tasks implements Wakes {
       // (Which messages were attached, by their refs: never their words.)
       this.#s.audit(requestedBy ?? "(automation)", "task.dispatched", { ...options, task_id: id, title, ...(from !== null ? { continue_from: from } : {}), ...(waits ? { queued: true } : {}), ...(looked ? { attached: looked.kept.map((each) => each.ref) } : {}) });
       task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", id)[0];
-      if (waits) return this.#told(task);
+      if (waits) return answer(task);
     }
     // One that was written is one that was taken: it is carried through by the worker it was
     // written for, whether or not the deployment still lists that worker for new work.
@@ -536,7 +555,7 @@ export class Tasks implements Wakes {
       // given up in its time (see settle), rather than left as it is for ever holding a place here.
       this.#unconfirmed(task.id);
       await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-      return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+      return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
     }
     options = own(worker, options);
     // One that was bound is the work it was when it was bound: what it was asked with then, for
@@ -574,17 +593,17 @@ export class Tasks implements Wakes {
         // A place just taken for one that has ended is given straight back: also where the registry
         // did not answer, since it may have taken one all the same.
         if (slot !== false && TERMINAL_TASK.has(String(now.status))) await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
-        return this.#told(now);
+        return answer(now);
       }
       if (this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
-        return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+        return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
       }
       // No place, and no word of it: whether it started is not known, and is found out rather than guessed.
       if (slot !== true) {
         this.#unconfirmed(task.id);
         await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-        return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+        return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
       }
     }
     if (slot !== true) {
@@ -621,7 +640,7 @@ export class Tasks implements Wakes {
     // Read again after the wait: the worker may have reported meanwhile, and what it reported is
     // what happened, whatever became of the answer to the call.
     const now = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0];
-    if (now.status !== "dispatching") return this.#told(now);
+    if (now.status !== "dispatching") return answer(now);
     // Not asked, because what is attached no longer stands, and never asked with it before (by this
     // making of the call or an earlier one): it is certain that nothing began. Ended as that, its
     // place given back. (Where the worker was asked once and not heard from, it may hold what was
@@ -640,14 +659,14 @@ export class Tasks implements Wakes {
     // Answered, or heard from in the meantime: it began.
     if (started || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
       this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
-      return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+      return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
     }
     // Not answered, twice: whether the worker took it is not known. It is kept as exactly that,
     // with its place, and found out by asking the worker (see settle); nothing is stopped or
     // given back on a guess, and the model is not told to try again.
     this.#unconfirmed(task.id);
     await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-    return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+    return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
   }
 
   /** How many tasks are at it here, or being started: what the limit of tasks at once is of. */

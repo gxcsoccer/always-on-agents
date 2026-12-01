@@ -1,0 +1,63 @@
+/**
+ * How each repository a piece of sandbox work is given is read: decided once, as the work is handed over (see the
+ * sandbox worker's start), kept with the task, and the one thing its credentials are chosen by. Merged, when work goes
+ * on from earlier work, only ever towards stricter.
+ *
+ * person: with the asker's own authorisation, lent for that repository (see github-lend.ts).
+ * tenant: with a credential of the tenant's, under one right: the repository's own conversation ("repo"), or one
+ *   link of a chat's ("link:<version>"). Only for work on that one repository.
+ * anyone: as anyone would read it, with nothing.
+ * push: whether anything may be pushed: only work on one repository under a tenant's right.
+ */
+import { repositoryNamed } from "../../connectors/github-app";
+import { lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+
+export type Source = { by: "person" } | { by: "tenant"; right: string } | { by: "anyone" };
+export interface Plan {
+  repos: Record<string, Source>;
+  push: boolean;
+}
+
+/** As strict as it has to be: a tenant's right only for work on one repository with nothing of a person's; push only with that. */
+export function strict(plan: Plan): Plan {
+  const names = Object.keys(plan.repos);
+  const alone = names.length === 1 && plan.repos[names[0]].by !== "person";
+  const repos = Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, source.by === "tenant" && !alone ? ({ by: "anyone" } as const) : source]));
+  return { repos, push: plan.push && alone && repos[names[0]]?.by === "tenant" };
+}
+
+/** The plan of work handed over anew: its repositories (the first first), those lent the asker's, and the tenant's right for one alone. */
+export function planFor(repositories: string[], lent: string[], right?: string): Plan {
+  const repos = Object.fromEntries(repositories.map((each) => repositoryNamed(each)).filter(Boolean).map((repo) => [repo, lent.includes(repo) ? { by: "person" as const } : right ? { by: "tenant" as const, right } : { by: "anyone" as const }]));
+  return strict({ repos, push: right !== undefined });
+}
+
+/** Work going on from earlier work: every repository it had, as it had it, and those newly asked for, as prepared; never less strict. */
+export function merge(earlier: Plan, later: Plan): Plan {
+  // (Push as the earlier had it: once there is more than one repository, strict takes it away.)
+  return strict({ repos: { ...later.repos, ...earlier.repos }, push: earlier.push });
+}
+
+/** A plan as it was kept; for what was kept before there were plans, every repository read as anyone would, and nothing pushed. */
+export function readPlan(value: unknown, repositories: (string | undefined)[]): Plan {
+  const plan = value as Partial<Plan> | null;
+  const valid = (source: unknown) => {
+    const each = source as Partial<Source & { right: unknown }> | null;
+    return each?.by === "person" || each?.by === "anyone" || (each?.by === "tenant" && typeof each.right === "string" && /^(repo|link:[\w-]+)$/.test(each.right));
+  };
+  if (plan && typeof plan === "object" && plan.repos && typeof plan.repos === "object" && Object.values(plan.repos).every(valid)) return strict({ repos: plan.repos as Record<string, Source>, push: plan.push === true });
+  return planFor(repositories.filter((each): each is string => typeof each === "string"), []);
+}
+
+/**
+ * The plan of work handed over anew, by what it was handed over with: the asker's authorisation for what it was lent for;
+ * the one link of a chat's it was handed over under; the repository's own conversation for that one repository; and
+ * otherwise as anyone would.
+ */
+export function handedOver(work: { repositories: string[]; lend?: unknown; brain: string }): Plan {
+  const person = readLend(work.lend);
+  const chat = readChatLend(work.lend);
+  const [, kind, ...rest] = work.brain.split(":");
+  const own = kind === "repo" && work.repositories.length === 1 && repositoryNamed(work.repositories[0]) === rest.join(":").toLowerCase();
+  return planFor(work.repositories, person ? lentRepos(person).map((each) => each.repo) : [], chat ? chat.under : own ? "repo" : undefined);
+}

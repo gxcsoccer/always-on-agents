@@ -1,6 +1,7 @@
 import { expect, it, describe, vi } from "vitest";
 
 import { TaskSandbox } from "../src/workers/sandbox/task";
+import { withPlan } from "./plan-input";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { lentUnder } from "../src/connectors/github-app";
 
@@ -25,10 +26,13 @@ vi.mock("../src/connectors/github-lend", async (original) => ({
 }));
 /** What the connector says, check by check, of whether the right a task's files came under stands: "unknown" where it cannot be asked. */
 const standing = { answers: [] as ("holds" | "gone" | "unknown" | Promise<"holds" | "gone" | "unknown">)[], asked: 0 };
+/** Every time a chat's link was asked about, to lend a task an installation's credential under it. */
+const linkAsks: unknown[] = [];
 vi.mock("../src/connectors/github-app", async (original) => {
   const real = await original<typeof import("../src/connectors/github-app")>();
   return {
   ...real,
+  lentUnder: async (...args: Parameters<typeof real.lentUnder>) => (linkAsks.push(args[2]), real.lentUnder(...args)),
   // (As the real one where a test says nothing.)
   standsUnder: async (...args: Parameters<typeof real.standsUnder>) => {
     if (standing.answers.length === 0) return real.standsUnder(...args);
@@ -110,8 +114,12 @@ function fixture() {
   restoring.now = undefined;
   Object.assign(standing, { answers: [], asked: 0 });
   Object.assign(backups, { taken: 0, restored: [], deleted: [], there: new Set<string>(), whileTaking: undefined, deleteFails: false });
+  const task = new TaskSandbox(ctx as never, env as never);
+  // (Started as the worker starts it: with a plan, where the test gives none of its own.)
+  const start = task.start.bind(task);
+  task.start = (input: Parameters<typeof start>[0]) => start(withPlan(input));
   return {
-    task: new TaskSandbox(ctx as never, env as never),
+    task,
     /** The same task as an object made anew over what it keeps, as after its instance was restarted. */
     again: () => new TaskSandbox(ctx as never, env as never),
     /** Once what objects made so far do while being made is done. */
@@ -882,6 +890,210 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     return made;
   };
 
+  it("goes on from work on several repositories with all of them, read as before (nothing of a chat's link), and with any added beside them", async () => {
+    linkAsks.length = 0;
+    const earlier = fixture();
+    const given = { repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/open"] };
+    await earlier.task.start({ id: "earlier-two", prompt: "look", brain: "t:chat:oc_1", ...given });
+    ended(earlier.container, { code: "0", events: DONE });
+    await earlier.task.alarm();
+    const left = (await earlier.task.snapshot()) as any;
+    expect(left.others).toEqual(["https://github.com/acme/open"]);
+    // Gone on from, by the worker: the others go with it.
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) =>
+      ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) }, REGISTRY: { getByName: () => ({ chatRepos: async () => [{ repo: "acme/core", version: "v1", app_id: null, tenant_key: null }] }) } }) as never;
+    const work = { id: "next-two", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" };
+    expect(await sandboxWorker.start!(envOf(left), work)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed.others).toEqual(["https://github.com/acme/open"]);
+    // Asked to go on with another list: on every one it had and the one added, each read as before or as anyone would.
+    // (It was refused before plans: a plan only gets stricter, so there is nothing a list could take away.)
+    expect(await sandboxWorker.start!(envOf(left), { ...work, id: "other-list", options: { repositories: ["https://github.com/acme/else"] } })).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repositories: ["https://github.com/acme/else"], seed: { others: ["https://github.com/acme/open"] }, plan: { repos: { "acme/core": { by: "anyone" }, "acme/open": { by: "anyone" }, "acme/else": { by: "anyone" } }, push: false } });
+    // The task that goes on: both repositories, still several, so nothing of the chat's link (linked to the first) is asked for.
+    const next = fixture();
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.start({ id: "next-two", prompt: "go on", brain: "t:chat:oc_1", seed: starts.at(-2).seed, plan: starts.at(-2).plan });
+    expect(await next.task.repositories()).toEqual(["acme/core", "acme/open"]);
+    await next.task.githubToken();
+    await next.task.githubFetchToken();
+    await next.task.githubReadToken();
+    expect(linkAsks).toEqual([]);
+    // Work that was lent a person's leaves nothing to go on from, as ever.
+    const { task } = await lentTask();
+    expect(await task.snapshot()).toMatchObject({ lent: true });
+  });
+
+  it("goes on, in the repository's own conversation, under what the work was handed over under, also where its first round read nothing with it", async () => {
+    const earlier = fixture();
+    Object.assign((earlier.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await earlier.task.start({ id: "own-first", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    // (A new one in that conversation is lent its credential.)
+    const fresh = fixture();
+    Object.assign((fresh.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await fresh.task.start({ id: "own-fresh", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    expect(await fresh.task.githubFetchToken()).toBe("dev-token");
+    // The first ends having read with nothing of it.
+    ended(earlier.container, { code: "0", events: DONE });
+    await earlier.task.alarm();
+    const left = (await earlier.task.snapshot()) as any;
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    expect(await sandboxWorker.start!(envOf(left), { id: "own-next", brief: "go on", options: {}, brain: "t:repo:acme/core", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    const next = fixture();
+    Object.assign((next.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.start({ id: "own-next", prompt: "go on", brain: "t:repo:acme/core", seed: starts.at(-1).seed, plan: starts.at(-1).plan });
+    expect(await next.task.githubFetchToken()).toBe("dev-token");
+  });
+
+  it("goes on with every repository the earlier work had, whatever list is given again: replayed, left out or narrowed; one added goes beside them", async () => {
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", others: ["https://github.com/acme/open"], until: Date.now() + 3_600_000 };
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    const both = { seed: { repository: "https://github.com/acme/core", others: ["https://github.com/acme/open"] }, plan: { repos: { "acme/core": { by: "anyone" }, "acme/open": { by: "anyone" } }, push: false } };
+    // First given as the first and [the first, the other]: the same given again, the first alone (narrowed), or nothing:
+    // each goes on with the two, and nothing newly cloned. (Narrowed was refused before plans: a plan never loses one.)
+    const options = { repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/core", "https://github.com/acme/open"] };
+    for (const [id, given] of [["same-args", options], ["narrowed-args", { ...options, repositories: ["https://github.com/acme/core"] }], ["omitted-args", {}]] as const) {
+      expect(await sandboxWorker.start!(envOf(left), { id, brief: "go on", options: given, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+      expect(starts.at(-1)).toMatchObject(both);
+      expect(starts.at(-1).repositories).toBeUndefined();
+    }
+    // Another added: beside the two, read as anyone would (whether anyone can is the Brain's preparation to find out first).
+    expect(await sandboxWorker.start!(envOf(left), { id: "other-args", brief: "go on", options: { ...options, repositories: ["https://github.com/acme/else"] }, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repositories: ["https://github.com/acme/else"], plan: { repos: { ...both.plan.repos, "acme/else": { by: "anyone" } } } });
+  });
+
+  it("starts anew, lent the asker's, over every repository, where going on needs their authorisation: nothing of what was left goes with it", async () => {
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    const lend = { ...LEND, v: 2, brain: "t:user:ou_1", others: [{ repo: "acme/infra", repo_id: 103, installation: "77", ref: 7 }] };
+    const work = { brief: "go on", brain: "t:user:ou_1", by: "ou_1", continue_from: "earlier", lend };
+    // Earlier work that read with theirs, on two; going on adds a third: started on all three, lent, with no seed.
+    // (Refused before plans: nothing is kept of such work.)
+    expect(await sandboxWorker.start!(envOf({ lent: true, repositories: ["https://github.com/acme/core", "https://github.com/acme/site"] }), { ...work, id: "anew-lent", options: { repositories: ["https://github.com/acme/infra"] } } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/site", "https://github.com/acme/infra"], lend, plan: { repos: { "acme/core": { by: "person" }, "acme/site": { by: "anyone" }, "acme/infra": { by: "person" } }, push: false } });
+    expect(starts.at(-1).seed).toBeUndefined();
+    // Earlier work read as anyone would, with a private one added (so prepared lent): the same. (Refused before plans.)
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", until: Date.now() + 3_600_000, plan: { repos: { "acme/core": { by: "anyone" } }, push: false } };
+    expect(await sandboxWorker.start!(envOf(left), { ...work, id: "anew-added", options: { repositories: ["https://github.com/acme/infra"] } } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"], lend });
+    expect(starts.at(-1).seed).toBeUndefined();
+    // Earlier work that read with theirs, and nothing lent now (every one public now, as its preparation found): started
+    // anew all the same, in an empty sandbox, read as anyone would. (Refused at 4714843: review of 4714843, 4.)
+    expect(await sandboxWorker.start!(envOf({ lent: true, repositories: ["https://github.com/acme/core"] }), { ...work, lend: undefined, id: "anew-unlent", options: {} } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repository: "https://github.com/acme/core", plan: { repos: { "acme/core": { by: "anyone" } }, push: false } });
+    expect(starts.at(-1).seed).toBeUndefined();
+    expect(starts.at(-1).lend).toBeUndefined();
+  });
+
+  it("goes on with the first alone, after work on it and another, in a chat linked to the first: never under the link", async () => {
+    linkAsks.length = 0;
+    const starts: any[] = [];
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", others: ["https://github.com/acme/open"], until: Date.now() + 3_600_000, under: undefined, plan: { repos: { "acme/core": { by: "anyone" }, "acme/open": { by: "anyone" } }, push: false } };
+    const env = { TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => left } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } } as never;
+    // (Even handed the chat's link by the Brain, as work on that one alone would be.)
+    const chat = { v: 1, kind: "github-chat", scope: "t:chat:oc_1", repo: "acme/core", under: "link:v1" };
+    expect(await sandboxWorker.start!(env, { id: "first-alone", brief: "go on", options: { repository: "https://github.com/acme/core" }, brain: "t:chat:oc_1", continue_from: "earlier", lend: chat } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1).plan).toEqual({ repos: { "acme/core": { by: "anyone" }, "acme/open": { by: "anyone" } }, push: false });
+    const next = fixture();
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.start({ ...starts.at(-1), prompt: "go on" });
+    expect(await next.task.githubToken()).toBeUndefined();
+    expect(await next.task.githubFetchToken()).toBeUndefined();
+    expect(await next.task.githubReadToken()).toBeUndefined();
+    expect(linkAsks).toEqual([]);
+  });
+
+  it("reads work handed over as no one in particular, in a chat, as that for as long as it runs: a link made meanwhile is not taken up", async () => {
+    linkAsks.length = 0;
+    const { task } = fixture();
+    await task.start({ id: "anon", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    // (The chat is set up for it after the work began.)
+    await task.githubToken();
+    await task.githubFetchToken();
+    await task.githubReadToken();
+    expect(linkAsks).toEqual([]);
+  });
+
+  it("clones each repository once, whatever case or ending it was given with", async () => {
+    const { task, container } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    await task.start({ id: "once", prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/Acme/Core.git", "https://github.com/acme/infra", "https://github.com/ACME/infra.git"] });
+    expect(commands.map((each) => each.join(" ")).filter((each) => each.startsWith("git clone"))).toHaveLength(2);
+    expect(await task.repositories()).toEqual(["acme/core", "acme/infra"]);
+  });
+
+  it("is given several repositories: clones each beside the first, tells the agent where, and reads each with its own credential", async () => {
+    const { task, container } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    lending.asked.length = 0;
+    lending.answer = async () => "ghu_person";
+    const lend = { ...LEND, v: 2, brain: "t:chat:oc_1", chat: "oc_1", others: [{ repo: "acme/infra", repo_id: 103, installation: "77", ref: 7 }] };
+    await task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra", "https://github.com/acme/open"], lend });
+    const flat = commands.map((each) => each.join(" "));
+    expect(flat.filter((each) => each.startsWith("git clone"))).toEqual([
+      expect.stringMatching(/acme\/core .*\/repo$/),
+      expect.stringMatching(/acme\/infra .*\/acme__infra$/),
+      expect.stringMatching(/acme\/open .*\/acme__open$/),
+    ]);
+    expect(flat.find((each) => each.includes("--append-system-prompt"))).toMatch(/acme\/infra at \S+\/acme__infra/);
+    expect(await task.repositories()).toEqual(["acme/core", "acme/infra", "acme/open"]);
+    // Each lent repository its own token, asked for apart; one lent nothing is read as anyone would; one not given, nothing.
+    expect(await task.githubFetchToken("acme/infra")).toBe("ghu_person");
+    expect(lending.asked.at(-1)!.task).toMatchObject({ repo: "acme/infra" });
+    expect(await task.githubReadToken("acme/infra")).toBe("ghu_person");
+    expect(await task.githubFetchToken("acme/open")).toBeUndefined();
+    expect(await task.githubReadToken("acme/open")).toBeUndefined();
+    expect(await task.githubFetchToken("acme/secret")).toBeUndefined();
+  });
+
+  it("picks for each repository, first or not, what it was lent for that one: a public one is read as anyone would, whichever comes first", async () => {
+    for (const order of [["open", "core"], ["core", "open"]]) {
+      const { task } = fixture();
+      lending.asked.length = 0;
+      lending.answer = async () => "ghu_person";
+      // Lent the person's for acme/core alone; acme/open is public and needs nothing.
+      const lend = { ...LEND, v: 2, brain: "t:chat:oc_1", chat: "oc_1" };
+      const [first, ...rest] = order.map((name) => `https://github.com/acme/${name}`);
+      await task.start({ id: `fixture-${order[0]}`, prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: first, repositories: rest, lend });
+      expect(await task.githubFetchToken(order[0] === "open" ? undefined : "acme/open"), order.join(",")).toBeUndefined();
+      expect(await task.githubFetchToken("acme/open"), order.join(",")).toBeUndefined();
+      expect(await task.githubFetchToken(order[0] === "core" ? undefined : "acme/core"), order.join(",")).toBe("ghu_person");
+      expect(await task.githubReadToken("acme/open")).toBeUndefined();
+      expect(lending.asked.every((each) => each.task.repo === "acme/core")).toBe(true);
+    }
+  });
+
+  it("lends work lent a person's in a group, on one repository or several, nothing to push with and nothing of the chat's link, also once the chat is linked after it began", async () => {
+    linkAsks.length = 0;
+    for (const repositories of [undefined, ["https://github.com/acme/infra"]]) {
+      const { task } = fixture();
+      lending.answer = async () => "ghu_person";
+      const lend = { ...LEND, v: 2, brain: "t:chat:oc_linked", chat: "oc_linked" };
+      await task.start({ id: `group-lent-${repositories ? 2 : 1}`, prompt: "look", brain: "t:chat:oc_linked", requested_by: "ou_1", repository: "https://github.com/acme/core", ...(repositories ? { repositories } : {}), lend });
+      expect(await task.githubToken()).toBeUndefined();
+      expect(await task.githubToken()).toBeUndefined();
+      await task.githubFetchToken();
+      await task.githubReadToken();
+    }
+    expect(linkAsks).toEqual([]);
+  });
+
+  it("never lends work on several repositories a chat's link credential, nor work lent a person's, whatever the chat is set up for", async () => {
+    linkAsks.length = 0;
+    const plain = fixture();
+    await plain.task.start({ id: "several", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"] });
+    await plain.task.githubFetchToken();
+    await plain.task.githubReadToken();
+    await plain.task.githubToken();
+    const { task } = await lentTask();
+    await task.githubToken();
+    await task.githubReadToken("acme/other");
+    expect(linkAsks).toEqual([]);
+  });
+
   it("reads with what the connector hands it for each request, keeps none of it, and is lent nothing else by that", async () => {
     const { task, records } = await lentTask();
     expect(await task.githubFetchToken()).toBe("ghu_person");
@@ -891,10 +1103,10 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     expect(JSON.stringify([...records.values()])).not.toContain("ghu_person");
     // How it stands says nothing of what it was lent or by whom.
     expect(JSON.stringify(await task.status())).not.toMatch(/github-person|"lend"|"mark"|requested_by/);
-    // A push, and GitHub's API, are lent as ever: not from the person.
+    // A push is lent as ever: not from the person. Reading GitHub's API for that repository is (RFC #170): theirs, asked for apart.
     expect(await task.githubToken()).toBeUndefined();
-    expect(await task.githubReadToken()).toBeUndefined();
-    expect(lending.asked).toHaveLength(2);
+    expect(await task.githubReadToken()).toBe("ghu_person");
+    expect(lending.asked).toHaveLength(3);
     // No longer to be had, or it cannot be asked: the read is not to be made at all (which is not "none, as a stranger").
     lending.answer = async () => undefined;
     expect(await task.githubFetchToken()).toBe(false);
@@ -930,13 +1142,13 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     await task.callback("progress", state.token, { message: "reading" }).catch(() => undefined);
     await Promise.all(background);
     expect(backups.taken).toBe(0);
-    expect(await task.snapshot()).toBe("lent");
+    expect(await task.snapshot()).toMatchObject({ lent: true });
     ended(container, { code: "0", events: DONE });
     await task.alarm();
     expect(await task.status()).toMatchObject({ phase: "succeeded" });
     expect((await task.status() as any).checkpoint).toBeUndefined();
     expect(backups.taken).toBe(0);
-    expect(await task.snapshot()).toBe("lent");
+    expect(await task.snapshot()).toMatchObject({ lent: true });
   });
 
   it("ends, saying why, when what it was lent is gone: how it ended is written before its container is discarded, and it reads nothing after", async () => {
@@ -979,6 +1191,19 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
   });
 });
 
+describe("a sandbox task's tally of its searches", () => {
+  it("keeps more searches than it can tell apart against the repository they were of: one search of A, then forty of B (review of 9ac9218, 1)", async () => {
+    const { task, records } = fixture();
+    await task.start({ id: "fixture", prompt: "look", brain: "t:user:ou_1", repository: "https://github.com/acme/a", repositories: ["https://github.com/acme/b"] });
+    await task.noteGithubRead("search", 200, { read: true, of: "repo:acme/a x", page: 1, repo: "acme/a" });
+    for (let at = 0; at < 41; at++) await task.noteGithubRead("search", 200, { read: true, of: `repo:acme/b q${at}`, page: 1, repo: "acme/b" });
+    const search = records.get("state").github_reads.search;
+    expect(search.others).toBeUndefined();
+    expect(search.others_of).toEqual({ "acme/b": true });
+    expect(Object.values(search.each).filter((one: any) => one.repo === "acme/a")).toHaveLength(1);
+  });
+});
+
 describe("a sandbox task and the tenant's credential for its repository", () => {
   it("reads with one that can only read; where there is no such thing (no App), with the one there is", async () => {
     const { task, records } = fixture();
@@ -1003,10 +1228,10 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     let holds = true;
     // (meanwhile: something that happens just before that is answered.)
     let meanwhile: (() => void) | undefined;
-    // A task of a chat linked to its repository reads with the tenant's credential: under which link is kept from then on.
+    // A task handed over under a chat's link to its repository reads with the tenant's credential: under that link from then on.
     const made = fixture();
     Object.assign((made.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
-    await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
+    await made.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", lend: { v: 1, kind: "github-chat", scope: "t:chat:oc_1", repo: "acme/core", under: "link:v1" } });
     expect(await made.task.githubFetchToken()).toBe("dev-token");
     expect(made.records.get("state").credential_under).toBe("link:v1");
     // The link taken away, or taken away and made anew, while it runs: nothing more is lent, neither what it holds nor anything new, to read or to write.
@@ -1057,13 +1282,24 @@ describe("a sandbox task and the tenant's credential for its repository", () => 
     // link that was found first, and nothing is handed over or written down.
     const racing = fixture();
     Object.assign((racing.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
-    await racing.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core" });
-    // (The links are read once for one that reads, of which there is none here, and once for the one there is; then again as it is handed over.)
-    [gone, instead] = [2, [link("v2")]];
+    await racing.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", plan: { repos: { "acme/core": { by: "tenant", right: "link:v1" } }, push: true } });
+    // (The links are read once as it is asked for, and then again as it is handed over: by then the link is made anew.)
+    [gone, instead] = [1, [link("v2")]];
     expect(await racing.task.githubFetchToken()).toBeUndefined();
     expect(linked).toEqual([link("v2")]);
     expect(racing.records.get("state").credential_under).toBeUndefined();
     linked = [link("v1")];
+    // A task from before plans (none kept): read as anyone would, and the chat's links are not asked about at all.
+    // (Before plans it was lent by the rule of then, finding the link as it lent; it now fails closed: see plan.ts.)
+    const old = fixture();
+    Object.assign((old.task as any).env, { REGISTRY: registryOf, GITHUB_TOKEN: "dev-token" });
+    await old.task.start({ id: "fixture", prompt: "look", brain: "t:chat:oc_1", repository: "https://github.com/acme/core", plan: { repos: { "acme/core": { by: "tenant", right: "link:v1" } }, push: true } });
+    delete old.records.get("state").plan;
+    [gone, instead] = [1, []];
+    expect(await old.task.githubFetchToken()).toBeUndefined();
+    expect(await old.task.githubToken()).toBeUndefined();
+    expect(gone).toBe(1);
+    [gone, linked] = [undefined, [link("v1")]];
 
     // Asked, before what it came to is taken in, whether that right stands: by the task itself, of what it keeps.
     expect(await made.task.standsUnder()).toBe("holds");

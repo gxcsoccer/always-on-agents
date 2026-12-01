@@ -13,7 +13,8 @@ import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
-import { lendForStart, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
@@ -53,6 +54,8 @@ const world = {
   gitDown: false,
   appDown: false,
   issues: [] as { repo: string; number: number; html_url: string; title: string; body: string; user: { id: number }; state?: string; state_reason?: string }[],
+  /** Repositories one account in particular cannot see (whatever the others can), as "owner/name:account". */
+  hiddenFrom: new Set<string>(),
   /** Comments deleted on GitHub, by id. */
   deleted: new Set<number>(),
   /** Issues and comments GitHub answers 404 for although they are there (it does that at times), by "repo#number" or comment id. */
@@ -121,6 +124,7 @@ function installWorld() {
   world.searchLeaks = false;
   world.deleted.clear();
   world.hidden.clear();
+  world.hiddenFrom.clear();
   world.refuseWrite = false;
   world.noInline = false;
   world.searchRefused = "";
@@ -362,7 +366,7 @@ function installWorld() {
     }
     const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
-    if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+    if (!at || !repo || (!tenant && repo.private && (world.strangers.has(user!.account) || world.hiddenFrom.has(`${at[1].toLowerCase()}:${user!.account}`)))) return Response.json({ message: "Not Found" }, { status: 404 });
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (A person's look at a repository held off by the rate limit, where a test says.)
     const limit = !at[2] && !tenant ? world.throttled.get(`repo:${at[1].toLowerCase()}`) : undefined;
@@ -1579,7 +1583,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
         model.keep(before);
       }
     };
-    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, then });
+    const handed = (repo = PRIVATE, then: string[] | null = null) => call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${repo}`, link_chat: true, then });
     model.replies([handed()], [say("")]);
     await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
     // Told to wait; nothing written or started; the way in is put before the chat, where it was asked.
@@ -1810,7 +1814,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const room = fresh();
     const hers = ann.at(room);
     const his = bob.at(room);
-    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null });
+    const hand = (title: string) => call("hand_over", { worker: "sandbox", title, brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null });
     model.replies([hand("甲的")], [say("")]);
     await hers.says(`看下 ${PRIVATE}`);
     model.replies([hand("乙的")], [say("")]);
@@ -1850,7 +1854,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
     const ann = someone();
     const room = fresh();
     const hers = ann.at(room);
-    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null })], [say("")]);
     await hers.says(`看下 ${PRIVATE}`);
     const id = linkOn(hers.cards()[0]).pathname.split("/").pop()!;
     // The chat is set up for it by other means while the page is open: found linked, nothing announced, and what waited goes on.
@@ -1979,7 +1983,7 @@ describe("linking a group chat to a repository by oneself, in a browser", () => 
       admin(ann.account);
       const room = fresh();
       const hers = ann.at(room);
-      model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null })], [say("")]);
       await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
       const waited = toolOutputs()[0];
       expect(waited).toMatchObject({ waiting: true });
@@ -3053,7 +3057,27 @@ describe("doing for a person what they asked to have done once some work has bee
     expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
     expect(world.writes).toHaveLength(before);
     // One search, read from its first page to its last, with nothing found: opened, as her.
+    // A search of another repository of the work's that failed, or found more than GitHub gives, beside this one's read
+    // whole: this one's evidence stands (review of 174ed29, 3).
+    expect(await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/elsewhere": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE }, "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, cut: true, repo: "acme/elsewhere" } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    world.writes.pop();
+    // More searches of another repository than could be told apart, beside this one's read whole: this one's stands (review of 9ac9218, 1).
+    expect(await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/elsewhere": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    world.writes.pop();
+    // (Of this one, or of none said: not all told apart.)
+    expect((await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others_of: { "acme/core": true }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("more searches than were told apart");
+    expect((await tried({ search: { by_status: { "200": 41 }, read: 41, more: 0, none: 1, incomplete: 0, others: true, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("more searches than were told apart");
+    // (One failed of this one, or of none said: not all looked through.)
+    expect((await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, failed_of: { "acme/core": 1 }, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("refused or failed");
+    expect((await tried({ search: { by_status: { "503": 1, "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).error).toContain("refused or failed");
+    // A search of another repository of the work's, read whole: no evidence of this one (review of 4714843, 3).
+    expect((await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, repo: "acme/elsewhere" } } }, other: { by_status: {} } })).error).toContain("made no search of the repository's issues that was read");
+    expect(world.writes).toHaveLength(before);
     expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区 内部代号": { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    expect(world.writes).toHaveLength(before + 1);
+    // (And one said to be of this repository: the same.)
+    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    world.writes.pop();
     expect(world.writes).toHaveLength(before + 1);
     expect(world.writes.at(-1)).toMatchObject({ repo: PRIVATE });
     // (What was searched for is not kept with the event: only that a search was made, and how it fared.)
@@ -3800,6 +3824,277 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     await alone.settle();
   };
 
+  it("prepares work going on from earlier work over every repository it had and those added: as ever where those added are public; lent the asker's, to start anew, where one is private or the earlier read with theirs", async () => {
+    const ann = someone();
+    await authorised(ann);
+    world.repos.set("acme/docs", { id: 104, private: false, full_name: "acme/docs", members: [] });
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC) });
+    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] } };
+    // A public one added: as any going on, the worker's to look at (and what was left goes with it).
+    expect(await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url("acme/docs")] } }))).toEqual({ kind: "ordinary" });
+    // A private one added: theirs lent over every one, and the model told it starts anew.
+    const added = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }));
+    expect(added).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+    expect(lentRepos((added as { record: PersonLend }).record).map((each) => each.repo)).toEqual([PRIVATE]);
+    // Someone who has not authorised: asked to, as for any new work.
+    expect(await lendForStart(env as any, { ...about(someone(), PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }), call: "call_go_on" })).toMatchObject({ kind: "waiting", waiting: { on: "authorisation" } });
+    // Earlier work that read with theirs: prepared anew over what it was on, whatever list is given (none, here).
+    const lentEarlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(lentEarlier).start({ id: lentEarlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
+    const handedLent = { handed: { on: [{ repo: PRIVATE }] }, lend: await lent(ann) };
+    const again = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: lentEarlier, earlier: handedLent, options: {} }));
+    expect(again).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+    expect((again as { record: PersonLend }).record.repo).toBe(PRIVATE);
+  });
+
+  it("prepares going on from work still under way as it would once it has ended: a private one added is lent the asker's (review of 4714843, 1)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    const stub = (env as any).TASKS.getByName(earlier);
+    await stub.start({ id: earlier, repository: url(PUBLIC) });
+    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] } };
+    await stub.configure({ running: true });
+    const prepared = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 7, text: `接着看，加上 ${PRIVATE}，还有 ${PUBLIC}` }] }));
+    expect(prepared).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+  });
+
+  it("takes as named by the asker only what their own words name, not what earlier work of theirs was on (review of 4714843, 2)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
+    const handedEarlier = { handed: { on: [{ repo: PRIVATE }] }, lend: await lent(ann) };
+    // Going on with nothing of theirs naming it: refused, and the refusal says which to have them name.
+    const unnamed = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(unnamed).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
+    // Named in their own words of the last day (or the message they replied to): as ever.
+    const named = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }));
+    expect(named).toMatchObject({ kind: "bound" });
+    // Lent theirs before on a message of theirs naming it (kept with the earlier work, by its reference): that message
+    // names it still, and it is lent on that one (review of 9ac9218, 2).
+    const inherited = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(inherited).toMatchObject({ kind: "bound", record: { repo: PRIVATE, ref: 3 } });
+    // Whether it may be read with theirs is asked of GitHub as them at every use: once they can no longer see it (whatever
+    // the name now means), nothing is lent for it.
+    const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), repo: PRIVATE };
+    const record = (inherited as { record: PersonLend }).record;
+    expect(await lentToken(env as any, record, work)).toMatch(/^ghu_/);
+    world.hiddenFrom.add(`${PRIVATE}:${ann.account}`);
+    expect(await lentToken(env as any, record, work)).toBeUndefined();
+    world.hiddenFrom.clear();
+  });
+
+  it("prepares going on from work handed over before what it is on was kept by what it was lent: as lent; and refuses where that cannot be told (review of b3738f3, 2)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const record = await lent(ann);
+    // Lent theirs, kept as it was then (no record of what it is on): lent again, anew, on the message it was lent on.
+    const before = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: "old-work", earlier: { lend: record }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(before).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work"), record: { repo: PRIVATE, ref: record.ref } });
+    // Bound to something that cannot be read as either: not taken for work anyone may read; refused, to be handed over anew.
+    const unreadable = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: "old-work", earlier: { lend: { v: 1, kind: "github-person" } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(unreadable).toMatchObject({ kind: "refused", reason: expect.stringMatching(/hand it over anew/i) });
+  });
+
+  it("gives every repository lent the asker's authorisation, in going on from earlier work, a message of theirs that names it (review of 174ed29, 2)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC) });
+    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] } };
+    // A public one not named: needs no naming. A private one named in their words of the last day: lent with that message.
+    const prepared = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
+    expect((prepared as { record: PersonLend }).record).toMatchObject({ repo: PRIVATE, ref: 4 });
+    expect((prepared as { record: PersonLend }).record.others).toBeUndefined();
+    // Where the public look at one says it is open, and the look of the organisation's own says it is not (two looks that
+    // disagree): it is not lent without a message of theirs naming it.
+    world.gitDown = true;
+    const unsure = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
+    world.gitDown = false;
+    const kept = (unsure as { record?: PersonLend }).record;
+    if (kept) expect([kept.ref, ...(kept.others ?? []).map((each) => each.ref)]).not.toContain(0);
+  });
+
+  it("goes on anonymously, anew, from work that read with the asker's authorisation where every repository is now public (review of 4714843, 4)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC), lend: { v: 1, kind: "github-person" } });
+    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] }, lend: await lent(ann) };
+    const prepared = await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, earlier: handedEarlier, options: {} }));
+    expect(prepared).toMatchObject({ kind: "ordinary", note: expect.stringContaining("started as new work") });
+  });
+
+  describe("in a group chat of the organisation's own (RFC #170)", () => {
+    const OTHER = "acme/infra";
+    const CHAT = "oc_lend_group";
+    beforeEach(() => void world.repos.set(OTHER, { id: 103, private: true, full_name: OTHER, members: [], installation: INSTALLED }));
+    /** The same work, asked in a group chat, naming the repositories given. */
+    const inGroup = (person: ReturnType<typeof someone>, repos: string[], chat = CHAT, extra: Record<string, unknown> = {}) =>
+      about(person, repos[0], { scope: { tenant: TENANT, kind: "chat", id: chat }, sessionKey: `chat:${chat}`, options: { repository: `https://github.com/${repos[0]}`, ...(repos.length > 1 ? { repositories: repos.slice(1).map((each) => `https://github.com/${each}`) } : {}), ...extra } }, { shared: true, said: [{ ref: 7, text: `确定运作的 Loop，给 ${repos.join(" 和 ")} 提 issue` }] });
+
+    it("lends the asker's own authorisation for the repositories they named, with no link and no card, one record for all of them", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const prepared = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE, OTHER]), call: "call_g1" });
+      expect(prepared.kind).toBe("bound");
+      const record = (prepared as { record: PersonLend; shared?: true }).record;
+      expect((prepared as { shared?: true }).shared).toBeUndefined();
+      expect(record).toMatchObject({ v: 2, kind: "github-person", person: ann.openId, repo: PRIVATE, repo_id: 102, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }), chat: CHAT, others: [{ repo: OTHER, repo_id: 103, installation: INSTALLED, ref: 7 }] });
+      // Nothing was asked of the chat (no link invitation).
+      expect(await registry().chatLinkInvited(TENANT, CHAT, PRIVATE, "link")).toBeFalsy();
+      // One anyone may read among them is read as ever, and needs nothing lent.
+      const mixed = await lendForStart(env as any, inGroup(ann, [PRIVATE, PUBLIC]));
+      expect((mixed as { record: PersonLend }).record.others).toBeUndefined();
+    });
+
+    it("asks the asker alone to authorise where they have not, and the work waits; never a link card unless a lasting one was asked for", async () => {
+      const ann = someone();
+      const prepared = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE]), call: "call_g2" });
+      expect(prepared).toMatchObject({ kind: "waiting", waiting: { on: "authorisation", privately: true } });
+      expect(await registry().chatLinkInvited(TENANT, CHAT, PRIVATE, "link")).toBeFalsy();
+      // Asked for lastingly: the way to a link, as before.
+      const linking = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE], CHAT, { link_chat: true }), call: "call_g3" });
+      expect(linking).toMatchObject({ kind: "waiting", waiting: { on: "link" } });
+    });
+
+    it("lends nothing in a chat with people from outside, and does not mix a chat's link into work on several repositories", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside");
+      const outside = await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside"));
+      expect(outside.kind).toBe("refused");
+      // Linked to one of them: one alone is worked on under the link; the two together are lent hers for each.
+      await registry().linkChatRepo(TENANT, "oc_lend_linked", PRIVATE);
+      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_linked"))).toMatchObject({ kind: "bound", shared: true, record: { kind: "github-chat" } });
+      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "bound", record: { kind: "github-person", others: [{ repo: OTHER }] } });
+    });
+
+    it("holds what was lent only while each repository is still the organisation's and still hers to see", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, members: [ann.account] });
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      expect(await lendHolds(env as any, record)).toBe("holds");
+      // She loses one of them.
+      world.strangers.add(ann.account);
+      expect(await lendHolds(env as any, record)).toBe("gone");
+      world.strangers.delete(ann.account);
+      // One leaves the tenant's installation.
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, installation: "99" });
+      expect(await lendHolds(env as any, record)).toBe("gone");
+      const guard = await sandboxWorker.guard!(env as any, record, { id: "w" });
+      expect(await lentHolds(env as any, { tenant: TENANT, kind: "chat", id: CHAT }, guard!.condition)).toEqual({ state: "gone" });
+      // And a condition answered for another tenant's chat is gone.
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, installation: INSTALLED });
+      expect(await lentHolds(env as any, { tenant: "another", kind: "chat", id: CHAT }, guard!.condition)).toEqual({ state: "gone" });
+    });
+
+    it("takes each repository once whatever case or ending it is written with, and takes link_chat only for one repository in a group", () => {
+      const group = { tenant: TENANT, kind: "chat" as const, id: CHAT };
+      const alone = { tenant: TENANT, kind: "user" as const, id: "ou_x" };
+      const repo = `https://github.com/${PRIVATE}`;
+      expect(() => sandboxWorker.accepts!({ repository: repo, repositories: [`https://github.com/${OTHER}`], link_chat: true }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, link_chat: true }, alone)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: null, link_chat: true }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/.." }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, repositories: ["https://github.com/./core"] }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, link_chat: true }, group)).not.toThrow();
+    });
+
+    it("hands no token for any of the repositories once the asker can no longer see one of them", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toMatch(/^ghu_/);
+      world.hiddenFrom.add(`${OTHER}:${ann.account}`);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+    });
+
+    it("turns away a chat with people from outside before asking anything of the organisation's repositories", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside_first");
+      world.reposDown = true;
+      const prepared = await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_first"));
+      world.reposDown = false;
+      expect(prepared.kind).toBe("refused");
+      expect((prepared as { reason: string }).reason).toContain("group chat of the organisation's own");
+    });
+
+    it("hands no token for a repository she can no longer see, however her authorisation stands", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, members: [ann.account] });
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      // She loses that one alone (the organisation still has it): nothing for it; the other still.
+      world.strangers.add(ann.account);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toBeUndefined();
+    });
+
+    it("reads a public repository as anyone would in a chat with people from outside, and lends nothing of a person's there", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside_public");
+      expect(await lendForStart(env as any, inGroup(ann, [PUBLIC], "oc_lend_outside_public"))).toEqual({ kind: "ordinary" });
+      expect((await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_public"))).kind).toBe("refused");
+    });
+
+    it("starts nothing on several repositories under a chat's link where she did not name them all: the link is for its one repository", async () => {
+      const ann = someone();
+      await authorised(ann);
+      await registry().linkChatRepo(TENANT, "oc_lend_half", PRIVATE);
+      const prepared = await lendForStart(env as any, about(ann, PRIVATE, { scope: { tenant: TENANT, kind: "chat", id: "oc_lend_half" }, sessionKey: "chat:oc_lend_half", options: { repository: `https://github.com/${PRIVATE}`, repositories: [`https://github.com/${OTHER}`] } }, { shared: true, said: [{ ref: 7, text: `看下 ${PRIVATE}` }] }));
+      expect(prepared.kind).toBe("refused");
+    });
+
+    it("hands each repository its own token, only in that chat while it is the organisation's own with her in it, and says what the work came to only while all of that stands", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const brain = scopeName({ tenant: TENANT, kind: "chat", id: CHAT });
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      // Not for a repository it was not lent for, nor in another conversation.
+      expect(await lentToken(env as any, record, { ...work, repo: SECRET })).toBeUndefined();
+      expect(await lentToken(env as any, record, { ...work, brain: scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), repo: PRIVATE })).toBeUndefined();
+      // What the work comes to is said under a condition the connector answers for.
+      const guard = await sandboxWorker.guard!(env as any, record, { id: work.id });
+      expect(guard).toEqual({ connector: "github", condition: expect.stringMatching(/^github\|lent\|/) });
+      const scope = { tenant: TENANT, kind: "chat" as const, id: CHAT };
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "holds", since: 0 });
+      // She can no longer see one of them: gone. Back: holds.
+      world.strangers.add(ann.account);
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.strangers.delete(ann.account);
+      // She leaves the chat: no token, and gone.
+      world.gone.add(`${CHAT}:${ann.openId}`);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.gone.delete(`${CHAT}:${ann.openId}`);
+      // Someone from outside joins: the same.
+      world.external.add(CHAT);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      world.external.delete(CHAT);
+      // Her authorisation is given up: gone.
+      await (await ann.grant()).drop();
+      expect(await lentHolds(env as any, scope, guard!.condition)).toEqual({ state: "gone" });
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+    });
+  });
+
   it("binds the work to their authorisation where they named a repository of the tenant's that is not public and can read it, and says on the strength of what", async () => {
     const ann = someone();
     await authorised(ann);
@@ -3826,8 +4121,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     const ann = someone();
     await authorised(ann);
     const ordinary = async (over: Record<string, unknown>, actor: Record<string, unknown> = {}, repo = PRIVATE) => expect(await lendForStart(env as any, about(ann, repo, over, actor)), JSON.stringify([over, actor, repo])).toEqual({ kind: "ordinary" });
-    // Where several people talk, however it is told.
-    await ordinary({ scope: { tenant: TENANT, kind: "chat", id: "oc_team" } });
+    // Where several people talk, however it is told, in their own scope. (A group chat of the organisation's own lends it:
+    // see "in a group chat of the organisation's own".)
     await ordinary({}, { shared: true });
     await ordinary({ sessionKey: "chat:oc_team" });
     // A private conversation, but not the one of the origin they were verified through.
@@ -3843,8 +4138,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     // A repository the model named and they did not; or one named as part of something else.
     await ordinary({}, { said: [{ ref: 7, text: "看下核心仓库的测试" }] });
     await ordinary({}, { said: [{ ref: 7, text: `看下 https://example.com/${PRIVATE}/x` }] });
-    // Going on from earlier work; no repository.
-    await ordinary({ continueFrom: "earlier" });
+    // Going on from earlier work, with no repository asked for (one asked for is prepared as for new work: see "prepares work going on").
+    await ordinary({ continueFrom: "earlier", options: {} });
     await ordinary({ options: { repository: null } });
     // Verified through another connector, whose origin happens to carry the same names: other people.
     await ordinary({ sessionKey: privateSessionKey("other", { app_id: CHAT_APP, tenant_key: ORG }) }, { connector: "other" });
@@ -4261,6 +4556,103 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(JSON.stringify(await rowsOf(alone.stub, "SELECT text FROM inbox WHERE source = 'worker'"))).not.toContain("时区");
     });
 
+    it("reads a private one the asker named with their authorisation in work at the end of a line of three, each put behind the one before (review of 174ed29, 1)", async () => {
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([call("hand_over", { worker: "sandbox", title: "一", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PUBLIC}`);
+      const first = toolOutputs().at(-1).work_id as string;
+      await (env as any).TASKS.getByName(first).configure({ running: true });
+      model.replies([call("hand_over", { worker: "sandbox", title: "二", brief: "接着看。", continue_from: first, repository: null, then: null })], [say("")]);
+      await alone.says("接着看");
+      const second = toolOutputs().at(-1);
+      expect(second).toMatchObject({ status: "queued" });
+      model.replies([call("hand_over", { worker: "sandbox", title: "三", brief: "再加上私有的。", continue_from: second.work_id, repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await alone.says(`然后接着第二个，把 ${PRIVATE} 也加上`);
+      const third = toolOutputs().at(-1);
+      expect(third).toMatchObject({ status: "queued", note: expect.stringContaining("started as new work") });
+      // The first ends; the second is started and ends; the third is started, lent theirs for the private one, anew.
+      await (env as any).TASKS.getByName(first).configure({});
+      model.replies([say("")], [say("")], [say("")], [say("")], [say("")], [say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "一好了。" });
+      await rest(alone.stub);
+      expect(await startsOf(second.work_id)).toHaveLength(1);
+      await alone.stub.taskEvent(second.work_id, 1, "result", { text: "二好了。" });
+      await rest(alone.stub);
+      const start = (await startsOf(third.work_id))[0]?.args;
+      expect(start).toMatchObject({ lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }), plan: { repos: { [PRIVATE]: { by: "person" } } } });
+      expect(start.seed).toBeUndefined();
+    });
+
+    it("keeps a private repository the asker named at the start read with their authorisation down a line of more than fifty pieces of work (review of 9ac9218, 2)", async () => {
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([call("hand_over", { worker: "sandbox", title: "0", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PRIVATE}`);
+      let last = toolOutputs().at(-1).work_id as string;
+      expect((await startsOf(last))[0].args.plan.repos[PRIVATE]).toEqual({ by: "person" });
+      // Each next one goes on from the one before, naming nothing: the repository was named only at the start.
+      for (let at = 1; at <= 52; at++) {
+        model.replies([say("")]);
+        await alone.stub.taskEvent(last, 1, "result", { text: `${at - 1} 好了。` });
+        await rest(alone.stub);
+        model.replies([call("hand_over", { worker: "sandbox", title: String(at), brief: "接着看。", continue_from: last, repository: null, then: null })], [say("")]);
+        await alone.says("接着看");
+        last = toolOutputs().at(-1).work_id as string;
+      }
+      const start = (await startsOf(last))[0]?.args;
+      expect(start).toMatchObject({ lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }), plan: { repos: { [PRIVATE]: { by: "person" } } } });
+    }, 120_000);
+
+    it("starts work going on from earlier work, with a private one added, once the asker has authorised: the request made again is still theirs (found on the local run)", async () => {
+      const ann = someone();
+      const alone = ann.at();
+      model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看它的构建。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PUBLIC} 的构建`);
+      const first = toolOutputs().at(-1).work_id as string;
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "构建正常。" });
+      await rest(alone.stub);
+      // Going on with a private one added: they are asked to authorise, and it waits.
+      model.replies([call("hand_over", { worker: "sandbox", title: "一起看", brief: "再加上私有的一起看。", continue_from: first, repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      const cards = alone.cards().length;
+      await alone.says(`接着看，把 ${PRIVATE} 也加上`);
+      expect(alone.cards().length).toBe(cards + 1);
+      expect(await startsOf(first)).toHaveLength(1);
+      // They authorise: the request is made again, for them, and the work is started anew, lent theirs.
+      model.replies([say("")], [say("")], [say("")]);
+      expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+      await alone.settle();
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running", note: expect.stringContaining("started as new work") });
+      const start = (await startsOf(next.work_id))[0]?.args;
+      expect(start).toMatchObject({ repositories: [`https://github.com/${PRIVATE}`], lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }) });
+      expect(start.seed).toBeUndefined();
+    });
+
+    it("puts work going on from work still under way, with a private one added, after it lent the asker's: started anew once that ends (review of 4714843, 1)", async () => {
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看它的构建。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PUBLIC} 的构建`);
+      const first = toolOutputs().at(-1).work_id as string;
+      // (Still under way, as the real task is: nothing left yet to go on from.)
+      await (env as any).TASKS.getByName(first).configure({ running: true });
+      model.replies([call("hand_over", { worker: "sandbox", title: "一起看", brief: "再加上私有的一起看。", continue_from: first, repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await alone.says(`接着看，把 ${PRIVATE} 也加上`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "queued", note: expect.stringContaining("started as new work") });
+      expect(await startsOf(next.work_id)).toEqual([]);
+      // The one before it ends well: this one is started, lent theirs, on both, with nothing of what was left.
+      await (env as any).TASKS.getByName(first).configure({});
+      model.replies([say("")], [say("")], [say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "构建正常。" });
+      await rest(alone.stub);
+      const [start] = await startsOf(next.work_id);
+      expect(start?.args).toMatchObject({ repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }) });
+      expect(start.args.seed).toBeUndefined();
+    });
+
     it("takes in what the work came to while the authorisation stands", async () => {
       const ann = someone();
       const alone = await authorised(ann);
@@ -4271,12 +4663,15 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await alone.stub.taskEvent(id, 1, "result", { text: "测试挂在时区上。" });
       await rest(alone.stub);
       expect((await rowsOf(alone.stub, "SELECT status, result FROM tasks WHERE id = ?", id))[0]).toMatchObject({ status: "succeeded", result: expect.stringContaining("时区") });
-      // Nothing goes on from it: asked to, the sandbox says why, and starts nothing.
+      // Going on from it starts anew (work read with their own authorisation keeps no files), lent theirs again over the
+      // same repository, with nothing of what was left; the model is told so. (It was refused before plans.)
       model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着把它修好。", continue_from: id, repository: null, then: null })], [say("")]);
       await alone.says("接着把它修好");
-      const after = await rowsOf(alone.stub, "SELECT id, status, result FROM tasks WHERE id != ?", id);
-      expect(JSON.stringify([toolOutputs(), after])).toContain("nothing is kept of such work to go on from");
-      for (const each of after) expect(await startsOf(each.id)).toEqual([]);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running", note: expect.stringContaining("started as new work") });
+      const start = (await startsOf(next.work_id))[0].args;
+      expect(start).toMatchObject({ repository: expect.stringContaining(PRIVATE), lend: expect.objectContaining({ kind: "github-person" }) });
+      expect(start.seed).toBeUndefined();
     });
   });
 });

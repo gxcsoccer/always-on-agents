@@ -1165,18 +1165,23 @@ function receipt(op: Op, name = op.repo): Record<string, unknown> | undefined {
 }
 
 /** Why what was counted of some work's searches of issues does not show that it looked through them all; nothing where it does. */
-function unsearched(reads: unknown): string | undefined {
-  const search = (reads as { search?: { each?: Record<string, { pages?: unknown; last?: unknown; incomplete?: unknown }>; others?: unknown } } | undefined)?.search;
-  const each = Object.values(search?.each ?? {});
+function unsearched(reads: unknown, repo: string): string | undefined {
+  const search = (reads as { search?: { each?: Record<string, { pages?: unknown; last?: unknown; incomplete?: unknown; repo?: unknown }>; others?: unknown } } | undefined)?.search;
+  // Only searches of that very repository show anything of it: work on several may have searched another. (One that does
+  // not say which was made by work on one repository, before it was said: of that one.)
+  const each = Object.values(search?.each ?? {}).filter((one) => one.repo === undefined || one.repo === repo);
   // A search that was refused, or failed, or was never answered is in no page that was read: it
   // is in the count of how the searches were answered. One such, and it was not all looked
   // through, whatever GitHub's reason (it answers 422 for what may not be seen, too). Only a
   // query the proxy itself turned away as not a query, before asking GitHub anything, was no
   // search: what it was put right into is what counts.
-  const by = Object.entries((search as { by_status?: Record<string, unknown> } | undefined)?.by_status ?? {});
-  if (by.some(([status, count]) => Number(count) > 0 && !/^2/.test(status) && status !== "rejected")) return "made a search that was refused or failed";
+  // (Of that repository, or of none said: one said to be of another says nothing of this one.)
+  const failed = Object.entries((search as { by_status?: Record<string, unknown> } | undefined)?.by_status ?? {}).reduce((sum, [status, count]) => sum + (!/^2/.test(status) && status !== "rejected" ? Number(count) || 0 : 0), 0);
+  const of = Object.entries((search as { failed_of?: Record<string, unknown> } | undefined)?.failed_of ?? {});
+  const elsewhere = of.reduce((sum, [where, count]) => sum + (where !== repo ? Number(count) || 0 : 0), 0);
+  if (failed - elsewhere > 0) return "made a search that was refused or failed";
   if (!search || each.length === 0) return "made no search of the repository's issues that was read";
-  if (search.others) return "made more searches than were told apart";
+  if (search.others || (search as { others_of?: Record<string, unknown> }).others_of?.[repo]) return "made more searches than were told apart";
   if (each.some((one) => one.incomplete === true)) return "made a search that was not complete";
   // More found than GitHub gives of one search: its pages are not all there is. To be asked more narrowly.
   if (each.some((one) => (one as { cut?: unknown }).cut === true)) return "made a search that found more than GitHub gives of one search (it has to be made narrower to be read through)";
@@ -1276,7 +1281,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       // not by what the worker says: there was a search; every one was complete and read from
       // its first page to its last. Anything short of that is "could not find out".
       if (kind === "issue" && context.after.only_if === "if_none_found") {
-        const short = unsearched((context.after.seen as { github_reads?: unknown } | undefined)?.github_reads);
+        const short = unsearched((context.after.seen as { github_reads?: unknown } | undefined)?.github_reads, repo);
         if (short) return { error: `the work ${short}, so it has not shown that there is no such issue; nothing was created. Tell the person what it did find and that it could not be found out whether there is one already; they can ask again` };
       }
     }
