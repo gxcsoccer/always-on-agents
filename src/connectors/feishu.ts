@@ -834,10 +834,12 @@ export async function decrypt(encryptKey: string, ciphertext: string): Promise<s
 export function asideFeishu(origin: Record<string, string>, person: string, from: Target): Target | undefined {
   const { app_id: appId, chat_id: chatId } = from.address;
   if (from.connector !== "feishu" || !chatId || !appId || appId !== origin.app_id || !person) return undefined;
-  // Feishu shows a card to one member of a chat only in the chat itself, not inside a topic: there it goes to them directly.
-  // Only where the address says it is a plain message in a chat (the message it was, and no topic): where it does not
-  // say, it is not known to be such a place, and it goes to them directly.
-  if (from.address.thread === "1" || !from.address.message_id) return undefined;
+  // Feishu shows a card to one member of a chat only in the chat itself, not inside a topic. So: to them directly from
+  // the first where the address says it is a topic (a post in one, or a chat of that kind), or is not a message in a
+  // chat at all (no message to tell from). Otherwise it is tried there first, and where Feishu refuses it, it goes to
+  // them directly, once (see Requests.shown).
+  const { thread, message_id: messageId, chat_mode: mode, chat_type: kind } = from.address;
+  if (thread === "1" || mode === "topic" || kind === "topic" || !messageId) return undefined;
   return { connector: "feishu", address: { app_id: appId, chat_id: chatId, visible_to: person } };
 }
 

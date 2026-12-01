@@ -871,6 +871,25 @@ describe("keeping a request that has to wait", () => {
       await asking(({ requests }) => expect(requests.told("call_1")).toBe(false));
     });
 
+    it("counts a second request as told where it comes to wait on a way in already seen to arrive there for the same person in the same place, and not otherwise (review of abbe63f, 1)", async () => {
+      await asking(({ requests, store, run, message }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', sent_at = 1 WHERE idem = 'invite:grant_1.nonce'");
+        requests.shown(invite() as never, "reached");
+        const said = message("再读一篇", {}, "r2");
+        requests.wait(run("r2"), { ...acting, events: { said: [said], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, privately: true });
+        expect(requests.told("call_2")).toBe(true);
+      });
+      // The same way in, arrived somewhere else than where this one would be shown (another chat): not told by it.
+      await asking(({ requests, store, run, message }, invite) => {
+        store.sql.exec("UPDATE outbox SET status = 'sent', sent_at = 1, target = ? WHERE idem = 'invite:grant_1.nonce'", JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", visible_to: "ou_1" } }));
+        requests.shown({ ...invite(), target: JSON.stringify({ connector: "feishu", address: { app_id: "cli_1", chat_id: "oc_other", visible_to: "ou_1" } }) } as never, "reached");
+        expect(requests.told("call_1")).toBe(false);
+        const said = message("再读一篇", {}, "r2");
+        requests.wait(run("r2"), { ...acting, events: { said: [said], recent: [] } }, "call_2", "feishu_read_document", { ...waiting, privately: true });
+        expect(requests.told("call_2")).toBe(false);
+      });
+    });
+
     it("drops whom a draft was to remind with the draft's words, whoever writes in their place", async () => {
       await asking(({ requests, store, kept }) => {
         store.sql.exec("UPDATE continuations SET status = 'resuming', run_id = 'r1' WHERE id = 'call_1'");

@@ -479,6 +479,12 @@ describe("showing something to one member of a chat", () => {
     // has; a topic would say so): not known to be a place that can show it to one member, so it goes to them directly
     // (review of 7f6c5e7, 2). Never the address itself: an address of that shape may be a group's.
     expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1" } })).toBeUndefined();
+    // Where what it was written in is said to be a topic chat, by whatever names its kind: to them directly from the
+    // first (review of abbe63f, 2). Where nothing says, it is tried there first, and Feishu's refusal sends it to them
+    // directly, once (see Requests.shown).
+    expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1", chat_mode: "topic" } })).toBeUndefined();
+    expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1", chat_type: "topic" } })).toBeUndefined();
+    expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1", chat_type: "group" } })).toEqual({ connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", visible_to: "ou_alice" } });
     // Not for another app's chat, nor without knowing whom.
     expect(asideFeishu({ app_id: "cli_other", tenant_key: "t" }, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1" } })).toBeUndefined();
   });

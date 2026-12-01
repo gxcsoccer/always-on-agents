@@ -272,8 +272,8 @@ export class Requests implements Wakes {
         // (And what kind of thing it waits on now, for the words it is spoken of in: see `#line`.)
         // (And where they are reached directly, kept only for a way in shown where they asked: this one may be shown
         // otherwise than the one before it was.)
-        const { directly: _before, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
-        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), on: waiting.on });
+        const { directly: _before, here: _was, ...kept } = JSON.parse(existing.events) as Record<string, unknown>;
+        const events = JSON.stringify({ ...kept, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on });
         this.#s.sql.exec("UPDATE continuations SET status = 'waiting', subject = ?, condition = ?, generation = ?, interaction = ?, until = ?, direct = ?, claimed_at = NULL, check_at = NULL, events = ? WHERE id = ?", waiting.subject, waiting.condition, waiting.generation, waiting.interaction, waiting.until, where, events, id);
       } else {
         const basis = made ?? this.basis(run.id);
@@ -287,7 +287,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), on: waiting.on }),
+          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -322,7 +322,7 @@ export class Requests implements Wakes {
       // arrived. One that may have (kept as unverified) is not sent a second time. A time it
       // was told not to be sent before still holds.
       // (Not one that has since gone to the person directly: that one stands for it from then on.)
-      const moved = this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", `invite:${waiting.interaction}:direct`)[0];
+      const moved = this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}:direct`)[0];
       if (moved && aside) this.#s.sql.exec("UPDATE continuations SET direct = 1 WHERE id = ?", id);
       const again = !moved && this.#s.rows("UPDATE outbox SET status = 'pending', attempts = 0, next_at = MAX(next_at, ?), error = NULL WHERE idem = ? AND status IN ('void', 'dead') AND uncertain = 0 RETURNING id", Date.now(), `invite:${waiting.interaction}`).length > 0;
       // It is being tried again: word of how the earlier try went is no longer true, and is
@@ -332,11 +332,11 @@ export class Requests implements Wakes {
       if (again) this.#s.sql.exec("UPDATE outbox SET status = CASE WHEN uncertain = 0 THEN 'void' ELSE 'unverified' END WHERE idem LIKE 'invited:%' AND status = 'pending' AND json_valid(substr(idem, 9)) AND json_extract(substr(idem, 9), '$[0]') = ?", waiting.interaction);
       // The way in may be one already sent for an earlier request: how that went is known, and is said now.
       if (aside) {
-        const sent = moved?.status ?? this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0]?.status;
+        const sent = moved ?? this.#s.rows<{ status: string; target: string }>("SELECT status, target FROM outbox WHERE idem = ?", `invite:${waiting.interaction}`)[0];
         if (moved) now.direct = 1;
-        if (sent === "sent") this.#tell(now, "reached");
-        else if (sent === "dead") this.#tell(now, "failed");
-        else if (sent === "unverified") this.#tell(now, "unknown");
+        if (sent?.status === "sent") this.#tell(now, "reached", sent.target);
+        else if (sent?.status === "dead") this.#tell(now, "failed", sent.target);
+        else if (sent?.status === "unverified") this.#tell(now, "unknown", sent.target);
       }
       // The condition may already hold (the person used an earlier invitation a moment ago): ask.
       this.hint(now, `asked:${waiting.interaction}`);
@@ -374,9 +374,6 @@ export class Requests implements Wakes {
     // directly instead. Once: from then on it is a way in sent somewhere else, and how that
     // goes is said as for any such. The one that failed is left as it is.
     const original = String(row.idem) === `invite:${row.interaction}`;
-    // Shown where they asked and arrived there: that conversation has told them of the request, and stays having told
-    // them, whatever it comes to wait on next (kept with the request: see told).
-    if (how === "reached" && original) this.#s.sql.exec("UPDATE continuations SET events = json_set(events, '$.told', 1) WHERE interaction = ? AND status = 'waiting' AND direct = 2", row.interaction);
     const directly = (waiting: Continuation) => (JSON.parse(waiting.events) as { directly?: Target }).directly !== undefined;
     for (const waiting of this.#s.rows<Continuation>("SELECT * FROM continuations WHERE interaction = ? AND status = 'waiting' AND direct IN (1, 2)", row.interaction)) {
       // One with somewhere to go directly is on its way there, now or at the next look: what
@@ -386,7 +383,7 @@ export class Requests implements Wakes {
         continue;
       }
       if (original && waiting.direct === 1 && directly(waiting)) continue;
-      this.#tell(waiting, how);
+      this.#tell(waiting, how, String(row.target));
     }
     // It may now be before nobody at all (certainly not arrived, and on its way to them nowhere else): looked at.
     if (how === "failed") this.#b.waitUntil(this.#mayBeUnshown(row.interaction));
@@ -534,7 +531,12 @@ export class Requests implements Wakes {
     return ({ invite: "confirm", invitedElsewhere: "confirmElsewhere", inviteNotSent: "confirmNotSent", inviteNotShown: "confirmNotShown", inviteUnknownHere: "confirmUnknownHere", inviteUnknown: "confirmUnknown" } as const)[which];
   }
 
-  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown"): void {
+  #tell(waiting: Continuation, how: "reached" | "failed" | "unknown", target: string): void {
+    // A way in that arrived where this request is shown, to its person in its place (as it was placed: see wait): that
+    // conversation has told them of it, and stays having told them, whatever it comes to wait on next (see told).
+    if (how === "reached" && waiting.direct === 2 && (JSON.parse(waiting.events) as { here?: string }).here === target) {
+      this.#s.sql.exec("UPDATE continuations SET events = json_set(events, '$.told', 1) WHERE id = ?", waiting.id);
+    }
     // Put under the message that asked, where that can be told; under a guess, not at all.
     const on = JSON.parse(waiting.events) as { said: number[]; bound?: number[] };
     const said = on.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${on.said.map(() => "?").join(",")}) ORDER BY id`, ...on.said);
