@@ -248,6 +248,25 @@ export class Tasks implements Wakes {
     return { ...(kept ? { handed: JSON.parse(kept.handed) as unknown } : {}), ...(lend ? { lend: JSON.parse(lend.record) as unknown } : {}) };
   }
 
+  /**
+   * The worker's own look at a hand-over that was kept waiting, as it would look at it if it were made now: with what was
+   * kept of the call, for the one person it was kept for, on the messages it was made in. Nothing is written or started:
+   * this says only what making it again would come to (see Requests.resume). Undefined where there is nothing to ask
+   * (no such worker any more, or one that does not look).
+   */
+  async prepareAgain(sessionKey: string, call: { key: string; args: Record<string, unknown> }, actor: Actor): Promise<Prepared | Error | undefined> {
+    const offered = this.#b.workerNamed(String(call.args.worker ?? ""));
+    if (!offered?.start || !offered.prepareStart) return undefined;
+    const from = typeof call.args.continue_from === "string" ? call.args.continue_from : null;
+    try {
+      const mine = own(offered, call.args);
+      offered.accepts?.(mine, this.#s.scope());
+      return await offered.prepareStart(this.#b.env, { scope: this.#s.scope(), sessionKey, by: actor.person, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), actor, call: call.key, look: true });
+    } catch (err) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string, people: string[]): Row {
     const earlier = this.#s.rows<Row>("SELECT worker, session_key, status, requested_by FROM tasks WHERE id = ?", from)[0];
     // Whose it was: the one person who asked for it, and it is theirs alone to go on from. Being in the same conversation is not enough.

@@ -826,3 +826,4 @@ export function eligibleSource(reads: Read[], acting: Acting | undefined, toolsO
   });
   return eligible.length === 1 ? eligible[0] : undefined;
 }
+

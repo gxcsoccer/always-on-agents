@@ -34,7 +34,7 @@ import { Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
-import { type Continuation, Requests } from "./requests";
+import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
@@ -216,6 +216,16 @@ export class BrainAgent extends DurableObject<Env> {
       closeInvitation: (target, receipt, interaction, how) => closeInvitation(this.env, target, receipt, interaction, how),
       unshown: (interaction) => unshown(this.env, interaction),
       waitUntil: (promise) => this.ctx.waitUntil(promise),
+      // (A hand-over's is its worker's look at it, for the person it was kept for, on the messages it was made in.)
+      prepareAgain: async (record, acting, basis) => {
+        if (record.tool !== HAND_OVER) return undefined;
+        const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
+        if (!session) return undefined;
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])) };
+        const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
+        if (prepared === undefined || prepared instanceof Error) return undefined;
+        return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
+      },
     });
     this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side];
     migrate(ctx.storage);
