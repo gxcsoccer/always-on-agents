@@ -313,17 +313,28 @@ describe("git over the proxy", () => {
     expect(forwarded).toHaveLength(0);
   });
 
-  it("pushes only to the work's own branches, deletes none, and keeps what GitHub said it took (docs/design/draft-prs.zh-CN.md)", async () => {
-    const { send, recorded } = await proxyFor({ repository: "acme/demo", branchPrefix: "agent/", verdicts: [{ state: "allow", reason: "ok" }] } as never);
-    // Another branch, or deleting one: refused before anyone is asked.
-    expect((await push(send, "acme/demo", pushBody(`${A} ${B} refs/heads/main`))).status).toBe(403);
-    expect((await push(send, "acme/demo", pushBody(`${A} ${"0".repeat(40)} refs/heads/agent/x`))).status).toBe(403);
+  it("pushes only to the work's own one branch, deletes it never, and keeps what GitHub's report said of that ref (docs/design/draft-prs.zh-CN.md)", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", branch: "agent/abc12345-fix", verdicts: [{ state: "allow", reason: "ok" }, { state: "allow", reason: "ok" }, { state: "allow", reason: "ok" }] } as never);
+    const own = "refs/heads/agent/abc12345-fix";
+    // Another branch (another task's under the same prefix too), two at once, or deleting its own: refused before anyone is asked.
+    for (const body of [pushBody(`${A} ${B} refs/heads/main`), pushBody(`${A} ${B} refs/heads/agent/other-task`), pushBody(`${A} ${B} ${own}`, `${A} ${B} refs/heads/agent/x`), pushBody(`${A} ${"0".repeat(40)} ${own}`)]) expect((await push(send, "acme/demo", body)).status).toBe(403);
     expect(await recorded("authorize")).toEqual([]);
     expect(forwarded).toEqual([]);
-    // Its own branch: asked, sent, and what GitHub said "ok" of kept; what it refused is not.
-    answers.push(() => new Response(`0030\x01000eunpack ok\n0019ok refs/heads/agent/x-1\n0024ng refs/heads/agent/y rejected\n0000`));
-    expect((await push(send, "acme/demo", pushBody(`${A} ${B} refs/heads/agent/x-1`, `${A} ${B} refs/heads/agent/y`))).status).toBe(200);
-    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", accepted: [{ ref: "refs/heads/agent/x-1", sha: B }] }]);
+    const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
+    const banded = (...lines: string[]) => {
+      const inner = `${lines.map(pkt).join("")}0000`;
+      return `${pkt(`\x01${inner}`)}0000`;
+    };
+    // Taken, as its report says of that ref (in side-band, as git asks for it): kept, as sure.
+    answers.push(() => new Response(banded("unpack ok\n", `ok ${own}\n`)));
+    expect((await push(send, "acme/demo", pushBody(`${A} ${B} ${own}`))).status).toBe(200);
+    // Refused by GitHub: nothing kept.
+    answers.push(() => new Response(banded("unpack ok\n", `ng ${own} non-fast-forward\n`)));
+    await push(send, "acme/demo", pushBody(`${B} ${A} ${own}`));
+    // No report that says: kept, as not known.
+    answers.push(() => new Response("upstream ok"));
+    await push(send, "acme/demo", pushBody(`${B} ${"c".repeat(40)} ${own}`));
+    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", sha: B, sure: true }, { repo: "acme/demo", sha: "c".repeat(40), sure: false }]);
   });
 
   it("pushes to another repository of the work's under that one's own credential, and to none it was not given leave for; withdrawn, it sends nothing", async () => {

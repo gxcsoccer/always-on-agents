@@ -291,6 +291,11 @@ describe("the Feishu webhook endpoint", () => {
     // Filed: the person is told so.
     const filed = await handleFeishuWebhook(await request(press("deny")), env as any, appId);
     expect(((await filed.json()) as any).toast).toMatchObject({ type: "info" });
+    // The button of a card from before (approve for the rest of the task): taken as this one approval, and said so plainly
+    // (review of f9c58eb, 2).
+    const old = ((await (await handleFeishuWebhook(await request(press("approve_all")), env as any, appId)).json()) as any).toast;
+    expect(old.content).toContain("只这一次");
+    expect(old.content).not.toContain("不再问");
     // The store fails: a refusal must not be reported as received.
     const broken = { ...(env as any), BRAIN: { getByName: () => ({ ingest: () => Promise.reject(new Error("storage is unavailable")) }) } };
     const lost = await handleFeishuWebhook(await request(press("deny")), broken, appId);

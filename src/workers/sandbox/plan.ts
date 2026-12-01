@@ -46,6 +46,16 @@ export function publishes(plan: Plan, repo: string): "tenant" | "person" | undef
   return source?.by === "person" && source.publish ? "person" : undefined;
 }
 
+/**
+ * Work going on anew from earlier work (with nothing of what was left: read with the asker's own authorisation), as
+ * prepared now, and never published to more than the earlier work could be: of each repository the earlier was on, it
+ * may be pushed to only if the earlier's could. Those newly asked for are as prepared.
+ */
+export function narrow(later: Plan, earlier: Plan): Plan {
+  const repos = Object.fromEntries(Object.entries(later.repos).map(([repo, source]) => [repo, source.by === "person" && source.publish && repo in earlier.repos && publishes(earlier, repo) === undefined ? ({ by: "person" } as const) : source]));
+  return strict({ repos, push: later.push });
+}
+
 /** Work going on from earlier work: every repository it had, as it had it, and those newly asked for, as prepared; never less strict. */
 export function merge(earlier: Plan, later: Plan): Plan {
   // (Push as the earlier had it: once there is more than one repository, strict takes it away.)

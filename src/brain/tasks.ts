@@ -11,7 +11,7 @@ import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWai
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
 import type { registry } from "../registry";
-import { type RefUpdate, standingEligible } from "../workers/questions";
+import type { RefUpdate } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
 import type { Actor, Handed, Prepared } from "../workers/types";
@@ -19,7 +19,7 @@ import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { decidingReply, speaksAgainst, wantsStanding } from "./approval";
+import { decidingReply, speaksAgainst } from "./approval";
 import type { Revisions } from "./revisions";
 import { DEFAULT_LIMITS, type Limits, limitsFrom } from "../limits";
 import { type BrainStore, type InboxRow, type Row, type RunRow, TERMINAL_TASK, type Wakes } from "./store";
@@ -650,7 +650,7 @@ export class Tasks implements Wakes {
     const start = (): Promise<Started | undefined> => {
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
-      return within(worker.start!(this.#b.env, { id: task.id, brief, options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
+      return within(worker.start!(this.#b.env, { id: task.id, brief, title: String(task.title ?? ""), options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
     };
     const heard = () => this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0].status !== "dispatching" || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0;
     let started: Started | undefined = await start();
@@ -940,7 +940,7 @@ export class Tasks implements Wakes {
       }
       let answer: Started | undefined;
       try {
-        answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
+        answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), title: String(task.title ?? ""), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
       } catch {
         answer = undefined;
       }
@@ -1249,16 +1249,12 @@ export class Tasks implements Wakes {
       const held = intent;
       {
         const approver = this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE id = ?", held.deciding_event)[0];
-        const on = this.#repositoryOf(taskId);
-        const asksAbout = JSON.parse(task.pending) as { resource?: unknown; source?: string };
-        const sharedPush = this.#s.scope().kind !== "user" && asksAbout.source === "proxy";
-        const told = typeof asksAbout.resource === "string" && asksAbout.resource.toLowerCase() === on;
         // Still the person they were known as, where they were known only by their own connecting.
         const still = !byConnected ? true : approver ? await this.#b.stillIs(approver, JSON.parse(approver.principal) as Principal).catch(() => "unknown" as const) : false;
         if (still === "unknown") throw new Error("it could not be found out just now whether whoever approved is still connected here as they were; nothing more was sent. Call this tool again in a little while");
-        // And, for a push where several people talk, still allowed to write there.
-        const may = still !== true ? "no" : !sharedPush ? "yes" : approver && on !== "" && told && this.#b.saysWhoWrites(approver.source) ? await (this.#b.writes(approver, JSON.parse(approver.principal) as Principal, on) ?? Promise.resolve("unknown" as const)).catch(() => "unknown" as const) : "no";
-        if (may === "unknown") throw new Error("GitHub could not be asked just now whether whoever approved this push may still write to that repository; nothing more was sent. Call this tool again in a little while");
+        // And, for a push: still the person who asked for the work (nobody else approves its pushes).
+        const asksAbout = JSON.parse(task.pending) as { source?: string };
+        const may = still !== true ? "no" : asksAbout.source !== "proxy" || (approver && task.requested_by !== null && (JSON.parse(approver.principal) as Principal).id === task.requested_by) ? "yes" : "no";
         // Asking took time: looked at again as things are stored now.
         if (!unchanged()) throw new Error(CHANGED);
         if (questionTouched()) throw new Error(QUESTION_CHANGED);
@@ -1285,11 +1281,10 @@ export class Tasks implements Wakes {
       // A question posted where it can be edited has to be the one just confirmed unchanged.
       if (decision === "allow" && asked.receipt && pending.ask !== confirmedAsk) throw new Error("the question changed while it was being checked; call this tool again");
 
-      // The approval of a push, where several people talk, is taken from anyone whose word counts
-      // there and who may write to the repository: asked of the service that keeps it, below.
-      // Never without that: where it cannot be asked, such a push can only be refused.
+      // A push is approved by the person who asked for the work, and nobody else, wherever it is asked (see
+      // docs/design/draft-prs.zh-CN.md; before, anyone here who may write to the repository could): the very push it
+      // was put to them as (its repository, refs, and each commit before and after), held by the task until answered.
       const shared = this.#s.scope().kind !== "user";
-      const on = this.#repositoryOf(taskId);
       const checks = decision === "allow" && shared && (pending as { source?: string }).source === "proxy";
       // The judgement, from what is stored as it is asked: made now, and made again once whoever approved has been asked about.
       const judge = () => {
@@ -1315,7 +1310,6 @@ export class Tasks implements Wakes {
           setAside,
           shared,
           requestedBy: task.requested_by,
-          ...(checks ? { writers: (reply) => this.#b.saysWhoWrites(reply.event.source) } : {}),
           voided: () => new Set(this.#s.rows<{ event_id: number }>("SELECT event_id FROM approvals_void WHERE task_id = ?", taskId).map((each) => each.event_id)),
           // Anything of theirs that arrived after this run started and is still in the inbox. And,
           // for an approval that was typed elsewhere in the chat and brought here, anything they
@@ -1329,9 +1323,6 @@ export class Tasks implements Wakes {
         });
       };
       const deciding = judge();
-      // "For the rest of this task" is the approver's to say, in their own message; it is offered
-      // only for pushes that update branches, and only to one person alone: where several people
-      // talk each push is asked about, and whoever approves it is asked about each time.
       const asksAbout = pending as { source?: string; refs?: RefUpdate[]; resource?: string };
       // Whoever approved is known as a person only by an account they connected themselves: asked,
       // before their word decides anything, whether they are that person still, by the same
@@ -1347,31 +1338,13 @@ export class Tasks implements Wakes {
         if (questionTouched()) throw new Error(QUESTION_CHANGED);
         if (judge().event.id !== deciding.event.id) throw new Error(CHANGED);
       }
-      if (checks) {
-        const who = deciding.principal.display ?? deciding.principal.id;
-        const STILL = "nothing was pushed and the question is still open";
-        if (on === "" || typeof asksAbout.resource !== "string" || asksAbout.resource.toLowerCase() !== on) throw new Error("it is not on record that this push is to the repository this task works on, so nobody can be asked about who may approve it; it can only be refused");
-        if (!this.#b.saysWhoWrites(deciding.event.source)) throw new Error("it cannot be found out, of what is said here, who may write to that repository, so nobody can approve this push from here; it can only be refused");
-        const may = await (this.#b.writes(deciding.event, deciding.principal, on) ?? Promise.resolve("unknown" as const)).catch(() => "unknown" as const);
-        if (may === "no" || may === "unconnected") {
-          // That message is not taken as an approval now, and not later either: whoever wrote it says so again once they may.
-          this.#s.sql.exec("INSERT OR IGNORE INTO approvals_void (event_id, task_id, at) VALUES (?, ?, ?)", deciding.event.id, taskId, Date.now());
-          if (may === "no") throw new Error(`${who} cannot write to ${on} on GitHub, so their approval of this push does not count; ${STILL}. Someone here who can write to that repository can approve it, with the same words; anyone can still refuse it`);
-          throw new Error(`it is not known here which GitHub account is ${who}'s, so it cannot be told whether they may approve a push to ${on}; ${STILL}. They have to connect GitHub with you first (in their own conversation with you), and then approve again with the same words: their earlier approval is not taken up by itself`);
-        }
-        if (may !== "yes") throw new Error(`GitHub could not be asked just now whether ${who} may write to ${on}; ${STILL}. Call this tool again in a little while`);
-        // Asking took time. Judged again from what is stored now: the same question, with nothing
-        // on record of it meanwhile, and the same message deciding it (not taken back, not spoken
-        // against, not edited or deleted, here or where it was typed).
-        if (!unchanged()) throw new Error(CHANGED);
-        if (questionTouched()) throw new Error(QUESTION_CHANGED);
-        if (judge().event.id !== deciding.event.id) throw new Error(CHANGED);
-      }
-      const standing = decision === "allow" && !shared && asksAbout.source === "proxy" && standingEligible(Array.isArray(asksAbout.refs) ? asksAbout.refs : []) && wantsStanding(deciding.event.text ?? "");
+      if (checks && (task.requested_by === null || deciding.principal.id !== task.requested_by)) throw new Error("only the person who asked for this work can approve its pushes; nothing was pushed and the question is still open");
+      // (Nothing is approved for the rest of the task: every push is asked about, each time.)
+      const standing = false;
       intent = { call_id: callId, pending_id: pending.id, decision, reason, decided_by: deciding.principal.id, deciding_event: deciding.event.id, ...(pending.ask ? { ask: pending.ask } : {}), ...(standing ? { standing } : {}), ...(before ? { before } : {}) };
       this.#s.sql.exec("UPDATE tasks SET answering = ? WHERE id = ?", JSON.stringify(intent), taskId);
       // Recorded with the question as it was put and the message that answered it.
-      this.#s.audit(intent.decided_by, `task.${decision === "allow" ? "approved" : "denied"}`, { task_id: taskId, question: pending, reason, deciding_event: deciding.event.id, ...(checks ? { may_write: on } : {}), ...(standing ? { standing: true } : {}) });
+      this.#s.audit(intent.decided_by, `task.${decision === "allow" ? "approved" : "denied"}`, { task_id: taskId, question: pending, reason, deciding_event: deciding.event.id, ...(standing ? { standing: true } : {}) });
     }
 
     // (One kept from before every push was asked about where several people talk reaches no further than this push either.)
@@ -1636,7 +1609,7 @@ export class Tasks implements Wakes {
             detail: body.source === "proxy" ? String(body.summary ?? `${body.action} on ${body.resource}`) : String(body.command ?? ""),
             can_approve: !truncated,
             ...(body.source === "proxy"
-              ? { resource: String(body.resource ?? ""), refs: Array.isArray(body.refs) ? (body.refs as ApprovalQuestion["refs"]) : [], standing_offered: !truncated && this.#s.scope().kind === "user" && standingEligible(Array.isArray(body.refs) ? (body.refs as RefUpdate[]) : []) }
+              ? { resource: String(body.resource ?? ""), refs: Array.isArray(body.refs) ? (body.refs as ApprovalQuestion["refs"]) : [], standing_offered: false }
               : {}),
           };
           // (Asked where the work was asked for. Of work that has no such place kept, it is asked nowhere, rather than of

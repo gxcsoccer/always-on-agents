@@ -1384,7 +1384,7 @@ describe("tasks and approvals", () => {
     expect((await answersSent(id)).map((a: any) => a.decision)).toEqual(["allow"]);
   });
 
-  it("passes on an approval for the rest of the task only when the approver said so, and only for a push", async () => {
+  it("passes on no approval for the rest of the task, whatever was said, and takes the asker's approval of a push where several people talk (docs/design/draft-prs.zh-CN.md)", async () => {
     const pushAsk = { source: "proxy", id: "q-1", action: "push", resource: "acme/demo", refs: [{ ref: "refs/heads/feature", old: "a".repeat(40), new: "b".repeat(40) }], summary: "push to acme/demo: move branch feature" };
     const waitingOnPush = async (where: "chat" | "user" = "user") => {
       const scope = brain(where);
@@ -1402,15 +1402,15 @@ describe("tasks and approvals", () => {
     expect(await reply(once.stub, once.id, "bob", `approve ${once.code}`)).not.toHaveProperty("standing");
     expect((await answersSent(once.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
-    // Where several people talk, a push is approved only by someone who can be shown to be allowed to write to the
-    // repository; here nothing can say who is, so it can only be refused.
+    // Where several people talk, a push is approved by the one who asked for the work (bob here), and only this once.
     const shared = await waitingOnPush("chat");
-    expect((await reply(shared.stub, shared.id, "bob", `approve all ${shared.code}`)).error).toMatch(/can only be refused/);
-    expect(await answersSent(shared.id)).toEqual([]);
+    expect(await reply(shared.stub, shared.id, "bob", `approve all ${shared.code}`)).not.toHaveProperty("standing");
+    expect((await answersSent(shared.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
+    // Alone with the agent, "approve all" approves this push alone too.
     const always = await waitingOnPush();
-    expect(await reply(always.stub, always.id, "bob", `approve all ${always.code}`)).toHaveProperty("standing");
-    expect((await answersSent(always.id)).at(-1)).toMatchObject({ decision: "allow", standing: true });
+    expect(await reply(always.stub, always.id, "bob", `approve all ${always.code}`)).not.toHaveProperty("standing");
+    expect((await answersSent(always.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
     // How far an approval reaches is what the worker recorded, not what the latest message asked
     // for: here the approval for the whole task took effect unheard, and a refusal came too late.
@@ -1418,8 +1418,8 @@ describe("tasks and approvals", () => {
     await task(unheard.id).configure({ answerUnheard: true });
     expect((await reply(unheard.stub, unheard.id, "bob", `approve all ${unheard.code}`)).error).toMatch(/connection lost/);
     await task(unheard.id).configure({});
-    expect(await reply(unheard.stub, unheard.id, "carol", `deny ${unheard.code}`, "deny")).toMatchObject({ decision: "allow", standing: expect.stringMatching(/will not ask again/), note: expect.stringMatching(/too late/) });
-    expect(await closures(unheard.stub)).toEqual([{ state: "approved", standing: true }]);
+    expect(await reply(unheard.stub, unheard.id, "carol", `deny ${unheard.code}`, "deny")).toMatchObject({ decision: "allow", note: expect.stringMatching(/too late/) });
+    expect(await closures(unheard.stub)).toEqual([{ state: "approved", standing: false }]);
 
     // A command question has no "rest of the task": the words approve it, once.
     const command = await taskAwaitingApproval();

@@ -62,6 +62,8 @@ export interface Work {
   id: string;
   /** Everything the worker needs: it knows nothing of the conversation. */
   brief: string;
+  /** What it was called as it was handed over: a few words (for what the worker names after it, a branch say). */
+  title?: string;
   /** The worker's own options, as it declares them in `options`. */
   options: Record<string, unknown>;
   /** The scope name of the Brain to report to. */

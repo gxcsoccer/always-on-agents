@@ -167,9 +167,9 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!body) return this.#refuse(request, url, "push is too large");
     const refs = parseReceivePack(body);
     if (!refs) return this.#refuse(request, url, "could not read what this push would change");
-    // Only to the work's own branches, and nothing deleted: never to a branch anyone else works on.
-    const stray = refs.filter((each) => !each.ref.startsWith(`refs/heads/${publishing.prefix}`) || /^0+$/.test(each.new));
-    if (stray.length > 0) return this.#refuse(request, url, `this task pushes only to branches beginning with ${publishing.prefix}, and deletes none (not ${stray.map((each) => each.ref).join(", ")})`);
+    // Only to the work's own branch there (one, for the whole line of work), and it is not deleted.
+    const branch = `refs/heads/${publishing.branch}`;
+    if (refs.length !== 1 || refs[0].ref !== branch || /^0+$/.test(refs[0].new)) return this.#refuse(request, url, `this task pushes only to its own branch, ${publishing.branch}, and does not delete it (not ${refs.map((each) => each.ref).join(", ") || "nothing"})`);
     // Reading the body took time; the task may have ended since the check at the door.
     if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
     // Whatever is sent from here on goes out under a credential asked for at that moment: reading
@@ -181,17 +181,15 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
       headers.set("authorization", `Basic ${btoa(`x-access-token:${current}`)}`);
       const answer = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
-      // What GitHub took, as it says it took it (each ref it says "ok" of): kept with the task, and nothing it refused.
+      // What GitHub took, by its report of that very ref: "ok", kept as taken; refused, not kept; no report that said, kept
+      // as not known (see reportStatus).
       if (answer.ok) {
-        const said = await answer.clone().text().catch(() => "");
-        const taken = refs.filter((each) => new RegExp(`(?:^|[^A-Za-z])ok ${each.ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s\\x00]|$)`, "m").test(said));
-        await this.#task.pushed(repo, taken.map((each) => ({ ref: each.ref, sha: each.new })));
+        const report = reportStatus(new Uint8Array(await answer.clone().arrayBuffer().catch(() => new ArrayBuffer(0))));
+        const said = report?.get(branch);
+        if (said !== "ng") await this.#task.pushed(repo, { sha: refs[0].new, sure: said === "ok" && report?.get("unpack") === "ok" });
       }
       return answer;
     };
-    // A push that moves no refs needs nobody's approval.
-    if (refs.length === 0) return send();
-
     const verdict = await this.#authorize(git.repo, refs);
     if (verdict.state !== "allow") {
       return new Response(`push to ${git.repo} was not approved: ${verdict.reason}\n`, { status: 403 });
@@ -600,4 +598,42 @@ function ascii(bytes: Uint8Array): string {
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+}
+
+/**
+ * GitHub's report of a push, as git's report-status has it (gitprotocol-pack: "unpack ok", then "ok <ref>" or
+ * "ng <ref> <reason>" for each), read out of the pkt-lines it came in, unwrapping side-band 1 where it was sent so: each
+ * ref with what it said of it, and "unpack" with what it said of that. Undefined where no report can be read.
+ */
+export function reportStatus(body: Uint8Array): Map<string, "ok" | "ng"> | undefined {
+  const lines = (bytes: Uint8Array): Uint8Array[] | undefined => {
+    const out: Uint8Array[] = [];
+    for (let at = 0; at + 4 <= bytes.length; ) {
+      const length = Number.parseInt(new TextDecoder().decode(bytes.subarray(at, at + 4)), 16);
+      if (!Number.isFinite(length)) return undefined;
+      if (length === 0) {
+        at += 4;
+        continue;
+      }
+      if (length < 4 || at + length > bytes.length) return undefined;
+      out.push(bytes.subarray(at + 4, at + length));
+      at += length;
+    }
+    return out;
+  };
+  const outer = lines(body);
+  if (!outer) return undefined;
+  // Side-band: each line begins with its band; band 1 carries the report, itself in pkt-lines.
+  const banded = outer.length > 0 && outer.every((each) => each[0] === 1 || each[0] === 2 || each[0] === 3);
+  const inner = banded ? lines(Uint8Array.from(outer.filter((each) => each[0] === 1).flatMap((each) => [...each.subarray(1)]))) : outer;
+  if (!inner) return undefined;
+  const said = new Map<string, "ok" | "ng">();
+  for (const line of inner) {
+    const text = new TextDecoder().decode(line).replace(/\n$/, "");
+    const unpack = /^unpack (.*)$/.exec(text);
+    if (unpack) said.set("unpack", unpack[1] === "ok" ? "ok" : "ng");
+    const ref = /^(ok|ng) (\S+)/.exec(text);
+    if (ref) said.set(ref[2], ref[1] as "ok" | "ng");
+  }
+  return said.size > 0 ? said : undefined;
 }

@@ -253,7 +253,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
     // error unless it is answered within three seconds. So filing gets most of that time; if it
     // has not finished, it carries on in the background and the person is told plainly that it is
     // not confirmed yet, and if it fails they are told to press again.
-    const said = pressed.event.text?.startsWith("deny") ? "拒绝" : pressed.event.text?.startsWith("approve all") ? "批准（这个任务不再问）" : "批准";
+    const said = pressed.event.text?.startsWith("deny") ? "拒绝" : pressed.event.text?.startsWith("approve all") ? "批准（只这一次：每次推送都会再问）" : "批准";
     const filing: Promise<"filed" | "failed"> = env.BRAIN.getByName(scopeName(pressed.scope))
       .ingest(pressed.event)
       .then(

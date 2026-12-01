@@ -1212,21 +1212,43 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     const made = fixture();
     lending.asked.length = 0;
     lending.answer = async () => "ghu_person";
-    await made.task.start({ id: "fixture", prompt: "fix it", brain: "t:user:ou_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra", "https://github.com/acme/site"], lend: LEND, plan, branch_prefix: "bot-work/", author: { name: "ann", email: "5+ann@users.noreply.github.com" } } as never);
+    await made.task.start({ id: "fixture", prompt: "fix it", brain: "t:user:ou_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra", "https://github.com/acme/site"], lend: LEND, plan, branch_prefix: "bot-work/", title: "Fix the flaky clock test!", author: { name: "ann", email: "5+ann@users.noreply.github.com" } } as never);
     expect(await made.task.pushToken("acme/core")).toBe("ghu_person");
     expect(lending.asked.at(-1)!.task).toMatchObject({ repo: "acme/core", write: true });
     expect(await made.task.pushToken("acme/infra")).toBeUndefined();
     expect(await made.task.pushToken("acme/site")).toBeUndefined();
-    expect(await made.task.publishing("acme/core")).toEqual({ prefix: "bot-work/" });
+    // One branch there, decided now, named for the work: the tenant's prefix, the task's short id, its title.
+    expect(await made.task.publishing("acme/core")).toEqual({ branch: "bot-work/fixture-fix-the-flaky-clock-test" });
     expect(await made.task.publishing("acme/infra")).toBeUndefined();
     // Lent theirs and no longer to be had: false, nothing else in its place.
     lending.answer = async () => undefined;
     expect(await made.task.pushToken("acme/core")).toBe(false);
     // What GitHub took goes with what it left, to work that goes on from it.
-    await made.task.pushed("acme/core", [{ ref: "refs/heads/bot-work/fixture-fix", sha: "b".repeat(40) }]);
-    expect(made.records.get("state").published).toEqual({ "acme/core": { branch: "bot-work/fixture-fix", sha: "b".repeat(40) } });
+    await made.task.pushed("acme/core", { sha: "b".repeat(40), sure: true });
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch: "bot-work/fixture-fix-the-flaky-clock-test", sha: "b".repeat(40), sure: true } });
     // Its commits are by the person who asked, as GitHub knows them.
     expect(made.records.get("state").author).toEqual({ name: "ann", email: "5+ann@users.noreply.github.com" });
+  });
+
+  it("goes on, anew or from what was left, on the same branch in each repository, and may push to no more than the earlier work could (review of f9c58eb, 3 and 4)", async () => {
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    const lend = { ...LEND, others: [{ repo: "acme/infra", repo_id: 103, installation: "77", ref: 7 }] };
+    const branches = { "acme/core": "agent/first123-fix" };
+    // Earlier work read with theirs, which could push to core only; going on, asked to change core and infra: anew,
+    // on core's branch again, and infra (which the earlier could only read) still only read.
+    const left = { lent: true, repositories: ["https://github.com/acme/core", "https://github.com/acme/infra"], branches, published: { "acme/core": { branch: "agent/first123-fix", sha: "b".repeat(40), sure: true } }, plan: { repos: { "acme/core": { by: "person", publish: true }, "acme/infra": { by: "person" } }, push: false } };
+    expect(await sandboxWorker.start!(envOf(left), { id: "next", brief: "go on", title: "More", options: { publish: ["https://github.com/acme/core", "https://github.com/acme/infra"] }, brain: "t:user:ou_1", by: "ou_1", continue_from: "earlier", lend } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ branches, plan: { repos: { "acme/core": { by: "person", publish: true }, "acme/infra": { by: "person" } } } });
+    expect(starts.at(-1).plan.repos["acme/infra"].publish).toBeUndefined();
+    // Earlier work kept as it was before plans said what may be pushed (none on record): nothing of it is pushed to anew.
+    expect(await sandboxWorker.start!(envOf({ lent: true, repositories: ["https://github.com/acme/core"] }), { id: "older", brief: "go on", options: { publish: ["https://github.com/acme/core"] }, brain: "t:user:ou_1", by: "ou_1", continue_from: "earlier", lend } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1).plan.repos["acme/core"].publish).toBeUndefined();
+    // And the task given those branches keeps them.
+    const made = fixture();
+    lending.answer = async () => "ghu_person";
+    await made.task.start({ ...starts[0], id: "fixture", prompt: "go on" });
+    expect(await made.task.publishing("acme/core")).toEqual({ branch: "agent/first123-fix" });
   });
 
   it("keeps pushing work that is all under a tenant's right, each push approved, whatever becomes of anyone's authorisation; and stops work lent someone's once that is taken away, whole (the rule there was)", async () => {

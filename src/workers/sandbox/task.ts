@@ -28,15 +28,35 @@ import { type Plan, publishes, readPlan } from "./plan";
 /** The branches work pushes to begin with this, unless its tenant says another (`agent/<task>-<title>`). */
 export const DEFAULT_BRANCH_PREFIX = "agent/";
 
+/** What GitHub took of a push to a repository's branch: the commit, and whether its report said so ("ok") or said nothing. */
+export interface Published {
+  branch: string;
+  sha: string;
+  sure?: boolean;
+}
+
+/**
+ * The one branch for each repository work may push to: the one earlier work in its line was given, or, decided now,
+ * `<prefix><task's short id>-<a slug of its title>` (just the short id where the title has no letters to make one of).
+ */
+function branchesFor(input: StartInput, plan: Plan): Record<string, string> {
+  const prefix = typeof input.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(input.branch_prefix) ? input.branch_prefix : DEFAULT_BRANCH_PREFIX;
+  const slug = (input.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
+  const fresh = `${prefix}${input.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}${slug ? `-${slug}` : ""}`;
+  const inherited = input.seed?.branches ?? input.branches ?? {};
+  const valid = (name: unknown) => typeof name === "string" && /^[A-Za-z0-9][\w./-]{0,200}$/.test(name) && !name.includes("..") && !name.endsWith("/") && !name.endsWith(".lock");
+  return Object.fromEntries(Object.keys(plan.repos).filter((repo) => publishes(plan, repo) !== undefined || !input.brain).map((repo) => [repo, valid(inherited[repo]) ? inherited[repo] : fresh]));
+}
+
 /** What the agent is told of pushing, where it may: to which repositories, and the branch for each. */
 function publishNote(state: TaskState): string {
   const plan = state.plan;
   if (!plan) return "";
   const repos = Object.keys(plan.repos).filter((repo) => publishes(plan, repo) !== undefined);
   if (repos.length === 0) return "";
-  const prefix = state.branch_prefix ?? DEFAULT_BRANCH_PREFIX;
-  const branch = (repo: string) => state.published?.[repo]?.branch ?? `${prefix}${state.id.slice(0, 8)}-<a few words of what it does, lower case, joined by ->`;
-  return `\n\nYou may push to ${repos.map((repo) => `${repo} (to the branch ${branch(repo)})`).join("; ")}: only to branches beginning with ${prefix}, never deleting one. Each push is put to the person who asked, to approve; wait for it. Push your work there when it is ready to be looked at.`;
+  const branches = repos.filter((repo) => state.branches?.[repo]);
+  if (branches.length === 0) return "";
+  return `\n\nYou may push to ${branches.map((repo) => `${repo}, to the branch ${state.branches![repo]} and no other`).join("; ")}; never delete it. Each push is put to the person who asked, to approve: wait for it. Push your work there when it is ready to be looked at.`;
 }
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -103,8 +123,10 @@ export interface TaskState {
   branch_prefix?: string;
   /** Who its commits are by: the person who asked, on GitHub, where that is known. */
   author?: { name: string; email: string };
-  /** What GitHub took of its pushes, by repository: the branch, and the commit it points at. Goes with what it left. */
-  published?: Record<string, { branch: string; sha: string }>;
+  /** What GitHub took of its pushes, by repository (see Published). Goes with what it left. */
+  published?: Record<string, Published>;
+  /** The one branch it pushes to in each repository it may push to: decided once, for the whole line of work. */
+  branches?: Record<string, string>;
   cwd: string;
   created_at: number;
   agent_version?: string;
@@ -264,8 +286,12 @@ export interface StartInput {
   branch_prefix?: string;
   /** Who its commits are by: the person who asked, as GitHub knows them. */
   author?: { name: string; email: string };
-  /** What earlier work it goes on from had pushed, by repository: its branches, pushed to again. */
-  published?: Record<string, { branch: string; sha: string }>;
+  /** What earlier work it goes on from had pushed, by repository (see TaskState.published). */
+  published?: Record<string, Published>;
+  /** The branch earlier work it goes on from was given for each repository: this work's too, never another. */
+  branches?: Record<string, string>;
+  /** What the work was called as it was handed over: its branch is named after it. */
+  title?: string;
   ref?: string;
   /**
    * The latest moment this task may first be taken, as whoever hands it over fixed it when the
@@ -279,7 +305,7 @@ export interface StartInput {
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
   /** (`material`: what the earlier task left may hold messages that were attached to it, or to one before it.) */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, { branch: string; sha: string }> };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string> };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
   /**
@@ -546,6 +572,7 @@ export class TaskSandbox extends DurableObject<Env> {
       ...(input.author && /^[A-Za-z0-9-]{1,39}$/.test(input.author.name) && /^\d+\+[A-Za-z0-9-]{1,39}@users\.noreply\.github\.com$/.test(input.author.email) ? { author: { name: input.author.name, email: input.author.email } } : {}),
       ...(typeof input.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(input.branch_prefix) ? { branch_prefix: input.branch_prefix } : {}),
       ...((input.seed?.published ?? input.published) ? { published: input.seed?.published ?? input.published } : {}),
+      branches: branchesFor(input, readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others])),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -762,11 +789,11 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, { branch: string; sha: string }> } | { lent: true; repositories: string[]; published?: Record<string, { branch: string; sha: string }> } | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, Published>; branches?: Record<string, string> } | { lent: true; repositories: string[]; published?: Record<string, Published>; branches?: Record<string, string>; plan?: Plan } | null> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
     // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
-    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}) };
+    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.plan ? { plan: state.plan } : {}) };
     if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
@@ -778,7 +805,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const under = cameUnder(state);
     // (And whether it may hold messages of the conversation that were attached to it, or to work it went on from:
     // said with what it left, so that it is gone on from only as work that answers for them.)
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), ...(state.published ? { published: state.published } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
   }
 
   /**
@@ -1112,19 +1139,23 @@ export class TaskSandbox extends DurableObject<Env> {
     return by === "person" ? this.#lentFor(repo, true) : undefined;
   }
 
-  /** Whether one of its repositories may be pushed to at all (see pushToken), and under which branches: the work's own. */
-  async publishing(repo: string): Promise<{ prefix: string } | undefined> {
+  /** Whether one of its repositories may be pushed to at all (see pushToken), and the one branch there: the work's own. */
+  async publishing(repo: string): Promise<{ branch: string } | undefined> {
     const state = this.#state();
+    const branch = state?.branches?.[repo];
     const may = !state?.brain ? repo === (await this.repository()) : publishes(this.#plan(), repo) !== undefined;
-    return may && state ? { prefix: state.branch_prefix ?? DEFAULT_BRANCH_PREFIX } : undefined;
+    return may && branch ? { branch } : undefined;
   }
 
-  /** What GitHub took of a push: each branch and the commit it now points at, as GitHub said it took it. */
-  async pushed(repo: string, accepted: { ref: string; sha: string }[]): Promise<void> {
+  /**
+   * What became of a push to its branch, as GitHub's report said of that ref: taken ("ok"), or not known (no report
+   * that said). Refused is not kept. One record for each repository: its one branch, and the commit last sent there.
+   */
+  async pushed(repo: string, result: { sha: string; sure: boolean }): Promise<void> {
     const state = this.#state();
-    if (!state || accepted.length === 0) return;
-    const last = accepted.at(-1)!;
-    state.published = { ...state.published, [repo]: { branch: last.ref.replace(/^refs\/heads\//, ""), sha: last.sha } };
+    const branch = state?.branches?.[repo];
+    if (!state || !branch) return;
+    state.published = { ...state.published, [repo]: { branch, sha: result.sha, sure: result.sure } };
     this.#save(state);
   }
 
