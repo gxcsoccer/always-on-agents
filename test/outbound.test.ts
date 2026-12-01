@@ -334,7 +334,24 @@ describe("git over the proxy", () => {
     // No report that says: kept, as not known.
     answers.push(() => new Response("upstream ok"));
     await push(send, "acme/demo", pushBody(`${B} ${"c".repeat(40)} ${own}`));
-    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", sha: B, sure: true }, { repo: "acme/demo", sha: "c".repeat(40), sure: false }]);
+    // Each attempt is written down before it is sent, and settled by GitHub's report of that ref: taken, refused, or not known.
+    expect(await recorded("pushing")).toEqual([{ repo: "acme/demo", sha: B }, { repo: "acme/demo", sha: A }, { repo: "acme/demo", sha: "c".repeat(40) }]);
+    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", sha: B, said: "ok" }, { repo: "acme/demo", sha: A, said: "ng" }, { repo: "acme/demo", sha: "c".repeat(40), said: "unknown" }]);
+  });
+
+  it("keeps a push it sent and never heard back from, or heard only a gateway's error of, as not known: never as taken (review of d14f3f7, 2)", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", branch: "agent/abc12345-fix", verdicts: [{ state: "allow", reason: "ok" }, { state: "allow", reason: "ok" }] } as never);
+    const own = "refs/heads/agent/abc12345-fix";
+    answers.push(() => {
+      throw new Error("connection reset");
+    });
+    await push(send, "acme/demo", pushBody(`${A} ${B} ${own}`)).catch(() => undefined);
+    answers.push(() => new Response("gateway timeout", { status: 504 }));
+    await push(send, "acme/demo", pushBody(`${A} ${"c".repeat(40)} ${own}`));
+    // Both were sent; both are on record as attempted, and neither as taken.
+    expect(forwarded).toHaveLength(2);
+    expect(await recorded("pushing")).toEqual([{ repo: "acme/demo", sha: B }, { repo: "acme/demo", sha: "c".repeat(40) }]);
+    expect((await recorded("pushed")).filter((each: any) => each.said === "ok")).toEqual([]);
   });
 
   it("pushes to another repository of the work's under that one's own credential, and to none it was not given leave for; withdrawn, it sends nothing", async () => {

@@ -51,7 +51,7 @@ export class FakeTask extends DurableObject {
     if ((this.#policy() as { running?: boolean }).running) return null;
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
-    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean) };
+    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean), ...(first.plan ? { plan: first.plan } : {}) };
     // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
@@ -136,8 +136,11 @@ export class FakeTask extends DurableObject {
     const policy = this.#policy() as { repository?: string; pushTokens?: Record<string, string>; branch?: string };
     return repo === policy.repository || policy.pushTokens?.[repo] !== undefined ? { branch: policy.branch ?? "main" } : undefined;
   }
-  /** As the real task: what became of a push to its branch, as GitHub's report said, kept to be looked at. */
-  async pushed(repo: string, result: { sha: string; sure: boolean }) {
+  /** As the real task: a push to its branch about to be sent, and what became of it as GitHub's report said, kept to be looked at. */
+  async pushing(repo: string, sha: string) {
+    this.#record("pushing", { repo, sha });
+  }
+  async pushed(repo: string, result: { sha: string; said: "ok" | "ng" | "unknown" }) {
     this.#record("pushed", { repo, ...result });
   }
   async tokenAsks() {

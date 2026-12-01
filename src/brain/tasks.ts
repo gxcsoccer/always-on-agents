@@ -20,6 +20,7 @@ import { History } from "./history";
 import type { Outbox } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { decidingReply, speaksAgainst } from "./approval";
+import { forAskerAlone } from "./requests";
 import type { Revisions } from "./revisions";
 import { DEFAULT_LIMITS, type Limits, limitsFrom } from "../limits";
 import { type BrainStore, type InboxRow, type Row, type RunRow, TERMINAL_TASK, type Wakes } from "./store";
@@ -76,6 +77,9 @@ export const UNCONFIRMED_NOTE = "It is not known yet whether this began: the wor
 /** What tasks need from the Brain they are part of, and from the systems outside it. */
 export interface TasksHost {
   readonly env: Env;
+  /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
+  aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
+  direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
   /** The worker listed under a name in this deployment, if it is: only such a one is given something new. */
   workerNamed(name: string): Worker | undefined;
   /** The worker a task was written for, listed or not: what was taken is carried through and can be stopped. */
@@ -144,6 +148,9 @@ function countsOnly(reads: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Of what a call gave, the options that are this worker's own. */
+/** The verified origin a target was reached through, as far as the target says it: the app it is of. */
+const originOf = (target: Target): Record<string, string> => (typeof target.address.app_id === "string" ? { app_id: target.address.app_id } : {});
+
 const own = (worker: Worker, options: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(options).filter(([key]) => key in (worker.options ?? {})));
 
 export class Tasks implements Wakes {
@@ -1348,7 +1355,8 @@ export class Tasks implements Wakes {
     }
 
     // (One kept from before every push was asked about where several people talk reaches no further than this push either.)
-    const answered = await asking.answer(this.#b.env, taskId, intent.decision, intent.reason, intent.pending_id, intent.standing === true && this.#s.scope().kind === "user");
+    // (Never for the rest of the task, also one kept from before so: every push is asked about.)
+    const answered = await asking.answer(this.#b.env, taskId, intent.decision, intent.reason, intent.pending_id, false);
     if (!answered.ok) throw new Error(answered.error);
     // The worker may already have acted on an earlier answer to this question; report what it holds.
     const decided = answered.decision ?? intent.decision;
@@ -1614,7 +1622,11 @@ export class Tasks implements Wakes {
           };
           // (Asked where the work was asked for. Of work that has no such place kept, it is asked nowhere, rather than of
           // whoever spoke last: noted, and the work is left to run out of its time.)
-          const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
+          const asked = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
+          // A push is the asker's alone to approve: put before them alone, by the one placement every such thing has (see
+          // forAskerAlone), in a conversation others share; where they asked, in their own. Nobody else sees it.
+          const place = asked && body.source === "proxy" && this.#s.scope().kind !== "user" ? (task.requested_by ? forAskerAlone(this.#b, (JSON.parse(asked) as Target).connector, originOf(JSON.parse(asked) as Target), String(task.requested_by), asked).aside : undefined) : undefined;
+          const where = asked && body.source === "proxy" && this.#s.scope().kind !== "user" ? (place ? JSON.stringify(place) : undefined) : asked;
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
           else {
             // (And so it is kept as not asked: nobody is told, and it cannot be approved.)

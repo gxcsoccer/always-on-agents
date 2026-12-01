@@ -1224,8 +1224,18 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     lending.answer = async () => undefined;
     expect(await made.task.pushToken("acme/core")).toBe(false);
     // What GitHub took goes with what it left, to work that goes on from it.
-    await made.task.pushed("acme/core", { sha: "b".repeat(40), sure: true });
-    expect(made.records.get("state").published).toEqual({ "acme/core": { branch: "bot-work/fixture-fix-the-flaky-clock-test", sha: "b".repeat(40), sure: true } });
+    const branch = "bot-work/fixture-fix-the-flaky-clock-test";
+    await made.task.pushing("acme/core", "b".repeat(40));
+    await made.task.pushed("acme/core", { sha: "b".repeat(40), said: "ok" });
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
+    // Sent, and never heard back from: on record as tried, the branch still where GitHub last said it was.
+    await made.task.pushing("acme/core", "c".repeat(40));
+    await made.task.pushed("acme/core", { sha: "c".repeat(40), said: "unknown" });
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true, pending: "c".repeat(40) } });
+    // Refused: as it was before.
+    await made.task.pushing("acme/core", "d".repeat(40));
+    await made.task.pushed("acme/core", { sha: "d".repeat(40), said: "ng" });
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
     // Its commits are by the person who asked, as GitHub knows them.
     expect(made.records.get("state").author).toEqual({ name: "ann", email: "5+ann@users.noreply.github.com" });
   });
@@ -1249,6 +1259,17 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     lending.answer = async () => "ghu_person";
     await made.task.start({ ...starts[0], id: "fixture", prompt: "go on" });
     expect(await made.task.publishing("acme/core")).toEqual({ branch: "agent/first123-fix" });
+  });
+
+  it("gives a task from before branches were decided its branch once, the first time it pushes, and keeps it (review of d14f3f7)", async () => {
+    const own = fixture();
+    Object.assign((own.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await own.task.start({ id: "fixture", prompt: "fix it", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    delete own.records.get("state").branches;
+    const first = await own.task.publishing("acme/core");
+    expect(first).toEqual({ branch: "agent/fixture" });
+    expect(own.records.get("state").branches).toEqual({ "acme/core": "agent/fixture" });
+    expect(await own.task.publishing("acme/core")).toEqual(first);
   });
 
   it("keeps pushing work that is all under a tenant's right, each push approved, whatever becomes of anyone's authorisation; and stops work lent someone's once that is taken away, whole (the rule there was)", async () => {

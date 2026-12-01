@@ -131,6 +131,9 @@ function bench(state: DurableObjectState) {
     canRevisit: mayRevisit,
     standingOf,
     saysWhoWrites: () => settings.writes !== undefined,
+    // As a chat's channel does: shown to one person where they asked, unless a test says it cannot be there (a topic); and directly to them.
+    aside: (connector, origin, person, from) => ((settings as { noAside?: boolean }).noAside ? undefined : { connector, address: { app_id: origin.app_id, chat_id: from.address.chat_id, visible_to: person } }),
+    direct: (connector, origin, person) => ({ connector, address: { app_id: origin.app_id, open_id: person } }),
     stillIs: async (_event, principal) => settings.stillIs?.(principal.id) ?? true,
     writes: (_event, principal, repo) => (settings.writes ? (settings.writesAsked.push([principal.id, repo]), Promise.resolve().then(() => settings.writes!(principal.id, repo))) : undefined),
     // As the outbox's own does, as far as the row goes.
@@ -2497,6 +2500,27 @@ describe("tasks, by themselves", () => {
       }, "user:alice");
     });
 
+    it("put a push to approve before the person who asked alone, as every way in is: in the chat for them alone, directly where it cannot be there, and where they asked in their own conversation (review of d14f3f7, 1)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      const targetOf = (store: any) => JSON.parse(store.rows("SELECT target FROM outbox WHERE idem = 'ask:t1:1'")[0].target);
+      await within(async ({ tasks, task, store }) => {
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(targetOf(store).address).toMatchObject({ visible_to: "alice" });
+      });
+      await within(async ({ tasks, task, store, settings }) => {
+        (settings as { noAside?: boolean }).noAside = true;
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(targetOf(store).address).toEqual({ app_id: JSON.parse(TARGET).address.app_id, open_id: "alice" });
+      });
+      await within(async ({ tasks, task, store }) => {
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(targetOf(store)).toEqual(JSON.parse(TARGET));
+      }, "user:alice");
+    });
+
     it("show a question too long to show in full as one that can only be refused", async () => {
       await within(async ({ tasks, task, question, pendingOf }) => {
         task("t1");
@@ -3135,6 +3159,99 @@ describe("tasks, by themselves", () => {
         expect(JSON.parse(kept("t1").answering).standing).toBeUndefined();
         expect(closed(open.ask)).toEqual({ state: "approved", standing: false });
       }, "user:alice");
+    });
+
+    describe("when the answer's delivery to the worker was not confirmed", () => {
+      it("fails the call with the worker's reason, and a replay delivers that same decision again without judging afresh", async () => {
+        await within(async ({ task, asks, reply, answer, worker, kept, audited }) => {
+          task("t1");
+          const open = await asks("t1", 1);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "the worker is restarting" });
+          await expect(answer("t1", "allow")).rejects.toThrow("the worker is restarting");
+          expect(kept("t1").status).toBe("needs_input");
+          expect(JSON.parse(kept("t1").answering)).toMatchObject({ call_id: "call_1", pending_id: open.id, decision: "allow" });
+          worker.answer = async (decision) => ({ ok: true, decision });
+          await expect(answer("t1", "allow")).resolves.toMatchObject({ decision: "allow", decided_by: "alice" });
+          expect(worker.answered).toEqual([
+            ["allow", "because", open.id, false],
+            ["allow", "because", open.id, false],
+          ]);
+          expect(audited("task.approved")).toHaveLength(1);
+        });
+      });
+
+      it("replays an approval kept from before as 'for the rest of the task' as this one approval only (review of d14f3f7)", async () => {
+        await within(async ({ task, asks, reply, answer, worker, store }) => {
+          task("t1");
+          const push = { id: "q1", source: "proxy", summary: "push", resource: "acme/app", action: "push", refs: BRANCH };
+          const open = await asks("t1", 1, push);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "the worker is restarting" });
+          await expect(answer("t1", "allow")).rejects.toThrow("the worker is restarting");
+          // As it would have been kept before every push was asked about: "for the rest of the task".
+          store.sql.exec("UPDATE tasks SET answering = json_set(answering, '$.standing', json('true')) WHERE id = 't1'");
+          worker.answer = async (decision, _reason, _id, standing) => ({ ok: true, decision, standing });
+          const replayed = await answer("t1", "allow");
+          expect(worker.answered.at(-1)![3]).toBe(false);
+          expect(replayed).not.toHaveProperty("standing");
+        }, "user:alice");
+      });
+
+      it("sends an approval on record again from another call too, as long as nothing since speaks against it", async () => {
+        await within(async ({ task, asks, reply, answer, worker, audited }) => {
+          task("t1");
+          const open = await asks("t1", 1);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "busy" });
+          await expect(answer("t1", "allow", "call_1")).rejects.toThrow("busy");
+          worker.answer = async (decision) => ({ ok: true, decision });
+          reply("unrelated chatter", { person: "bob" });
+          await expect(answer("t1", "allow", "call_2")).resolves.toMatchObject({ decision: "allow", decided_by: "alice" });
+          expect(audited("task.approved")).toHaveLength(1);
+        });
+      });
+
+      it("judges afresh once the approver has said anything more, or anyone has spoken against it", async () => {
+        await within(async ({ task, asks, reply, answer, worker }) => {
+          task("t1");
+          const open = await asks("t1", 1);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "busy" });
+          await expect(answer("t1", "allow", "call_1")).rejects.toThrow("busy");
+          reply("hold on");
+          // The approval on record is dropped. Judged afresh, the same message cannot approve again,
+          // and the refusal says why: not that it approved something else, but that it was set aside.
+          await expect(answer("t1", "allow", "call_2")).rejects.toThrow(`alice's earlier approval of this was set aside because of what was said since; ask them to confirm by sending just "approve ${open.code}" again`);
+          expect(worker.answered).toHaveLength(1);
+        });
+        await within(async ({ task, asks, reply, answer, worker }) => {
+          task("t1");
+          const open = await asks("t1", 1);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "busy" });
+          await expect(answer("t1", "allow", "call_1")).rejects.toThrow("busy");
+          reply(`deny ${open.code}`, { person: "bob", status: "pending" });
+          await expect(answer("t1", "allow", "call_2")).rejects.toThrow("a reply refuses this; pass on a denial, not an approval");
+        });
+      });
+
+      it("lets a refusal replace an approval on record, and says so when the worker had already acted on the approval", async () => {
+        await within(async ({ task, asks, reply, answer, worker, kept, closed, audited }) => {
+          task("t1");
+          const open = await asks("t1", 1);
+          reply(`approve ${open.code}`);
+          worker.answer = async () => ({ ok: false, error: "busy" });
+          await expect(answer("t1", "allow", "call_1")).rejects.toThrow("busy");
+          reply(`deny ${open.code}`, { person: "bob" });
+          // The worker did hear the approval, and holds it.
+          worker.answer = async () => ({ ok: true, decision: "allow" });
+          expect(await answer("t1", "deny", "call_2")).toEqual({ ok: true, task_id: "t1", decision: "allow", decided_by: "alice", note: `the worker had already been told to allow; bob's "deny" came too late to change that` });
+          expect(JSON.parse(kept("t1").answering)).toMatchObject({ call_id: "call_2", decision: "deny", decided_by: "bob", before: { decision: "allow", decided_by: "alice" } });
+          expect(closed(open.ask)).toEqual({ state: "approved" });
+          expect(audited("task.answer_too_late")).toEqual([{ actor: "bob", task_id: "t1", question: open.id, wanted: "deny", in_force: "allow", in_force_by: "alice" }]);
+        });
+      });
     });
 
     it("does not deliver a decision on record for an earlier question to the one open now", async () => {

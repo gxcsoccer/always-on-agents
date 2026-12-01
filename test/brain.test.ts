@@ -1386,7 +1386,7 @@ describe("tasks and approvals", () => {
 
   it("passes on no approval for the rest of the task, whatever was said, and takes the asker's approval of a push where several people talk (docs/design/draft-prs.zh-CN.md)", async () => {
     const pushAsk = { source: "proxy", id: "q-1", action: "push", resource: "acme/demo", refs: [{ ref: "refs/heads/feature", old: "a".repeat(40), new: "b".repeat(40) }], summary: "push to acme/demo: move branch feature" };
-    const waitingOnPush = async (where: "chat" | "user" = "user") => {
+    const waitingOnPush = async (where: "user" = "user") => {
       const scope = brain(where);
       model.replies([call("dispatch_task", { title: "ship", brief: "push the fix", repository: null })], [say("")]);
       await scope.stub.ingest(message("@agent ship it", { user: "bob", session_key: "chat" }));
@@ -1402,10 +1402,18 @@ describe("tasks and approvals", () => {
     expect(await reply(once.stub, once.id, "bob", `approve ${once.code}`)).not.toHaveProperty("standing");
     expect((await answersSent(once.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
-    // Where several people talk, a push is approved by the one who asked for the work (bob here), and only this once.
-    const shared = await waitingOnPush("chat");
-    expect(await reply(shared.stub, shared.id, "bob", `approve all ${shared.code}`)).not.toHaveProperty("standing");
-    expect((await answersSent(shared.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
+    // Where several people talk, a push is put before the one who asked for the work alone; where this conversation's
+    // connector can show nothing to one person alone (nor reach them directly), it is not put before anyone at all.
+    const group = brain("chat");
+    model.replies([call("dispatch_task", { title: "ship", brief: "push the fix", repository: null })], [say("")]);
+    await group.stub.ingest(message("@agent ship it", { user: "bob", session_key: "chat" }));
+    await wake(group.stub);
+    const sharedId: string = (await group.stub.inspect()).tasks[0].id;
+    await group.stub.taskEvent(sharedId, 1, "needs_input", pushAsk);
+    // (The run its question wakes, let finish here: left going, it would take later model replies.)
+    model.replies([say("")]);
+    await wake(group.stub);
+    expect((await group.stub.inspect()).outbox.filter((m: any) => m.text.includes("needs approval"))).toEqual([]);
 
     // Alone with the agent, "approve all" approves this push alone too.
     const always = await waitingOnPush();
@@ -2180,11 +2188,12 @@ describe("records and limits", () => {
     expect(await admin("GET")).toEqual({ status: 200, prefix: null });
   });
 
-  it("takes as to be changed only repositories the work is on", async () => {
+  it("takes as to be changed only repositories named by their address", async () => {
     const { sandboxWorker } = await import("../src/workers/sandbox/worker");
     const scope = { tenant: "t", kind: "user" as const, id: "ou_1" };
     expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"], publish: ["https://github.com/acme/infra"] }, scope)).not.toThrow();
-    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: ["https://github.com/acme/other"] }, scope)).toThrow(/publish/);
+    // (Whether a name is among what the work is on, the earlier work's too, is looked at as it is prepared and started.)
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: ["https://example.com/acme/other"] }, scope)).toThrow(/publish/);
     expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: "https://github.com/acme/core" }, scope)).toThrow(/publish/);
   });
 

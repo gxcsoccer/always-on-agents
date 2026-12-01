@@ -147,6 +147,9 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   const repos = reposOf(about.options);
   if (!repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each))) return ORDINARY;
   if (about.continueFrom !== null) return continuing(env, about, repos);
+  // (What is to be changed is among what the work is on.)
+  const changes = Array.isArray(about.options.publish) ? about.options.publish.map(nameOf) : [];
+  if (changes.some((each) => !repos.includes(each))) return refused(`publish names only repositories the work is on; nothing was started`);
   if (repos.length === 0) return ORDINARY;
   if (scope.kind === "chat" && repos.length === 1) {
     // Set up for it: worked on under that, as ever. Set up on something that no longer stands: said so (not lent another
@@ -180,6 +183,7 @@ async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], a
   const added = union.filter((each) => !earlier.includes(each));
   // (Anything to be changed is written with the asker's own authorisation: prepared as such.)
   const changes = Array.isArray(about.options.publish) ? about.options.publish.map(nameOf) : [];
+  if (changes.some((each) => !union.includes(each))) return refused(`publish names only repositories the work is on, the earlier work's among them; nothing was started`);
   if (!lent && changes.length === 0 && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
   // Read with the asker's own authorisation from here on: only for repositories their own words name (what they said, the
   // message they replied to, their words of the last day), or that were lent theirs on such a message of theirs before

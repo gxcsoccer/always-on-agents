@@ -40,10 +40,9 @@ export const sandboxWorker: Worker = {
       if (others.length > 0 && scope.kind === "repo") throw new Error(`in this repository's conversation a task can only work on ${scope.id}`);
     }
     if (options.link_chat != null && typeof options.link_chat !== "boolean") throw new Error("link_chat must be true or null");
-    // (What is to be changed is among what the work is on.)
-    const named = (each: unknown) => (typeof each === "string" ? each.replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase() : "");
-    const on = [repository, ...(Array.isArray(others) ? others : [])].map(named);
-    if (options.publish != null && (!Array.isArray(options.publish) || !options.publish.every((each) => on.includes(named(each)) && named(each) !== ""))) throw new Error("publish names only repositories given as repository or repositories");
+    // (What is to be changed, by its address. Whether it is among what the work is on, the earlier work's repositories
+    // too where it goes on from some, is looked at as the work is prepared and started: see lendForStart, start.)
+    if (options.publish != null && (!Array.isArray(options.publish) || options.publish.length > 6 || !options.publish.every((each) => typeof each === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(each)))) throw new Error("publish must be a list of https://github.com/owner/name URLs, of repositories the work is on, or null");
     if (repository === null) return;
     if (typeof repository !== "string" || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(repository)) throw new Error("repository must be an https://github.com/owner/name URL");
     // Credentials for a repository are lent only inside that repository's own scope, so that is the
@@ -86,6 +85,8 @@ export const sandboxWorker: Worker = {
     // What it is on (the first first) and how each is read (see plan.ts): decided here, once.
     let repos = asked;
     const publish = Array.isArray(work.options.publish) ? (work.options.publish as string[]) : [];
+    // (Only what the work is on, the earlier's repositories too where it goes on: anything else is a mistake, and nothing is started.)
+    const outside = (on: string[]) => publish.filter((each) => !on.map(repositoryNamed).includes(repositoryNamed(each)));
     let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain, publish });
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
     let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string> } | undefined;
@@ -151,6 +152,7 @@ export const sandboxWorker: Worker = {
         seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}) };
       }
     }
+    if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };
     const others = seed ? added : repos.slice(1);
     // (The branches it pushes to begin with what its tenant says, if anything; and work going on anew from earlier work
     // pushes to the branches that pushed to.)

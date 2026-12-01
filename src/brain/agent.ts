@@ -101,6 +101,8 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      aside,
+      direct,
       workerNamed,
       workers,
       firstWorker,

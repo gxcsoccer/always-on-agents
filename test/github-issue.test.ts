@@ -4693,6 +4693,54 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(start).toMatchObject({ repository: expect.stringContaining(PRIVATE), lend: expect.objectContaining({ kind: "github-person" }) });
       expect(start.seed).toBeUndefined();
     });
+
+    it("goes on through the hand-over naming what to change without listing the repositories again: pushed to only where the earlier work could be (review of d14f3f7, 3)", async () => {
+      // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+      await registry().setLimits(TENANT, { tenant_sandboxes: 50 });
+      const ann = someone();
+      const alone = await authorised(ann);
+      world.repos.get(PRIVATE)!.members.push(ann.account);
+      const url = `https://github.com/${PRIVATE}`;
+      // First, asked to change it.
+      model.replies([call("hand_over", { worker: "sandbox", title: "修", brief: "修好它。", continue_from: null, repository: url, publish: [url], then: null })], [say("")]);
+      await alone.says(`把 ${PRIVATE} 的测试修好`);
+      const first = toolOutputs().at(-1).work_id as string;
+      expect((await startsOf(first))[0].args.plan.repos[PRIVATE]).toEqual({ by: "person", publish: true });
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "修好了。" });
+      await rest(alone.stub);
+      // Going on, naming what to change and nothing else: taken, anew, and still pushed to.
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着修。", continue_from: first, repository: null, publish: [url], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running" });
+      expect((await startsOf(next.work_id))[0].args.plan.repos[PRIVATE]).toEqual({ by: "person", publish: true });
+      // Naming one the work is not on: refused, and said.
+      model.replies([say("")]);
+      await alone.stub.taskEvent(next.work_id, 1, "result", { text: "好了。" });
+      await rest(alone.stub);
+      model.replies([call("hand_over", { worker: "sandbox", title: "别的", brief: "别的。", continue_from: next.work_id, repository: null, publish: ["https://github.com/acme/elsewhere"], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      expect(toolOutputs().at(-1).error).toMatch(/publish/);
+    });
+
+    it("pushes to nothing, going on, that the earlier work could only read, however it is asked (review of d14f3f7, 3)", async () => {
+      // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+      await registry().setLimits(TENANT, { tenant_sandboxes: 50 });
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([handed()], [say("")]);
+      await alone.says(`看下 ${PRIVATE} 的测试为什么挂了`);
+      const first = toolOutputs()[0].work_id as string;
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "看完了。" });
+      await rest(alone.stub);
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着修。", continue_from: first, repository: null, publish: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running" });
+      expect((await startsOf(next.work_id))[0].args.plan.repos[PRIVATE].publish).toBeUndefined();
+    });
   });
 });
 

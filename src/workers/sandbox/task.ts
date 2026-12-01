@@ -31,8 +31,19 @@ export const DEFAULT_BRANCH_PREFIX = "agent/";
 /** What GitHub took of a push to a repository's branch: the commit, and whether its report said so ("ok") or said nothing. */
 export interface Published {
   branch: string;
-  sha: string;
+  /** The commit GitHub said the branch is at (none before anything was taken). */
+  sha?: string;
+  /** That GitHub's report said so ("ok"); one kept before this was said is not sure. */
   sure?: boolean;
+  /** A push sent and not settled by a report: the commit it would have moved the branch to. Not known. */
+  pending?: string;
+}
+
+/** A branch named for a piece of work: `<prefix><its short id>-<a slug of its title>` (just the short id where the title has no letters to make one of). */
+function branchNamed(of: { id: string; branch_prefix?: string; title?: string }): string {
+  const prefix = typeof of.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(of.branch_prefix) ? of.branch_prefix : DEFAULT_BRANCH_PREFIX;
+  const slug = (of.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
+  return `${prefix}${of.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}${slug ? `-${slug}` : ""}`;
 }
 
 /**
@@ -40,9 +51,7 @@ export interface Published {
  * `<prefix><task's short id>-<a slug of its title>` (just the short id where the title has no letters to make one of).
  */
 function branchesFor(input: StartInput, plan: Plan): Record<string, string> {
-  const prefix = typeof input.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(input.branch_prefix) ? input.branch_prefix : DEFAULT_BRANCH_PREFIX;
-  const slug = (input.title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
-  const fresh = `${prefix}${input.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}${slug ? `-${slug}` : ""}`;
+  const fresh = branchNamed(input);
   const inherited = input.seed?.branches ?? input.branches ?? {};
   const valid = (name: unknown) => typeof name === "string" && /^[A-Za-z0-9][\w./-]{0,200}$/.test(name) && !name.includes("..") && !name.endsWith("/") && !name.endsWith(".lock");
   return Object.fromEntries(Object.keys(plan.repos).filter((repo) => publishes(plan, repo) !== undefined || !input.brain).map((repo) => [repo, valid(inherited[repo]) ? inherited[repo] : fresh]));
@@ -1141,21 +1150,41 @@ export class TaskSandbox extends DurableObject<Env> {
 
   /** Whether one of its repositories may be pushed to at all (see pushToken), and the one branch there: the work's own. */
   async publishing(repo: string): Promise<{ branch: string } | undefined> {
+    const may = !this.#state()?.brain ? repo === (await this.repository()) : publishes(this.#plan(), repo) !== undefined;
     const state = this.#state();
-    const branch = state?.branches?.[repo];
-    const may = !state?.brain ? repo === (await this.repository()) : publishes(this.#plan(), repo) !== undefined;
-    return may && branch ? { branch } : undefined;
+    if (!may || !state) return undefined;
+    // (A task from before branches were decided as it started: its branch decided now, once, as it would have been.)
+    if (!state.branches?.[repo]) {
+      state.branches = { ...state.branches, [repo]: branchNamed({ id: state.id, ...(state.branch_prefix ? { branch_prefix: state.branch_prefix } : {}) }) };
+      this.#save(state);
+    }
+    return { branch: state.branches[repo] };
   }
 
-  /**
-   * What became of a push to its branch, as GitHub's report said of that ref: taken ("ok"), or not known (no report
-   * that said). Refused is not kept. One record for each repository: its one branch, and the commit last sent there.
-   */
-  async pushed(repo: string, result: { sha: string; sure: boolean }): Promise<void> {
+  /** A push to its branch about to be sent: on record as tried, and not known, until GitHub's report of it says (see pushed). */
+  async pushing(repo: string, sha: string): Promise<void> {
     const state = this.#state();
     const branch = state?.branches?.[repo];
     if (!state || !branch) return;
-    state.published = { ...state.published, [repo]: { branch, sha: result.sha, sure: result.sure } };
+    state.published = { ...state.published, [repo]: { ...(state.published?.[repo] ?? { branch }), branch, pending: sha } };
+    this.#save(state);
+  }
+
+  /**
+   * What became of it, as GitHub's report said of that ref: taken ("ok": the commit the branch is at, as sure), refused
+   * ("ng": as it was before), or not known (kept as tried: `pending`). One record for each repository.
+   *
+   * Nothing done after a push may take a record for more than it is: what is not sure (or is still pending, or was kept
+   * before there was `sure`) is asked of GitHub first, and even a sure one is checked against the branch's head as it
+   * is then (the repository, the full ref, the commit expected) before a pull request is opened on it.
+   */
+  async pushed(repo: string, result: { sha: string; said: "ok" | "ng" | "unknown" }): Promise<void> {
+    const state = this.#state();
+    const branch = state?.branches?.[repo];
+    const was = state?.published?.[repo];
+    if (!state || !branch || was?.pending !== result.sha || result.said === "unknown") return;
+    const { pending: _tried, ...before } = was;
+    state.published = { ...state.published, [repo]: result.said === "ok" ? { branch, sha: result.sha, sure: true } : before };
     this.#save(state);
   }
 
