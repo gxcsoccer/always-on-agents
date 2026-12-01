@@ -7,7 +7,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { feishuConnector, normalize, receiveFeishu } from "../src/connectors/feishu";
-import { forgetListened, ignorable, listenedChats, turnOn } from "../src/connectors/feishu-ambient";
+import { forgetListened, ignorable, listenedChats, turnOn, wordsOff } from "../src/connectors/feishu-ambient";
 import type { FeishuApp } from "../src/registry";
 
 const APP: FeishuApp = { app_id: "cli_test", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
@@ -1541,5 +1541,16 @@ describe("after Codex's third review of #189: the answer to stop words is how re
     expect(await registry().chatAmbient(app.app_id, "oc_r189c")).toMatchObject({ on: true });
     expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = 'om_r189c'")).toEqual([{ status: "done" }]);
     expect((await sql(brain, "SELECT text FROM outbox")).map((each: any) => each.text)).toEqual([expect.stringMatching(/群聊记录开着/)]);
+  });
+});
+
+describe("after Codex's review of #190", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("says, with how recording stands as stop words were settled, which configuration of it that was", async () => {
+    const { app, chat } = await listenedChat();
+    const changed = await registry().setAmbientRetention(app.app_id, chat, (await registry().chatAmbient(app.app_id, chat)).gen, 72 * 3_600_000, true);
+    const settled = await wordsOff(env as any, app.app_id, chat, "om_r190_conf", changed.at - 60_000);
+    expect(settled).toEqual({ on: true, gen: changed.gen, retention_ms: 72 * 3_600_000, conf: changed.conf, ended: false });
+    expect(changed.conf).toBeGreaterThan(0);
   });
 });

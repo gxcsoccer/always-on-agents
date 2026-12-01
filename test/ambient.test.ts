@@ -146,12 +146,40 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(await rows(stub, "SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off%'")).toEqual([]);
   });
 
-  it("answers stop words with the retention they were settled under, where that is the generation it was told of: changed since it was told", async () => {
-    const { stub, app, gen } = await listening();
-    await stub.ingest(message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_stop: { on: true, gen, retention_ms: 72 * 3_600_000, ended: false } } }));
-    await wake(stub);
-    const said = await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'listening:said:%'");
-    expect(said.map((each: any) => String(each.text))).toEqual([expect.stringMatching(/保留 72 小时/)]);
+  describe("stop words are answered with how recording stands by one rule: the later generation, then off over on, then the later configuration", () => {
+    const H = 3_600_000;
+    const stop = (app: string, settled: Record<string, unknown>) => message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_stop: { ended: false, ...settled } } });
+    const said = async (stub: any) => (await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'listening:said:%'")).map((each: any) => String(each.text));
+
+    it("the connector's, of a configuration changed since this Brain was told", async () => {
+      const { stub, app, gen } = await listening();
+      await stub.ingest(stop(app, { on: true, gen, conf: 1, retention_ms: 72 * H }));
+      await wake(stub);
+      expect(await said(stub)).toEqual([expect.stringMatching(/保留 72 小时/)]);
+    });
+
+    it("this Brain's, told of a configuration changed since the connector read it", async () => {
+      const { stub, app, gen } = await listening();
+      await stub.ambient({ on: true, gen, conf: 2, retention_ms: 72 * H }, []);
+      await stub.ingest(stop(app, { on: true, gen, conf: 1, retention_ms: 24 * H }));
+      await wake(stub);
+      expect(await said(stub)).toEqual([expect.stringMatching(/保留 72 小时/)]);
+    });
+
+    it("off, of the same generation, whichever says so: this Brain turned off by itself before #179 while the registry kept it", async () => {
+      const { stub, app, gen } = await listening();
+      await stub.ambient({ on: false, gen, retention_ms: 24 * H }, []);
+      await stub.ingest(stop(app, { on: true, gen, conf: 5, retention_ms: 24 * H }));
+      await wake(stub);
+      expect(await said(stub)).toEqual([expect.stringMatching(/没有开启群聊记录/)]);
+    });
+
+    it("this Brain's, over a snapshot from before configurations were said, of the same generation", async () => {
+      const { stub, app, gen } = await listening();
+      await stub.ingest(stop(app, { on: true, gen, retention_ms: 72 * H }));
+      await wake(stub);
+      expect(await said(stub)).toEqual([expect.stringMatching(/保留 24 小时/)]);
+    });
   });
 
   it("does not turn itself off on the words alone: the connector, going by the registry, decides that (#179)", async () => {

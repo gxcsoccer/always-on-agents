@@ -461,14 +461,13 @@ export class BrainAgent extends DurableObject<Env> {
   /**
    * Answers a member's fixed words about listening, in the system's own words, with how it stands: as this
    * Brain was told, or as the connector found it as it settled the words (`listening_stop`, see wordsOff),
-   * whichever is of the later generation; of the same, the connector's, read from the registry then (a
-   * retention changed since this Brain was told, say). Turning off is never done here: said to have been done only where
-   * the words ended the very generation it stands under.
+   * whichever is the later by one order (see later). Turning off is never done here: said to have been
+   * done only where the words ended the very generation it stands under.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
     const local = this.#side.state();
     const settled = settledStop(event.data?.listening_stop);
-    const stands = settled && (!local || settled.gen >= local.gen) ? settled : (local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS });
+    const stands = [local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS }, ...(settled ? [settled] : [])].reduce((a, b) => (later(b, a) > 0 ? b : a));
     const ended = command === "off" && settled?.ended === true && settled.gen === stands.gen;
     const zh = this.#speaksChinese();
     const answerAt = event.reply_to ?? local?.place;
@@ -966,8 +965,20 @@ export class BrainAgent extends DurableObject<Env> {
 export { messageText };
 export { readDecision, readTiedDecision, wantsStanding } from "./approval";
 
-/** How recording stood as a member's stop words were settled by the chat's connector (see wordsOff), where the event says so. */
-function settledStop(value: unknown): { on: boolean; gen: number; retention_ms: number; ended: boolean } | undefined {
+/** How recording stood as a member's stop words were settled by the chat's connector (see wordsOff), where the event says so. `conf` is not said by one from before it was. */
+function settledStop(value: unknown): { on: boolean; gen: number; retention_ms: number; conf?: number; ended: boolean } | undefined {
   const each = value as Record<string, unknown> | null | undefined;
-  return typeof each?.on === "boolean" && Number.isInteger(each.gen) && Number.isInteger(each.retention_ms) && typeof each.ended === "boolean" ? (each as { on: boolean; gen: number; retention_ms: number; ended: boolean }) : undefined;
+  return typeof each?.on === "boolean" && Number.isInteger(each.gen) && Number.isInteger(each.retention_ms) && typeof each.ended === "boolean" && (each.conf === undefined || Number.isInteger(each.conf))
+    ? (each as { on: boolean; gen: number; retention_ms: number; conf?: number; ended: boolean })
+    : undefined;
+}
+
+/**
+ * Which of two accounts of how recording stands in a chat is the later (positive where `a` is): the later
+ * generation; of the same, off over on (off is never undone within a generation); then the later
+ * configuration (`conf`, which goes up with every change of it). One that does not say its configuration
+ * is taken as older than any that does.
+ */
+function later(a: { on: boolean; gen: number; conf?: number }, b: { on: boolean; gen: number; conf?: number }): number {
+  return a.gen - b.gen || Number(!a.on) - Number(!b.on) || (a.conf ?? -1) - (b.conf ?? -1);
 }

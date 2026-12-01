@@ -276,7 +276,7 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
 const FEISHU_CLOCK_LAG_MS = 5_000;
 
 /** How recording stands in a chat as a member's stop words were settled, and whether they ended it: what the chat's Brain answers them with. */
-export type StopSettled = { on: boolean; gen: number; retention_ms: number; ended: boolean };
+export type StopSettled = { on: boolean; gen: number; retention_ms: number; conf: number; ended: boolean };
 
 /**
  * A member's fixed words to stop recording, written to the agent in a group: settled against the registry,
@@ -290,7 +290,7 @@ export async function wordsOff(env: Env, appId: string, chat: string, messageId:
   const { state, ended } = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
   if (ended) await forgetEverywhere(env, appId);
   if (state && !state.on && state.cleared_gen < state.gen) await retellOff(env, state);
-  return { on: state?.on ?? false, gen: state?.gen ?? 0, retention_ms: state?.retention_ms ?? AMBIENT_RETENTION_MS, ended };
+  return { on: state?.on ?? false, gen: state?.gen ?? 0, retention_ms: state?.retention_ms ?? AMBIENT_RETENTION_MS, conf: state?.conf ?? 0, ended };
 }
 
 /**
