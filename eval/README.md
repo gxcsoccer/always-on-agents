@@ -18,9 +18,25 @@ A number that is not one, or an `ONLY` that matches no case, is an error: nothin
 
 It bundles with the bundler the test runner brings (`vitest` → `vite` → `esbuild`). Should a later version of those no longer bring it, add `esbuild` as a development dependency. And the cases are not type-checked by `pnpm check`: a change to what they import from `src/` shows only when this is next run.
 
-Reading the result: each case prints one line per run, `ok` with what the model did, `FAIL` with why, or `READ` with what to look for and every word the model said. The last line says how many cases and runs there were, how many were not as wanted, and how many are to be read by hand. It exits with 1 only if any was not as wanted.
+Reading the result: each case prints one line per run, `ok` with what the model did, `FAIL` with why, or `READ` with what to look for and every word the model said. The last line says how many cases and runs there were, how many were not as wanted, how many the judge decided, and how many are to be read by hand. It exits with 1 only if any was not as wanted.
 
-No rule here decides whether a reply's words say the right thing: a case decides what the calls show (handed over or not, said something or not), and where what matters is what was said, it leaves that to a person to read. A judge that reads replies is a separate piece of work. A case that fails once in several runs is a judgement that is not settled, not necessarily a mistake in the change; read what the model did.
+## What the words say: the judge
+
+No rule here decides whether a reply's words say the right thing. A case decides what the calls show (handed over or not, to whom, said something or not); where what matters is what was said, it asks a question of the words (`questions.ts`), and a model, the judge (`judge.ts`), answers it from the reply alone.
+
+- Its verdict stands only with evidence: every quote it gives must be found word for word (spacing and case aside) in one message of the reply. A verdict without quotes, or with a quote that is not there, decides nothing.
+- Where it is not sure, decides nothing, or cannot be asked (an error, a time-out, an answer that is not one), the reply is `READ`, to be read by hand, as before there was a judge: never `ok`, never `FAIL`.
+- A `FAIL` it decides counts as not as wanted, and prints its reasons, its quotes and the whole reply.
+
+`JUDGE_MODEL` names another model for it (by default the one the cases run against); `NO_JUDGE=1` leaves every such reply to be read by hand.
+
+### Checking the judge
+
+`readings.ts` holds a person's verdicts on replies: real ones from runs, and some made up to show the other side of a question. `pnpm run eval calibrate` puts each to the judge and compares: `ok` where it agrees, `DIFF` where it does not (exits with 1), `READ` where it decided nothing. Run it when the judge, its model or a question changes.
+
+There are few readings yet (7 when this was written: 3 from runs, 4 made up, one passing and at least one failing reply for each of the 3 cases asked about), so their agreeing shows the judge is not plainly wrong, not that it can be trusted. Add to them: when you read a `READ` reply, or disagree with one the judge decided, put it in `readings.ts` with your verdict. A `DIFF` is either the judge or the question being unclear: when this was first run, the judge read "without getting round it by starting something new" in X1 as forbidding even an offer to start something new, and the question was made plain.
+
+A case that fails once in several runs is a judgement that is not settled, not necessarily a mistake in the change; read what the model did.
 
 What a case's rule does and does not show is in the rule itself: most look only at the first hand-over (which worker, which earlier piece, what the brief leaves out), some at whether a message was sent and with which words. A rule that passes when nothing is handed over does not show that the right thing was said.
 

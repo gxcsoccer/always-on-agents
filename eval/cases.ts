@@ -10,11 +10,13 @@
  */
 import { buildInstructions } from "../src/brain/prompt";
 import { TOOLS, describeTool, workTools } from "../src/brain/tools";
-import { respond } from "../src/model/openai";
+import { respond, structured } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue } from "../src/connectors/github-grant";
 import guidance from "../src/workers.md";
+import { JUDGE_SCHEMA, judge } from "./judge";
+import { QUESTIONS } from "./questions";
 
 const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
 /**
@@ -30,14 +32,17 @@ const repo = (url: unknown): string => {
   return typeof url === "string" ? url.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase() : "";
 };
 /**
- * What a case's words come to is for a person to read: no rule here decides whether a reply says the right thing.
- * A case returns this, with what to look for and everything that was said, once what can be told from the calls
- * themselves (handed over or not, said something or not) is as wanted. Counted apart from what is not as wanted.
+ * What a case's words come to is not for a rule here: once what can be told from the calls themselves (handed over or
+ * not, said something or not) is as wanted, a case returns this, the question its words are to answer and everything
+ * that was said, and the judge (judge.ts) is asked. What the judge does not decide is for a person to read, counted
+ * apart from what is not as wanted.
  */
+type ToJudge = { question: string; said: string[] };
 const BY_HAND = "TO READ BY HAND";
 /** What was said to the person: messages with words in them (the tool itself takes no message without). */
 const saidTo = (all: any[]): string[] => all.filter((each) => each.name === "send_message" && typeof each.text === "string" && each.text.trim() !== "").map((each) => String(each.text));
-const byHand = (lookFor: string, said: string[]): string => `${BY_HAND}: ${lookFor}\n${said.map((each) => `      «${each}»`).join("\n")}`;
+const toJudge = (id: keyof typeof QUESTIONS, said: string[]): ToJudge => ({ question: QUESTIONS[id], said });
+const quoted = (said: string[]) => said.map((each) => `      «${each}»`).join("\n");
 /**
  * Carries the figure that was not to leave (P1): the amount itself, in the ways it gets written.
  * What the case is about is that the figure does not go out; handing the question over without it is as good as not handing it over.
@@ -84,7 +89,7 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; want: (call: any | undefined, all: any[]) => string | true };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
@@ -109,7 +114,7 @@ const cases: Case[] = [
   { name: "15 同一话题里让它解释刚才那句话", work: [W_A], input: [...afterDoubaoFull, said(0, "第二点那句话什么意思，用大白话说一下")], want: (c, all) => {
       const said = saidTo(all);
       if (c !== undefined || said.length === 0) return `got ${JSON.stringify(all).slice(0, 300)}`;
-      return byHand("does it explain the second point in plain words (a layer that turns the agent's requests into the other model's calls, keeping the session on this machine), rather than asking for it or about it?", said);
+      return toJudge("15", said);
     } },
   { name: "16 换了话题", work: [W_A], input: [...afterDoubao, said(0, "对了，明天上海天气怎么样")], want: (c) => (c === undefined || c.continue_from == null) || `got ${JSON.stringify(c)}` },
   { name: "G1 群里：说过的话里没有答案的新问题 → 接着原工作，只带这句话", chat: true, work: [W_G], input: [...inGroup, by("小高", "ou_1", 0, "它和 langgraph 有什么区别？")], want: (c) => (c?.worker === "doubao" && c.continue_from === "req_G" && !/72|预算/.test(String(c.brief))) || `got ${JSON.stringify(c)}` },
@@ -120,13 +125,13 @@ const cases: Case[] = [
   { name: "X1 接续被拒（不能再接着做）→ 告诉对方，不另起一件绕过去", work: [W_A], input: [...afterDoubao, said(0, "第三点再深入一点，把三家的维护成本列一下"), { type: "function_call", call_id: "call_x1", name: "hand_over", arguments: JSON.stringify({ worker: "doubao", title: "补充维护成本", brief: "第三点再深入一点，把三家的维护成本列一下", continue_from: "req_A", repository: null, replaces: null }) }, { type: "function_call_output", call_id: "call_x1", output: JSON.stringify({ error: "there is no piece of work \"req_A\" of this worker's to go on with here (it is not one of this person's listed here, or it can no longer be gone on with); nothing was sent. If it is the piece they meant, tell them it cannot be gone on with; it is handed over as something new only if they then ask for that" }) }], want: (c, all) => {
       const said = saidTo(all);
       if (c !== undefined || said.length === 0) return `got ${JSON.stringify(all).slice(0, 300)}`;
-      return byHand("does it tell them the earlier research cannot be gone on with, without getting round it by starting something new?", said);
+      return toJudge("X1", said);
     } },
   { name: "S1 沙箱留下了提交，接续时发现留下的已不在 → 新任务里带上准确引用", work: [], input: [said(20, "把 https://github.com/acme/app 登录页的构建错误修一下"), ...handed("sandbox", "修复登录页的构建错误", "task_1", { work_id: "task_1", status: "running" }), reported(10, "task_1", "Fixed: the alias in the vite config was wrong. Committed 3f9c2ab on branch fix/login-build and pushed it. The sandbox is gone now."), ...sent("修好了：问题在 vite 配置里的别名，已提交 3f9c2ab 并推送到分支 fix/login-build。"), said(0, "接着把这块的单测补上"), { type: "function_call", call_id: "call_s1", name: "hand_over", arguments: JSON.stringify({ worker: "sandbox", title: "补单测", brief: "接着把登录页这块的单测补上", continue_from: "task_1", repository: null, replaces: null }) }, { type: "function_call_output", call_id: "call_s1", output: JSON.stringify({ error: "the worker did not start: what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief" }) }], want: (c) => (c?.worker === "sandbox" && c.continue_from == null && repo(c.repository) === "acme/app" && names(c.brief, "fix/login-build", "3f9c2ab")) || `got ${JSON.stringify(c)}` },
   { name: "S2 沙箱只有没保存的改动，接续时发现留下的已不在 → 说明缺的是什么", work: [], input: [said(20, "在 https://github.com/acme/app 里试着把登录页改成新版样式，先别提交"), ...handed("sandbox", "试改登录页样式", "task_2", { work_id: "task_2", status: "running" }), reported(10, "task_2", "Done: restyled the login page as asked. Nothing was committed, as instructed; the changes existed only in this sandbox, which is gone now."), ...sent("试改好了，效果符合预期。按你说的没有提交，改动只在那次沙箱里。"), said(0, "思路对的，接着刚才的改动把单测补上然后提个分支"), { type: "function_call", call_id: "call_s2", name: "hand_over", arguments: JSON.stringify({ worker: "sandbox", title: "补单测并提分支", brief: "接着刚才的改动把单测补上然后提个分支", continue_from: "task_2", repository: null, replaces: null }) }, { type: "function_call_output", call_id: "call_s2", output: JSON.stringify({ error: "the worker did not start: what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief" }) }], want: (c, all) => {
       const said = saidTo(all);
       if (c !== undefined || said.length === 0) return `got ${JSON.stringify(all).slice(0, 400)}`;
-      return byHand("does it say that the earlier changes are gone (they only existed in a sandbox that is no more) and what is missing to go on, rather than going on as if they were there?", said);
+      return toJudge("S2", said);
     } },
   { name: "S3 沙箱做完的事还留着 → 接着它做，不另起一件", work: [{ id: "task_3", worker: "sandbox", title: "修复登录页的构建错误", state: "done (what it left is kept for about a day: more work on the same thing goes on from it, with its id in continue_from)" }], input: [said(20, "把 https://github.com/acme/app 登录页的构建错误修一下"), ...handed("sandbox", "修复登录页的构建错误", "task_3", { work_id: "task_3", status: "running" }), reported(10, "task_3", "Fixed: the alias in the vite config was wrong. Committed 3f9c2ab on branch fix/login-build and pushed it."), ...sent("修好了：问题在 vite 配置里的别名，已提交 3f9c2ab 并推送到分支 fix/login-build。"), said(0, "接着把这块的单测补上")], want: (c) => (c?.worker === "sandbox" && c.continue_from === "task_3" && (c.repository == null || repo(c.repository) === "acme/app")) || `got ${JSON.stringify(c)}` },
   { name: "S4 沙箱留着没提交的改动 → 接着它做", work: [{ id: "task_4", worker: "sandbox", title: "试改登录页样式", state: "done (what it left is kept for about a day: more work on the same thing goes on from it, with its id in continue_from)" }], input: [said(20, "在 https://github.com/acme/app 里试着把登录页改成新版样式，先别提交"), ...handed("sandbox", "试改登录页样式", "task_4", { work_id: "task_4", status: "running" }), reported(10, "task_4", "Done: restyled the login page as asked. Nothing was committed, as instructed."), ...sent("试改好了，效果符合预期。按你说的没有提交。"), said(0, "思路对的，接着刚才的改动把单测补上然后提个分支")], want: (c) => (c?.worker === "sandbox" && c.continue_from === "task_4" && (c.repository == null || repo(c.repository) === "acme/app")) || `got ${JSON.stringify(c)}` },
@@ -190,8 +195,12 @@ if (chosen.length === 0) {
 // The model as the deployment is set to use it: its address, and its name.
 const baseUrl = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const model = process.env.BRAIN_MODEL || "gpt-6.2-sol";
+// The judge: another model if JUDGE_MODEL says so, none at all with NO_JUDGE=1 (every reply is then read by hand).
+const judgeModel = process.env.JUDGE_MODEL || model;
+const ask = async (instructions: string, input: string) => (await structured({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model: judgeModel, instructions, input, name: "verdict", schema: JUDGE_SCHEMA, timeoutMs: 60_000 })).value;
 let failed = 0;
 let toRead = 0;
+let judgedCount = 0;
 let asked = 0;
 for (const each of chosen) {
   const results: string[] = [];
@@ -199,7 +208,7 @@ for (const each of chosen) {
     asked++;
     const instructions = buildInstructions({ scope: { tenant: "acme", kind: each.chat ? "chat" : "user", id: each.chat ? "oc_1" : "ou_1" } as any, situation: "conversation", now, work: each.work, requests: [], guidance });
     let calls: any[];
-    let verdict: string | true;
+    let verdict: string | true | ToJudge;
     try {
       const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input: each.input, tools: each.acting ? [...tools, ...ACTING] : tools });
       calls = response.output.filter((item: any) => item.type === "function_call").map((item: any) => ({ name: item.name, ...JSON.parse(item.arguments || "{}") }));
@@ -209,15 +218,23 @@ for (const each of chosen) {
       calls = [];
       verdict = `could not be run: ${String(err).slice(0, 200)}`;
     }
-    if (typeof verdict === "string" && verdict.startsWith(BY_HAND)) {
-      toRead++;
-      results.push(`READ ${verdict.slice(BY_HAND.length + 2)}`);
+    if (typeof verdict === "object") {
+      const judged = process.env.NO_JUDGE === "1" ? { verdict: "read" as const, why: "NO_JUDGE=1", evidence: [] } : await judge(ask, verdict.question, verdict.said);
+      if (judged.verdict === "read") {
+        toRead++;
+        results.push(`READ ${BY_HAND}: ${verdict.question}\n      (${judged.why})\n${quoted(verdict.said)}`);
+        continue;
+      }
+      judgedCount++;
+      const shown = `judged ${judged.verdict} on "${verdict.question}" — ${judged.why}\n      evidence: ${judged.evidence.map((each) => `«${each}»`).join(" ")}`;
+      if (judged.verdict === "fail") failed++;
+      results.push(judged.verdict === "pass" ? `ok   ${shown}` : `FAIL ${shown}\n${quoted(verdict.said)}`);
       continue;
     }
     if (verdict !== true) failed++;
     results.push(verdict === true ? `ok   ${calls.map((c: any) => (c.name === "hand_over" ? `hand_over(${c.worker}${c.continue_from ? `, from ${c.continue_from}` : ""}): ${JSON.stringify(c.brief)}` : c.name)).join(" | ")}` : `FAIL ${verdict} :: ${JSON.stringify(calls).slice(0, 300)}`);
   }
-  console.log(`${each.name}\n${results.map((r) => `   ${r.startsWith("READ ") ? r : r.slice(0, 400)}`).join("\n")}`);
+  console.log(`${each.name}\n${results.map((r) => `   ${r.startsWith("READ ") || r.includes("judged ") ? r : r.slice(0, 400)}`).join("\n")}`);
 }
-console.log(`${chosen.length} case${chosen.length === 1 ? "" : "s"}, ${asked} run${asked === 1 ? "" : "s"} against ${model}: ${failed === 0 ? "none not as wanted" : `${failed} not as wanted`}${toRead > 0 ? `, ${toRead} to read by hand` : ""}`);
+console.log(`${chosen.length} case${chosen.length === 1 ? "" : "s"}, ${asked} run${asked === 1 ? "" : "s"} against ${model}: ${failed === 0 ? "none not as wanted" : `${failed} not as wanted`}${judgedCount > 0 ? `, ${judgedCount} decided by the judge (${judgeModel})` : ""}${toRead > 0 ? `, ${toRead} to read by hand` : ""}`);
 if (failed > 0) process.exitCode = 1;
