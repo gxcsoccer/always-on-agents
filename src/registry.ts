@@ -1263,7 +1263,7 @@ export class Registry extends DurableObject<Env> {
       const card = JSON.stringify([...new Set(kinds.flatMap((kind) => (waitsOf(kind)?.who.includes("operator") ? waitsOf(kind)!.gap : [])))].sort());
       const newlyWaiting: { kind: WatchKind; id: string; reach: Extract<WatchReach, { waiting: unknown }>["waiting"] }[] = [];
       for (const kind of kinds) {
-        const was = sql.exec<{ status: string; watch_id: string; until: number | null }>("SELECT status, watch_id, until FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind = ?", tenant, chat, repo.id, kind).toArray()[0];
+        const was = sql.exec<{ status: string; watch_id: string; until: number | null; card: string | null }>("SELECT status, watch_id, until, card FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind = ?", tenant, chat, repo.id, kind).toArray()[0];
         const asked = reach[kind]!;
         const where = [dest.connector, dest.app_id, dest.tenant_key, repo.name.toLowerCase(), tenant, chat, repo.id, kind] as const;
         // (One watched already goes on as it is: what is said of it, as ever, is looked at as it is said.)
@@ -1282,14 +1282,18 @@ export class Registry extends DurableObject<Env> {
             tenant, chat, dest.connector, dest.app_id, dest.tenant_key, repo.id, repo.name.toLowerCase(), kind, now, by, id,
           );
           out[kind] = was?.status === "waiting" ? "started" : "active";
-          if (was?.status === "waiting") startedNow.push({ kind, id });
+          if (was?.status === "waiting") {
+            startedNow.push({ kind, id });
+            this.#tookEffect(was.card);
+          }
           continue;
         }
         const waiting = asked.waiting;
         if (was?.status === "waiting") {
           // (Asked for again: waiting on what is missing now, for seven days from this request; the same call made again, until when it was.)
           sql.exec("UPDATE chat_repo_watches SET connector = ?, app_id = ?, tenant_key = ?, repo = ?, installation = ?, gap = ?, who = ?, card = ?, until = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind = ?",
-            dest.connector, dest.app_id, dest.tenant_key, repo.name.toLowerCase(), waiting.installation, JSON.stringify(waiting.gap), JSON.stringify(waiting.who), waiting.who.includes("operator") ? card : null, again ? was.until : now + WATCH_WAIT_MS, tenant, chat, repo.id, kind);
+            // (Counted on the card it was counted on already, where it still waits for whoever runs the service: asked again, it is the same wait.)
+            dest.connector, dest.app_id, dest.tenant_key, repo.name.toLowerCase(), waiting.installation, JSON.stringify(waiting.gap), JSON.stringify(waiting.who), waiting.who.includes("operator") ? (was.card ?? card) : null, again ? was.until : now + WATCH_WAIT_MS, tenant, chat, repo.id, kind);
         } else {
           const id = crypto.randomUUID();
           sql.exec(
@@ -1320,6 +1324,14 @@ export class Registry extends DurableObject<Env> {
     });
     await this.#seeTo(Date.now());
     return result;
+  }
+
+  /**
+   * A watch that waited for whoever runs the service started, however it came to (looked at by the alarm, or asked for
+   * again): noted on that gap's cards in the same step, for what they say once none waits on it any more (see #setupCards).
+   */
+  #tookEffect(card: string | null): void {
+    if (card) this.ctx.storage.sql.exec("UPDATE setup_cards SET started = 1 WHERE gap = ?", card);
   }
 
   /** Keeps something to be said in a chat of its watches, within the caller's step: handed on by the alarm (see #waitingWatches). */
@@ -1472,7 +1484,7 @@ export class Registry extends DurableObject<Env> {
           const on = sql.exec("UPDATE chat_repo_watches SET status = 'active', enabled_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, until = NULL WHERE watch_id = ? AND status = 'waiting' RETURNING watch_id", Date.now(), row.watch_id).toArray().length;
           if (on === 0) continue;
           // (Noted on the operator's card for that gap: what it says once none waits on it any more.)
-          if (row.card) sql.exec("UPDATE setup_cards SET started = 1 WHERE gap = ?", row.card);
+          this.#tookEffect(row.card);
           const key = `${row.tenant}\n${row.chat}\n${row.repo_id}`;
           const was = started.get(key) ?? { at: row, kinds: [], ids: [] };
           started.set(key, { at: row, kinds: [...was.kinds, row.kind], ids: [...was.ids, row.watch_id] });
@@ -1580,7 +1592,7 @@ export class Registry extends DurableObject<Env> {
   /** Everything a chat watches, ended or not, each kind by itself. */
   async repoWatches(tenant: string, chat: string): Promise<RepoWatch[]> {
     return this.ctx.storage.sql
-      .exec<RepoWatch>("SELECT connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_ AS by, status, ended_reason, ended_at, watch_id, until FROM chat_repo_watches WHERE tenant = ? AND chat = ? ORDER BY repo, kind", tenant, chat)
+      .exec<RepoWatch>("SELECT connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_ AS by, status, ended_reason, ended_at, watch_id, until, gap, who, card FROM chat_repo_watches WHERE tenant = ? AND chat = ? ORDER BY repo, kind", tenant, chat)
       .toArray()
       .map((each) => ({ ...each }));
   }
@@ -1945,7 +1957,7 @@ export const WATCH_DEADLINE_MS = 24 * 60 * 60_000;
 const WATCH_KEPT_MS = 48 * 60 * 60_000;
 export type WatchKind = "issue" | "pr";
 /** One kind of what is opened in a repository, as a chat watches it. */
-export type RepoWatch = { connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "waiting" | "ended"; ended_reason: string | null; ended_at: number | null; watch_id: string; until: number | null };
+export type RepoWatch = { connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "waiting" | "ended"; ended_reason: string | null; ended_at: number | null; watch_id: string; until: number | null; gap?: string | null; who?: string | null; card?: string | null };
 /** How GitHub's word of one kind reaches here, for a watch being set: it does, or not yet (on which installation, what is missing, who can turn it on, and where). */
 export type WatchReach = { ok: true } | { waiting: { installation: string; gap: string[]; who: ("operator" | "installation_owner")[]; page?: string; account?: string; settings?: string } };
 /** What is to be said in a chat of its watches' state, by the system, looked at as it is sent. */

@@ -356,40 +356,36 @@ const ticks = (events: string[]) => events.map((each) => (each === "issues" ? "I
  * missing otherwise, where nothing does or could.
  */
 async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[]): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string } | { missing: string }> {
-  const wanted = kinds.map((each) => EVENT[each].event);
-  const all = (reach: WatchReach) => Object.fromEntries(kinds.map((kind) => [kind, reach])) as Partial<Record<WatchKind, WatchReach>>;
   // Through the App: the installation that covers it, proven with a token allowed nothing (see standing).
   const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? await githubTokenFor(env, tenant, name, "cover").catch(() => undefined) : undefined;
   const state = covered?.installation ? await installationState(env, covered.installation) : undefined;
   const allows = state?.state === "ok" ? state : undefined;
-  if (allows && gapOf(allows, kinds).length === 0) return { by: all({ ok: true }) };
-  // Through a webhook of the repository's own: by what its last ping said, as of then (no ping is not a no).
-  if ((await registry(env).githubRepo(name))?.tenant === tenant) {
-    const ping = await registry(env).repoPing(name);
-    const missing = ping ? wanted.filter((each) => !ping.events.includes(each) && !ping.events.includes("*")) : [];
-    if (ping && ping.active && missing.length === 0) return { by: all({ ok: true }), note: `GitHub's word reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent these events. If nothing arrives, whoever administers the repository should look at that webhook.` };
-    if (!ping) return { by: all({ ok: true }), note: `GitHub's word reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick ${ticks(wanted)} on it and have GitHub ping it again.` };
-    if (!covered) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${ping.active ? `not sent GitHub's "${missing.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${ping.active ? `tick ${ticks(missing)} on it` : "turn it on"}, and can then have GitHub ping it again` };
-  }
+  // Through a webhook of the repository's own: by what its last ping said, as of then (never pinged is not a no).
+  const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
+  const ping = linked ? await registry(env).repoPing(name) : null;
+  const viaHook = (kind: WatchKind) => linked && (!ping || (ping.active && (ping.events.includes(EVENT[kind].event) || ping.events.includes("*"))));
+  // Kind by kind, through whichever of the two reaches here: a kind either reaches is watched.
+  const viaApp = (kind: WatchKind) => allows !== undefined && gapOf(allows, [kind]).length === 0;
+  const lacking = kinds.filter((kind) => !viaApp(kind) && !viaHook(kind));
+  const hookOnly = kinds.filter((kind) => !viaApp(kind) && viaHook(kind)).map((kind) => EVENT[kind].event);
+  const note = hookOnly.length === 0 ? undefined : ping ? `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent them. If nothing arrives, whoever administers the repository should look at that webhook.` : `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick ${ticks(hookOnly)} on it and have GitHub ping it again.`;
+  const by: Partial<Record<WatchKind, WatchReach>> = Object.fromEntries(kinds.filter((kind) => !lacking.includes(kind)).map((kind) => [kind, { ok: true }]));
+  if (lacking.length === 0) return { by, ...(note ? { note } : {}) };
+  const missing = lacking.map((kind) => EVENT[kind].event);
   if (covered?.installation && !allows) return { missing: "it could not be found out from GitHub just now which events the App's installation takes; nothing was set. Asking again in a little while may do" };
   if (covered?.installation && allows) {
-    // Waits, kind by kind, for what is missing: the App itself lacking it is for whoever runs this service to turn on;
-    // the App having it and the installation not, for the installation's owner to accept.
+    // What reaches through neither waits, kind by kind, for what is missing: the App itself lacking it is for whoever
+    // runs the service to turn on; the App having it and the installation not, for the installation's owner to accept.
     // (Asked afresh: what is kept elsewhere may be from before it changed. Not known: nothing is set, and it is said so.)
     const app = await appSetup(env, true);
     if (!app) return { missing: "it could not be found out from GitHub just now what the App itself is sent; nothing was set. Asking again in a little while may do" };
-    const by: Partial<Record<WatchKind, WatchReach>> = {};
-    for (const kind of kinds) {
-      const gap = gapOf(allows, [kind]);
-      if (gap.length === 0) {
-        by[kind] = { ok: true };
-        continue;
-      }
+    for (const kind of lacking) {
       const who: ("operator" | "installation_owner")[] = gapOf(app, [kind]).length > 0 ? ["operator"] : ["installation_owner"];
-      by[kind] = { waiting: { installation: covered.installation, gap, who, ...(allows.html_url ? { page: allows.html_url } : {}), ...(allows.account ? { account: allows.account } : {}), settings: app.settings } };
+      by[kind] = { waiting: { installation: covered.installation, gap: gapOf(allows, [kind]), who, ...(allows.html_url ? { page: allows.html_url } : {}), ...(allows.account ? { account: allows.account } : {}), settings: app.settings } };
     }
-    return { by };
+    return { by, ...(note ? { note } : {}) };
   }
+  if (linked && ping) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${ping.active ? `not sent GitHub's "${missing.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${ping.active ? `tick ${ticks(missing)} on it` : "turn it on"}, and can then have GitHub ping it again` };
   const install = await installAddress(env).catch(() => undefined);
   return { missing: `GitHub's word of that repository does not reach here (the App is not installed over it for this organisation); nothing was set.${install ? ` Whoever administers it can install the App at ${install}; an organisation's first installation is then connected here by whoever runs this service.` : ""}` };
 }
@@ -452,21 +448,21 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   const page = link(d.page);
   const ownerLines = (of: string[]) => [`${ticks(of)}：需要 ${plainLine(d.account ?? "这个组织", 60)} 的 GitHub 所有者在设置页检查并批准这个 App 的权限和事件。`, ...(page ? [page] : [])];
   if (notice.what === "more") return { say: [`部署方已经在 App 上改好了 ${named} 的 ${which} 需要的 ${ticks(gap)}，还需要一步：`, ...ownerLines(gap)].join("\n") };
-  // Each layer of what is missing, of the kinds still waiting: what the App lacks (whoever runs the service: told, or
-  // to be told by hand), and what only this installation lacks (its owner).
-  type Layer = { kinds: string[]; gap: string[] };
-  const of = (layer: unknown): Layer | undefined => {
-    const l = layer as Layer | undefined;
-    const still = l ? { kinds: l.kinds.filter((each) => kinds.includes(each)), gap: l.gap } : undefined;
-    return still && still.kinds.length > 0 ? still : undefined;
+  // Each layer of what is missing, of the kinds still waiting, as their rows say now: what the App lacks (whoever runs
+  // the service: told, as its cards went, or to be told by hand), and what only this installation lacks (its owner).
+  const waitingNow = rows.filter((each) => ids.has(each.watch_id) && each.status === "waiting" && kinds.includes(each.kind));
+  const parse = (text: string | null | undefined): string[] => (text ? (JSON.parse(text) as string[]) : []);
+  const layer = (who: string) => {
+    const of = waitingNow.filter((each) => parse(each.who).includes(who));
+    return of.length === 0 ? undefined : { gap: [...new Set(of.flatMap((each) => parse(each.gap)))].sort(), cards: [...new Set(of.map((each) => each.card).filter((each): each is string => typeof each === "string"))] };
   };
-  const operator = of(d.operator);
-  const owner = of(d.owner);
+  const operator = layer("operator");
+  const owner = layer("installation_owner");
   const lines: string[] = [];
   const watching = Array.isArray(d.watching) && d.watching.length > 0 ? `${kindWords(d.watching)} 已在关注；` : "";
   lines.push(`${watching}已记下关注 ${named} 的 ${which}，但现在还收不到：GitHub App 缺少 ${ticks([...new Set([...(operator?.gap ?? []), ...(owner?.gap ?? [])])].sort())} 事件。`);
   if (operator) {
-    const told = await registry(env).setupToldFor(Array.isArray(d.card) ? (d.card as string[]) : operator.gap);
+    const told = operator.cards.length > 0 && (await Promise.all(operator.cards.map((card) => registry(env).setupToldFor(JSON.parse(card) as string[])))).every(Boolean);
     if (told) lines.push(`${ticks(operator.gap)}：已通知部署方。`);
     else lines.push(`${ticks(operator.gap)}：需要部署这个服务的人在 GitHub App 的设置里打开，请转告他：`, ...STEPS(link(d.settings) ?? "https://github.com/settings/apps", operator.gap));
   }

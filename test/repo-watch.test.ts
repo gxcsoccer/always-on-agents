@@ -1657,6 +1657,60 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_calls WHERE call = ?", refused.callId).one().n)).toBe(0);
   });
 
+  it("watches each kind through whichever way GitHub's word of it reaches here, the App's or the repository's own webhook (Codex's review of 75fae5a, 1)", async () => {
+    world.repos.set("acme/mixed", { id: 507, full_name: "acme/mixed", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    // The App is sent issues, not pull requests; the repository's own webhook is sent pull requests.
+    world.appEvents = ["issues", "issue_comment"];
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    const { webhook_secret } = await registry().linkGithubRepo("acme/mixed", TENANT);
+    await signed("ping", { zen: "z", hook: { id: 1, active: true, events: ["pull_request"] }, repository: { id: 507, full_name: "acme/mixed" } }, webhook_secret);
+    const chat = newChat();
+    expect((await watch(chat, "acme/mixed")).ok).toBe(true);
+    expect(await rows(chat)).toEqual(["acme/mixed:issue:active", "acme/mixed:pr:active"]);
+    const pr = opened("acme/mixed", "pr");
+    delete (pr.payload as any).installation;
+    expect((await signed(pr.event, pr.payload, webhook_secret)).status).toBe(202);
+    const issue = opened("acme/mixed", "issue");
+    await signed(issue.event, issue.payload);
+    await settle(chat);
+    expect(textsTo(chat).join("\n")).toContain(`/pull/${pr.item.number}`);
+    expect(textsTo(chat).join("\n")).toContain(`/issues/${issue.item.number}`);
+    // The pull requests alone: the same.
+    const alone = newChat();
+    await watch(alone, "acme/mixed", ["pr"]);
+    expect(await rows(alone)).toEqual(["acme/mixed:pr:active"]);
+  });
+
+  it("says, of a wait narrowed to the pull requests, only what they lack, and that the operator was told of it (Codex's review of 75fae5a, 2)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await watch(chat, "acme/board", ["pr"]);
+    await settleAll(chat);
+    const said = textsTo(chat).filter((each) => /最多等 7 天/.test(each));
+    expect(said).toHaveLength(1);
+    expect(said[0]).not.toMatch(/Issues|issue/);
+    expect(said[0]).toMatch(/已通知部署方/);
+    expect(said[0]).not.toMatch(/请转告/);
+  });
+
+  it("writes the card over as having taken effect however the wait ended in a start, also on a new request (Codex's review of 75fae5a, 3)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    // Ticked, and nobody waits for the look: asked again, it starts there and then.
+    ticked();
+    forgetAppSetup();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    expect(await rows(chat)).toEqual(["acme/board:issue:active", "acme/board:pr:active"]);
+    expect(textsTo(chat).filter((each) => /已开始关注/.test(each))).toHaveLength(1);
+    expect([...world.patched.values()].at(-1)).toMatch(/已生效/);
+  });
+
   it("takes whom to put the card before from whoever runs the service, and may be told nobody", async () => {
     const admin = (method: string, body?: unknown) => (exports as any).default.fetch(new Request("https://agent.test/v1/admin/operator-contacts", { method, headers: { authorization: "Bearer test-admin", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })).then((r: Response) => r.json());
     expect(await admin("PUT", { contacts: [{ connector: "feishu", app_id: APP, open_id: OPS }] })).toEqual({ contacts: [{ connector: "feishu", app_id: APP, open_id: OPS }] });
