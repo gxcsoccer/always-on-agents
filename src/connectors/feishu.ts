@@ -24,7 +24,8 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { allowListening, chatEvent, listenedChats, offPressed, turnOff, turnOn } from "./feishu-ambient";
+import { allowListening, chatEvent, listenedChats, offPressed, turnOff, turnOn, wordsOff } from "./feishu-ambient";
+import { listeningCommand } from "../brain/side-chat";
 import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
@@ -266,6 +267,12 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   if (happened !== undefined) return happened;
   const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
+  // A member's fixed words to stop recording, to the agent: off in the registry first, under the generation
+  // they arrived under (see wordsOff); the chat's Brain is told what came of it, and answers.
+  if (!normalized.hear && normalized.scope.kind === "chat" && normalized.event.data?.listening_words === "off") {
+    const writtenAt = normalized.event.data.written_at;
+    normalized.event.data = { ...normalized.event.data, listening_stop: await wordsOff(env, app.app_id, normalized.scope.id, normalized.event.source_id, typeof writtenAt === "number" ? writtenAt : undefined) };
+  }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
   // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.
   if (normalized.hear) return { ...(await brain.hear(normalized.event)), scope: scopeName(normalized.scope) };
@@ -350,6 +357,8 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
   // The pictures in it, by the names Feishu gives them: fetched for the run that acts on the message, and never kept.
   let pictures: PictureRef[] = [];
   let handles: string[] = [];
+  /** Which of the fixed words about recording the message is, from the sender's own ordinary words alone (#178). */
+  let words: "off" | "status" | undefined;
   /** Every mention of the chat's own that the words show, but the agent's: the name it is shown by, and whose the chat says it is, if it says. */
   const shown: { name: string; of?: any }[] = [];
   if (message.message_type === "text") {
@@ -367,6 +376,7 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
     // records. A person's display name is whatever they typed, so it is squeezed into one token and
     // no word of it can be read as part of the message ("Alice Approve" must not supply an "approve").
     text = named(text, mentions, [app.bot_open_id], (name, of) => shown.push({ name, of }));
+    words = listeningCommand(text);
   } else if (message.message_type === "post") {
     // Words with formatting, links or pictures among them: the words and links are read as they
     // are for a message replied to; a picture is marked where it stands and named for fetching.
@@ -377,6 +387,7 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
       return undefined;
     }
     text = flat(content, mentions, [app.bot_open_id], (name, of) => shown.push({ name, of }));
+    words = listeningCommand(ownWords(content, mentions, [app.bot_open_id]));
     handles = [...mentionsOf(typed(content))].slice(0, 50);
     documents = linkedIn(content);
     pictures = picturesIn(content, message.message_id);
@@ -444,6 +455,8 @@ export function normalize(app: FeishuApp, body: any, listened?: ReadonlyMap<stri
         ...(group ? (app.group_documents ? { shared: true } : {}) : { direct: true }),
         // Written where several people talk: a fact about the message, whatever the operator has allowed there.
         ...(group ? { group: true } : {}),
+        // The fixed words about recording, where these are all the sender wrote of their own: for the chat's Brain to answer.
+        ...(group && words ? { listening_words: words } : {}),
         // Which documents this message links to, for a tool that reads what the person pointed at.
         ...(documents.length ? { documents } : {}),
         ...(pictures.length ? { pictures } : {}),
@@ -718,6 +731,28 @@ function typed(post: any): string {
   // (Its title is theirs too: a paragraph of its own, before them.)
   const title = String((body as any)?.title ?? "");
   return title ? `${title}\n\n${lines}` : lines;
+}
+
+/**
+ * A rich-text message as the sender's own ordinary words, and nothing else: undefined where anything
+ * else is in it (a code block, Markdown, a link, a picture, a mention of anyone but the agent, text with
+ * any style such as struck through), so that nothing shown in it is taken for what they said themselves.
+ * Its paragraphs stay apart: words are joined only within one.
+ */
+function ownWords(post: any, mentions: any[], own: (string | null)[]): string | undefined {
+  const body = Array.isArray(post?.content) ? post : Object.values(post ?? {}).find((each: any) => Array.isArray(each?.content));
+  const idOf = (mention: any) => (typeof mention?.id === "string" ? mention.id : mention?.id?.open_id);
+  const ours = (each: any): boolean => {
+    const meant = mentions.find((mention) => mention?.key === each.user_id || (typeof idOf(mention) === "string" && idOf(mention) === each.user_id));
+    return own.includes(meant ? idOf(meant) : each.user_id);
+  };
+  const plain = (each: any): boolean => each?.tag === "text" && (each.style === undefined || (Array.isArray(each.style) && each.style.length === 0));
+  const lines: any[][] = ((body as any)?.content ?? []).map((line: any) => (Array.isArray(line) ? line : []));
+  if (String((body as any)?.title ?? "") !== "" || lines.some((line) => line.some((each) => !plain(each) && !(each?.tag === "at" && ours(each))))) return undefined;
+  return lines
+    .map((line) => line.map((each) => (each.tag === "text" ? String(each.text ?? "") : " ")).join("").replace(/\s+/g, " ").trim())
+    .filter((line) => line !== "")
+    .join("\n");
 }
 
 /** A rich-text message as plain words: its title, then its lines; links with where they lead. */

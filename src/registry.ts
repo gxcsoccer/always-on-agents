@@ -234,6 +234,8 @@ export class Registry extends DurableObject<Env> {
     // The word on the button of a card that announced recording in a chat: it names the chat, to
     // whoever presses it, and nothing else.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_off_words (word TEXT PRIMARY KEY, app_id TEXT NOT NULL, chat TEXT NOT NULL, created_at INTEGER NOT NULL)");
+    // A member's fixed words to stop recording, by the message they came in, with what came of them: settled once (#179).
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_stops (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, gen INTEGER, ended INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
     // Listening in a chat. A row stays once made, with its generation, so that one turned off and on
     // again never comes back under a generation it had before.
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS chat_ambient (
@@ -465,6 +467,33 @@ export class Registry extends DurableObject<Env> {
     // (`gen`: only where it is on under that very generation: what was found of an older one ends nothing since.)
     const row = this.ctx.storage.sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = ? WHERE app_id = ? AND chat = ? AND on_ = 1 AND (? IS NULL OR gen = ?) RETURNING *", decided ? 1 : 0, appId, chat, gen ?? null, gen ?? null).toArray()[0];
     return row ? ambientOf(row) : null;
+  }
+
+  /**
+   * A member's fixed words to stop recording, in the message they came in: settled here, once, and in one
+   * step with reading the chat (#179). Off under the generation on now, unless the words are dated more than
+   * `lagMs` before it was turned on (they were for an earlier one). Whether they ended it is kept by the
+   * message, so that the same message delivered again changes nothing since. Answered with the chat as it
+   * stands once they are settled (null where recording was never turned on in it), and whether these words
+   * ended the generation it stands under.
+   */
+  async stopChatAmbientBy(appId: string, chat: string, messageId: string, writtenAt: number | undefined, lagMs: number): Promise<{ state: ChatAmbient | null; ended: boolean }> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const read = () => sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
+      let kept = sql.exec<{ gen: number | null; ended: number }>("SELECT gen, ended FROM ambient_stops WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0];
+      if (!kept) {
+        const was = read();
+        const ends = was?.on_ === 1 && !(writtenAt !== undefined && was.at !== null && writtenAt < Number(was.at) - lagMs);
+        if (ends) sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 1 WHERE app_id = ? AND chat = ?", appId, chat);
+        kept = { gen: ends ? Number(was.gen) + 1 : null, ended: ends ? 1 : 0 };
+        // (Kept a week: longer than Feishu goes on delivering a message again.)
+        sql.exec("DELETE FROM ambient_stops WHERE at < ?", Date.now() - 7 * 86_400_000);
+        sql.exec("INSERT INTO ambient_stops (app_id, message_id, chat, gen, ended, at) VALUES (?, ?, ?, ?, ?, ?)", appId, messageId, chat, kept.gen, kept.ended, Date.now());
+      }
+      const row = read();
+      return { state: row ? ambientOf(row) : null, ended: kept.ended === 1 && row !== undefined && kept.gen === row.gen };
+    });
   }
 
   /**
