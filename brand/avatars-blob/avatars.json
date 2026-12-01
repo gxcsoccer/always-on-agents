@@ -1,0 +1,44 @@
+[
+  {
+    "id": "zheyi",
+    "name": "折一",
+    "form": "向前探身的青绿缓坡",
+    "avatar": "png/zheyi.png",
+    "channelAvatar": "channel/zheyi.png"
+  },
+  {
+    "id": "banpai",
+    "name": "半拍",
+    "form": "侧卧的蜜杏色软石",
+    "avatar": "png/banpai.png",
+    "channelAvatar": "channel/banpai.png"
+  },
+  {
+    "id": "kongge",
+    "name": "空格",
+    "form": "群青色的矮平台",
+    "avatar": "png/kongge.png",
+    "channelAvatar": "channel/kongge.png"
+  },
+  {
+    "id": "manbo",
+    "name": "慢波",
+    "form": "蜜桃、淡紫与天蓝的小山",
+    "avatar": "png/manbo.png",
+    "channelAvatar": "channel/manbo.png"
+  },
+  {
+    "id": "fufu",
+    "name": "浮浮",
+    "form": "向上张望的莓粉圆团",
+    "avatar": "png/fufu.png",
+    "channelAvatar": "channel/fufu.png"
+  },
+  {
+    "id": "pianpian",
+    "name": "偏偏",
+    "form": "侧着眼的烟紫斜塔",
+    "avatar": "png/pianpian.png",
+    "channelAvatar": "channel/pianpian.png"
+  }
+]
