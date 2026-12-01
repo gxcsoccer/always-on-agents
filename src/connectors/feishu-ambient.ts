@@ -276,28 +276,22 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
 const FEISHU_CLOCK_LAG_MS = 5_000;
 
 /**
- * A member's fixed words to stop recording, written to the agent in a group: settled here, against the
- * registry, which owns the generation, before the chat's Brain hears of them (#179). Off under the very
- * generation on when they arrived, whether or not its Brain was told of it yet; a turning on still under
- * way then ends as overtaken. Not where they are dated before that generation was turned on (delivered
- * late, or again): they were for an earlier one, over already. What it found, for the Brain to answer
- * with: the generation it is off under, and whether these words ended it; undefined where it is on and
- * stays on, or was never turned on. Where the registry cannot be asked, that is thrown: nothing is taken
- * as off, and Feishu delivers the words again.
+ * A member's fixed words to stop recording, written to the agent in a group: settled against the registry,
+ * which owns the generation, before the chat's Brain hears of them (#179), and once per message (see
+ * Registry.stopChatAmbientBy). Off under the very generation on when they arrived, whether or not its Brain
+ * was told of it yet; a turning on still under way then ends as overtaken. Then its Brain is told of an
+ * ending it has not confirmed. What came of them, for the Brain to answer with: the generation it is off
+ * under, and whether these words ended it; undefined where it stays on, or was never turned on. Where the
+ * registry or the Brain cannot be reached, that is thrown, and Feishu delivers the words again: settled
+ * already, they then change nothing, and only what was not done is done.
  */
-export async function wordsOff(env: Env, appId: string, chat: string, writtenAt?: number): Promise<{ gen: number; ended: boolean } | undefined> {
-  const state = await registry(env).chatAmbient(appId, chat);
-  if (!state) return undefined;
-  if (!state.on) {
-    if (state.cleared_gen < state.gen) await retellOff(env, state);
-    return { gen: state.gen, ended: false };
-  }
-  if (writtenAt !== undefined && state.at !== null && writtenAt < state.at - FEISHU_CLOCK_LAG_MS) return undefined;
-  const ended = await turnOff(env, appId, chat, true, state.gen);
-  if (ended) return { gen: ended.gen, ended: true };
-  // (Changed meanwhile: off by another, said as it is; on again since, that is newer than these words.)
-  const now = await registry(env).chatAmbient(appId, chat);
-  return now && !now.on ? { gen: now.gen, ended: false } : undefined;
+export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<{ gen: number; ended: boolean } | undefined> {
+  const settled = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
+  if (settled.gen === null) return undefined;
+  if (settled.ended) await forgetEverywhere(env, appId);
+  const state = settled.state;
+  if (state && !state.on && state.gen === settled.gen && state.cleared_gen < state.gen) await retellOff(env, state);
+  return { gen: settled.gen, ended: settled.ended };
 }
 
 /**

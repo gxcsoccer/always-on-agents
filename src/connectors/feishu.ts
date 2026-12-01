@@ -271,7 +271,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   // they arrived under (see wordsOff); the chat's Brain is told what came of it, and answers.
   if (!normalized.hear && normalized.scope.kind === "chat" && normalized.event.data?.listening_words === "off") {
     const writtenAt = normalized.event.data.written_at;
-    const off = await wordsOff(env, app.app_id, normalized.scope.id, typeof writtenAt === "number" ? writtenAt : undefined);
+    const off = await wordsOff(env, app.app_id, normalized.scope.id, normalized.event.source_id, typeof writtenAt === "number" ? writtenAt : undefined);
     if (off) normalized.event.data = { ...normalized.event.data, listening_off: off };
   }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
@@ -736,8 +736,9 @@ function typed(post: any): string {
 
 /**
  * A rich-text message as the sender's own ordinary words, and nothing else: undefined where anything
- * else is in it (a code block, Markdown, a link, a picture, a mention of anyone but the agent), so that
- * nothing shown in it is taken for what they said themselves.
+ * else is in it (a code block, Markdown, a link, a picture, a mention of anyone but the agent, text with
+ * any style such as struck through), so that nothing shown in it is taken for what they said themselves.
+ * Its paragraphs stay apart: words are joined only within one.
  */
 function ownWords(post: any, mentions: any[], own: (string | null)[]): string | undefined {
   const body = Array.isArray(post?.content) ? post : Object.values(post ?? {}).find((each: any) => Array.isArray(each?.content));
@@ -746,9 +747,13 @@ function ownWords(post: any, mentions: any[], own: (string | null)[]): string | 
     const meant = mentions.find((mention) => mention?.key === each.user_id || (typeof idOf(mention) === "string" && idOf(mention) === each.user_id));
     return own.includes(meant ? idOf(meant) : each.user_id);
   };
-  const pieces: any[] = ((body as any)?.content ?? []).flatMap((line: any) => (Array.isArray(line) ? line : []));
-  if (String((body as any)?.title ?? "") !== "" || pieces.some((each) => each?.tag !== "text" && !(each?.tag === "at" && ours(each)))) return undefined;
-  return pieces.map((each) => (each.tag === "text" ? String(each.text ?? "") : " ")).join("").replace(/\s+/g, " ").trim();
+  const plain = (each: any): boolean => each?.tag === "text" && (each.style === undefined || (Array.isArray(each.style) && each.style.length === 0));
+  const lines: any[][] = ((body as any)?.content ?? []).map((line: any) => (Array.isArray(line) ? line : []));
+  if (String((body as any)?.title ?? "") !== "" || lines.some((line) => line.some((each) => !plain(each) && !(each?.tag === "at" && ours(each))))) return undefined;
+  return lines
+    .map((line) => line.map((each) => (each.tag === "text" ? String(each.text ?? "") : " ")).join("").replace(/\s+/g, " ").trim())
+    .filter((line) => line !== "")
+    .join("\n");
 }
 
 /** A rich-text message as plain words: its title, then its lines; links with where they lead. */

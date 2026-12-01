@@ -1328,6 +1328,8 @@ describe("a member's fixed words to stop recording, settled by the connector aga
     expect((await brain.inspect()).listening).toMatchObject({ on: false, gen: was.gen + 1 });
     expect((await sideRows(brain)).map((each: any) => each.text)).toEqual([null]);
     expect((await outbox(brain)).filter((each) => each.idem === `listening:${was.gen + 1}:off`)).toHaveLength(1);
+    // (And no longer passed on here at once: what was kept of the app's listened chats is forgotten.)
+    expect((await listenedChats(env as any, app)).has(chat)).toBe(false);
   });
 
   it("ends a generation the group was told of before its Brain was, and that turning on does not report success (case 1)", async () => {
@@ -1353,8 +1355,7 @@ describe("a member's fixed words to stop recording, settled by the connector aga
     const was = await registry().chatAmbient(app.app_id, chat);
     feishuFake();
     const words = stop(app, chat);
-    await expect(receiveFeishu(failing("chatAmbient"), app, words)).rejects.toThrow();
-    await expect(receiveFeishu(failing("disableChatAmbient"), app, words)).rejects.toThrow();
+    await expect(receiveFeishu(failing("stopChatAmbientBy"), app, words)).rejects.toThrow();
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: was.gen });
     expect((await brain.inspect()).listening).toMatchObject({ on: true, gen: was.gen });
     expect(await filed(brain, words.event.message.message_id)).toEqual([]);
@@ -1375,19 +1376,6 @@ describe("a member's fixed words to stop recording, settled by the connector aga
     expect((await outbox(brain)).some((each) => /群聊记录开着/.test(each.text))).toBe(true);
     await receiveFeishu(env as any, app, stop(app, chat, { create_time: String(was.at - 2_000) }));
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: false, gen: was.gen + 1 });
-  });
-
-  it("ends only the generation it read: one turned on again meanwhile is newer than the words, and stays on", async () => {
-    const { app, chat, brain } = await listenedChat();
-    feishuFake({ members: ["ou_alice", "ou_bob"] });
-    const again = racing("chatAmbient", async () => {
-      await registry().disableChatAmbient(app.app_id, chat, true);
-      await registry().enableChatAmbient(app.app_id, chat, "(operator)");
-    });
-    await receiveFeishu(again, app, stop(app, chat));
-    const now = await registry().chatAmbient(app.app_id, chat);
-    expect(now).toMatchObject({ on: true });
-    expect((await outbox(brain)).filter((each) => each.idem === `listening:${now.gen}:off`)).toEqual([]);
   });
 
   it("answers words to a chat already off with how it stands, and tells a Brain not yet confirmed off again", async () => {
@@ -1428,5 +1416,76 @@ describe("the fixed words about recording are the sender's own ordinary words al
     await receiveFeishu(env as any, app, envelope({ chat_id: chat, message_id: "om_code", create_time: String(Date.now()), ...post({ tag: "code_block", language: "", text: "stop recording" }) }, undefined, app.app_id));
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: was.gen });
     expect((await brain.inspect()).listening).toMatchObject({ on: true, gen: was.gen });
+  });
+});
+
+/** An env whose chat Brains fail once on one method, as one that cannot be reached just then. */
+function brainFailingOnce(method: string) {
+  const real = (env as any).BRAIN;
+  let failed = false;
+  const wrap = (stub: any) => new Proxy(stub, { get: (target, name) => (name === method && !failed ? async () => ((failed = true), Promise.reject(new Error("brain unreachable"))) : target[name]) });
+  return Object.defineProperty(Object.create(env as any), "BRAIN", { value: { getByName: (name: string) => wrap(real.getByName(name)) } });
+}
+
+describe("after Codex's review of #189", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  let n = 0;
+  const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
+  const stop = (app: FeishuApp, chat: string, over: Record<string, unknown> = {}) =>
+    envelope({ chat_id: chat, message_id: `om_r189_${++n}`, content: JSON.stringify({ text: "@_user_1 关闭群聊记录" }), mentions: [bot], create_time: String(Date.now()), ...over }, undefined, app.app_id);
+  const outbox = (brain: any) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT idem, target, text FROM outbox ORDER BY id").toArray()) as Promise<{ idem: string; target: string; text: string }[]>;
+  const sql = (brain: any, query: string, ...args: unknown[]) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
+
+  it("does not end a generation turned on again after the words were first settled, when Feishu delivers them again (#1)", async () => {
+    const { app, chat } = await listenedChat();
+    feishuFake({ members: ["ou_alice", "ou_bob"] });
+    const words = stop(app, chat);
+    await receiveFeishu(env as any, app, words);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: false });
+    expect((await admin("POST", ["feishu-apps", app.app_id, "chats", chat, "ambient"], { on: true })).status).toBe(200);
+    const again = await registry().chatAmbient(app.app_id, chat);
+    await receiveFeishu(env as any, app, words);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: again.gen });
+  });
+
+  it("delivered again after its Brain could not be told, tells it then, and the member is answered that it is off (#1)", async () => {
+    const { app, chat, brain } = await listenedChat();
+    const was = await registry().chatAmbient(app.app_id, chat);
+    feishuFake();
+    const words = stop(app, chat);
+    await expect(receiveFeishu(brainFailingOnce("ambient"), app, words)).rejects.toThrow();
+    await receiveFeishu(env as any, app, words);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: false, gen: was.gen + 1, cleared_gen: was.gen + 1 });
+    expect((await brain.inspect()).listening).toMatchObject({ on: false, gen: was.gen + 1 });
+    expect((await outbox(brain)).filter((each) => /群聊记录已关闭/.test(each.text))).not.toHaveLength(0);
+  });
+
+  it("takes the words written in reply to a task's question as the stop they settled, once: done, answered, and not left for the question (#2)", async () => {
+    const { app, chat, brain } = await listenedChat();
+    await sql(brain, "INSERT INTO outbox (idem, target, text, status, next_at, created_at, sent_at, receipt, ask) VALUES ('ask:q1', ?, 'which repo?', 'sent', 0, 0, 1, ?, ?)", JSON.stringify({ connector: "feishu", address: { app_id: app.app_id, chat_id: chat } }), JSON.stringify({ subject: "feishu:message:om_q", holder: "" }), JSON.stringify({ code: "QQQQ" }));
+    feishuFake();
+    const words = stop(app, chat, { parent_id: "om_q", root_id: "om_q" });
+    await receiveFeishu(env as any, app, words);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: false });
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = ?", words.event.message.message_id)).toEqual([{ status: "done" }]);
+    expect((await outbox(brain)).filter((each) => /群聊记录已关闭/.test(each.text))).not.toHaveLength(0);
+  });
+
+  it("answers in the topic the words were written in, also where the group is told on its own (#4)", async () => {
+    const { app, chat, brain } = await listenedChat();
+    const was = await registry().chatAmbient(app.app_id, chat);
+    feishuFake();
+    await receiveFeishu(env as any, app, stop(app, chat, { thread_id: "omt_topic", root_id: "om_root" }));
+    const off = (await outbox(brain)).filter((each) => /群聊记录已关闭/.test(each.text));
+    expect(off.map((each) => JSON.parse(each.target).address.thread_id ?? null).sort()).toEqual([null, "omt_topic"]);
+    expect(off.some((each) => each.idem === `listening:${was.gen + 1}:off`)).toBe(true);
+  });
+
+  it("does not take words split over paragraphs, or struck through, for the fixed words; ordinary runs of one paragraph still are (#3)", () => {
+    const words = (lines: Record<string, unknown>[][]) => normalize(APP, envelope({ message_type: "post", content: JSON.stringify({ zh_cn: { title: "", content: lines } }), mentions: [bot] }))?.event.data?.listening_words;
+    const at = { tag: "at", user_id: "@_user_1" };
+    expect(words([[at, { tag: "text", text: "recor" }], [{ tag: "text", text: "ding" }]])).toBeUndefined();
+    expect(words([[at, { tag: "text", text: "recording", style: ["lineThrough"] }]])).toBeUndefined();
+    expect(words([[at, { tag: "text", text: "stop ", style: [] }, { tag: "text", text: "recording" }]])).toBe("off");
   });
 });

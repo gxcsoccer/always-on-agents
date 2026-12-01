@@ -448,6 +448,9 @@ export class BrainAgent extends DurableObject<Env> {
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
     if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
     const data = event.data ?? {};
+    // Words to stop that the connector settled already (recording ended or found off by them) are that, whatever
+    // else they were taken for since, a reply to a question say: so that they are taken up once, as what was done.
+    if (data.listening_words === "off" && typeof data.listening_off === "object" && data.listening_off !== null) return "off";
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
@@ -466,7 +469,9 @@ export class BrainAgent extends DurableObject<Env> {
     const off = event.data?.listening_off as { gen?: unknown; ended?: unknown } | undefined;
     if (command === "off" && off?.ended === true && off.gen === state.gen && !state.on) {
       this.#store.audit(event.principal.id, "listening.off", { gen: state.gen });
-      if (answerAt) this.#sayFixed(`listening:${state.gen}:off`, answerAt, listeningLine("off", zh, state.retention_ms));
+      // (In the chat itself, the same line as the chat is told where it was told of recording; in a topic, there too.)
+      const idem = event.session_key === "chat" ? `listening:${state.gen}:off` : `listening:${state.gen}:off:${event.source}:${event.source_id}`;
+      if (answerAt) this.#sayFixed(idem, answerAt, listeningLine("off", zh, state.retention_ms));
     } else if (answerAt) {
       this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(state.on ? "isOn" : "isOff", zh, state.retention_ms));
     }
