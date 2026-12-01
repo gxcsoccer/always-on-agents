@@ -446,35 +446,21 @@ export class BrainAgent extends DurableObject<Env> {
    * of listening.
    */
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
-    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
+    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
     const data = event.data ?? {};
-    // Words to stop that the connector settled already are that, whatever came of them (recording ended, found off,
-    // left on, never turned on), and whatever else they were taken for since, a reply to a question say: so that
-    // they are taken up once, and answered.
-    if (data.listening_words === "off" && settledStop(data.listening_stop)) return "off";
-    if (this.#side.state() === undefined) return undefined;
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
   }
 
   /**
-   * Answers a member's fixed words about listening, in the system's own words, with how it stands: as this
-   * Brain was told, or as the connector found it as it settled the words (`listening_stop`, see wordsOff),
-   * whichever is of the later generation. Turning off is never done here: said to have been done only where
-   * the words ended the very generation it stands under.
+   * Answers a member's fixed words about listening, in the system's own words: how it stands, or, to words
+   * to stop it, that only an admin can. Nothing is changed by them.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
-    const local = this.#side.state();
-    const settled = settledStop(event.data?.listening_stop);
-    const stands = settled && (!local || settled.gen > local.gen) ? settled : (local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS });
-    const ended = command === "off" && settled?.ended === true && settled.gen === stands.gen;
-    const zh = this.#speaksChinese();
-    const answerAt = event.reply_to ?? local?.place;
-    if (ended) this.#store.audit(event.principal.id, "listening.off", { gen: stands.gen });
-    // (Said to be off in the chat itself with the same line as the chat is told, where it was told of recording; in a topic, there.)
-    const idem = !ended ? `listening:said:${event.source}:${event.source_id}` : event.session_key === "chat" ? `listening:${stands.gen}:off` : `listening:${stands.gen}:off:${event.source}:${event.source_id}`;
-    if (answerAt) this.#sayFixed(idem, answerAt, listeningLine(ended ? "off" : stands.on ? "isOn" : "isOff", zh, stands.retention_ms));
+    const state = this.#side.state()!;
+    const answerAt = event.reply_to ?? state.place;
+    if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(command === "off" ? "adminOnly" : state.on ? "isOn" : "isOff", this.#speaksChinese(), state.retention_ms));
     await this.#wakeBy(Date.now());
   }
 
@@ -964,9 +950,3 @@ export class BrainAgent extends DurableObject<Env> {
 
 export { messageText };
 export { readDecision, readTiedDecision, wantsStanding } from "./approval";
-
-/** How recording stood as a member's stop words were settled by the chat's connector (see wordsOff), where the event says so. */
-function settledStop(value: unknown): { on: boolean; gen: number; retention_ms: number; ended: boolean } | undefined {
-  const each = value as Record<string, unknown> | null | undefined;
-  return typeof each?.on === "boolean" && Number.isInteger(each.gen) && Number.isInteger(each.retention_ms) && typeof each.ended === "boolean" ? (each as { on: boolean; gen: number; retention_ms: number; ended: boolean }) : undefined;
-}

@@ -211,24 +211,25 @@ export class SideChat implements Wakes {
   }
 }
 
-/** What listening is called in the system's own Chinese lines, and the words that turn it off or ask how it stands. */
+/** What listening is called in the system's own Chinese lines, and in the words that ask how it stands. */
 export const LISTENING_ZH = "群聊记录";
 
 /**
  * The system's own lines about listening. `zh`: whether the chat speaks Chinese, as far as can be
  * told; undefined where nothing written there tells yet (a chat it was just turned on in): then both.
  */
-export function listeningLine(which: "on" | "off" | "isOn" | "isOff", zh: boolean | undefined, retentionMs: number): string {
+export function listeningLine(which: "on" | "off" | "isOn" | "isOff" | "adminOnly", zh: boolean | undefined, retentionMs: number): string {
   const hours = Math.round(retentionMs / 3_600_000);
   const forHours = `${hours} hour${hours === 1 ? "" : "s"}`;
   const term = LISTENING_ZH;
   const lines = {
     on: {
-      en: `From now on I read every message in this chat, not only those that mention me, so that when you mention me I can follow on from what was just said. I do not speak up on my own. What I read is kept for ${forHours}. Anyone here can turn this off at once by mentioning me with "stop recording" (or "关闭${term}"); what was kept is then deleted.`,
-      zh: `从现在起，我会读这个群里的所有消息，不只是 @ 我的，这样你们 @ 我时我能接上刚才的讨论。我不会主动插话。读到的内容保留 ${hours} 小时。任何人 @ 我说「关闭${term}」（或 stop recording）就会立即关闭，已存的内容随之清除。`,
+      en: `From now on I read every message in this chat, not only those that mention me, so that when you mention me I can follow on from what was just said. I do not speak up on my own. What I read is kept for ${forHours}. To turn this off, ask an admin; what was kept is then deleted.`,
+      zh: `从现在起，我会读这个群里的所有消息，不只是 @ 我的，这样你们 @ 我时我能接上刚才的讨论。我不会主动插话。读到的内容保留 ${hours} 小时。${term}需要关闭时，请联系管理员在后台关闭，已存的内容会随之清除。`,
     },
     off: { en: "Recording is off. What was kept of this chat's messages has been deleted.", zh: `${term}已关闭，之前存下的群消息已清除。` },
-    isOn: { en: `Recording is on: what I read here is kept for ${forHours}. Mention me with "stop recording" to turn it off.`, zh: `${term}开着：读到的内容保留 ${hours} 小时。@ 我说「关闭${term}」即可关闭。` },
+    isOn: { en: `Recording is on: what I read here is kept for ${forHours}. To turn it off, ask an admin.`, zh: `${term}开着：读到的内容保留 ${hours} 小时。如需关闭，请联系管理员。` },
+    adminOnly: { en: "Recording can only be turned off by an admin.", zh: `${term}只能由管理员在后台关闭。` },
     isOff: { en: "Recording is not on in this chat.", zh: `这个群没有开启${term}。` },
   };
   return zh === undefined ? `${lines[which].zh}\n\n${lines[which].en}` : lines[which][zh ? "zh" : "en"];
@@ -236,8 +237,8 @@ export function listeningLine(which: "on" | "off" | "isOn" | "isOff", zh: boolea
 
 /**
  * Whether a message is one of the fixed words about listening, and which: read from the whole
- * message and nothing else, so that it is taken without the model (turning listening off must work
- * also when the model cannot be reached or today's usage is spent).
+ * message and nothing else, so that it is answered without the model. Words to stop it change
+ * nothing: it is turned off only by an admin, and they are told so ("off").
  */
 export function listeningCommand(text: string | undefined): "off" | "status" | undefined {
   const said = (text ?? "").trim().toLowerCase().replace(/[。.!！?？\s]+$/u, "");

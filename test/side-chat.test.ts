@@ -223,10 +223,9 @@ describe("the system's own lines about recording", () => {
   it("are said in both languages where the chat's is not yet known, and count hours right", () => {
     const both = listeningLine("on", undefined, HOUR);
     expect(both).toMatch(/群聊记录/);
-    expect(both).toMatch(/stop recording/);
+    expect(both).toMatch(/ask an admin/);
     expect(both).toMatch(/kept for 1 hour\b/);
     expect(both).not.toMatch(/1 hours/);
-    expect(listeningLine("on", true, 24 * HOUR)).not.toMatch(/stop recording\b.*kept/);
     expect(listeningLine("isOn", false, 24 * HOUR)).toMatch(/kept for 24 hours/);
   });
 });
@@ -380,4 +379,16 @@ describe("after Codex's fourth review of #172", () => {
       side.keep(heard("om_back", "after she came back", "ou_bob", { data: { written_at: T + 550 } }), 1, T + 550);
       expect(side.read("ou_eve", "chat", {}, NOW).messages.map((each) => each.text)).toEqual(["after she came back"]);
     }));
+});
+
+describe("the system's own lines about recording, now that it is stopped only by an admin", () => {
+  it("tell members to ask an admin, never to say words to stop it", async () => {
+    const { listeningLine } = await import("../src/brain/side-chat");
+    for (const which of ["on", "isOn"] as const) {
+      const line = listeningLine(which, undefined, 24 * 3_600_000);
+      expect(line).not.toMatch(/关闭群聊记录|stop recording/);
+      expect(line).toMatch(/管理员/);
+      expect(line).toMatch(/admin/);
+    }
+  });
 });

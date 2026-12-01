@@ -10,8 +10,8 @@
  */
 import type { Env } from "../env";
 import { type Scope, type Target, scopeName } from "../events";
-import { AMBIENT_RETENTION_MS, type ChatAmbient, type FeishuApp, registry } from "../registry";
-import { botChatsPage, chatFactsFor, chatMembers, personInChat, sendCardToChat } from "./feishu-api";
+import { type ChatAmbient, type FeishuApp, registry } from "../registry";
+import { botChatsPage, chatFactsFor, chatMembers, sendCardToChat } from "./feishu-api";
 import { LISTENING_ZH, listeningLine } from "../brain/side-chat";
 
 /** How long what the registry said of which chats are listened to is gone by, in one isolate. */
@@ -203,42 +203,16 @@ export async function turnOn(env: Env, appId: string, chat: string, by: string, 
   return { status: 200, body: { on: true, gen: state.gen, retention_ms: state.retention_ms, members: members.length } };
 }
 
-/** The card that says recording is on in a chat, with its off button: once per generation. */
+/** The card that says recording is on in a chat: once per generation. */
 async function announce(env: Env, appId: string, chat: string, state: ChatAmbient): Promise<void> {
-  const word = [...crypto.getRandomValues(new Uint8Array(18))].map((b) => b.toString(36).padStart(2, "0")).join("").slice(0, 32);
-  // (A card's button turns off recording in its chat whenever it is pressed, also after it was turned
-  // on again since: off is never the wrong way to go, and the card says what it does.)
-  await registry(env).keepAmbientOffWord(word, appId, chat);
   const plain = (content: string) => ({ tag: "plain_text", content });
+  // (No off button: recording is turned off only by an admin, which the card says.)
   const card = {
     config: { wide_screen_mode: true },
     header: { template: "orange", title: plain(`${LISTENING_ZH}已开启 · Recording is on`) },
-    elements: [
-      { tag: "div", text: plain(listeningLine("on", undefined, state.retention_ms)) },
-      // (Its word names this chat to whoever presses it, and nothing else; who pressed is Feishu's to say.)
-      { tag: "action", actions: [{ tag: "button", text: plain(`关闭${LISTENING_ZH} · Stop recording`), type: "danger", value: { aoa: "record_off", word } }] },
-    ],
+    elements: [{ tag: "div", text: plain(listeningLine("on", undefined, state.retention_ms)) }],
   };
   await sendCardToChat(env, appId, chat, `ambient-on:${appId}:${chat}:${state.gen}`, card);
-}
-
-/**
- * A press of a card's off button, as Feishu's signed callback says: by someone of the app's own
- * organisation who is in the very chat the card was for, now. Off for them, whoever turned it on.
- */
-export async function offPressed(env: Env, app: FeishuApp, body: any): Promise<{ type: "info" | "error"; content: string }> {
-  const refused = { type: "error" as const, content: "这个按钮已经失效，或者你不在这个群里" };
-  const { operator, action, context } = body.event ?? {};
-  if (!operator?.tenant_key || operator.tenant_key !== body.header?.tenant_key) return refused;
-  const person = operator.open_id;
-  const word = action?.value?.word;
-  const chat = context?.open_chat_id;
-  if (typeof person !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(person) || typeof word !== "string" || !/^[A-Za-z0-9_-]{20,64}$/.test(word)) return refused;
-  const meant = await registry(env).ambientOffWord(word);
-  if (!meant || meant.app_id !== app.app_id || meant.chat !== chat) return refused;
-  if ((await personInChat(env, app.app_id, meant.chat, person)) !== true) return refused;
-  const ended = await turnOff(env, app.app_id, meant.chat);
-  return { type: "info", content: ended ? `已关闭${LISTENING_ZH}，之前存下的群消息已清除。` : `${LISTENING_ZH}已经是关着的。` };
 }
 
 /**
@@ -270,27 +244,6 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
     await registry(env).markAmbientCleared(appId, chat, state.gen, state.announced_gen);
   }
   return state;
-}
-
-/** How far Feishu's clock may be behind the registry's: words dated this little before a turning on may still have been written after it. */
-const FEISHU_CLOCK_LAG_MS = 5_000;
-
-/** How recording stands in a chat as a member's stop words were settled, and whether they ended it: what the chat's Brain answers them with. */
-export type StopSettled = { on: boolean; gen: number; retention_ms: number; ended: boolean };
-
-/**
- * A member's fixed words to stop recording, written to the agent in a group: settled against the registry,
- * which owns the generation, before the chat's Brain hears of them (#179), and once per message (see
- * Registry.stopChatAmbientBy). Off under the very generation on when they arrived, whether or not its Brain
- * was told of it yet; a turning on still under way then ends as overtaken. Its Brain is then told of an
- * ending it has not confirmed. Where the registry or the Brain cannot be reached, that is thrown, and Feishu
- * delivers the words again: settled already, they then change nothing, and only what was not done is done.
- */
-export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<StopSettled> {
-  const { state, ended } = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
-  if (ended) await forgetEverywhere(env, appId);
-  if (state && !state.on && state.cleared_gen < state.gen) await retellOff(env, state);
-  return { on: state?.on ?? false, gen: state?.gen ?? 0, retention_ms: state?.retention_ms ?? AMBIENT_RETENTION_MS, ended };
 }
 
 /**
