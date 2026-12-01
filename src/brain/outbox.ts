@@ -80,8 +80,8 @@ export interface OutboxHost {
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
-  /** A question's card given up on (see Tasks.questionUndelivered). */
-  questionUndelivered(ask: string, how: "certainly" | "perhaps"): void;
+  /** Questions' cards may have left the queue undelivered: what is owed of them is made out from what is kept (see Tasks.questionsEnded). */
+  questionsEnded(): void;
 }
 
 /**
@@ -237,13 +237,10 @@ export class Outbox implements Wakes {
     // them (see below), so that what has nothing to do with them is not held behind them.
     const aside = new Set<number>();
     const asideOf = new Set<string>();
-    // Questions' cards taken up in this flush: however each left the queue, see #questionsEnded.
-    const questions = new Set<number>();
     try {
       for (;;) {
         const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
-        if (row.ask) questions.add(Number(row.id));
         // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
         const about = typeof row.interaction === "string" ? row.interaction : toldOf(String(row.idem))?.interaction;
         if (about !== undefined && asideOf.has(about)) {
@@ -324,21 +321,10 @@ export class Outbox implements Wakes {
       // read is of no further use and does not stay on its row.
       // (But for a question's: that is asked about once more should the question be sent again to find where it is, or shown as closed.)
       this.#s.sql.exec("UPDATE outbox SET source = NULL, guard = CASE WHEN ask IS NOT NULL THEN guard ELSE NULL END, reads = NULL WHERE status NOT IN ('pending', 'draft') AND (source IS NOT NULL OR (guard IS NOT NULL AND ask IS NULL) OR reads IS NOT NULL)");
-      this.#questionsEnded(questions);
+      // However a question's card left the queue, what is owed of it is made out from what is kept (and again by settle,
+      // should the Brain stop before this).
+      this.#b.questionsEnded();
       await this.#reconcileClosed();
-    }
-  }
-
-  /**
-   * A question's card that has left the queue without being delivered, by whatever way (its right lapsed or could not be
-   * checked before it was sent, or it was given up on), is told of once, from how its row ended: certainly not delivered
-   * where no attempt may have reached the person (none begun, or every one refused), perhaps where one may have. One
-   * closed meanwhile ('withdrawn', 'reconciling') ended with its question and is no one's to tell of.
-   */
-  #questionsEnded(ids: Set<number>): void {
-    if (ids.size === 0) return;
-    for (const row of this.#s.rows<{ idem: string; uncertain: number }>(`SELECT idem, uncertain FROM outbox WHERE id IN (${[...ids].join(",")}) AND status IN ('void', 'dead', 'unverified')`)) {
-      this.#b.questionUndelivered(row.idem, row.uncertain ? "perhaps" : "certainly");
     }
   }
 

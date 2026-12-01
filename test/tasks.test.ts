@@ -2584,22 +2584,47 @@ describe("tasks, by themselves", () => {
       });
     });
 
-    it("owe a refusal to the work for a push whose card was certainly not delivered, as for one that had nowhere to go; not for one that may have been (review of e2db1fa, 1)", async () => {
+    it("owe a refusal to the work for a push whose card certainly was not delivered, as for one that had nowhere to go; not for one that may have been: from what is kept (reviews of e2db1fa, 1, and 722b927)", async () => {
       const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
       await within(async ({ tasks, task, store }) => {
         task("t1");
         await tasks.event("t1", 1, "needs_input", push);
+        tasks.questionsEnded();
         expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
-        // The outbox gives the card up as certainly not delivered: owed, as if it had had nowhere to go.
-        tasks.questionUndelivered("ask:t1:1", "certainly");
+        // The card left the outbox certainly not delivered (no attempt that may have reached anyone): owed.
+        store.sql.exec("UPDATE outbox SET status = 'void', uncertain = 0 WHERE idem = 'ask:t1:1'");
+        tasks.questionsEnded();
         expect(store.rows("SELECT question_id FROM task_refusals")).toEqual([{ question_id: "q1" }]);
       });
       await within(async ({ tasks, task, store }) => {
         task("t1");
         await tasks.event("t1", 1, "needs_input", push);
         // Given up on while it may have arrived: as ever (no refusal; how it stands is not known).
-        tasks.questionUndelivered("ask:t1:1", "perhaps");
+        store.sql.exec("UPDATE outbox SET status = 'dead', uncertain = 1 WHERE idem = 'ask:t1:1'");
+        tasks.questionsEnded();
+        await tasks.settle();
         expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+      });
+    });
+
+    it("refuse, exactly once, a push whose card was kept as certainly not delivered when the Brain stopped before anything came of it (review of 722b927)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      await within(async ({ tasks, task, store, revisions, host, worker, kept }) => {
+        task("t1");
+        await tasks.event("t1", 1, "needs_input", push);
+        // The card ends void on disk; the Brain restarts before anything else is done of it.
+        store.sql.exec("UPDATE outbox SET status = 'void', uncertain = 0, started = 0 WHERE idem = 'ask:t1:1'");
+        const after = new Tasks(store, revisions, host);
+        worker.answer = async (decision: unknown) => ({ ok: true, decision });
+        await after.settle();
+        await after.settle();
+        after.questionsEnded();
+        await after.settle();
+        const denials = worker.answered.filter((each) => each.includes("deny"));
+        expect(denials).toHaveLength(1);
+        expect(kept("t1")).toMatchObject({ status: "running", pending: null });
+        expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+        expect(store.rows("SELECT idem FROM outbox WHERE idem = 'refused:ask:t1:1'")).toEqual([{ idem: "refused:ask:t1:1" }]);
       });
     });
 

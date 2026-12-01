@@ -48,7 +48,12 @@ function bench(state: DurableObjectState) {
     sawOutside: (runId) => outside.has(runId),
     showClosed: (ask) => void closed.push(ask),
     actedFor: (runId) => (settings.acted.includes(runId) ? "ou_1" : undefined),
-    questionUndelivered: (ask, how) => void undelivered.push([ask, how]),
+    // How each question's card that has left the queue undelivered is kept, as the hook finds it (once each).
+    questionsEnded: () => {
+      for (const each of store.rows<{ idem: string; uncertain: number }>("SELECT idem, uncertain FROM outbox WHERE ask IS NOT NULL AND status IN ('void', 'dead', 'unverified') ORDER BY id")) {
+        if (!undelivered.some(([idem]) => idem === each.idem)) undelivered.push([each.idem, each.uncertain ? "perhaps" : "certainly"]);
+      }
+    },
     requests: {
       stampGuards: (runId) => void stamped.push(runId),
       gate: async (row) => gates[row.idem as string] ?? "send",

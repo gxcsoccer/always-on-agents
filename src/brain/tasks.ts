@@ -1745,18 +1745,25 @@ export class Tasks implements Wakes {
   }
 
   /**
-   * The outbox gave up on a question's card. Certainly not delivered, a push's is as one that had nowhere to go (see
-   * #owePushRefusal), while that question is still the one open; perhaps delivered, nothing here: how it stands is not known.
+   * Pushes whose cards are kept as having left the outbox certainly not delivered (void, dead or unverified, with no
+   * attempt that may have reached anyone), while their question is still the one open and nothing is yet owed for it:
+   * each is as one that had nowhere to go (see #owePushRefusal). Read from what is kept alone, so it may be done any
+   * number of times, and after any stop: by the outbox when a flush ends, and by settle.
    */
-  questionUndelivered(ask: string, how: "certainly" | "perhaps"): void {
-    if (how !== "certainly") return;
-    const task = this.#s.rows<{ id: string; session_key: string; pending: string }>("SELECT id, session_key, pending FROM tasks WHERE status = 'needs_input' AND json_extract(pending, '$.ask') = ?", ask)[0];
-    const pending = task ? (JSON.parse(task.pending) as { id?: string; source?: string }) : undefined;
-    const session = task ? this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0] : undefined;
-    const asked = task ? this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", task.id)[0]?.target : undefined;
-    if (!task || !pending?.id || pending.source !== "proxy" || !session || !asked) return;
-    this.#owePushRefusal(task.id, pending.id, ask, session.id, asked);
-    void this.#b.wakeBy(Date.now() + 50);
+  questionsEnded(): void {
+    let owed = false;
+    for (const row of this.#s.rows<{ id: string; session_key: string; question: string; ask: string }>(
+      `SELECT t.id, t.session_key, json_extract(t.pending, '$.id') AS question, o.idem AS ask FROM tasks t JOIN outbox o ON o.idem = json_extract(t.pending, '$.ask')
+       WHERE t.status = 'needs_input' AND json_extract(t.pending, '$.source') = 'proxy' AND o.status IN ('void', 'dead', 'unverified') AND o.uncertain = 0
+         AND NOT EXISTS (SELECT 1 FROM task_refusals r WHERE r.task_id = t.id AND r.question_id = json_extract(t.pending, '$.id'))`,
+    )) {
+      const session = this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", row.session_key)[0];
+      const asked = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", row.id)[0]?.target;
+      if (!row.question || !session || !asked) continue;
+      this.#s.transaction(() => this.#owePushRefusal(row.id, String(row.question), row.ask, session.id, asked));
+      owed = true;
+    }
+    if (owed) void this.#b.wakeBy(Date.now() + 50);
   }
 
   /**
@@ -1787,6 +1794,7 @@ export class Tasks implements Wakes {
   }
 
   async settle(): Promise<void> {
+    this.questionsEnded();
     await this.#refuseOwed();
     await this.#confirm();
     await this.#advance();
