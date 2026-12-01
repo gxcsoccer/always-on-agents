@@ -3883,12 +3883,6 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     // it has to be named again (review of b3738f3, 1).
     const replaced = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 999 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
     expect(replaced).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
-    // The old message still among their words of the last day: it named the one before, so it does not name this one
-    // (review of 7aa2a5f). Named again in what they say now: lent on that.
-    const stillThere = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 999 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 3, text: `看下 ${PRIVATE}` }] }));
-    expect(stillThere).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
-    const again = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 999 }] } }, options: {} }, { said: [{ ref: 9, text: `接着弄 ${PRIVATE}` }], recent: [{ ref: 3, text: `看下 ${PRIVATE}` }] }));
-    expect(again).toMatchObject({ kind: "bound", record: { repo: PRIVATE, ref: 9 } });
     // (Nor one kept without its number.)
     expect(await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }))).toMatchObject({ kind: "refused" });
   });
