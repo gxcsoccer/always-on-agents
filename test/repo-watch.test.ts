@@ -928,4 +928,48 @@ describe("independent review of notification delivery timing", () => {
     const pending = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT status FROM outbox WHERE idem LIKE 'watch-summary:%'").toArray().map(row => row.status));
     expect(pending).not.toContain("pending");
   });
+});describe("independent followup on the delivery clock", () => {
+  let edge: number;
+  beforeEach(() => {
+    edge = (Math.floor(Date.now() / HOUR) + 2) * HOUR;
+    vi.useFakeTimers({ now: edge - 30_000, toFake: ["Date"] });
+  });
+  afterEach(() => vi.useRealTimers());
+  it("uses the local retry deadline when the source clock is two seconds ahead", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge);
+    const first = opened("acme/site", "issue", {}, edge + 2_000);
+    await signed(first.event, first.payload);
+    world.loseAnswers = true;
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    world.loseAnswers = false;
+    vi.setSystemTime(edge + HOUR + 1_000);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+  });
+  it("drops a summary whose items expire during a successful repository lookup", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge);
+    for (const each of Array.from({length: WATCH_SINGLES + 2}, () => opened("acme/site", "issue"))) await signed(each.event, each.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    vi.setSystemTime(edge + 24 * HOUR - 500);
+    const fetchBefore = globalThis.fetch;
+    let moved = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!moved && /\/repositories\/\d+$/.test(new URL(input instanceof Request ? input.url : input.toString()).pathname)) {
+        moved = true;
+        vi.setSystemTime(edge + 24 * HOUR + 500);
+      }
+      return fetchBefore(input, init);
+    });
+    await settle(chat);
+    expect(moved).toBe(true);
+    expect(textsTo(chat)).toHaveLength(WATCH_SINGLES);
+    const waiting = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM outbox WHERE idem LIKE 'watch-summary:%' AND status = 'pending'").one().n);
+    expect(waiting).toBe(0);
+  });
 });

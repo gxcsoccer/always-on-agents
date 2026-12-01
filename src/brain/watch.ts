@@ -124,9 +124,8 @@ export class Watch implements Wakes {
       // Said by itself only while under an hour old, within its day, and within the hour's share; otherwise it waits for
       // the summary (one that may have reached the chat already is never counted again there: it is let go).
       const verdict = (now: number): "go" | "aside" | "void" => {
-        // (One that may have reached the chat is over an hour old by the time the chat service would take a repeat of it:
-        // the hour's rule lets it go then, as the outbox would.)
-        if (!stillDue(item, now)) return "void";
+        // (Judged by this clock, not by how old GitHub's clock says it is: the two need not agree.)
+        if (!stillDue(item, now) || late(now)) return "void";
         const share = now - item.opened_at < HOUR && sent("one", item.repo_id, Math.floor(now / HOUR)) < WATCH_SINGLES;
         return share ? "go" : mayHaveArrived ? "void" : "aside";
       };
