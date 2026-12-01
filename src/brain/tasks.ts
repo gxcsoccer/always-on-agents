@@ -344,7 +344,9 @@ export class Tasks implements Wakes {
     // (see Worker.prepareStart). It may ask others, which takes time: so it comes first, and
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
     // run) is looked at once it is back, with nothing awaited before the task is written.
-    let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
+    let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown>; note?: string } | undefined;
+    // (What the worker said of it for the model, as it looked at it: told with how it stands.)
+    const answer = (row: Row) => (bound?.note ? { ...this.#told(row), note: bound.note } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
       offered.accepts?.(mine, scope);
@@ -406,7 +408,7 @@ export class Tasks implements Wakes {
         const now = asked();
         const shared = prepared.shared === true;
         if (!shared && (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by))) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
-        bound = { record: kept, by, shared, options: mine };
+        bound = { record: kept, by, shared, options: mine, ...(typeof prepared.note === "string" ? { note: prepared.note } : {}) };
       }
       // Work that goes on from work bound to something of the conversation's is bound to the same, as it was kept with
       // that work: lent under it and no other, and what it says is said only while it stands.
@@ -523,7 +525,7 @@ export class Tasks implements Wakes {
       // (Which messages were attached, by their refs: never their words.)
       this.#s.audit(requestedBy ?? "(automation)", "task.dispatched", { ...options, task_id: id, title, ...(from !== null ? { continue_from: from } : {}), ...(waits ? { queued: true } : {}), ...(looked ? { attached: looked.kept.map((each) => each.ref) } : {}) });
       task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", id)[0];
-      if (waits) return this.#told(task);
+      if (waits) return answer(task);
     }
     // One that was written is one that was taken: it is carried through by the worker it was
     // written for, whether or not the deployment still lists that worker for new work.
@@ -536,7 +538,7 @@ export class Tasks implements Wakes {
       // given up in its time (see settle), rather than left as it is for ever holding a place here.
       this.#unconfirmed(task.id);
       await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-      return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+      return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
     }
     options = own(worker, options);
     // One that was bound is the work it was when it was bound: what it was asked with then, for
@@ -574,17 +576,17 @@ export class Tasks implements Wakes {
         // A place just taken for one that has ended is given straight back: also where the registry
         // did not answer, since it may have taken one all the same.
         if (slot !== false && TERMINAL_TASK.has(String(now.status))) await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
-        return this.#told(now);
+        return answer(now);
       }
       if (this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
-        return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+        return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
       }
       // No place, and no word of it: whether it started is not known, and is found out rather than guessed.
       if (slot !== true) {
         this.#unconfirmed(task.id);
         await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-        return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+        return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
       }
     }
     if (slot !== true) {
@@ -621,7 +623,7 @@ export class Tasks implements Wakes {
     // Read again after the wait: the worker may have reported meanwhile, and what it reported is
     // what happened, whatever became of the answer to the call.
     const now = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0];
-    if (now.status !== "dispatching") return this.#told(now);
+    if (now.status !== "dispatching") return answer(now);
     // Not asked, because what is attached no longer stands, and never asked with it before (by this
     // making of the call or an earlier one): it is certain that nothing began. Ended as that, its
     // place given back. (Where the worker was asked once and not heard from, it may hold what was
@@ -640,14 +642,14 @@ export class Tasks implements Wakes {
     // Answered, or heard from in the meantime: it began.
     if (started || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0) {
       this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), task.id);
-      return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+      return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
     }
     // Not answered, twice: whether the worker took it is not known. It is kept as exactly that,
     // with its place, and found out by asking the worker (see settle); nothing is stopped or
     // given back on a guess, and the model is not told to try again.
     this.#unconfirmed(task.id);
     await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
-    return this.#told(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
+    return answer(this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0]);
   }
 
   /** How many tasks are at it here, or being started: what the limit of tasks at once is of. */

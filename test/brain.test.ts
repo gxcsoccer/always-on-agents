@@ -288,11 +288,14 @@ describe("timers and memory", () => {
     const kept = await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT id, status FROM tasks ORDER BY created_at").toArray());
     expect(kept).toEqual([{ id: first, status: "succeeded" }, { id: second.work_id, status: "running" }]);
 
-    // Another repository is other work: refused by the worker, and said.
+    // Another repository asked for too is added beside the first: gone on from with both (refused before plans).
     model.replies([call("hand_over", { worker: "sandbox", title: "Elsewhere", brief: "x", continue_from: first, repository: "https://github.com/acme/other" })], [say("")]);
     await stub.ingest(message("and the same over there"));
     await wake(stub);
-    expect(toolOutputs().at(-1).error).toContain("to go on with it leave repository null");
+    const third = toolOutputs().at(-1);
+    expect(third).toMatchObject({ status: "running" });
+    const also = (await task(third.work_id).calls()).find((each: any) => each.method === "start").args;
+    expect(also).toMatchObject({ seed: { from: first }, repositories: ["https://github.com/acme/other"] });
   });
 
   it("says that it is not known whether work began when the sandbox did not answer, keeps saying so, and finds out by itself", async () => {

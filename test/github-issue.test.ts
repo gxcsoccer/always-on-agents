@@ -13,7 +13,7 @@ import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
-import { lendForStart, lendHolds, lentHolds, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -3804,6 +3804,29 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     await alone.settle();
   };
 
+  it("prepares work going on from earlier work over every repository it had and those added: as ever where those added are public; lent the asker's, to start anew, where one is private or the earlier read with theirs", async () => {
+    const ann = someone();
+    await authorised(ann);
+    world.repos.set("acme/docs", { id: 104, private: false, full_name: "acme/docs", members: [] });
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC) });
+    // A public one added: as any going on, the worker's to look at (and what was left goes with it).
+    expect(await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, options: { repository: url(PUBLIC), repositories: [url("acme/docs")] } }))).toEqual({ kind: "ordinary" });
+    // A private one added: theirs lent over every one, and the model told it starts anew.
+    const added = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }));
+    expect(added).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+    expect(lentRepos((added as { record: PersonLend }).record).map((each) => each.repo)).toEqual([PRIVATE]);
+    // Someone who has not authorised: asked to, as for any new work.
+    expect(await lendForStart(env as any, { ...about(someone(), PRIVATE, { continueFrom: earlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }), call: "call_go_on" })).toMatchObject({ kind: "waiting", waiting: { on: "authorisation" } });
+    // Earlier work that read with theirs: prepared anew over what it was on, whatever list is given (none, here).
+    const lentEarlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(lentEarlier).start({ id: lentEarlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
+    const again = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: lentEarlier, options: {} }));
+    expect(again).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+    expect((again as { record: PersonLend }).record.repo).toBe(PRIVATE);
+  });
+
   describe("in a group chat of the organisation's own (RFC #170)", () => {
     const OTHER = "acme/infra";
     const CHAT = "oc_lend_group";
@@ -4438,12 +4461,15 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await alone.stub.taskEvent(id, 1, "result", { text: "测试挂在时区上。" });
       await rest(alone.stub);
       expect((await rowsOf(alone.stub, "SELECT status, result FROM tasks WHERE id = ?", id))[0]).toMatchObject({ status: "succeeded", result: expect.stringContaining("时区") });
-      // Nothing goes on from it: asked to, the sandbox says why, and starts nothing.
+      // Going on from it starts anew (work read with their own authorisation keeps no files), lent theirs again over the
+      // same repository, with nothing of what was left; the model is told so. (It was refused before plans.)
       model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着把它修好。", continue_from: id, repository: null, then: null })], [say("")]);
       await alone.says("接着把它修好");
-      const after = await rowsOf(alone.stub, "SELECT id, status, result FROM tasks WHERE id != ?", id);
-      expect(JSON.stringify([toolOutputs(), after])).toContain("nothing is kept of such work to go on from");
-      for (const each of after) expect(await startsOf(each.id)).toEqual([]);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running", note: expect.stringContaining("started as new work") });
+      const start = (await startsOf(next.work_id))[0].args;
+      expect(start).toMatchObject({ repository: expect.stringContaining(PRIVATE), lend: expect.objectContaining({ kind: "github-person" }) });
+      expect(start.seed).toBeUndefined();
     });
   });
 });

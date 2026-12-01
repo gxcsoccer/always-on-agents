@@ -1,5 +1,6 @@
 // First: it adds a connector to the configuration, which the modules below read as they load.
 import "./notes";
+import { withPlan } from "./plan-input";
 import { TaskSandbox } from "../src/workers/sandbox/task";
 import { DurableObject } from "cloudflare:workers";
 
@@ -48,9 +49,9 @@ export class FakeTask extends DurableObject {
     if (!first) return null;
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
-    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return "lent";
+    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean) };
     // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
-    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
+    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
   /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
   async cameUnder(): Promise<{ repo: string; under: string } | undefined> {
@@ -229,6 +230,10 @@ export class GateTask extends TaskSandbox {
     Object.defineProperty(ctx, "container", { value: { running: false }, configurable: true });
     Object.defineProperty(ctx, "exports", { value: { Outbound: () => ({}), DirectoryBackupGateway: {} }, configurable: true });
     super(ctx as any, env);
+  }
+  /** Started as the sandbox worker starts it: with a plan, where the test gives none of its own. */
+  override start(input: Parameters<TaskSandbox["start"]>[0]) {
+    return super.start(withPlan(input));
   }
 }
 

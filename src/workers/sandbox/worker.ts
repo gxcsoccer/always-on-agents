@@ -1,6 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, lentCondition, readChatLend, readLend } from "../../connectors/github-lend";
+import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { handedOver, merge, planFor, readPlan } from "./plan";
 import type { Started, Worker } from "../types";
 
 /** The repositories given beside the first, each once by its name (whatever case or ending), and not the first again: one list, for starting and for going on. */
@@ -67,82 +68,73 @@ export const sandboxWorker: Worker = {
   },
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
-    // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; source?: "anyone" | "repo" | "link"; material?: true } | undefined;
+    const asked = [...(repository ? [repository] : []), ...beside(repository, work.options.repositories)];
     const child = env.TASKS.getByName(work.id);
     const told = (state: { phase: string; error?: string }): Started => (state.phase === "failed" || state.phase === "lost" ? { state: "refused", error: state.error ?? "unknown error" } : { state: "started" });
+    const person = readLend(work.lend);
+    // What it is on (the first first) and how each is read (see plan.ts): decided here, once.
+    let repos = asked;
+    let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain });
+    // Going on from an earlier task: what it left is asked of it, and handed to the new one.
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true } | undefined;
+    let added: string[] = [];
     if (work.continue_from !== undefined) {
       // A start made again: one that was already taken answers for itself. What the earlier task
       // still keeps matters only to a start that is the first.
       const standing = await child.status();
       if ("phase" in standing) return told(standing as { phase: string; error?: string });
       const left = await env.TASKS.getByName(work.continue_from).snapshot();
-      if (left === "lent") {
+      // Before saying that nothing was started, the new task's id is closed, so that an earlier attempt at this start
+      // still on its way cannot begin after this answer; if it has begun meanwhile, that is what happened.
+      const refused = async (error: string): Promise<Started> => {
         if ((await child.claimed()) === "there") {
           const now = await child.status();
           if ("phase" in now) return told(now as { phase: string; error?: string });
         }
-        return { state: "refused", error: "that earlier piece of work read a repository with the person's own GitHub authorisation, and nothing is kept of such work to go on from: hand this over as something new, with the repository, and put what it needs to know in the brief" };
+        return { state: "refused", error };
+      };
+      if (!left) return refused("what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief");
+      // Every repository it was on, then those newly asked for: never fewer.
+      const earlier = "lent" in left ? left.repositories : [left.repository, ...(left.others ?? [])].filter((each): each is string => typeof each === "string");
+      const union = [...earlier, ...asked.filter((each) => !earlier.some((one) => repositoryNamed(one) === repositoryNamed(each)))];
+      if ("lent" in left || person) {
+        // Read with the asker's own authorisation (the earlier work was, or something newly asked for needs it): started
+        // anew over all of them, with nothing of what was left (work so read keeps no files, and a person's lend never
+        // goes with files of other work). Its preparation said so to the model.
+        if (!person) return refused("that earlier piece of work read with the asker's own GitHub authorisation, and nothing is kept of such work: hand this over as something new, with its repositories, and put what it needs to know in the brief");
+        repos = union;
+        plan = planFor(union, lentRepos(person).map((each) => each.repo));
+      } else {
+        // What the earlier one left is of a repository it was lent a credential for: gone on from only
+        // where that repository may still be worked on from here (a chat's link to it may have been
+        // taken away since, or the chat may have taken in outsiders).
+        // (Under the very right it was done under: a chat's link taken away and made anew is another, and
+        // what was done under the earlier one is not gone on from under the later. Where it was not
+        // written down under which right (work from before it was), it is gone on from only in the
+        // repository's own conversation, whose right is the same whenever: a chat's link now cannot be
+        // shown to be the one there was then, and the work is to be handed over anew.)
+        const on = repositoryNamed(left.repository);
+        // (Asked of that very right. Where it cannot be found out just now, that is not a no: the task is started under it,
+        // and asks again itself before it brings anything in, waiting until it can be found out; see TaskSandbox.)
+        const expected = left.under === "unknown" ? "repo" : left.under;
+        const now = expected !== undefined && on ? await standsUnder(env, work.brain, on, expected).then((said) => (said === "holds" ? expected : undefined), () => expected) : undefined;
+        if (left.under !== undefined && now === undefined) return refused("what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief");
+        // What the earlier one left holds messages of the conversation that were attached to it, or to work before it: gone
+        // on from only as work the Brain itself says carries them (it then answers for whether they still stand, asked
+        // by the new task as those files are about to be brought to it). Where the Brain says nothing of the kind of
+        // this work, it cannot be shown that they may still be had, and what was left is not brought anywhere.
+        if (left.material && work.material === undefined) return refused("what that earlier piece of work left holds messages of the conversation that were attached to it, and it cannot be shown here that they still stand: it is not gone on from. Nothing was started; hand this over as something new, and put what it needs to know in the brief");
+        // How each is read: as the earlier work's was, and those newly asked for as anyone would; never less strict.
+        added = union.slice(earlier.length);
+        repos = union;
+        plan = merge(readPlan(left.plan, earlier), planFor(added, []));
+        // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
+        // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
+        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
       }
-      if (!left) {
-        // Not kept. Before saying that nothing was started, the new task's id is closed, so that an
-        // earlier attempt at this start still on its way cannot begin after this answer; if it
-        // has begun meanwhile, that is what happened.
-        if ((await child.claimed()) === "there") {
-          const now = await child.status();
-          if ("phase" in now) return told(now as { phase: string; error?: string });
-        }
-        return { state: "refused", error: "what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief" };
-      }
-      // What the earlier one left is of a repository it was lent a credential for: gone on from only
-      // where that repository may still be worked on from here (a chat's link to it may have been
-      // taken away since, or the chat may have taken in outsiders).
-      // (Under the very right it was done under: a chat's link taken away and made anew is another, and
-      // what was done under the earlier one is not gone on from under the later. Where it was not
-      // written down under which right (work from before it was), it is gone on from only in the
-      // repository's own conversation, whose right is the same whenever: a chat's link now cannot be
-      // shown to be the one there was then, and the work is to be handed over anew.)
-      const on = repositoryNamed(left.repository);
-      // (Asked of that very right. Where it cannot be found out just now, that is not a no: the task is started under it,
-      // and asks again itself before it brings anything in, waiting until it can be found out; see TaskSandbox.)
-      const expected = left.under === "unknown" ? "repo" : left.under;
-      const now = expected !== undefined && on ? await standsUnder(env, work.brain, on, expected).then((said) => (said === "holds" ? expected : undefined), () => expected) : undefined;
-      if (left.under !== undefined && now === undefined) {
-        if ((await child.claimed()) === "there") {
-          const now = await child.status();
-          if ("phase" in now) return told(now as { phase: string; error?: string });
-        }
-        return { state: "refused", error: "what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief" };
-      }
-      // What the earlier one left holds messages of the conversation that were attached to it, or to work before it: gone
-      // on from only as work the Brain itself says carries them (it then answers for whether they still stand, asked
-      // by the new task as those files are about to be brought to it). Where the Brain says nothing of the kind of
-      // this work, it cannot be shown that they may still be had, and what was left is not brought anywhere.
-      if (left.material && work.material === undefined) {
-        if ((await child.claimed()) === "there") {
-          const now = await child.status();
-          if ("phase" in now) return told(now as { phase: string; error?: string });
-        }
-        return { state: "refused", error: "what that earlier piece of work left holds messages of the conversation that were attached to it, and it cannot be shown here that they still stand: it is not gone on from. Nothing was started; hand this over as something new, and put what it needs to know in the brief" };
-      }
-      // It works where the earlier one worked. Another repository is other work.
-      const same = (url: string) => url.replace(/\.git$/, "").toLowerCase();
-      if (repository !== undefined && (left.repository === undefined || same(repository) !== same(left.repository))) return { state: "refused", error: `that earlier piece of work was ${left.repository ? `on ${left.repository}` : "not on a repository"}: to go on with it leave repository null; for another repository hand this over as something new` };
-      // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
-      // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
-      // And on the others it was given, all of them: asked to go on with another list, it is other work.
-      const others = (left as { others?: string[] }).others ?? [];
-      const asked = beside(left.repository, work.options.repositories);
-      const names = (list: string[]) => list.map((each) => repositoryNamed(each)).sort().join(",");
-      // (Compared wherever a list was given at all, by what it names: one that comes to fewer, the first given again among
-      // them, is another list. Left out, the earlier list is taken whole.)
-      const given = Array.isArray(work.options.repositories) && work.options.repositories.length > 0;
-      if (given && names(asked) !== names(beside(left.repository, others))) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
-      const source = (left as { source?: "anyone" | "repo" | "link" }).source;
-      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(others.length > 0 ? { others } : {}), ...(source ? { source } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
-    const others = beside(repository, work.options.repositories);
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, ...(!seed && others.length > 0 ? { repositories: others } : {}), brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    const others = seed ? added : repos.slice(1);
+    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

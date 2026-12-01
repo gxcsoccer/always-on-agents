@@ -110,8 +110,9 @@ function reposOf(options: Record<string, unknown>): string[] {
 export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call?: string }): Promise<Prepared> {
   const { scope } = about;
   const repos = reposOf(about.options);
-  // Work that goes on from earlier work is on what that left, and is lent nothing new.
-  if (repos.length === 0 || !repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each)) || about.continueFrom !== null) return ORDINARY;
+  if (!repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each))) return ORDINARY;
+  if (about.continueFrom !== null) return continuing(env, about, about.continueFrom, repos);
+  if (repos.length === 0) return ORDINARY;
   if (scope.kind === "chat" && repos.length === 1) {
     // Set up for it: worked on under that, as ever. Set up on something that no longer stands: said so (not lent another
     // right in its place). Not known just now: it waits. Not set up for it: the person's own, below; or, where they asked
@@ -126,8 +127,28 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   return personForStart(env, about, repos);
 }
 
+/**
+ * Work going on from earlier work: on every repository that had, and those newly asked for. Where the earlier work read
+ * with the asker's own authorisation, or one newly asked for needs it, it is prepared as new work lent theirs over all of
+ * them (the worker then starts it anew, with nothing of what was left: see the sandbox worker), and the model is told so.
+ * Otherwise as ever: what it goes on from is the worker's to look at.
+ */
+async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], from: string, asked: string[]): Promise<Prepared> {
+  const left = await env.TASKS.getByName(from).snapshot().catch(() => null);
+  if (!left) return ORDINARY;
+  const earlier = ("lent" in left ? left.repositories : [left.repository, ...(left.others ?? [])]).map(nameOf).filter((each) => each !== "");
+  const union = [...new Set([...earlier, ...asked])];
+  const added = union.filter((each) => !earlier.includes(each));
+  if (!("lent" in left) && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
+  const prepared = await personForStart(env, about, union, earlier);
+  return prepared.kind === "bound" ? { ...prepared, note: FRESH } : prepared;
+}
+
+const FRESH =
+  "This is started as new work, not from what the earlier piece left: it reads with the asker's own GitHub authorisation, and work that does keeps no files. It is on every repository the earlier piece was on, and those newly asked for. Say so to them if it matters, and put in the brief what it needs to know from before.";
+
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[]): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], theirs: string[] = []): Promise<Prepared> {
   const { scope, actor } = about;
   const group = scope.kind === "chat";
   if ((scope.kind !== "user" && !group) || !actor) return ORDINARY;
@@ -141,7 +162,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repositories are the person's to say: each named whole in their own words.
   const said = [...actor.said, ...actor.recent];
-  const named = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)));
+  // (Those of earlier work of theirs that this goes on from count as named by them: it was asked for by them.)
+  const named = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (theirs.includes(repo) ? { ref: said[0]?.ref ?? 0, text: "" } : undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   if (named.some((each) => each === undefined)) return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;

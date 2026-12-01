@@ -215,7 +215,7 @@ describe("tasks, by themselves", () => {
         expect(JSON.parse(watch.data)).toEqual({ task_id: result.task_id });
         expect(watch.due_at).toBeGreaterThanOrEqual(before + (2 * 60 * 60 + 10 * 60) * 1_000);
         expect(slots.acquired).toEqual([`acme:${result.task_id}`]);
-        expect(worker.started).toEqual([{ id: result.task_id, prompt: "do it", repository: "https://github.com/acme/app", brain: store.scopeName(), requested_by: "alice", accept_by: expect.any(Number), bounds: { lifetime_ms: 120 * 60_000, model_calls: 400 } }]);
+        expect(worker.started).toEqual([{ id: result.task_id, prompt: "do it", repository: "https://github.com/acme/app", plan: { repos: { "acme/app": { by: "anyone" } }, push: false }, brain: store.scopeName(), requested_by: "alice", accept_by: expect.any(Number), bounds: { lifetime_ms: 120 * 60_000, model_calls: 400 } }]);
         expect(audited("task.dispatched")).toEqual([{ actor: "alice", task_id: result.task_id, title: "Fix the build", repository: "https://github.com/acme/app" }]);
       });
     });
@@ -1002,7 +1002,12 @@ describe("tasks, by themselves", () => {
         expect(audited("task.dispatched").at(-1)).toMatchObject({ task_id: second.task_id, continue_from: first.task_id });
         // The same repository named again is the same; another is other work, which the worker says.
         expect(await tasks.dispatch(RUN, SESSION_KEY, "call_3", "sandbox", "t", "b", { repository: "https://github.com/ACME/app.git" }, first.task_id)).toMatchObject({ status: "running" });
-        await expect(tasks.dispatch(RUN, SESSION_KEY, "call_4", "sandbox", "t", "b", { repository: "https://github.com/acme/other" }, first.task_id)).rejects.toThrow("to go on with it leave repository null");
+        // Another is added beside it: the work goes on from what was left, on both (see plan.ts; it was refused before plans).
+        const fourth = (await tasks.dispatch(RUN, SESSION_KEY, "call_4", "sandbox", "t", "b", { repository: "https://github.com/acme/other" }, first.task_id)) as { task_id: string; status: string };
+        expect(fourth.status).toBe("running");
+        expect(worker.started.at(-1)).toMatchObject({ repositories: ["https://github.com/acme/other"], seed: { from: first.task_id }, plan: { repos: { "acme/app": { by: "anyone" }, "acme/other": { by: "anyone" } }, push: false } });
+        // (Ended, as the one before it, so as to leave a place for what follows.)
+        await tasks.event(fourth.task_id, 1, "result", { text: "ok" });
         // What it left is no longer kept: said by the worker, nothing started in its place, the place given back.
         delete worker.left[first.task_id];
         const before = worker.started.length;
@@ -2007,7 +2012,7 @@ describe("tasks, by themselves", () => {
       await within(async ({ tasks, store, worker }) => {
         const result = (await tasks.dispatch(RUN, SESSION_KEY, "call_1", "sandbox", "t", "do it", { repository: null })) as Record<string, unknown>;
         expect(result).toEqual({ task_id: result.task_id, status: "running" });
-        expect(worker.started).toEqual([{ id: result.task_id, prompt: "do it", repository: undefined, brain: store.scopeName(), requested_by: "alice", accept_by: expect.any(Number), bounds: { lifetime_ms: 120 * 60_000, model_calls: 400 } }]);
+        expect(worker.started).toEqual([{ id: result.task_id, prompt: "do it", repository: undefined, plan: { repos: {}, push: false }, brain: store.scopeName(), requested_by: "alice", accept_by: expect.any(Number), bounds: { lifetime_ms: 120 * 60_000, model_calls: 400 } }]);
         expect(worker.started[0]).not.toHaveProperty("material");
         expect(store.rows("SELECT 1 FROM task_material")).toEqual([]);
         // Nothing attached to it: its worker has nothing to ask about before bringing back what it kept, and is told so if it asks.
