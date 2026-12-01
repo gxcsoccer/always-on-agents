@@ -249,11 +249,14 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (looked.every((each) => each === "open")) return ORDINARY;
   // Every one that would be lent the person's authorisation is one their own words name: a message of theirs, by its
   // reference, is what it is lent on (going on from earlier work, said which, so that they can be asked for just those).
-  // (A message of theirs that named it before, for earlier work: only of that very repository, by GitHub's number for it.
-  // One of that name that has taken its place has to be named anew.)
+  // Going on from earlier work, for each that would be lent: what names it. Where the earlier work was lent theirs for a
+  // repository of that name, the message it was lent on, while it is that very repository (by GitHub's number for it);
+  // one of that name that has taken its place is named only by what they say now (not by words of theirs from before,
+  // which may be about the one before). Otherwise as for any work.
   for (const [at, each] of looked.entries()) {
-    const before = typeof each === "object" ? inherited?.find((one) => one.repo === each.repo && one.id === each.id) : undefined;
-    if (named[at] === undefined && before?.ref !== undefined) named[at] = { ref: before.ref };
+    const before = typeof each === "object" ? inherited?.find((one) => one.repo === each.repo && one.ref !== undefined) : undefined;
+    if (!before || typeof each !== "object") continue;
+    named[at] = before.id === each.id ? (named[at] ?? { ref: before.ref! }) : actor.said.find((one) => reposIn(one.text).includes(each.repo));
   }
   const unnamed = repos.filter((_repo, at) => typeof looked[at] === "object" && named[at] === undefined);
   if (unnamed.length > 0) return refused(`to go on from that earlier piece of work it has to read ${unnamed.join(", ")} with the asker's own GitHub authorisation, and they have not named ${unnamed.length > 1 ? "these" : "it"} themselves here; nothing was started. Ask them to say ${unnamed.length > 1 ? "each one" : "it"} (as owner/name or by its address), then hand it over again`);
