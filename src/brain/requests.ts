@@ -19,7 +19,10 @@ import type { BrainStore, InboxRow, Row, RunRow, Wakes } from "./store";
 export const HANDLING_LIMIT_MS = 60 * 60_000;
 
 export const WAITING_NOTE =
-  "This cannot be done until the person does something that only they can do (authorise it, say). The system itself is showing them how, in this conversation; do not repeat or paraphrase that, and do not ask them to send their request again. The request is kept under the id given here and is carried on by itself once they have done it: its answer is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another request, say), do that now, each with its own call, with the tools you are given. And whatever you have found or decided about the rest of what they asked (something already there, so skipped; something that cannot be done), say it now, with send_message (what you write as your last words here is not sent while a request waits): the run that carries this request on later is told only what this one call did, not what you read here.";
+  "This cannot be done yet: something has to happen first. The system itself shows the person what that is, in this conversation, and keeps it up to date as things change; do not name or guess what it is, do not repeat or paraphrase it, and do not ask them to send their request again. The request is kept under the id given here and is carried on by itself once they have done it: its answer is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another request, say), do that now, each with its own call, with the tools you are given. And whatever you have found or decided about the rest of what they asked (something already there, so skipped; something that cannot be done), say it now, with send_message (what you write as your last words here is not sent while a request waits): the run that carries this request on later is told only what this one call did, not what you read here.";
+
+export const ASKED_AGAIN_NOTE =
+  "This was already asked for and is kept waiting, under the id given here: asking again is that same request. It has just been looked at again as things stand now, and goes ahead by itself as soon as it can (or the person is shown what it needs now). Do not name or guess what it waits on, and nothing new was made. There is nothing more for you to do about this one request in this run, and nothing to say about it beyond, if you like, that it is in hand. This ends only this request, not your turn: do anything else the person asked for now, each with its own call.";
 
 export const UNDER_WAY_NOTE =
   "This has been handed over and is being worked on elsewhere; it takes a while and nobody has to do anything meanwhile. The system itself has told the person so; do not repeat or paraphrase that. The request is kept under the id given here and is carried on by itself when the work is done: its result is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another request, say), do that now, each with its own call, with the tools you are given. And whatever you have found or decided about the rest of what they asked (something already there, so skipped; something that cannot be done), say it now, with send_message (what you write as your last words here is not sent while a request waits): the run that carries this request on later is told only what this one call did, not what you read here.";
@@ -103,6 +106,11 @@ export interface RequestsHost {
   /** Tells whoever made a way in that it is before nobody any more (see Connector.unshown). */
   unshown(interaction: string): Promise<void>;
   waitUntil(promise: Promise<unknown>): void;
+  /**
+   * What making a kept request's call again would come to now, under the code and the facts as they are, without making
+   * it: the tool's own look at it (for a hand-over, its worker's). Undefined where the tool has none to give.
+   */
+  prepareAgain(record: Continuation, acting: Acting, basis: InboxRow[]): Promise<{ waits: string } | { goes: true } | undefined>;
 }
 
 /** The one person a run acts for, and their own messages it rests on. */
@@ -187,9 +195,13 @@ export class Requests implements Wakes {
    */
   basis(runId: string): InboxRow[] {
     const resumed = this.resumed(runId);
-    if (!resumed) return this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId);
-    const ids = (JSON.parse(resumed.events) as { said: number[] }).said;
-    const rows = this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids);
+    return resumed ? this.#basisOf(resumed) : this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE run_id = ? ORDER BY id", runId);
+  }
+
+  /** The person's own messages a kept request was made in, as stored; none if any is gone. */
+  #basisOf(record: Continuation): InboxRow[] {
+    const ids = (JSON.parse(record.events) as { said: number[] }).said;
+    const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
     return rows.length === ids.length && rows.every((each) => each.text !== null) ? rows : [];
   }
 
@@ -234,6 +246,8 @@ export class Requests implements Wakes {
       // Which request this call was answered with, kept: made again after an interruption it has
       // the same answer, whatever has become of that request since (see RunTools.connectorTool).
       this.#s.setMeta(`waited:${id}`, JSON.stringify({ request: twice.id, run: run.id }));
+      // (And asked again: asking twice is a reason to look, as things are now.)
+      this.hint(twice, `again:${id}`);
       return { waiting: true, request: twice.id, note: shows ? WAITING_NOTE : UNDER_WAY_NOTE };
     }
     this.#keeping(waiting.interaction, () => {
@@ -569,7 +583,17 @@ export class Requests implements Wakes {
     this.hint(record, `put_off:${by}`);
   }
 
-  /** A reason to ask a waiting request's condition again. Never more than that. */
+  /**
+   * The person asking again for something of theirs that waits here (the same tool, and what `same` says is the same
+   * thing): that request, asked again now (a reason to look, as any other). Which, if any.
+   */
+  askAgain(sessionId: string, person: string, tool: string, same: (args: Record<string, unknown>) => boolean, by: string): Continuation | undefined {
+    const found = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE status = 'waiting' AND session_id = ? AND person = ? AND tool = ?", sessionId, person, tool).find((each) => same(JSON.parse(each.args) as Record<string, unknown>));
+    if (found) this.hint(found, `again:${by}`);
+    return found;
+  }
+
+  /** A reason to ask a waiting request again: what it waits on, and the tool's own look at it now. Never more than that. */
   hint(record: Continuation, event: string): void {
     const session = this.#s.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
     if (!session) return;
@@ -632,6 +656,15 @@ export class Requests implements Wakes {
       this.#s.sql.exec("UPDATE continuations SET check_at = ? WHERE id = ? AND status = 'waiting'", Date.now() + 60_000, id);
       return drop();
     }
+    // What it waits on is the tool's own word about it as it was made, and the tool may say otherwise now (other code,
+    // other facts): asked, whenever what it waits on does not take it up. Anything but "the same wait" (it goes ahead
+    // now, waits on something else, or is refused) takes it up: the call is made again, and the tool settles it as it
+    // settles any call (starting it, keeping it waiting on what it needs now, or saying why not).
+    const taken = answer.state === "holds" && answer.since < before.until;
+    const basis = taken ? [] : this.#basisOf(before);
+    const acting = basis.length > 0 ? this.#b.actingOn(basis, (JSON.parse(before.events) as { recent?: number[] }).recent) : undefined;
+    const now_ = acting && (before.person == null || acting.person === before.person) ? await this.#b.prepareAgain(before, acting, basis).catch(() => undefined) : undefined;
+    const changed = now_ !== undefined && !("waits" in now_ && now_.waits === before.condition);
     return this.#s.transaction(() => {
       const now = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
       // The answer was about the request as it stood when asked. If that has changed, it is not used.
@@ -639,14 +672,14 @@ export class Requests implements Wakes {
       // Someone who was told that a thing was under way hears once that it is no longer waited for: whatever it was waiting on last.
       const promised = () => this.promised(id);
       const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target }));
-      if (answer.state === "gone") {
+      if (!changed && answer.state === "gone") {
         this.endRequest(id, "void", "what it waited for was taken away");
         tell(answer.refused ? "underWayRefused" : "underWayGone");
         // The way in they were shown did not work: said once for that way in, however many requests waited on it.
         if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice("notAuthorised", now.session_id), undefined, undefined, { target: now.target });
         return drop();
       }
-      if (answer.state !== "holds" || !(answer.since < now.until)) {
+      if (!changed && !taken) {
         if (Date.now() >= now.until) {
           this.endRequest(id, "expired", "it was not done in time");
           tell("underWayOver");
@@ -659,7 +692,9 @@ export class Requests implements Wakes {
       }
       const runId = crypto.randomUUID();
       const callId = `resume_${runId.replace(/-/g, "")}`;
-      this.#s.sql.exec("UPDATE continuations SET status = 'resuming', run_id = ?, call_id = ?, claimed_at = ? WHERE id = ?", runId, callId, Date.now(), id);
+      // (Taken up on the tool's word now rather than on what it waited for: that no longer stands for it, and nothing is
+      // held to it from here on. The call made again is settled by the tool, as any call is.)
+      this.#s.sql.exec("UPDATE continuations SET status = 'resuming', run_id = ?, call_id = ?, claimed_at = ?, condition = CASE WHEN ? THEN '' ELSE condition END WHERE id = ?", runId, callId, Date.now(), changed && !taken ? 1 : 0, id);
       // Whose request it is, worked out again from what they wrote, not remembered.
       const basis = this.basis(runId);
       // And it has to be the person it was kept for.
@@ -695,6 +730,8 @@ export class Requests implements Wakes {
    */
   async mayNotDisclose(record: Continuation): Promise<string | undefined> {
     if (Date.now() - (record.claimed_at ?? 0) > HANDLING_LIMIT_MS) return "it was not finished in time";
+    // (Taken up on the tool's own word, not on a condition: nothing to ask. See resume.)
+    if (record.condition === "") return undefined;
     const answer = await holds(this.#b.env, record.connector, this.#s.scope(), record.condition, record.generation);
     if (answer.state !== "holds") return "what it waited for no longer holds";
     // Time went by while the owner was asked.

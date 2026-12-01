@@ -89,6 +89,7 @@ function bench(state: DurableObjectState) {
         return { record: { id: requestId, tool: "feishu_read_document" } as Continuation };
       },
       isWaiting: () => true,
+      askAgain: () => undefined,
       cancel: note("cancel"),
       basis: () => (settings.event ? [settings.event] : settings.basis.map((id) => ({ id }))) as never,
       endRequest: note("endRequest"),

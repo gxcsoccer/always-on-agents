@@ -323,7 +323,7 @@ describe("handing work to Doubao Work", () => {
     await bea.says("让豆包调研一下向量数据库");
     // Nothing was sent to Doubao; she is shown how to authorise, with the paired app and for these things only.
     expect(world.writes).toEqual([]);
-    expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.stringContaining("only they can do") }]);
+    expect(toolOutputs()).toEqual([{ waiting: true, request: expect.any(String), note: expect.stringContaining("something has to happen first") }]);
     const authorize = linkOn(bea.cards()[0]);
     expect(authorize.origin + authorize.pathname).toBe("https://accounts.doubao.com/open-apis/authen/v1/authorize");
     expect(Object.fromEntries(authorize.searchParams)).toMatchObject({ client_id: WORK_APP, redirect_uri: "https://agent.test/v1/doubao/oauth/callback", scope: "doubao:session:write doubao:session.event:write doubao:session.message:read", code_challenge_method: "S256" });

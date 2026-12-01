@@ -5672,3 +5672,109 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(toolOutputs()[0].error).toBe(said);
   });
 });
+
+describe("a request that waits, asked again as things are now", () => {
+  const INSTALLED = "77";
+  // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+  beforeEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: 50 })));
+  afterEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: null })));
+  let key: string;
+  // With the App set up, and one installation of the tenant's that covers its two repositories.
+  beforeEach(async () => {
+    key ??= await (async () => {
+      const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+      const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+      return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+    })();
+    Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+    await registry().linkGithubInstallation(INSTALLED, TENANT);
+    for (const repo of [PUBLIC, PRIVATE]) world.repos.get(repo)!.installation = INSTALLED;
+  });
+  afterEach(() => {
+    delete (env as any).GITHUB_APP_ID;
+    delete (env as any).GITHUB_APP_PRIVATE_KEY;
+  });
+  let rooms = 0;
+  const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+  /**
+   * A hand-over in a group, kept waiting on a link to the chat as one made before the asker's own authorisation was lent
+   * in groups was (the rule then: what such work waited on by default). Kept as it was then: nothing in it says to ask
+   * for a link, and under the rules now it would not wait on one.
+   */
+  const keptOnLink = async (ann: ReturnType<typeof someone>) => {
+    const room = `oc_again_${++rooms}`;
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: true, then: null })], [say("")]);
+    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+    const request = toolOutputs()[0].request as string;
+    expect(request).toEqual(expect.any(String));
+    // What the model is told names no reason of its own (it does not know what the request waits on, nor that it will
+    // stay that): what it is, the system shows the person, as it is now.
+    expect(toolOutputs()[0].note).not.toMatch(/authori|link/i);
+    await runInDurableObject(hers.stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE continuations SET args = json_remove(args, '$.link_chat') WHERE id = ?", request));
+    const kept = (await rowsOf(hers.stub, "SELECT subject, condition FROM continuations WHERE id = ?", request))[0];
+    expect(kept.condition).toMatch(/^github\|link\|/);
+    return { room, hers, request, subject: kept.subject as string };
+  };
+  const tasksOf = (stub: unknown) => rowsOf(stub, "SELECT id, op_id FROM tasks");
+
+  it("goes ahead, once, when it is asked again and its preparation now goes ahead", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const { hers, request, subject } = await keptOnLink(ann);
+    model.replies(...done("开始看了"));
+    await hers.stub.conditionReported("feishu", subject, "nothing-new");
+    await rest(hers.stub);
+    const tasks = await tasksOf(hers.stub);
+    expect(tasks).toEqual([{ id: expect.any(String), op_id: request }]);
+    const started = await startsOf(tasks[0].id);
+    expect(started).toHaveLength(1);
+    expect(started[0].args.lend).toMatchObject({ kind: "github-person", repo: PRIVATE });
+    // Asked again after that: nothing more is started.
+    await hers.stub.conditionReported("feishu", subject, "again");
+    await rest(hers.stub);
+    expect(await tasksOf(hers.stub)).toHaveLength(1);
+  });
+
+  it("goes ahead once when the asker asks for the same thing again: their asking is that request, asked again", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const { hers, request } = await keptOnLink(ann);
+    model.replies([call("hand_over", { worker: "sandbox", title: "再看构建", brief: "再看看构建。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")], ...done("开始看了"));
+    await hers.says(`怎么还没开始？再看下 ${PRIVATE} 的构建`);
+    await rest(hers.stub);
+    const tasks = await tasksOf(hers.stub);
+    expect(tasks).toEqual([{ id: expect.any(String), op_id: request }]);
+    expect(await startsOf(tasks[0].id)).toHaveLength(1);
+  });
+
+  it("waits on the asker's authorisation instead, where that is what it needs now: the wait is that, and the card is theirs alone", async () => {
+    const ann = someone();
+    const { hers, request, subject } = await keptOnLink(ann);
+    const cards = hers.cards().length;
+    const direct = ann.directly("interactive").length;
+    model.replies([say("")]);
+    await hers.stub.conditionReported("feishu", subject, "nothing-new");
+    await rest(hers.stub);
+    const now = (await rowsOf(hers.stub, "SELECT status, condition FROM continuations WHERE id = ?", request))[0];
+    expect(now).toMatchObject({ status: "waiting", condition: expect.stringMatching(/^github\|auth\|/) });
+    expect(hers.cards()).toHaveLength(cards);
+    expect(ann.directly("interactive")).toHaveLength(direct + 1);
+    expect(await tasksOf(hers.stub)).toEqual([]);
+  });
+
+  it("ends, and says why, where its preparation now refuses it", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const { room, hers, request, subject } = await keptOnLink(ann);
+    world.external.add(room);
+    model.replies(...done("这件事现在不能做了"));
+    await hers.stub.conditionReported("feishu", subject, "nothing-new");
+    await rest(hers.stub);
+    world.external.delete(room);
+    expect((await rowsOf(hers.stub, "SELECT status FROM continuations WHERE id = ?", request))[0].status).not.toBe("waiting");
+    expect(toolOutputs()[0].error).toContain("cannot be read from here");
+    expect(hers.heard().join("\n")).toContain("这件事现在不能做了");
+    expect(await tasksOf(hers.stub)).toEqual([]);
+  });
+});

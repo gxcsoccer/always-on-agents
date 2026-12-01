@@ -1236,7 +1236,8 @@ describe("keeping a request that has to wait", () => {
         expect(JSON.parse(store.meta("waited:call_1b")!)).toEqual({ request: "call_1", run: "r1" });
         expect(store.rows("SELECT id FROM continuations")).toEqual([{ id: "call_1" }]);
         expect(store.rows("SELECT idem FROM outbox")).toHaveLength(1);
-        expect(hints().length).toBe(before);
+        // Asked again (asking twice is a reason to look at it again, as things are now): once more, and nothing else.
+        expect(hints().length).toBe(before + 1);
         // Something else asked for by the same messages is its own request.
         requests.wait(store.rows<RunRow>("SELECT * FROM runs WHERE id = 'r1'")[0], { ...acting, events: { said, recent: [] } }, "call_other", "feishu_read_document", { ...waiting, request: { document: "another" }, privately: "here" });
         expect(store.rows("SELECT id FROM continuations ORDER BY rowid")).toEqual([{ id: "call_1" }, { id: "call_other" }]);
