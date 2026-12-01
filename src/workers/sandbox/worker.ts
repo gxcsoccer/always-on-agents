@@ -3,6 +3,12 @@ import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, lentCondition, readChatLend, readLend } from "../../connectors/github-lend";
 import type { Started, Worker } from "../types";
 
+/** The repositories given beside the first, each once by its name (whatever case or ending), and not the first again: one list, for starting and for going on. */
+function beside(first: string | undefined, given: unknown): string[] {
+  const seen = new Set([repositoryNamed(first)]);
+  return Array.isArray(given) ? (given as string[]).filter((each) => typeof each === "string" && !seen.has(repositoryNamed(each)) && (seen.add(repositoryNamed(each)), true)) : [];
+}
+
 export const sandboxWorker: Worker = {
   name: "sandbox",
   description:
@@ -62,7 +68,7 @@ export const sandboxWorker: Worker = {
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; source?: "anyone" | "repo" | "link"; material?: true } | undefined;
     const child = env.TASKS.getByName(work.id);
     const told = (state: { phase: string; error?: string }): Started => (state.phase === "failed" || state.phase === "lost" ? { state: "refused", error: state.error ?? "unknown error" } : { state: "started" });
     if (work.continue_from !== undefined) {
@@ -126,14 +132,13 @@ export const sandboxWorker: Worker = {
       // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
       // And on the others it was given, all of them: asked to go on with another list, it is other work.
       const others = (left as { others?: string[] }).others ?? [];
-      const asked = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]) : [];
-      const names = (list: string[]) => [...new Set(list.map((each) => repositoryNamed(each)))].sort().join(",");
-      if (asked.length > 0 && names(asked) !== names(others)) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
-      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(others.length > 0 ? { others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
+      const asked = beside(left.repository, work.options.repositories);
+      const names = (list: string[]) => list.map((each) => repositoryNamed(each)).sort().join(",");
+      if (asked.length > 0 && names(asked) !== names(beside(left.repository, others))) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
+      const source = (left as { source?: "anyone" | "repo" | "link" }).source;
+      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(others.length > 0 ? { others } : {}), ...(source ? { source } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
-    // (Each once, by its name, and not the first again.)
-    const seen = new Set([repositoryNamed(repository)]);
-    const others = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]).filter((each) => !seen.has(repositoryNamed(each)) && (seen.add(repositoryNamed(each)), true)) : [];
+    const others = beside(repository, work.options.repositories);
     const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, ...(!seed && others.length > 0 ? { repositories: others } : {}), brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },

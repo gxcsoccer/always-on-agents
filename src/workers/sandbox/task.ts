@@ -250,7 +250,7 @@ export interface StartInput {
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
   /** (`material`: what the earlier task left may hold messages that were attached to it, or to one before it.) */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; source?: "anyone" | "repo" | "link"; material?: true };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
   /**
@@ -510,7 +510,9 @@ export class TaskSandbox extends DurableObject<Env> {
       // One that goes on from an earlier task works where that one worked, on what it worked on.
       repository: input.seed ? input.seed.repository : input.repository,
       ...(input.seed ? (input.seed.others && input.seed.others.length > 0 ? { others: input.seed.others } : {}) : input.repository && input.repositories && input.repositories.length > 0 ? { others: onceEach(input.repository, input.repositories) } : {}),
-      source: input.seed ? (input.seed.under === undefined ? "anyone" : input.seed.under === "repo" || input.seed.under === "unknown" ? "repo" : "link") : readChatLend(input.lend) ? "link" : input.brain?.split(":")[1] === "repo" ? "repo" : "anyone",
+      // (Going on: what the work it goes on from was handed over under, as it says, and only in the repository's own
+      // conversation for that; one that says nothing of it, by what its files came under, as before.)
+      source: input.seed ? (input.seed.source !== undefined ? (input.seed.source === "repo" && input.brain?.split(":")[1] !== "repo" ? "anyone" : input.seed.source) : input.seed.under === undefined ? "anyone" : input.seed.under === "repo" || input.seed.under === "unknown" ? "repo" : "link") : readChatLend(input.lend) ? "link" : input.brain?.split(":")[1] === "repo" ? "repo" : "anyone",
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -723,7 +725,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; material?: true } | "lent" | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; source?: "anyone" | "repo" | "link"; material?: true } | "lent" | null> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, and not that it is no longer kept.
     if (state?.lend) return "lent";
@@ -738,7 +740,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const under = cameUnder(state);
     // (And whether it may hold messages of the conversation that were attached to it, or to work it went on from:
     // said with what it left, so that it is gone on from only as work that answers for them.)
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.source ? { source: state.source } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
   }
 
   /**

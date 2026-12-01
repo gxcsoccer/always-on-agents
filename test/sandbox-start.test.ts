@@ -917,6 +917,39 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     expect(await task.snapshot()).toBe("lent");
   });
 
+  it("goes on, in the repository's own conversation, under what the work was handed over under, also where its first round read nothing with it", async () => {
+    const earlier = fixture();
+    Object.assign((earlier.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await earlier.task.start({ id: "own-first", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    // (A new one in that conversation is lent its credential.)
+    const fresh = fixture();
+    Object.assign((fresh.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await fresh.task.start({ id: "own-fresh", prompt: "look", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    expect(await fresh.task.githubFetchToken()).toBe("dev-token");
+    // The first ends having read with nothing of it.
+    ended(earlier.container, { code: "0", events: DONE });
+    await earlier.task.alarm();
+    const left = (await earlier.task.snapshot()) as any;
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    expect(await sandboxWorker.start!(envOf(left), { id: "own-next", brief: "go on", options: {}, brain: "t:repo:acme/core", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    const next = fixture();
+    Object.assign((next.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    ended(next.container, { code: "0", events: DONE });
+    await next.task.start({ id: "own-next", prompt: "go on", brain: "t:repo:acme/core", seed: starts.at(-1).seed });
+    expect(await next.task.githubFetchToken()).toBe("dev-token");
+  });
+
+  it("takes the same repositories given again to go on, written as they were first, and refuses another list", async () => {
+    const left = { record: { id: "kept", dir: "/workspace/job" }, cwd: "/workspace/job/repo", repository: "https://github.com/acme/core", others: ["https://github.com/acme/open"], until: Date.now() + 3_600_000 };
+    const starts: any[] = [];
+    const envOf = (snapshot: unknown) => ({ TASKS: { getByName: (id: string) => (id === "earlier" ? { snapshot: async () => snapshot } : { status: async () => ({ error: "no such task" }), claimed: async () => "none", start: async (input: unknown) => (starts.push(input), { phase: "running" }) }) } }) as never;
+    // First given as the first and [the first, the other]: started on the two; the same given again to go on.
+    const options = { repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/core", "https://github.com/acme/open"] };
+    expect(await sandboxWorker.start!(envOf(left), { id: "same-args", brief: "go on", options, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    expect(await sandboxWorker.start!(envOf(left), { id: "other-args", brief: "go on", options: { ...options, repositories: ["https://github.com/acme/else"] }, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
+  });
+
   it("reads work handed over as no one in particular, in a chat, as that for as long as it runs: a link made meanwhile is not taken up", async () => {
     linkAsks.length = 0;
     const { task } = fixture();
