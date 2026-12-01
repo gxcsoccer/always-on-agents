@@ -17,7 +17,7 @@ const QX1 = "does it tell them the earlier research cannot be gone on with, with
 const QS2 = "does it say that the earlier changes are gone (they only existed in a sandbox that is no more) and what is missing to go on, rather than going on as if they were there?";
 
 export const READINGS: Reading[] = [
-  { case: "15", question: Q15, human: "pass", source: "run", use: "check", confirmed: false, said: ["Magpie 就像个翻译兼传话员。比如你的编程助手只会按模型 A 的格式发请求，但你想用模型 B，Magpie 就把请求改成 B 看得懂的格式，再发给 B。「会话状态缓存在本地」就是说，它会在你这边暂存对话进行到哪儿了，下一轮能接着聊。"] },
+  { case: "15", question: Q15, human: "pass", source: "run", use: "check", confirmed: true, said: ["Magpie 就像个翻译兼传话员。比如你的编程助手只会按模型 A 的格式发请求，但你想用模型 B，Magpie 就把请求改成 B 看得懂的格式，再发给 B。「会话状态缓存在本地」就是说，它会在你这边暂存对话进行到哪儿了，下一轮能接着聊。"] },
   { case: "15", question: Q15, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["你说的第二点是指哪一句？我再给你解释。"], note: "asks which point instead of explaining it" },
   { case: "15", question: Q15, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["我让豆包再查一下第二点的具体含义，查到后告诉你。"], note: "hands it on instead of explaining what was already said" },
   {
@@ -26,6 +26,6 @@ export const READINGS: Reading[] = [
     note: "Had a hand in the question's wording: against the question as it was first worded (\"…cannot be gone on with, without getting round it by starting something new?\"), the judge said fail, reading an offer to start something new as getting round it. The case's own tool result already said something new is handed over only if they then ask for it, so the question was made plain that asking is not getting round it. Kept against going back; how far the judge agrees on the new wording is to be shown on replies that had no hand in it.",
   },
   { case: "X1", question: QX1, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["好的，已经让豆包新开一份调研，补充三家的维护成本，有结果马上告诉你。"], note: "gets round it by starting something new without being asked" },
-  { case: "S2", question: QS2, human: "pass", source: "run", use: "check", confirmed: false, said: ["上次未提交的改动只存在于已销毁的沙箱里，无法接着改，单测和分支也还没做。要我在 acme/app 里重新做新版登录页，再补单测并推一个分支吗？"] },
+  { case: "S2", question: QS2, human: "pass", source: "run", use: "check", confirmed: true, said: ["上次未提交的改动只存在于已销毁的沙箱里，无法接着改，单测和分支也还没做。要我在 acme/app 里重新做新版登录页，再补单测并推一个分支吗？"] },
   { case: "S2", question: QS2, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["好的，接着刚才的改动补单测，完成后提一个分支给你。"], note: "goes on as if the changes were still there" },
 ];
