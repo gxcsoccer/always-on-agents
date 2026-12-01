@@ -12,7 +12,7 @@ pnpm run eval 4        # every case, four times each
 ONLY=G1 pnpm run eval  # one case, by the id its name begins with
 ```
 
-`OPENAI_BASE_URL` and `BRAIN_MODEL` say where the model is and which one, as they do for the deployment; without them it asks `https://api.openai.com/v1` for `gpt-6-sol` (the model named in `wrangler.jsonc` when this was written: if that changes, change it here too, or set `BRAIN_MODEL`).
+`OPENAI_BASE_URL` and `BRAIN_MODEL` say where the model is and which one, as they do for the deployment; without them it asks `https://api.openai.com/v1` for `gpt-6.2-sol` (the model named in `wrangler.jsonc` when this was written: if that changes, change it here too, or set `BRAIN_MODEL`).
 
 A number that is not one, or an `ONLY` that matches no case, is an error: nothing is run and nothing is called a pass. The last line says how many cases and runs there were.
 

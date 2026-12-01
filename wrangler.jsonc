@@ -15,7 +15,7 @@
   "vars": {
     // Where model calls go. The Brain calls it directly; the sandbox proxy adds the key for this host only.
     "OPENAI_BASE_URL": "https://api.openai.com/v1",
-    "BRAIN_MODEL": "gpt-6-sol",
+    "BRAIN_MODEL": "gpt-6.2-sol",
     // Must be in pi's openai catalog (`pi --list-models`).
     "WORKER_MODEL": "gpt-6-sol"
   },
