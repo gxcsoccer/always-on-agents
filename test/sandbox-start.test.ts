@@ -1191,6 +1191,19 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
   });
 });
 
+describe("a sandbox task's tally of its searches", () => {
+  it("keeps more searches than it can tell apart against the repository they were of: one search of A, then forty of B (review of 9ac9218, 1)", async () => {
+    const { task, records } = fixture();
+    await task.start({ id: "fixture", prompt: "look", brain: "t:user:ou_1", repository: "https://github.com/acme/a", repositories: ["https://github.com/acme/b"] });
+    await task.noteGithubRead("search", 200, { read: true, of: "repo:acme/a x", page: 1, repo: "acme/a" });
+    for (let at = 0; at < 41; at++) await task.noteGithubRead("search", 200, { read: true, of: `repo:acme/b q${at}`, page: 1, repo: "acme/b" });
+    const search = records.get("state").github_reads.search;
+    expect(search.others).toBeUndefined();
+    expect(search.others_of).toEqual({ "acme/b": true });
+    expect(Object.values(search.each).filter((one: any) => one.repo === "acme/a")).toHaveLength(1);
+  });
+});
+
 describe("a sandbox task and the tenant's credential for its repository", () => {
   it("reads with one that can only read; where there is no such thing (no App), with the one there is", async () => {
     const { task, records } = fixture();

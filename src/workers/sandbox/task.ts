@@ -163,6 +163,8 @@ export interface TaskState {
       /** `cut`: GitHub found more than it gives, so its pages are not all there is. `unsure`: more pages were read than are kept track of, so it cannot be told that none was left out. */
       each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true; repo?: string }>;
       others?: true;
+      /** The same, by the repository the searches were of. */
+      others_of?: Record<string, true>;
       /** Of the searches that were refused, failed or never answered, how many were of each repository. */
       failed_of?: Record<string, number>;
     };
@@ -1182,7 +1184,11 @@ export class TaskSandbox extends DurableObject<Env> {
     if (kind === "search") for (const each of ["incomplete", "read", "more", "none"] as const) if (seen[each]) reads.search[each] += 1;
     if (kind === "search" && seen.read && seen.of !== undefined) {
       const each = (reads.search.each ??= {});
-      if (!(seen.of in each) && Object.keys(each).length >= MAX_SEARCHES_TOLD_APART) reads.search.others = true;
+      // (More than can be told apart: of the repository they were of, where that is said.)
+      if (!(seen.of in each) && Object.keys(each).length >= MAX_SEARCHES_TOLD_APART) {
+        if (seen.repo) reads.search.others_of = { ...reads.search.others_of, [seen.repo]: true };
+        else reads.search.others = true;
+      }
       else {
         // (Of which repository: what it shows is of that one alone.)
         const one = (each[seen.of] ??= { pages: [], last: false, incomplete: false, ...(seen.repo ? { repo: seen.repo } : {}) });

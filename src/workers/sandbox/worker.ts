@@ -1,6 +1,6 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { chatLendCondition, chatLendHolds, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, planFor, readPlan } from "./plan";
 import type { Started, Worker } from "../types";
 
@@ -46,7 +46,11 @@ export const sandboxWorker: Worker = {
   goes_on: true,
   takes_material: true,
   // Whether it is lent anything for the repository is the GitHub connector's to say.
-  prepareStart: (env, about) => lendForStart(env, about),
+  // (With what it is on, and on whose message each was lent the asker's, kept by the Brain for work that goes on from it.)
+  prepareStart: async (env, about) => {
+    const prepared = await lendForStart(env, about);
+    return prepared.kind === "ordinary" || prepared.kind === "bound" ? { ...prepared, handed: handedOf(about, prepared) } : prepared;
+  },
   // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
   // files came to be under, which the task itself keeps.)
   holds: (env, record, work) => {

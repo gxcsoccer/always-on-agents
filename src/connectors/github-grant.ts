@@ -1181,7 +1181,7 @@ function unsearched(reads: unknown, repo: string): string | undefined {
   const elsewhere = of.reduce((sum, [where, count]) => sum + (where !== repo ? Number(count) || 0 : 0), 0);
   if (failed - elsewhere > 0) return "made a search that was refused or failed";
   if (!search || each.length === 0) return "made no search of the repository's issues that was read";
-  if (search.others) return "made more searches than were told apart";
+  if (search.others || (search as { others_of?: Record<string, unknown> }).others_of?.[repo]) return "made more searches than were told apart";
   if (each.some((one) => one.incomplete === true)) return "made a search that was not complete";
   // More found than GitHub gives of one search: its pages are not all there is. To be asked more narrowly.
   if (each.some((one) => (one as { cut?: unknown }).cut === true)) return "made a search that found more than GitHub gives of one search (it has to be made narrower to be read through)";

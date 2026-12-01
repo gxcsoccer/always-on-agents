@@ -15,8 +15,6 @@ import { type RefUpdate, standingEligible } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
 import type { Actor, Handed, Prepared } from "../workers/types";
-/** How far back a line of work going on from work is followed (it is a day's work at most). */
-const MAX_LINE = 50;
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
@@ -241,18 +239,13 @@ export class Tasks implements Wakes {
    * an earlier piece that is not the asker's is said to it), and again as the task is written.
    */
   /**
-   * What a piece of work, and each it went on from in turn, was handed and bound to: from the Brain's own record, so the
-   * same whether or not any of it has started (see Handed). Work from before this was kept gives nothing.
+   * What was kept of a piece of work as it was handed over, and what it was bound to: from the Brain's own record, so the
+   * same whether or not it has started (see Handed). Work from before this was kept gives nothing of the first.
    */
-  #handed(from: string): Handed[] {
-    const line: Handed[] = [];
-    for (let id: string | undefined = from; id !== undefined && line.length < MAX_LINE; ) {
-      const kept = this.#s.rows<{ options: string }>("SELECT options FROM task_handed WHERE task_id = ?", id)[0];
-      const lend = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", id)[0];
-      if (kept) line.push({ options: JSON.parse(kept.options) as Record<string, unknown>, ...(lend ? { lend: JSON.parse(lend.record) as unknown } : {}) });
-      id = this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", id)[0]?.from_id;
-    }
-    return line;
+  #handed(from: string): Handed {
+    const kept = this.#s.rows<{ handed: string }>("SELECT handed FROM task_handed WHERE task_id = ?", from)[0];
+    const lend = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", from)[0];
+    return { ...(kept ? { handed: JSON.parse(kept.handed) as unknown } : {}), ...(lend ? { lend: JSON.parse(lend.record) as unknown } : {}) };
   }
 
   #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string, people: string[]): Row {
@@ -364,6 +357,8 @@ export class Tasks implements Wakes {
     let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
     /** What the worker said of it for the model, as it looked at it: told with how it stands. */
     let said: string | undefined;
+    /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
+    let handed: string | undefined;
     const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
@@ -408,6 +403,7 @@ export class Tasks implements Wakes {
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
       if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
+      if ((prepared as { handed?: unknown }).handed !== undefined) handed = JSON.stringify((prepared as { handed: unknown }).handed);
 
       if (prepared.kind === "bound") {
         // (Something may be named to follow work that is bound, as any other: it is done by the run that brings the
@@ -512,8 +508,8 @@ export class Tasks implements Wakes {
         this.#s.sql.exec("INSERT OR IGNORE INTO task_run (task_id, run_id) VALUES (?, ?)", id, run.id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
-        // (And what it was handed, for work that may go on from it: see #handed.)
-        this.#s.sql.exec("INSERT OR IGNORE INTO task_handed (task_id, options) VALUES (?, ?)", id, JSON.stringify(offered ? own(offered, options) : options));
+        // (And what its worker said to keep of it, for work that may go on from it: see #handed.)
+        if (handed !== undefined) this.#s.sql.exec("INSERT OR IGNORE INTO task_handed (task_id, handed) VALUES (?, ?)", id, handed);
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.
         if (from !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_follows (task_id, from_id) VALUES (?, ?)", id, from);
         // The messages attached to it, and whether what it goes on from was given any: kept with it, and
