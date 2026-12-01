@@ -577,6 +577,16 @@ describe("listing what a chat watches", () => {
     expect(text).toContain("acme/core");
     expect(text).not.toContain("acme/vault");
   });
+
+  it("ends, on listing, a watch of a repository GitHub says is no longer there, so it no longer takes a place", async () => {
+    const chat = newChat();
+    world.repos.set("acme/gone2", { id: 514, full_name: "acme/gone2", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
+    await watch(chat, "acme/gone2");
+    world.repos.delete("acme/gone2");
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_gone", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect((await registry().repoWatches(TENANT, chat)).map((each) => each.status)).toEqual(["ended", "ended"]);
+  });
 });
 
 describe("a link made before repositories were known by GitHub's number", () => {
@@ -816,6 +826,14 @@ describe("offered, and answered, by what the chat may do", () => {
     const never = await stop("acme/vault");
     expect(was.note.replace("acme/core", "X")).toBe(never.note.replace("acme/vault", "X"));
     expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+  });
+
+  it("says the same of a private repository the chat may not see as of one that is not there at all", async () => {
+    const chat = newChat();
+    const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
+    const hidden = await stop("acme/vault");
+    const none = await stop("acme/no-such-repo");
+    expect(JSON.stringify(hidden).replaceAll("acme/vault", "X")).toBe(JSON.stringify(none).replaceAll("acme/no-such-repo", "X"));
   });
 });
 

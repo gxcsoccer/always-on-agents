@@ -282,6 +282,8 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
     if (stand.state === "open" && stand.repo.full_name.toLowerCase() !== kinds[0].repo) await registry(env).renameWatchedRepo(tenant, id, stand.repo.full_name);
     if (stand.state === "open") shown.push(`- ${plainLine(stand.repo.full_name, 100)}（${kinds.map((each) => (each.kind === "pr" ? "PR" : "issue")).join("、")}）`);
     else hidden++;
+    // (As on saying anything of it: one that may no longer be said here is ended, and no longer takes one of the places.)
+    if (stand.state === "ended") await registry(env).endRepoWatch(tenant, dest.chat, id, stand.reason);
   }
   if (shown.length === 0 && hidden === 0) return { say: "这个群目前没有关注任何仓库。" };
   return { say: [shown.length > 0 ? `这个群关注的仓库：\n${shown.join("\n")}` : "这个群目前没有可以列出的关注。", ...(hidden > 0 ? [`另有 ${hidden} 项关注已失效，或此刻无法在这里查看。`] : [])].join("\n") };
@@ -362,11 +364,11 @@ export const githubWatchRepo: ConnectorTool = {
       // By GitHub's number for what the name means now, and by nothing else (the chat may have watched it under the name it
       // had before, and another repository may go by that one now). Where that cannot be found out, nothing is stopped.
       const id = await numberOf(env, scope.tenant, name);
-      if (typeof id !== "object") return { error: `what ${name} names could not be found out from GitHub just now (it may not be there, or GitHub did not answer), so nothing was stopped. Asking again in a little while may do; one that was renamed is stopped by its new name` };
-      const gone = await registry(env).unwatchRepo(scope.tenant, scope.id, id.id);
-      // What was done is said as it was only of a repository anyone may read: of any other, the same words either way
-      // (true either way), so that whether it was watched here, and so whether it is there, is not told.
-      if (!id.public) return { ok: true, note: `This chat does not watch ${name} now.` };
+      if (id === "unknown") return { error: `GitHub did not answer just now what ${name} names, so nothing was stopped. Asking again in a little while may do` };
+      const gone = id === "none" ? 0 : await registry(env).unwatchRepo(scope.tenant, scope.id, id.id);
+      // What was done is said as it was only of a repository anyone may read: of any other, and of a name that names
+      // nothing here, the same words (true of each), so that whether it was watched here, and whether it is there, is not told.
+      if (id === "none" || !id.public) return { ok: true, note: `This chat does not watch ${name} now. One that was renamed is stopped by its new name.` };
       return { ok: true, note: gone > 0 ? `This chat no longer watches ${name}: stopped now.` : `This chat was not watching ${name}; nothing was stopped.` };
     }
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
