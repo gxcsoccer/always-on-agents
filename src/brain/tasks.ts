@@ -149,7 +149,7 @@ function countsOnly(reads: Record<string, unknown>): Record<string, unknown> {
 
 /** Why a push is refused that could be put before nobody alone: said to the work, and, in words, where it was asked. */
 const NOT_SHOWN_REASON = "this push cannot be shown to the person who asked, for them alone, here or directly; it is not pushed";
-const NOT_SHOWN_PUSH = "A push of this work could not be shown to the person who asked for them alone to approve (here, or directly), so it was not pushed. The work goes on.";
+const NOT_SHOWN_PUSH = "A push of this work could not be shown to the person who asked for them alone to approve (here, or directly), so it was not pushed.";
 
 /** Of what a call gave, the options that are this worker's own. */
 /** The verified origin a target was reached through, as far as the target says it: the app it is of. */
@@ -225,7 +225,7 @@ export class Tasks implements Wakes {
 
   /** When the earliest set-aside question, or task whose start was not answered, is to be asked about again. */
   nextWakeAt(_now: number): number | null {
-    return this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at ?? null;
+    return this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM task_refusals UNION ALL SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at ?? null;
   }
 
   /**
@@ -1641,6 +1641,8 @@ export class Tasks implements Wakes {
           if (asked && !where && body.source === "proxy") {
             refusing = { question: String(body.id ?? "") };
             this.#b.enqueue(`refused:${ask}`, session.id, null, NOT_SHOWN_PUSH, undefined, undefined, { target: asked });
+            // (Owed to the work until it has it: tried now, and again in its time. See #refuseOwed.)
+            this.#s.sql.exec("INSERT OR IGNORE INTO task_refusals (task_id, question_id, reason, next_at) VALUES (?, ?, ?, ?)", taskId, refusing.question, NOT_SHOWN_REASON, Date.now());
           }
           if (where) this.#b.enqueue(ask, session.id, null, `Task "${task.title}" is paused and needs approval to ${what}\n\n${how}`, question, undefined, { target: where });
           else {
@@ -1693,11 +1695,7 @@ export class Tasks implements Wakes {
       });
       return { known: true, wake: true, terminal: kind !== "needs_input", spent };
     });
-    if (refusing) {
-      // Refused to the work, for that push alone: it goes on, and is not waiting on anyone.
-      const answered = await (async () => this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? "")).answer?.(this.#b.env, taskId, "deny", NOT_SHOWN_REASON, refusing.question, false))().catch(() => undefined);
-      if (answered?.ok) this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?", Date.now(), taskId, refusing.question);
-    }
+    if (refusing) await this.#refuseOwed();
     if (outcome.spent) await this.#b.registry().recordUsage(this.#s.scope().tenant, outcome.spent).catch(() => undefined);
     if (outcome.terminal) await this.#b.registry().releaseTaskSlot(taskId);
     if (outcome.wake) await this.#b.wakeBy(Date.now() + 300);
@@ -1738,7 +1736,35 @@ export class Tasks implements Wakes {
    * worker's record of a decision is the truth: it is what the guest was told. If the worker
    * cannot be reached, or still has the question open, it is asked again later.
    */
+  /**
+   * Pushes refused because they could be put before nobody alone, owed to their work: each told to its worker as refused,
+   * for that push alone, until the worker has it (the same answer each time, by the question's id); only then does the
+   * work go on here. Not had: tried again in a while, longer each time.
+   */
+  async #refuseOwed(): Promise<void> {
+    for (const owed of this.#s.rows<{ task_id: string; question_id: string; reason: string; attempts: number }>("SELECT * FROM task_refusals WHERE next_at <= ? ORDER BY next_at LIMIT 20", Date.now())) {
+      const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", owed.task_id)[0];
+      // (Work that has ended, or asks about something else by now, is owed nothing more.)
+      if (!task || TERMINAL_TASK.has(task.status)) {
+        this.#s.sql.exec("DELETE FROM task_refusals WHERE task_id = ? AND question_id = ?", owed.task_id, owed.question_id);
+        continue;
+      }
+      const answered = await (async () => this.#b.workerOf(task.worker).answer?.(this.#b.env, owed.task_id, "deny", owed.reason, owed.question_id, false))().catch(() => undefined);
+      if (answered?.ok) {
+        this.#s.transaction(() => {
+          this.#s.sql.exec("DELETE FROM task_refusals WHERE task_id = ? AND question_id = ?", owed.task_id, owed.question_id);
+          this.#s.sql.exec("UPDATE tasks SET status = 'running', pending = NULL, updated_at = ? WHERE id = ? AND status = 'needs_input' AND json_extract(pending, '$.id') = ?", Date.now(), owed.task_id, owed.question_id);
+        });
+        continue;
+      }
+      const next = Date.now() + Math.min(10 * 60_000, 15_000 * 2 ** Math.min(owed.attempts, 6));
+      this.#s.sql.exec("UPDATE task_refusals SET attempts = attempts + 1, next_at = ? WHERE task_id = ? AND question_id = ?", next, owed.task_id, owed.question_id);
+      await this.#b.wakeBy(next);
+    }
+  }
+
   async settle(): Promise<void> {
+    await this.#refuseOwed();
     await this.#confirm();
     await this.#advance();
     for (const row of this.#s.rows<{ ask: string; task_id: string; question_id: string; attempts: number }>("SELECT * FROM unsettled WHERE next_at <= ? ORDER BY next_at LIMIT 20", Date.now())) {

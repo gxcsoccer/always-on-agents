@@ -315,7 +315,8 @@ export function normalizeCardAction(app: FeishuApp, body: any): { scope: Scope; 
       principal: { kind: "human", id: openId, explicit: true },
       text: `${value.decision === "approve_all" ? "approve all" : value.decision} ${value.code}`,
       // Which question's card was pressed. The press answers that question and no other.
-      data: { chat_id: chatId, card: true, route_by_code: true, question: value.q, origin: { app_id: app.app_id, tenant_key: String(operator.tenant_key) } },
+      // (Pressed where it was sent, away from where it was asked: said so, for the Brain there to bind it to that card.)
+      data: { chat_id: chatId, card: true, route_by_code: true, question: value.q, origin: { app_id: app.app_id, tenant_key: String(operator.tenant_key) }, ...(home ? { away: true } : {}) },
       reply_to: { connector: "feishu", address: { app_id: app.app_id, chat_id: chatId } },
     },
   };

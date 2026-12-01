@@ -2543,6 +2543,31 @@ describe("tasks, by themselves", () => {
       });
     });
 
+    it("keep refusing a push that can be put before nobody, until its worker has it, and only then say the work goes on (review of 3af64e8, 2)", async () => {
+      const push = { id: "q1", source: "proxy", summary: "push to acme/app: move branch agent/x", resource: "acme/app", action: "push", refs: BRANCH };
+      await within(async ({ tasks, task, settings, worker, kept, store }) => {
+        (settings as { noAside?: boolean }).noAside = true;
+        (settings as { noDirect?: boolean }).noDirect = true;
+        task("t1");
+        worker.answer = async () => ({ ok: false, error: "the worker is restarting" });
+        await tasks.event("t1", 1, "needs_input", push);
+        // Not taken: still waiting on it, and owed.
+        expect(kept("t1").status).toBe("needs_input");
+        expect(store.rows("SELECT task_id, question_id FROM task_refusals")).toEqual([{ task_id: "t1", question_id: "q1" }]);
+        // Told again (the same report, say): nothing more is said, nothing more is owed.
+        await tasks.event("t1", 1, "needs_input", push);
+        expect(store.rows("SELECT 1 FROM outbox")).toHaveLength(1);
+        // Its time to try again: taken now, the work goes on, and nothing more is owed.
+        worker.answer = async (decision) => ({ ok: true, decision });
+        store.sql.exec("UPDATE task_refusals SET next_at = 0");
+        await tasks.settle();
+        expect(kept("t1").status).toBe("running");
+        expect(store.rows("SELECT 1 FROM task_refusals")).toEqual([]);
+        expect(worker.answered.filter((each) => each[0] === "deny")).toHaveLength(2);
+        expect(tasks.nextWakeAt(Date.now())).toBeNull();
+      });
+    });
+
     it("show a question too long to show in full as one that can only be refused", async () => {
       await within(async ({ tasks, task, question, pendingOf }) => {
         task("t1");

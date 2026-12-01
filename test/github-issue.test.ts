@@ -5967,10 +5967,26 @@ describe("a request that waits, asked again as things are now", () => {
     // Pressed in her own chat with the app (as where a topic's card goes): the press goes to the chat it was asked in.
     const pressed = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `press-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
     expect(pressed.scope).toMatchObject({ kind: "chat", id: room });
+    const before = await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key");
+    // A press that is not of the card that was sent here (another question's id, or a code that is not this one's): it
+    // changes nothing, and wakes nothing (review of 3af64e8, 1).
+    const inbox = async () => (await rowsOf(hers.stub, "SELECT COUNT(*) AS n FROM inbox"))[0].n;
+    const was = await inbox();
+    for (const [n, other] of [{ ...value, q: "ask:99999999-2222-3333-4444-555555555555:1" }, { ...value, code: "ZZZZ" }].entries()) {
+      const stray = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `stray-${n}-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value: other }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
+      await hers.stub.ingest(stray.event);
+    }
+    await rest(hers.stub);
+    expect(await inbox()).toBe(was);
+    expect(await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key")).toEqual(before);
     model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")]);
     await hers.stub.ingest(pressed.event);
     await rest(hers.stub);
     const answered = ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "answer");
     expect(answered).toEqual([expect.objectContaining({ args: expect.objectContaining({ decision: "allow" }) })]);
+    // Where the conversation lives, and where the run that took the press up says things, is the chat's still: not her own chat (review of 3af64e8, 1).
+    expect(await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key")).toEqual(before);
+    const places = (await rowsOf(hers.stub, "SELECT target FROM run_place")).map((each) => JSON.parse(each.target).address);
+    expect(places.every((address: any) => address.chat_id === room && address.open_id === undefined)).toBe(true);
   });
 });

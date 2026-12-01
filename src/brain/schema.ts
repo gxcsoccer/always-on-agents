@@ -506,6 +506,9 @@ export const MIGRATIONS: string[] = [
   // on, each with the asker's message it was lent their authorisation on), kept for as long as the work is: given to
   // work that goes on from it, whether or not it has started yet.
   `CREATE TABLE IF NOT EXISTS task_handed (task_id TEXT PRIMARY KEY, handed TEXT NOT NULL);`,
+  // 55: a push that could be put before nobody alone, refused to its work: owed until the work has it, and tried
+  // again in its time (see Tasks.#refuseOwed).
+  `CREATE TABLE IF NOT EXISTS task_refusals (task_id TEXT NOT NULL, question_id TEXT NOT NULL, reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (task_id, question_id));`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
