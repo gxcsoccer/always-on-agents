@@ -121,7 +121,7 @@ describe("listening in a group, in the chat's Brain", () => {
     // (The connector turned it off in the registry and told this Brain, before passing the words on: see wordsOff.)
     const ended = await registry().disableChatAmbient(app, chat, true, gen);
     await stub.ambient({ on: false, gen: ended.gen, retention_ms: AMBIENT_RETENTION_MS }, []);
-    const off = message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_off: { gen: gen + 1, ended: true } } });
+    const off = message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_stop: { on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS, ended: true } } });
     await stub.ingest(off);
     await wake(stub);
     expect(modelCalls).toHaveLength(0);
@@ -129,6 +129,21 @@ describe("listening in a group, in the chat's Brain", () => {
     const [said] = await rows(stub, "SELECT text FROM outbox WHERE idem = ?", `listening:${gen + 1}:off`);
     expect(String(said.text)).toMatch(/群聊记录已关闭/);
     expect((await rows(stub, "SELECT status FROM inbox WHERE source_id = ?", off.source_id))[0].status).toBe("done");
+  });
+
+  it("answers stop words with how recording stands under the later generation: its own, or the one they were settled under", async () => {
+    const { stub, app, gen } = await listening();
+    const stop = (id: string, settled: Record<string, unknown>) => message("关闭群聊记录", { source_id: id, session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_stop: { retention_ms: AMBIENT_RETENTION_MS, ...settled } } });
+    // (Told of a later generation than the words were settled under: that one stands, and it is on.)
+    await stub.ingest(stop("om_old", { on: false, gen: gen - 1, ended: true }));
+    // (Settled under a later generation than it was told of, on and not ended: that one stands.)
+    await stub.ambient({ on: false, gen: gen + 1, retention_ms: AMBIENT_RETENTION_MS }, []);
+    await stub.ingest(stop("om_new", { on: true, gen: gen + 2, ended: false }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(0);
+    const said = await rows(stub, "SELECT idem, text FROM outbox WHERE idem LIKE 'listening:said:%' ORDER BY id");
+    expect(said.map((each: any) => String(each.text))).toEqual([expect.stringMatching(/群聊记录开着/), expect.stringMatching(/群聊记录开着/)]);
+    expect(await rows(stub, "SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off%'")).toEqual([]);
   });
 
   it("does not turn itself off on the words alone: the connector, going by the registry, decides that (#179)", async () => {

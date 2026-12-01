@@ -271,8 +271,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   // they arrived under (see wordsOff); the chat's Brain is told what came of it, and answers.
   if (!normalized.hear && normalized.scope.kind === "chat" && normalized.event.data?.listening_words === "off") {
     const writtenAt = normalized.event.data.written_at;
-    const off = await wordsOff(env, app.app_id, normalized.scope.id, normalized.event.source_id, typeof writtenAt === "number" ? writtenAt : undefined);
-    normalized.event.data = { ...normalized.event.data, listening_off: off };
+    normalized.event.data = { ...normalized.event.data, listening_stop: await wordsOff(env, app.app_id, normalized.scope.id, normalized.event.source_id, typeof writtenAt === "number" ? writtenAt : undefined) };
   }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
   // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.

@@ -10,7 +10,7 @@
  */
 import type { Env } from "../env";
 import { type Scope, type Target, scopeName } from "../events";
-import { type ChatAmbient, type FeishuApp, registry } from "../registry";
+import { AMBIENT_RETENTION_MS, type ChatAmbient, type FeishuApp, registry } from "../registry";
 import { botChatsPage, chatFactsFor, chatMembers, personInChat, sendCardToChat } from "./feishu-api";
 import { LISTENING_ZH, listeningLine } from "../brain/side-chat";
 
@@ -275,22 +275,22 @@ export async function turnOff(env: Env, appId: string, chat: string, decided = t
 /** How far Feishu's clock may be behind the registry's: words dated this little before a turning on may still have been written after it. */
 const FEISHU_CLOCK_LAG_MS = 5_000;
 
+/** How recording stands in a chat as a member's stop words were settled, and whether they ended it: what the chat's Brain answers them with. */
+export type StopSettled = { on: boolean; gen: number; retention_ms: number; ended: boolean };
+
 /**
  * A member's fixed words to stop recording, written to the agent in a group: settled against the registry,
  * which owns the generation, before the chat's Brain hears of them (#179), and once per message (see
  * Registry.stopChatAmbientBy). Off under the very generation on when they arrived, whether or not its Brain
- * was told of it yet; a turning on still under way then ends as overtaken. Then its Brain is told of an
- * ending it has not confirmed. What came of them, for the Brain to answer with, always: the generation it is
- * off under (null where it stays on, or was never turned on), and whether these words ended it. Where the
- * registry or the Brain cannot be reached, that is thrown, and Feishu delivers the words again: settled
- * already, they then change nothing, and only what was not done is done.
+ * was told of it yet; a turning on still under way then ends as overtaken. Its Brain is then told of an
+ * ending it has not confirmed. Where the registry or the Brain cannot be reached, that is thrown, and Feishu
+ * delivers the words again: settled already, they then change nothing, and only what was not done is done.
  */
-export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<{ gen: number | null; ended: boolean }> {
-  const settled = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
-  if (settled.ended) await forgetEverywhere(env, appId);
-  const state = settled.state;
-  if (state && !state.on && state.gen === settled.gen && state.cleared_gen < state.gen) await retellOff(env, state);
-  return { gen: settled.gen, ended: settled.ended };
+export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<StopSettled> {
+  const { state, ended } = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
+  if (ended) await forgetEverywhere(env, appId);
+  if (state && !state.on && state.cleared_gen < state.gen) await retellOff(env, state);
+  return { on: state?.on ?? false, gen: state?.gen ?? 0, retention_ms: state?.retention_ms ?? AMBIENT_RETENTION_MS, ended };
 }
 
 /**

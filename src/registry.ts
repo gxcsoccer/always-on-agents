@@ -472,35 +472,27 @@ export class Registry extends DurableObject<Env> {
   /**
    * A member's fixed words to stop recording, in the message they came in: settled here, once, and in one
    * step with reading the chat (#179). Off under the generation on now, unless the words are dated more than
-   * `lagMs` before it was turned on (they were for an earlier one). What came of them is kept by the message:
-   * the same message delivered again is answered with that, and changes nothing since. `gen`: the generation
-   * they leave it off under, null where it stays on (or was never turned on); `ended`: whether they ended it.
-   * With the chat as it stands now, for telling its Brain of an ending it has not confirmed.
+   * `lagMs` before it was turned on (they were for an earlier one). Whether they ended it is kept by the
+   * message, so that the same message delivered again changes nothing since. Answered with the chat as it
+   * stands once they are settled (null where recording was never turned on in it), and whether these words
+   * ended the generation it stands under.
    */
-  async stopChatAmbientBy(appId: string, chat: string, messageId: string, writtenAt: number | undefined, lagMs: number): Promise<{ gen: number | null; ended: boolean; state: ChatAmbient | null }> {
+  async stopChatAmbientBy(appId: string, chat: string, messageId: string, writtenAt: number | undefined, lagMs: number): Promise<{ state: ChatAmbient | null; ended: boolean }> {
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      const now = () => sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
-      const kept = sql.exec<{ gen: number | null; ended: number }>("SELECT gen, ended FROM ambient_stops WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0];
-      if (kept) {
-        const row = now();
-        return { gen: kept.gen, ended: kept.ended === 1, state: row ? ambientOf(row) : null };
+      const read = () => sql.exec("SELECT * FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
+      let kept = sql.exec<{ gen: number | null; ended: number }>("SELECT gen, ended FROM ambient_stops WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0];
+      if (!kept) {
+        const was = read();
+        const ends = was?.on_ === 1 && !(writtenAt !== undefined && was.at !== null && writtenAt < Number(was.at) - lagMs);
+        if (ends) sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 1 WHERE app_id = ? AND chat = ?", appId, chat);
+        kept = { gen: ends ? Number(was.gen) + 1 : null, ended: ends ? 1 : 0 };
+        // (Kept a week: longer than Feishu goes on delivering a message again.)
+        sql.exec("DELETE FROM ambient_stops WHERE at < ?", Date.now() - 7 * 86_400_000);
+        sql.exec("INSERT INTO ambient_stops (app_id, message_id, chat, gen, ended, at) VALUES (?, ?, ?, ?, ?, ?)", appId, messageId, chat, kept.gen, kept.ended, Date.now());
       }
-      const was = now();
-      let gen: number | null = null;
-      let ended = false;
-      if (was && was.on_ === 1 && !(writtenAt !== undefined && was.at !== null && writtenAt < Number(was.at) - lagMs)) {
-        sql.exec("UPDATE chat_ambient SET on_ = 0, gen = gen + 1, decided = 1 WHERE app_id = ? AND chat = ?", appId, chat);
-        gen = Number(was.gen) + 1;
-        ended = true;
-      } else if (was && was.on_ === 0) {
-        gen = Number(was.gen);
-      }
-      // (Kept a week: longer than Feishu goes on delivering a message again.)
-      sql.exec("DELETE FROM ambient_stops WHERE at < ?", Date.now() - 7 * 86_400_000);
-      sql.exec("INSERT INTO ambient_stops (app_id, message_id, chat, gen, ended, at) VALUES (?, ?, ?, ?, ?, ?)", appId, messageId, chat, gen, ended ? 1 : 0, Date.now());
-      const row = now();
-      return { gen, ended, state: row ? ambientOf(row) : null };
+      const row = read();
+      return { state: row ? ambientOf(row) : null, ended: kept.ended === 1 && row !== undefined && kept.gen === row.gen };
     });
   }
 

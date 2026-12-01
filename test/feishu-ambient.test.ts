@@ -1446,6 +1446,8 @@ describe("after Codex's review of #189", () => {
     const again = await registry().chatAmbient(app.app_id, chat);
     await receiveFeishu(env as any, app, words);
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: again.gen });
+    // (Nor said to have ended the generation it stands under now.)
+    expect(await registry().stopChatAmbientBy(app.app_id, chat, words.event.message.message_id, undefined, 5_000)).toMatchObject({ ended: false, state: { on: true, gen: again.gen } });
   });
 
   it("delivered again after its Brain could not be told, tells it then, and the member is answered that it is off (#1)", async () => {
@@ -1518,5 +1520,26 @@ describe("after Codex's second review of #189: words settled with nothing change
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: was.gen });
     expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = ?", words.event.message.message_id)).toEqual([{ status: "done" }]);
     expect((await sql(brain, "SELECT text FROM outbox")).some((each: any) => /群聊记录开着/.test(each.text))).toBe(true);
+  });
+});
+
+describe("after Codex's third review of #189: the answer to stop words is how recording stands as they were settled, or newer", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
+  const sql = (brain: any, query: string, ...args: unknown[]) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
+
+  it("says it is on to words dated before a generation recorded but not yet told to the Brain, which stays on", async () => {
+    await registry().createTenant("acme", "Acme");
+    await registry().setFeishuApp("acme", { app_id: "cli_r189c", app_secret: "s", encrypt_key: "k", bot_open_id: "ou_bot" });
+    await registry().setFeishuAmbient("cli_r189c", true);
+    const app = (await registry().feishuApp("cli_r189c")) as FeishuApp;
+    feishuFake({ members: ["ou_alice"] });
+    const brain = (env as any).BRAIN.getByName("acme:chat:oc_r189c");
+    const words = envelope({ chat_id: "oc_r189c", message_id: "om_r189c", content: JSON.stringify({ text: "@_user_1 关闭群聊记录" }), mentions: [bot], create_time: String(Date.now() - 60_000) }, undefined, app.app_id);
+    const meanwhile = racing("markAmbientAnnounced", () => receiveFeishu(env as any, app, words));
+    expect((await turnOn(meanwhile, app.app_id, "oc_r189c", "(operator)")).status).toBe(200);
+    expect(await registry().chatAmbient(app.app_id, "oc_r189c")).toMatchObject({ on: true });
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = 'om_r189c'")).toEqual([{ status: "done" }]);
+    expect((await sql(brain, "SELECT text FROM outbox")).map((each: any) => each.text)).toEqual([expect.stringMatching(/群聊记录开着/)]);
   });
 });
