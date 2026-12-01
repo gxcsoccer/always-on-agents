@@ -1343,3 +1343,38 @@ describe("recording is stopped only from the admin side, not by words or a butto
     expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true });
   });
 });
+
+describe("after Codex's review of #192: words to stop recording are answered wherever they are said to the agent", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
+  const sql = (brain: any, query: string, ...args: unknown[]) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
+  const words = (app: FeishuApp, chat: string, id: string, over: Record<string, unknown> = {}) =>
+    envelope({ chat_id: chat, message_id: id, content: JSON.stringify({ text: "@_user_1 关闭群聊记录" }), mentions: [bot], create_time: String(Date.now()), ...over }, undefined, app.app_id);
+
+  it("in a group recording was never turned on in", async () => {
+    const { app } = await listenedChat();
+    const brain = (env as any).BRAIN.getByName("acme:chat:oc_never_recorded");
+    feishuFake();
+    await receiveFeishu(env as any, app, words(app, "oc_never_recorded", "om_never"));
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = 'om_never'")).toEqual([{ status: "done" }]);
+    expect((await sql(brain, "SELECT text FROM outbox")).map((each: any) => each.text)).toEqual([expect.stringMatching(/只能由管理员在后台关闭/)]);
+  });
+
+  it("in reply to a task's question, taken as the words and not as an answer", async () => {
+    const { app, chat, brain } = await listenedChat();
+    await sql(brain, "INSERT INTO outbox (idem, target, text, status, next_at, created_at, sent_at, receipt, ask) VALUES ('ask:q192', ?, 'which repo?', 'sent', 0, 0, 1, ?, ?)", JSON.stringify({ connector: "feishu", address: { app_id: app.app_id, chat_id: chat } }), JSON.stringify({ subject: "feishu:message:om_q192", holder: "" }), JSON.stringify({ code: "QQ92" }));
+    feishuFake();
+    await receiveFeishu(env as any, app, words(app, chat, "om_reply192", { parent_id: "om_q192", root_id: "om_q192" }));
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = 'om_reply192'")).toEqual([{ status: "done" }]);
+    expect((await sql(brain, "SELECT text FROM outbox WHERE idem LIKE 'listening:said:%'")).map((each: any) => each.text)).toEqual([expect.stringMatching(/只能由管理员在后台关闭/)]);
+  });
+
+  it("but not from a reply to one of its answers that does not mention it", async () => {
+    const { app, chat, brain } = await listenedChat();
+    await sql(brain, "INSERT INTO sessions (id, session_key, created_at, updated_at) VALUES ('s_chat192', 'chat', 1, 1)");
+    await sql(brain, "INSERT INTO said (outbox_id, run_id, session_id, text, sent_at, reads, receipt_subject) VALUES (9192, 'earlier', 's_chat192', 'Done', 1, '[]', 'feishu:message:om_done192')");
+    feishuFake();
+    await receiveFeishu(env as any, app, envelope({ chat_id: chat, message_id: "om_b192", content: JSON.stringify({ text: "关闭群聊记录" }), mentions: [], parent_id: "om_done192", create_time: String(Date.now()) }, undefined, app.app_id));
+    expect((await sql(brain, "SELECT text FROM outbox WHERE idem LIKE 'listening:said:%'"))).toEqual([]);
+  });
+});

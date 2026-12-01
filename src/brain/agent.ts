@@ -446,8 +446,12 @@ export class BrainAgent extends DurableObject<Env> {
    * of listening.
    */
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
-    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
+    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
     const data = event.data ?? {};
+    // Words to stop it, mentioning the agent, are answered wherever they are said (a chat never recorded in, a reply
+    // to a question): they change nothing, and only an admin can. Not where they did not mention it.
+    if (data.listening_words === "off" && data.replied_to_agent === undefined) return "off";
+    if (this.#side.state() === undefined) return undefined;
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
@@ -458,7 +462,8 @@ export class BrainAgent extends DurableObject<Env> {
    * to stop it, that only an admin can. Nothing is changed by them.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
-    const state = this.#side.state()!;
+    // (Never told of recording here: not on, as far as this chat goes.)
+    const state: Listening = this.#side.state() ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS };
     const answerAt = event.reply_to ?? state.place;
     if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(command === "off" ? "adminOnly" : state.on ? "isOn" : "isOff", this.#speaksChinese(), state.retention_ms));
     await this.#wakeBy(Date.now());
