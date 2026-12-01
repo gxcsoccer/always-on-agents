@@ -10,7 +10,10 @@ import { TOOLS } from "../brain/tools";
 import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
 import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
+import { isOn } from "./off";
 import { DeliveryVoid } from "./types";
+
+export { isOn };
 
 export type * from "./types";
 export { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, isSettled, isWaiting, markOf } from "./types";
@@ -47,9 +50,10 @@ export function trusts(source: string): boolean {
   return trusted.has(source);
 }
 
-/** Whether the deployment has this connector turned on (see Env.CONNECTORS_OFF). */
-export function isOn(env: Env, name: string): boolean {
-  return !(env.CONNECTORS_OFF ?? "").split(/[\s,]+/).includes(name);
+
+/** The tools of a connector (and of those plugged into it) whose own connector is on now. */
+export function toolsOn(env: Env, name: string): ConnectorTool[] {
+  return [...(isOn(env, name) ? (byName.get(name)?.tools ?? []) : []), ...serving(name).filter((each) => isOn(env, each.name)).flatMap((each) => each.tools ?? [])];
 }
 
 /** Whether an event that waits is still to be taken up, as its connector says now (see Connector.wanted). */

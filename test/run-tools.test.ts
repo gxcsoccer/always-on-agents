@@ -77,6 +77,7 @@ function bench(state: DurableObjectState) {
       return settings.editors;
     },
     toolsOf: (connector) => (connector === "feishu" ? [read] : []),
+    toolsOn: (connector) => (connector === "feishu" ? [read] : []),
     requests: {
       continuationOf: () => settings.carried as Continuation | undefined,
       mayNotDisclose: async () => undefined,

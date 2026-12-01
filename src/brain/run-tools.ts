@@ -56,6 +56,8 @@ export interface RunToolsHost {
   readonly sideChat: Pick<SideChat, "listening" | "read">;
   /** A connector's tools. */
   toolsOf(connector: string): ConnectorTool[];
+  /** The tools of a connector that are on now, as the deployment has it (see Env.CONNECTORS_OFF): what may be offered and taken up, asked afresh each time. */
+  toolsOn(connector: string): ConnectorTool[];
   /** Where a person is reached directly through a connector, from a verified origin; undefined where they cannot be. */
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
   /** Every worker this deployment lists. */
@@ -119,7 +121,7 @@ export class RunTools {
     // (And every message replied to has to be such an answer: a reply to anything else as well
     // keeps what that one points at.)
     if (answers.length === new Set(subjects).size && answers.every((each) => (JSON.parse(each.reads) as Read[]).length === 0)) return { answering: { nothing: true } };
-    const sources = answers.map((each) => eligibleSource(JSON.parse(each.reads) as Read[], acting, this.#b.toolsOf, each.person, kept));
+    const sources = answers.map((each) => eligibleSource(JSON.parse(each.reads) as Read[], acting, this.#b.toolsOn, each.person, kept));
     const one = sources.every((each) => each !== undefined && each.identity === sources[0]!.identity) ? sources[0] : undefined;
     return { answering: one ? { source: one.request } : {} };
   }
@@ -238,7 +240,7 @@ export class RunTools {
         // follow the task is done for them here all the same, on the strength of that request.
         const after = this.#b.actingFor(run.id) ? undefined : this.#b.following(run.id);
         const acting = this.#b.actingFor(run.id) ?? after?.acting;
-        const found = acting && toolsIn(acting, this.#b.toolsOf).find((each) => each.name === name && (!after || after.tools.includes(name)));
+        const found = acting && toolsIn(acting, this.#b.toolsOn).find((each) => each.name === name && (!after || after.tools.includes(name)));
         if (!acting || !found) throw new Error(`there is no tool "${name}" in this run`);
         const carried = this.#b.requests.continuationOf(run.id);
         // One thing is done in a person's name for one request, however many tasks it handed over
@@ -271,7 +273,7 @@ export class RunTools {
         // A tool that carries a worker is that worker's way in, under whatever name it is called:
         // something new goes through it only where the run has that worker. (What was already
         // asked for is carried on above and below, whether or not the worker is still listed.)
-        if (found.hands_to && !carried && !workersIn(acting, this.#b.toolsOf, this.#b.workers()).some((each) => each.tool === name)) throw new Error(`there is no worker to hand this to here`);
+        if (found.hands_to && !carried && !workersIn(acting, this.#b.toolsOn, this.#b.workers()).some((each) => each.tool === name)) throw new Error(`there is no worker to hand this to here`);
         const key = carried ? carried.id : slot;
         const { replaces, ...asked } = args;
         if (after && replaces != null) throw new Error("what follows a piece of work takes no request's place; nothing was sent");
@@ -663,7 +665,7 @@ export class RunTools {
           return { waiting: true, request: kept.id, note: WAITING_NOTE };
         }
         if (kept) return host.connectorTool(callId, kept.tool, { brief, continue_from: continueFrom, replaces });
-        const worker = workersIn(this.#b.actingFor(run.id), this.#b.toolsOf, this.#b.workers()).find((each) => each.name === name);
+        const worker = workersIn(this.#b.actingFor(run.id), this.#b.toolsOn, this.#b.workers()).find((each) => each.name === name);
         if (!worker) throw new Error(`there is no worker "${name}" to hand this to here`);
         // Messages of the conversation go only to a worker the Brain starts that takes them, and only from a
         // conversation whose record can be read back: said here, before anything else is looked at or anyone is
@@ -684,7 +686,7 @@ export class RunTools {
         // What is to follow it in the person's name: only what this run may do in their name
         // itself, said now, in the run their own messages started.
         const acting = this.#b.actingFor(run.id);
-        const may = acting ? thenable(acting, this.#b.toolsOf) : [];
+        const may = acting ? thenable(acting, this.#b.toolsOn) : [];
         const unknown = then.filter((each) => !may.includes(each));
         if (unknown.length > 0) throw new Error(`${unknown.join(", ")} cannot be named to follow this work: ${may.length > 0 ? `only ${may.join(", ")} can here` : "nothing can be done in a person's name from this run"}; nothing was handed over`);
         const following = acting && then.length > 0 ? { tools: then, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: acting.recentIds } } : undefined;

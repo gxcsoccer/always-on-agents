@@ -507,6 +507,23 @@ describe("handing work to Doubao Work", () => {
     expect(workersOffered(modelCalls.at(-1))).toContain("doubao");
   });
 
+  it("is not offered, nor taken, for a message that came in while it was on and is taken up after it was turned off", async () => {
+    await pair();
+    const fay = someone();
+    await fay.stub.ingest(fay.event("让豆包调研 A"));
+    (env as any).CONNECTORS_OFF = "doubao";
+    try {
+      model.replies([call("hand_over", { worker: "doubao", title: "调研", brief: "调研 A", continue_from: null, repository: null, replaces: null })], [say("")]);
+      await fay.quiet();
+      expect(workersOffered(modelCalls[0])).not.toContain("doubao");
+      expect(JSON.stringify(toolOutputs(modelCalls[1]))).toContain("no worker");
+      expect(fay.cards()).toEqual([]);
+      expect(await fay.requests()).toEqual([]);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+  });
+
   it("is handed work through the one tool for all workers: something new, a follow-up by the id of the piece it follows, its standing and its end", async () => {
     await pair();
     const cy = someone();

@@ -15,6 +15,7 @@
  * own secret. Who is at the other end is settled by that, not by anything inside a message. It is
  * then handled by the same code as a webhook delivery.
  */
+import { isOn } from "./off";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import { registry } from "../registry";
@@ -128,6 +129,8 @@ export class FeishuLink extends DurableObject<Env> {
     if (!appId) return;
     // Rearm first: whatever throws below, the watchdog keeps running.
     await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
+    // Turned off by the deployment: no connection, and nothing asked of Feishu; still watching, to connect once it is on again.
+    if (!isOn(this.env, "feishu")) return this.#drop();
     const app = await this.#wanted(appId);
     if (!app) {
       // The app was removed or switched back to webhooks: stop.
