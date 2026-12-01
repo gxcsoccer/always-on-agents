@@ -443,6 +443,13 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     if (Array.isArray(hook?.events) && hook.events.every((each: unknown) => typeof each === "string")) await registry(env).notePing(String(repoName), { events: hook.events, active: hook.active === true });
     return json({ ok: true }, 202);
   }
+  // What changed for an installation that watches may wait on (#223): only that it is looked at again soon, once for each
+  // delivery (by GitHub's id for it); nothing is taken from what it says.
+  if (type === "installation" && installation && ["new_permissions_accepted", "suspend", "unsuspend", "deleted"].includes(String(payload?.action))) {
+    const delivery = request.headers.get("x-github-delivery");
+    if (delivery && /^[\w-]{1,100}$/.test(delivery)) await registry(env).installationChanged(installation, delivery);
+    return json({ ok: true }, 202);
+  }
   // What was opened, for the chats that watch the repository (RFC #201): kept before anything is answered, apart from
   // the repository's own conversation, which is not woken for it.
   const opened = openedOf(type, payload);
