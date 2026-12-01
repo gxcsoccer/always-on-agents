@@ -1,188 +1,309 @@
 # 群里关注仓库：缺事件时等待开通，并告诉能开通的人
 
-状态：草案 v1，2026-12-02。待 Codex 评审。依赖 #204（仓库关注，RFC #201），基于 `repo-watch` 分支 978401e。用户原话：“另开一个 PR 来做 缺事件时的引导”。
+状态：草案 v2，2026-12-02。
+
+- v1（c55b349）经过两轮评审：Codex 的评审 6135441304，以及用户转来、已对照代码核实的一份外部评审。两轮意见各自怎么处理，见 §10。
+- 本稿依赖 #204（仓库关注，RFC #201），以 `repo-watch` 分支的 e5e748d 为准。
+- 用户原话：“另开一个 PR 来做 缺事件时的引导”。
+- 只是设计，不包含实现。
 
 ## 0. 问题
 
-#204 在群里设关注时会自检（`src/connectors/github-watch.ts` 的 `reaches`）：GitHub App 的安装没订阅 `issues` / `pull_request` 事件，就什么都不设，回一句“需要 App 的所有者去勾选……”。问题有三个：
+#204 在群里设关注时会自检（`github-watch.ts` 的 `reaches`）：如果 App 的安装没有订阅 `issues` / `pull_request` 事件，就什么都不设，只回一句“需要 App 的所有者去勾选……”。这样有三个问题：
 
-1. 在群里说这句话的人，通常不是 App 的所有者；
-2. 真正能改的人从头到尾不知道；
-3. 改好之后什么也不会发生，群里还得再说一遍。
+- 说这句话的人，通常不是 App 的所有者；
+- 能改的人从头到尾不知道这件事；
+- 改好之后什么也不会发生。
 
-GitHub 没有接口能修改一个已有 App 订阅的事件，所以这件事没法自动化，我们能做的就是把人引导到位。
+GitHub 没有接口修改一个已有 App 订阅的事件，所以这件事没法自动完成，我们能做的是把人引导到位。
 
-## 1. 先看别人怎么做（能确认的才写）
+## 1. 先看别人怎么做（只写能确认的）
 
-- **GitHub 自己的流程**（文档确认）：
-  - App 增加权限后，每个安装都要由安装所在账号的所有者批准，批准前继续用旧权限。GitHub 会发邮件给组织所有者或用户。
-  - 批准时，App 会收到 `installation` 事件，action 为 `new_permissions_accepted`。
-  - 删除权限或事件会立刻生效。
-  - 文档**没有说**：只改订阅的事件、不改权限时，会不会有 webhook。所以我们不能只靠 webhook，见 §5。
-- **Renovate**：2018 年 Renovate 申请漏洞告警权限时，组织所有者收到的是 GitHub 的批准邮件，Renovate 自己没有在对话里引导（Mozilla bug 1483529）。
+- **GitHub 自己的流程**（[修改 App 注册](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration)、[批准更新的权限](https://docs.github.com/en/apps/using-github-apps/approving-updated-permissions-for-a-github-app)、[安装详情接口](https://docs.github.com/en/rest/apps/apps#get-an-installation-for-the-authenticated-app)）：
+  - App **新增权限**后，每个安装都要由安装所在账号的所有者批准；批准前，安装继续用旧权限。GitHub 会发邮件给所有者。
+  - 所有者批准后，App 会收到 `installation` 事件，action 为 `new_permissions_accepted`。
+  - 删除权限或事件，立刻生效。
+  - 安装详情的响应里有 `events`、`permissions`、`suspended_at` 和顶层的 `html_url`。
+  - 文档**没有说**两件事：只改订阅的事件时会不会发 webhook；这种改动对已有安装是立刻生效，还是要等批准。所以不能只靠 webhook，也不能说“已经发出了批准请求”。
+- **Renovate**：2018 年它申请漏洞告警权限时，组织所有者收到的是 GitHub 发的批准邮件，Renovate 自己没有在对话里引导（Mozilla bug 1483529）。
 - **Linear、Slack 的 GitHub 应用**：没有查到它们缺权限时的提示原文，这里不写。
-- **结论**：这类集成大多依赖 GitHub 的邮件，只告诉组织所有者，而且只在权限变化时发。“在群里提问的人”和“负责这个 App 的人”都没人告诉，改好之后也不会自动接上。下面就补这几块。
+- **结论**：这类集成大多只靠 GitHub 发给所有者的邮件，而且只在新增权限时才发。没有人告诉提出要求的人，也没有人告诉负责 App 的人；改好之后也不会自动接上。下面补的就是这几块。
 
-## 2. 用哪个原语：复用“等待的请求”，加一种等待对象 `setup`
+## 2. 原语：复用“等待的请求”，并做三处通用扩展
 
-现有的“工作等缺的东西，到了自己接着做”的机制（#137 / #195 的 waiting requests，即 `continuations`）正好合用：
+现有的 `continuations`（#137 / #195）负责“等缺的东西，到了自己接着做”：
 
-- **形式**：工具返回 `Waiting`，带上 `condition`、`until` 和 `request`。Brain 把它记成一条等待中的请求。
-- **检查**：每次检查都由连接器的 `holds(condition)` 回答。
-  - 回答 `not_yet`（可以带 `again_in_ms`）时，按时间再检查；
-  - 收到 `conditionReported(connector, subject)` 时，立刻再检查；
-  - 回答 `holds` 时，用原来的 `request` 再调一次同一个工具，这次运行的回答就发回原来的地方。
-- **到期**：到期时最后检查一次，还不满足就结束，并告诉对方。
+- 工具返回 `Waiting`，等待的请求就被保存下来。
+- 由连接器的 `holds(condition)` 判断条件是否满足：
+  - 回答 `not_yet` 时，定时再查；
+  - 收到 `conditionReported` 时，立刻再查；
+  - 回答 `holds` 时，用原来的 `request` 再调一次同一个工具。
+- 到期时最后查一次，然后结束。
 
-需要的改动是通用的，不只给 GitHub 用：
+本稿做三处扩展。它们都是通用的，GitHub 只是第一个用到的地方。
 
-- **`Waiting.on` 增加 `"setup"`**，意思是“在等别人开通一项能力”。
-  - 现有的取值有 `authorisation`、`confirmation`、`reply`、`link`。`setup` 和它们一样，在群里说的话是系统的固定措辞，不是模型写的。
-  - 不同的是：它带一个结构化的 `setup` 字段，固定措辞按字段填空，模型不会写进任何一个字：
-    - `missing`：缺哪些事件或权限；
-    - `who`：谁能开通，取 `"operator"`（服务的运营方）或 `"installation_owner"`（安装所在账号的所有者）；
-    - `account`：账号名，只在后者时有。
-  - 飞书应用缺权限（hosted-agents §3.3“用到时再加”）以后也能用同一个 `setup`。
-- **没有要本人做的事，所以没有 `interaction`**。在群里说的是 `setup` 的固定措辞，不是“已经交出去处理了”（`underWay`）。
-- **不用 continuations 的理由**：一条也没有。它已经具备持久化、按时间检查、外部提醒、到期结束、在原地说结果这几样，而且每一样都测过。另起一套状态机只会多出第二种“等待”。
+1. **`Waiting.on: "setup"`：等别人开通一项能力。**
+   - 在 `Requests.wait` 里它走自己的分支，不走 `!shows → underWay` 那一支。
+   - 群里说的话是 `Outbox.NOTICES` 里的通用模板（`setupWaiting`、`setupMore`、`setupOver`），中文、英文各一份。模板里只有空位：
+     - `action`：做什么，比如“关注 acme/app 的 issue”；
+     - `capability`：缺什么，比如“GitHub App 的 Issues 事件”；
+     - `who`：谁能开通，可以是多段，分层见 §5；
+     - `account`：哪个账号；
+     - `link`：去哪里开通；
+     - `notified`：是否已经通知到对方；
+     - `days`：最多等几天。
+   - 空位的值由连接器给，Outbox 里不写任何 GitHub 的话。每个值都先经过 `plainLine`。
+   - 以后飞书应用缺权限（hosted-agents §3.3）也用同一套。
+2. **`Settled` 可以带空位，用于恢复时用固定措辞回答。**
+   - 现在 `Settled.say` 只能是一句不带参数的固定话。扩展为 `{ say, with?: Record<string, string> }`：`with` 里的值同样经过 `plainLine`，并且只能填进那句话已经声明的空位。
+   - 恢复时再调一次工具，工具返回 `Settled`。这时不调模型，系统在原来的地方说一句固定措辞（`run-tools.ts` 现有的 settled 路径：关闭运行，在原来的 `target` 排队这句话）。
+   - 等了 7 天，没有必要再跑一次模型，只为了说一句“已开始关注”。
+3. **每个请求自己的退避，以及工具的结束钩子。**
+   - **退避**：`continuations` 新增 `checks` 列，记已经查过几次。下次什么时候查，由 Requests 按 `on` 的策略算，`holds` 不用记状态：
+     - `setup`：第一次隔 2 分钟，之后每次翻倍，最多 1 小时；
+     - 其他种类沿用现在的 2 秒到 10 分钟。
+     - 工具给的 `again_in_ms` 只是下限。现有的 10 分钟上限（`requests.ts:686-688`）改成按种类的配置；不是 `setup` 的种类，行为不变。
+   - **结束钩子**：`ConnectorTool` 可以声明 `ended?(env, scope, request, status)`。无论请求怎么结束（取消、到期、作废、完成），Requests 在 `endRequest` 之后都调这个钩子，失败了重试。Brain 本身不认识 Registry，也不认识关注。
 
-这次关注的条件写作 `github|events|<installation>|issues,pull_request`，由 `holds` 回答：
-- 调 `installationAllows`（`GET /app/installations/{id}`）。安装的 `events` 和 `permissions` 都满足时，回答 `holds`。
-- 不满足时回答 `not_yet`，带上 `again_in_ms`，间隔见 §5。
-- 安装已删除或已不属于这个租户时，回答 `gone`。
-- `subject` 是 `github-installation:<installation>`，供 webhook 提醒用。
+为什么不另起一套机制：持久化、按时查、外部提醒、到期、在原地回答，这些现有机制都有，而且都测过。
 
-## 3. 状态
+## 3. 可见性：先证明这个群能看这个仓库，才说别的（对齐 #204 e5e748d）
 
-“设关注”只有两个结果：设好了，或者在等。后者对群来说就是“等待事件开通”。
+在证明**这个群现在能看这个仓库**之前，不管什么原因，都只给同一句中性回答（`UNSEEN`）：不保存等待，不占名额，不说缺什么，不说安装在哪个账号，也不通知任何人。
 
-```
-            reaches()==ok                      holds
-请求 ──────────────────────▶ 关注中 ◀───────────────────── 等待事件开通
-  │                                                         │  │
-  │ 缺事件，且能说清谁能开通                                │  │ 群里说“别再提醒了”/ 停止 → 结束（取消等待，释放名额）
-  └──────────────────────────────────────────────────────────┘  │ 到期（7 天）仍不满足 → 结束（群里说一句，见 §4）
-                                                                 │ 安装被删或不再属于本租户 → 结束（同上，措辞不同）
-```
+**怎么证明**（这里修一个现有的问题，外部评审 A3）：
 
-- **哪些情况会等**：
-  - 只有 App 那条路的缺口才等：安装覆盖了这个仓库，但缺事件或缺读这类对象的权限。
-  - 拿不准的情况维持现状：GitHub 一时答不上来，回答“请稍后再试”。
-  - 仓库自己设的 webhook 缺事件，也维持现状：直接告诉群“仓库管理员去勾选”。这种情况没有安装可以查，我们也找不到仓库管理员是谁。
-  - 根本没装 App，同样维持现状。
-- **记录分两处**，各管一件事：
-  - **Brain**：一条 `continuations`，管对话里的生命周期（等待、继续、在哪里说、到期）。
-  - **Registry**：`chat_repo_watches` 里的一行，状态是 `waiting`（新状态），记着 `installation` 和 `until`。它有三个用途：
-    - 占名额（§6）；
-    - 收到 webhook 时找到在等这个安装的群（§5）；
-    - 列表里显示“等待事件开通”。
-- **两边如何一致**：
-  - 两处由同一个工具调用写入：先写 Registry 那行，再返回 `Waiting`。
-  - 工具重新执行、设好关注时，把那行改成 `active`。
-  - 等待结束（取消、到期、安装没了）时，删掉那行，由 Brain 调 Registry 的 `endWaitingWatch(chat, repo_id)`。
-  - Registry 的闹钟也会清掉过了 `until` 加 1 天还在的行，兜住 Brain 没通知到的情况。
-- **只算一份**：同一个群对同一个仓库只有一份等待。再说一次“关注”，就是同一份等待：靠现有的 `twice` 判断和 Registry 的主键保证。
+- 私有仓库现在用的是 `githubTokenFor(…, "read")`。它申请的权限是 `{contents, pull_requests, issues}`（`github-app.ts:43`）。安装恰好缺 issues 或 pull_requests 时，GitHub 返回 422，代码把它当成“不覆盖”。于是 `standing` 判成 `ended`，回答是 `UNSEEN`，根本走不到 `reaches`。
+- 改成：**是否覆盖、仓库是否私有，都只用 `metadata: read` 的令牌判断**（也就是现在的 `"public"` 令牌）。拿它按仓库号读 `/repositories/{id}`，读到了，并且仓库号和名字都对得上，就说明安装覆盖了这个仓库；之后再按 #204 的规则看这个群是否关联了它。
+- 缺什么，单独用 `installationAllows` 去问（§6）。
 
-## 4. 谁被告诉什么
+**每一步都重新核对**：
 
-| 对象 | 何时 | 在哪 | 内容（固定措辞，填空） |
-|---|---|---|---|
-| 群里提出的人和群 | 设关注时缺事件 | 群里，回复原消息 | “已记下关注 `<repo>`。现在还收不到它的新 issue / PR：GitHub App 还没开通 `<Issues / Pull requests>` 事件。能开通的是 `<服务的运营方 / <account> 的 GitHub 所有者>`，我已经通知了（或：已在 GitHub 上发出批准请求）。开通后会自动开始，不用再说一遍。最多等 7 天。” |
-| App 负责人（`who = operator`） | 每个 App 的每一种缺口一次 | 私聊卡片 | 见下 |
-| 安装所有者（`who = installation_owner`） | GitHub 自己发批准邮件 | GitHub | 我们不在 GitHub 上写任何东西。群里那句告诉大家，要谁去批准、在哪批准（安装设置页的链接） |
-| 群 | 开通后 | 群里 | “已开始关注 `<repo>`”。这是工具重新执行后那次运行的回答，和平时设好关注时说的一样 |
-| 群 | 到期或安装没了 | 群里 | “等了 7 天，`<repo>` 的事件仍未开通，已不再等待。开通后再说一次‘关注’就行。”（安装没了时换成相应的说法） |
-| App 负责人 | 开通后 | 私聊，更新原卡片 | 卡片改成“已开通，`N` 个群已开始关注” |
+| 时机 | 核对通过 | 核对没通过（或暂时查不到） |
+|---|---|---|
+| 设关注 | 按 §4、§5 继续 | 回答 `UNSEEN`，什么都不设 |
+| 列表（`watchListOf`，现在已经先过 `standing`） | 列出“等待开通（到某日）” | 不列。已确认看不到的，结束这次等待 |
+| 群里的等待、补充、到期、开始几句话，以及它们的重试投递 | 正常发出 | outbox 闸门作废这句话（每句都带守卫条件，条件就是这次核对） |
+| 恢复（再调一次工具） | 再核对仓库号、群是否有资格、事件是否已生效，然后 `activate` | 结束等待，并在 Registry 里把这一份结束掉（不留下没人管的行，外部评审 B）。只说中性的一句 `watchNotSet`：“`<群里说过的名字>` 的关注没有设成：现在无法从这个群确认这个仓库。” |
+| 到期 | `setupOver` | 同上，只说中性的一句 |
 
-**怎么判断缺口在哪一层**：
-- 先比较 `GET /app` 返回的 App 本身的 `events` 和 `permissions`：
-  - App 本身就没订阅或没这个权限，`who = operator`，要 App 的负责人去勾选；
-  - App 有，但安装没有，说明是新权限在等安装所有者批准，`who = installation_owner`，同时附上安装设置页的链接。
-- 两层都缺时，两边都说。
+另外三点：
 
-**App 负责人是谁**：
-- 所有租户共用一个 GitHub App（hosted-agents §5），所以它的负责人是部署方：
-  - 我们托管时是我们的运营方；
-  - 团队自己部署时是部署它的管理员。
-- 这些人记在部署级设置 `operator_contacts` 里：一组聊天身份（连接器、`app_id`、`open_id`），部署时登记一次，走现有的 admin 路由。它不属于某个租户的设置，也不要求群里任何人做什么。
-- 没登记时，群里那句的说法换成“服务的运营方还没有登记联系方式，请转告部署这个服务的人”，事件记进日志。这种情况不算“已通知”。
+- 仓库名只用群里有人说过的写法。
+- 部署方的卡片里**没有群名，也没有仓库名**，只有缺什么、去哪改、怎么改，以及“N 个群在等”这一个数。部署方的身份可以修改 App 配置，但这不等于能看到各个租户的群和私有仓库。
+- 仓库自己设了 webhook，并且 ping 证明它已经在接收这些事件：照 #204 直接设关注，不等。只有通过 App 接收时缺事件或缺权限，才等。
 
-**私聊卡片**最多三步，只在聊天里出现，GitHub 上不写任何东西：
-- 标题：GitHub App 缺少事件：`Issues`、`Pull requests`。
-- 正文：哪些群在等（只写群名和数量，不写仓库内容）。
+## 4. 意图存在哪：Registry 为准，每个事件种类一行，带版本
+
+**以 Registry 为准**。`chat_repo_watches` 已经是每个事件种类一行（主键 `(tenant, chat, repo_id, kind)`），在它上面做三处改动：
+
+- `status` 增加 `reserved`（已占位，还没确认）和 `waiting`（等开通）。
+- 每行增加 `version`：本群、本仓库共用一个计数，单调递增。
+- 每行增加 `until`。
+
+Brain 的等待记录里只存一份引用：`{repo_id, versions: {kind: v}}`，外加原来的会话和回执去处，不重复保存意图。
+
+**操作**都是 Registry 里的单个事务，只改版本对得上的行：
+
+- **`reserve(chat, repo_id, kinds, call_id)`**
+  - 对每个请求的种类：
+    - 已经是 `active`：不动，开始时间也不变。
+    - 已经是 `waiting`：**合并**，沿用原来的版本，不新建一行。
+    - 都不是：取新版本 `v`，写入 `reserved`。
+  - 返回每个种类的状态和版本。
+  - 同一个 `call_id` 重放（运行中断后再执行一遍），返回同样的结果。
+  - 名额按 `repo_id` 计：本群所有 `active`、`waiting`、`reserved` 的行加起来，不同的仓库不超过 20 个。
+- **`confirm(versions)`**：把 `reserved` 改成 `waiting`。
+  - 等待的请求保存下来后，Requests 立刻做第一次查询，这次查询会调用它。
+  - Brain 那边没写成时，`reserved` 的行 10 分钟后由 Registry 的闹钟清掉，不会生效，也不会一直占着名额。这就是两边写入中途断开时的补偿；合并上来的请求没有新建行，所以也没有东西要补偿。
+- **`activate(versions)`**
+  - 只把版本对得上、仍在 `waiting` 的行改成 `active`。
+  - 返回这些种类现在是否都已经 `active`；已经是 `active` 的，也算。
+- **`stop(chat, repo_id)`**
+  - 所有种类的版本都加一，所有行结束。
+  - 然后对本群调用 `conditionReported`。旧的等待随后一查，发现自己的版本已经不在（`holds` 回答 `gone`），就安静地结束。
+  - 停止是**群级别**的，不是只停提出人自己的那份（外部评审 A5）：`cancel_request` 只能取消本人的请求，在这里不适用。
+- **`endWaiting(versions)`**：由工具的 `ended` 钩子调用（§2），只结束版本对得上的 `waiting` 行。
+
+**重复提出、交错操作时怎么样**：
+
+1. **两个人在两个话题里，先后要求关注同一个仓库的同一种事件。** 第二次请求合并到第一次的版本上，两份等待记录引用同一个版本。开通以后两份都恢复：第一份把这一行改成 `active`；第二份发现已经是 `active`，也说“已开始关注”。两个人各自在自己提出的地方收到这句话。
+2. **停止后又重新设，这时旧的唤醒晚到。** 旧版本对不上，`activate` 什么都不改，旧的等待 `gone`，不会说“已开始”。新设的那次有新版本，不受影响。
+3. **已经在关注 issue，又要求关注 PR。** issue 那行保持 `active` 不动；PR 那行取新版本，进入 `reserved`，再到 `waiting`。群里说“issue 已在关注，PR 等开通”。开通以后只启用 PR。
+4. **`reserve` 成功，但 Brain 那边没写成。** 那一行一直停在 `reserved`，10 分钟后被清掉，期间不会生效。这次调用重放时，用的还是同一个版本。
+
+旧的请求手里只有旧版本，所以既不能把一份新的关注重新建出来，也不能把它删掉。
+
+## 5. 谁被告诉什么：只说已经确认的事
+
+**缺口在哪一层**：拿 `GET /app` 返回的 App 本身的 `events`、`permissions`，和安装的比较。`who` 可以同时有两层：
+
+- **App 本身缺**：`operator`，要由部署方去改。
+- **App 有了，安装还没有**：`installation_owner`，要由安装的所有者去设置页检查、批准。GitHub 只承诺新增权限时会通知所有者，所以我们不说“已经发出了批准请求”。
+- **两段式**：部署方先在 App 上勾选，之后如果安装还要所有者批准，等待会从 `operator` 变成 `installation_owner`。这时群里**再说一句** `setupMore`：“部署方已经在 App 上改好了，还需要 `<账号>` 的 GitHub 所有者在设置页批准”，附上 `html_url`。每份等待、每种缺口只说一次。
+
+**链接**：
+
+- **安装的设置页**：直接用安装接口返回的顶层 `html_url`。没有就不放链接。
+- **App 的设置页**：接口不给，只能自己拼：
+  - 组织所有：`https://github.com/organizations/<owner>/settings/apps/<slug>`；
+  - 个人所有：`https://github.com/settings/apps/<slug>`；
+  - `owner` 和 `slug` 取自 `GET /app`。拼不出来时退回 `https://github.com/settings/apps`。
+  - `GET /app` 的结果在 Registry 里缓存 10 分钟（现在的 `installAddress` 是永久缓存在内存里，`github-app.ts:121-132`）。
+- 两个链接都只出现在聊天里。
+
+**部署方联系人 `operator_contacts` 是可选的**：
+
+- 这是部署级的一组聊天身份，可以为空。
+- 卡片从 **Registry 自己的投递队列**发出，加闹钟驱动。这和 `chat_link_invitations`、`watch_handoffs` 用的是同一种做法；Brain 的 outbox 是每个 scope 一份，Registry 用不了（外部评审 A6）。
+- 新表 `app_setup_notices (app, gap, contact, state, message_id, tries, next_at, superseded)`：
+  - 每位联系人一行，各自记投递状态和 `message_id`；
+  - `gap` 是排好序的缺口列表。
+- 发送用 `sendToPerson` 的一个变体，它会把飞书返回的 `message_id` 交回来，之后用这个 id 更新卡片。现在的 `sendToPerson` 不返回 id。
+
+**群里怎么说**（固定措辞，前提是 §3 已经核对通过）：
+
+| 情况 | 说什么 |
+|---|---|
+| 开始等 | `setupWaiting`：“已记下 `<action>`，但现在还做不到：缺 `<capability>`。”后面接下面三种情况之一，最后是“开通后会自动开始，不用再说一遍；最多等 7 天。” |
+| ……`operator`，并且这种缺口的卡片**已确认送达**至少一位联系人 | “已通知部署方。” |
+| ……`operator`，没有联系人，或者卡片还没确认送达 | “需要部署这个服务的人到 GitHub App 的设置里打开 `<capability>`，请转告他。”后面附 App 设置页链接和三个步骤（和卡片上一样） |
+| ……`installation_owner` | “需要 `<账号>` 的 GitHub 所有者在设置页检查这个 App 的权限和事件。”有 `html_url` 时附上链接 |
+| 两段式的第二段 | `setupMore`，见上 |
+| 已开始 | `watchStarted`：“已开始关注 `<repo>` 的 `<issue/PR>`。”这是 `Settled` 的固定措辞，**只有 `activate` 返回已经 `active` 之后才说** |
+| 到期 | `setupOver`：“等了 7 天，`<action>` 仍然做不到：缺 `<capability>`，已不再等待；开通后再说一次就行。” |
+| 安装确定已移除，或已不属于本租户 | `watchNotSet` 的另一种说法：“`<repo>` 的关注没有设成：这个组织的 GitHub App 已经不在了。”如果 §3 没核对通过，就只说中性的那一句 |
+
+卡片确认送达如果晚于群里那句话，不再补说一句。下一个等同样缺口的群，会直接说“已通知部署方”。
+
+**卡片**最多三步：
+
+- 标题：GitHub App 缺少 `<capability>`。
+- 正文：只写“N 个群在等”。
 - 步骤：
-  1. 打开 App 设置页（直达链接，见下）。
-  2. 在 Permissions 里把 Issues / Pull requests 设为 Read-only（已有就跳过）；在 Subscribe to events 里勾选 Issues / Pull requests；保存。
-  3. 如果第 2 步改了权限，各安装的所有者会收到 GitHub 的批准邮件，批准后就会生效。不用回来告诉我们，我们会自己发现。
-- 按钮：打开设置页。
-- **直达链接**：从 `GET /app` 返回的 `owner.type`、`owner.login`、`slug` 拼出来：
-  - 组织所有：`https://github.com/organizations/<owner>/settings/apps/<slug>/permissions`；
-  - 个人所有：`https://github.com/settings/apps/<slug>/permissions`。
-  - 这个格式 GitHub 文档没有写，是现在页面的实际地址。拼不出来时，退回 `https://github.com/settings/apps`，加一句“找到这个 App → Permissions & events”。
-  - 安装设置页同理：组织是 `https://github.com/organizations/<org>/settings/installations/<id>`，个人是 `https://github.com/settings/installations/<id>`。
-- **一个 App、一种缺口只发一次**：
-  - Registry 新表 `app_setup_notices (app, missing, notified_at, card)`，主键是 `(app, missing)`，`missing` 是排好序的事件和权限列表。
-  - 不管多少个群在等，都只发一次。之后再有群等同一个缺口，只更新原卡片上的群数，不再发新卡片。
-  - 缺口变了（多缺或少缺一项），算一种新的缺口。
-  - 开通后，把卡片改成“已开通”，并删掉这行，以后再缺时会重新通知。
-- 卡片经现有的 outbox 发送，失败后的重试、确定没送到的处理都和别的消息一样。
+  1. 打开 App 设置页（按钮）。
+  2. 在 Permissions & events 里，把 Issues / Pull requests 设为 Read-only（已经有了就跳过），并在 Subscribe to events 里勾选它们，然后保存。
+  3. 如果第 2 步新增了权限，各安装的所有者还要在 GitHub 上批准。不用回来告诉我们。
 
-## 5. 怎么发现已经开通
+**卡片的生命周期**：
 
-两路并用，以重新查询的结果为准：
+- **N 怎么算**：每次更新卡片时，由 Registry 在单个事务里重新统计这种缺口下仍在 `waiting` 的不同的群。Registry 是单线程的 DO，两个群一前一后恢复不会互相覆盖，也就没有竞态。“已有 M 个群开始关注”的 M 也一样，统计的是这一次因为这种缺口而 `activate` 成功的群。
+- **缺口补齐，且有群已经启用**：卡片改成“已生效，M 个群已开始关注”，然后删掉这几行。
+- **没有群在等了**（都停止了或都到期了），缺口却还在：卡片改成“已无群在等，可以不处理”，然后删掉这几行。以后再有人等，会重新通知。
+- **缺口变了**：旧卡片标为 `superseded`，改成“已有新的通知”，再发一张新卡片。
 
-1. **webhook（加速）**：
-   - 收到 `installation` 的 `new_permissions_accepted` 时，Registry 找出在等这个安装的群，对每个群的 Brain 调 `conditionReported("github", "github-installation:<id>")`。各条等待随后立刻用 `holds` 再查一次，不直接相信 webhook 的内容。
-   - 收到同一安装的 `deleted`、`suspend`、`unsuspend` 时也这样做。
-2. **定时重查（兜底）**：只改事件、不改权限时，GitHub 文档没写会发什么 webhook。所以每条等待都有自己的 `not_yet` 间隔：
-   - 起始 5 分钟，每次翻倍，最多 1 小时；
-   - 7 天里最多查 7 × 24 + 10 次左右。
-   - `installationAllows` 按安装缓存 60 秒，同一个安装下有多少个群在等，都只算一次查询。
+## 6. 怎么发现已经开通
 
-## 6. 名额：等待中的关注算进每群 20 个
+**一个安装分四种状态**。`installationAllows` 改成明确返回其中一种；现在它在 404 和 5xx 两种情况下都返回 `undefined`：
 
-算进去，理由：
+| 状态 | 怎么判断 | 等待怎么办 |
+|---|---|---|
+| 正常 | 200，`suspended_at` 为空 | 比较 `events` 和 `permissions`：齐了回答 `holds`，没齐回答 `not_yet` |
+| 暂停 | 200，`suspended_at` 不为空 | `not_yet`，继续等，群里不说话，到期照常 |
+| 确定已移除，或已不属于本租户 | 用 App JWT 查询返回 404 或 410；或者 Registry 里这个安装已经不映射到本租户 | `gone`，结束等待，按 §5 说一句 |
+| 暂时查不到 | 其余情况：5xx、超时、401/403、限流 | `not_yet`，继续等，不说话，到期照常 |
 
-- **不出意外**：如果不算，群在等的时候可以再设满 20 个；等开通了，自动继续时却被“已满”拒掉。等了几天，最后收到的是失败。算进去等于先占住位子，开通后一定能接上。
-- **防堆积**：20 个的上限本来就是防一个群无限扩张，而等待中的关注本身也在占资源（定时查询、Registry 里的行）。不算的话，“等待”就成了绕过上限的办法。
-- **释放得及时**：取消、到期、安装没了，都会立刻删掉那一行，名额随即释放，不会长期占着。
-- **看得见**：列表里显示“等待事件开通（到 `<日期>`）”，群里随时可以停掉。
+**缓存**：
 
-## 7. 期限
+- 查询结果放在 **Registry 里，每个安装一份**，有效期 10 分钟。
+- 不放在各个实例的内存里：各个 Brain DO 之间不共享内存，那样“每个安装 10 分钟只查一次”就做不到。
 
-- 7 天：让负责人隔周还有机会处理，又不会让群一直挂着一个等待。
-- 到期时由 continuations 现有的 deadline 最后查一次；仍未开通就结束，按 §4 的措辞在群里说。
+**webhook 触发**（外部评审 A1）：
+
+- 收到 `installation` 事件时，只认这四个 action：`new_permissions_accepted`、`suspend`、`unsuspend`、`deleted`。
+- Registry 先**作废**这个安装的缓存。
+- 然后对每个在等这个安装的群调用 `conditionReported(<那一行记下的聊天连接器，比如 "feishu">, "github-watch:<repo_id>", "<action>:<X-GitHub-Delivery>")`：
+  - 第一个参数必须是等待记录里的 `continuations.connector`，也就是提出请求时用的那个聊天连接器，不是 `"github"`，否则匹配不到任何等待。
+  - 第三个参数要带上投递 id。同一个 action 第二次投递过来时，键不一样，所以不会被收件箱的去重键 `${id}:reported:${event}` 吞掉。
+- 管理接口把一个安装移给另一个租户（`linkGithubInstallation`）时，GitHub 不会发 webhook。Registry 在那个事务之后，用同样的方式唤醒原租户里还在等这个安装的群，这些等待随后回答 `gone`。
+- 停止关注（§4）时，Registry 也用同一个调用唤醒本群，这时的 event 是 `stop:<新版本>`。
+
+**定时重查与预算**：
+
+- 按 §2 的 `setup` 退避：2、4、8、16、32 分钟，之后每 1 小时一次。7 天下来，每份等待约查 **172 次**。
+- 每次查询先读 Registry 的缓存。真正请求 GitHub 的次数：每个安装每 10 分钟最多一次，7 天最多 **1008 次** `GET /app/installations/{id}`；需要分清缺口在哪一层时，再加最多同样次数的 `GET /app`，它同样缓存 10 分钟。
+- 群越多，平均到每个群的 GitHub 请求越少。
+- 只改订阅事件时，文档没有写会发 webhook，这种情况靠这一档重查发现，最晚 1 小时。
+
+## 7. 名额与期限
+
+- **名额**：等待中的仓库也计入每个群的 20 个，按 `repo_id` 计。理由有三：
+  - 等开通以后一定能接上，不会等了几天，最后得到一句“已满”；
+  - 等待不能拿来绕过上限；
+  - 停止、到期、确定已移除时立刻释放，`reserved` 的 10 分钟后释放。
+- **期限**：7 天，给负责人留出隔一周再处理的余地。到期由 continuations 已有的到期机制处理：最后查一次，然后按 §5 说一句。
 
 ## 8. 不做的事
 
-- 不在 GitHub 上留任何东西：不开 issue，不写评论，不写机器人的 App id 或名字。
-- 不替任何人改 App 设置（做不到）。
-- 仓库自己的 webhook 那条路不等，原因见 §3。
+- 不在 GitHub 上留下任何东西：不开 issue，不写评论，不出现机器人的 App id 或名字。
+- 不修改 GitHub 上的任何配置。
 
-## 9. 测试计划（先写测试）
+## 9. 测试计划（先写测试，再在真实授权下验收）
 
-以下用例写在 `test/github-watch.test.ts`、`test/requests.test.ts`、`test/registry.test.ts` 和 Brain 端到端测试里。
-
-1. **缺事件就等**：
-   - 安装缺 `issues`，App 本身订阅了。设关注后结果是 `Waiting(on: "setup", who: "installation_owner")`，群里收到固定措辞，里面有安装设置页链接。
-   - Registry 有一行 `waiting`，算进 20 个名额。
-2. **App 本身缺**：
-   - 结果是 `who: "operator"`。登记过的运营方收到一张私聊卡片，里面有直达链接，步骤不超过 3 步。
-   - 另一个群再等同一缺口，不发第二张卡，只把原卡片上的群数更新为 2。
-   - 缺口变了，发新卡。
-3. **没登记运营方**：群里说“请转告部署这个服务的人”，不发卡片，记日志。
-4. **webhook 唤醒**：
-   - 收到 `new_permissions_accepted` 后，相关群的等待立刻重查。重查结果为满足时，关注设好、行改成 `active`，群里收到“已开始关注”，卡片改成已开通。
-   - webhook 来了但重查结果仍不满足：继续等。
+1. **可见性**：
+   - 下面几种情况都只回答 `UNSEEN`，并且没有新行、没有卡片、没有缺口说明：不存在的仓库、看不到的私有仓库、没有关联的仓库、暂时查不到。
+   - **已关联的私有仓库，安装缺 issues**：能证明覆盖（只用 metadata 令牌），所以进入等待，而不是回答 `UNSEEN`（A3）。
+   - 等待期间解除关联：列表里不再列出；没发出去的那几句被作废；恢复和到期时只说中性的一句，不启用；Registry 里不留下这一行。
+   - 卡片里没有群名，也没有仓库名。
+   - 仓库自己的 webhook 可用时，直接设关注。
+2. **意图与版本**：
+   - 两个人在两个话题里提出：合并成同一个版本，两人在各自的地方各收到一句“已开始关注”，关注只启用一次。
+   - 停止后重设，旧的唤醒晚到：什么都不改，也不说“已开始”。
+   - 已经关注 issue，又加 PR：issue 不变，只启用 PR。
+   - `reserve` 之后 Brain 没写成：10 分钟后清掉，期间不生效；重放时版本不变。
+   - 群里另一个人说“别再提醒了”：等待结束，之后开通了也不会启用（A5）。
+3. **通用扩展**：
+   - `setup` 不会说成 underWay 那句；中英两种措辞都对；空位里的值经过 `plainLine`；Outbox 里没有 GitHub 的话。
+   - 恢复时不调模型，`watchStarted` 在原来的地方说出来。
+   - `checks` 的退避按 2、4……60 分钟递增；不是 `setup` 的种类，行为和现在一样。
+   - `ended` 钩子：取消、到期、作废、完成这四种结束方式都会调到它；调用失败会重试。
+4. **重查与状态**：
+   - 不发 webhook、只改了 `events`：一个退避间隔内被发现。
+   - 3 个群等同一个安装：10 分钟内只请求一次 GitHub。
+   - webhook 到达：作废缓存并立即重查；第二次投递的 `new_permissions_accepted` 同样会触发重查，不会被去重吞掉（A1）。
    - 签名不对的 webhook：拒收，什么都不变。
-5. **定时重查**：
-   - 不发 webhook，只改安装的 `events`：在下一次检查时被发现，并自动接上。
-   - 检查间隔 5 分钟、10 分钟……最多 1 小时。
-   - 同一安装下 3 个群在等，60 秒内只查询一次。
-6. **到期**：到 7 天仍不满足，等待结束、那行被删、名额释放，群里收到到期的措辞。
-7. **停止**：等待中说“别再提醒了”：等待取消、行被删，之后再开通也不会自己开始。
-8. **安装没了**：等待中安装被删，或不再属于这个租户：结束，群里说明，不设关注。
-9. **只算一份**：同一个群对同一仓库说两次“关注”，只有一份等待、一行记录。
-10. **名额**：已有 19 个关注加 1 个等待，再关注一个时返回“已满”。等待到期后可以再设。
-11. **不受影响的路径**：拿不准、仓库自己的 webhook、没装 App，三种情况的行为和 #204 一样（原有测试保持不变）。
-12. **GitHub 上不写东西**：整个流程中，对 GitHub 只有 GET 请求。
+   - 暂停：继续等，群里不说话。
+   - 5xx、超时、401：继续等，群里不说话。
+   - 404，或者已不属于本租户：结束，并说一句。
+   - 管理接口把安装移到别的租户：原租户里的等待结束。
+5. **只说已经确认的事**：
+   - “已开始关注”只在 `activate` 之后才说。
+   - “已通知部署方”只在至少一张卡片已确认送达之后才说。
+   - 没有联系人时，群里给出手动转告的说明和链接。
+   - 两位联系人中一位投递失败：各自记录，失败的那位按队列重试。
+   - `installation_owner` 的链接来自 `html_url`。
+   - 两段式只多说一句 `setupMore`。
+   - 卡片上的 N 和 M 在两个群并发恢复时也准确。
+   - 没有群在等时，卡片改成相应的说法并清理。
+   - 缺口变化时，旧卡片被取代，新卡片发出。
+6. **到期**：7 天后结束，名额释放，群里说 `setupOver`。
+7. **其他路径不受影响**：#204 原有的“暂时查不到”、仓库自己的 webhook、没有安装 App 这三类测试保持不变。
+8. **GitHub 上的配置和仓库内容都没有被改动**：整个流程中，对 GitHub 只发 `GET`，以及签发安装令牌用的 `POST /app/installations/{id}/access_tokens`。
+
+## 10. 评审意见的处理
+
+**Codex 6135441304**
+
+| 意见 | 处理 |
+|---|---|
+| ① 每一步核对可见性，卡片不带群名和仓库名 | §3：登记、列表、几句话及其重试、恢复、到期都重新核对；核对没通过就只说中性的一句，不留行；卡片只有缺口、入口、步骤和 N |
+| ② Registry 按事件种类记意图并带版本，说明以谁为准、断开时怎么补 | §4：以 Registry 为准，Brain 只存引用；`reserve`/`confirm` 两段，`reserved` 10 分钟后清掉；四个场景的验收见 §9 第 2 组 |
+| ③ 写清上限和预算，区分三种情况 | §2 把 10 分钟上限改为按种类配置，`setup` 最多 1 小时；§6 写了每份等待约 172 次、每个安装最多 1008 次，缓存放在 Registry；暂停、暂时查不到、确定已移除三种情况分开处理 |
+| ④ 链接取接口返回的地址，只说确认过的事，联系人可选 | §5：安装链接用 `html_url`，App 链接自己拼并有退路；“已开始”在 `activate` 之后才说，“已通知”在确认送达之后才说；`operator_contacts` 可选，没有时群里给出手动转告的说明 |
+
+**外部评审**（每一条都对照 `repo-watch` 的代码核实过，都成立）
+
+| 意见 | 核实 | 处理 |
+|---|---|---|
+| A1 `conditionReported` 的连接器、去重键 | `requests.ts:603-607` 按 `connector + subject` 匹配；`registry.ts:1151` 和 `github-grant.ts:960` 传的都是 `"feishu"`；`hint` 的键是 `${id}:${event}` | §6：传等待记录里的聊天连接器；event 带上投递 id |
+| A2 退避不可能超过 10 分钟，`holds` 不记状态 | `requests.ts:686-688` 把间隔截在 10 分钟；`doubao.ts:643` 用的是工具自己记的创建时间 | §2：Requests 按种类做通用退避，次数存在 `continuations.checks` |
+| A3 私有仓库到不了 `reaches` | `github-app.ts:43` 申请的权限里有 issues 和 pull_requests；422 被当成不覆盖 | §3：只用 metadata 令牌证明覆盖 |
+| A4 `twice` 只防同一次调用的重复 | `requests.ts:238-242` 要求同一个人、同样的参数、同样的原消息 | §4：在 Registry 合并、按种类分开、带版本；issue 保持 `active`，PR 单独等 |
+| A5 停止关注时等待请求还在，`cancel_request` 只能取消本人的 | `requests.ts:907-913` 按人过滤；`endRequest` 结束时不会通知 Registry | §4：停止是群级的，加版本后唤醒，让旧等待 `gone`；§2：用通用的 `ended` 钩子 |
+| A6 卡片走不了 Brain 的 outbox，也拿不到 `message_id` | outbox 每个 scope 一份；`feishu-api.ts:48` 发出后丢掉了 `message_id` | §5：用 Registry 自己的队列加闹钟，每位联系人一行并记下 `message_id`，卡片上不写群名 |
+| B 缓存、四种状态 | `installationAllows` 在 404 和 5xx 时都返回 `undefined` | §6：缓存放在 Registry，webhook 到达时作废；明确四种状态 |
+| B 不能落进 underWay、模板通用、两段式 | `Requests.wait` 在 `!shows` 时走 underWay 那一支 | §2：`setup` 有自己的分支和通用模板，值经过 `plainLine`；§5：`who` 可以有两层，两段式多说一句 `setupMore` |
+| B 卡片生命周期和 N 的竞态 | — | §5：由 Registry 在事务里统计；没有群在等、缺口变化时分别更新卡片 |
+| B 恢复时看不到仓库，会留下没人管的行 | — | §3：恢复那一步把 Registry 里这一份结束掉；`ended` 钩子兜底 |
+| B 恢复时不必再跑一次模型 | — | §2：用 `Settled` 带空位的固定措辞 |
+| B 列表要先过 `standing`、`GET /app` 被永久缓存、管理接口移交安装没有 webhook | `github-watch.ts:281` 的列表已经先过 `standing`；`github-app.ts:121-132` 永久缓存；`linkGithubInstallation` 不触发 webhook | §3 保持列表的做法；§5 把 `GET /app` 改为缓存 10 分钟；§6 移交安装时唤醒原租户的等待 |
