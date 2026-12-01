@@ -21,7 +21,7 @@ import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRev
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
-import { AMBIENT_RETENTION_MS, registry } from "../registry";
+import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
 import { BrainStore, type Row, type Wakes } from "./store";
@@ -773,6 +773,13 @@ export class BrainAgent extends DurableObject<Env> {
   /** Called by the registry: something was opened in a repository this chat watches (see Watch.opened). */
   async watchOpened(dest: Dest, item: Opened): Promise<{ ok: true }> {
     this.#watch.opened(dest, item);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */
+  async watchState(dest: Dest, notice: WatchNotice): Promise<{ ok: true }> {
+    this.#watch.state(dest, notice);
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

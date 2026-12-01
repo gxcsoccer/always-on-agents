@@ -71,6 +71,20 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       return "error" in made ? json({ error: made.error }, made.missing ? 404 : 400) : told(made);
     }
   }
+  // Whom of whoever runs this service a card is put before when the GitHub App itself lacks something (#223): may be nobody.
+  if (path[0] === "operator-contacts" && path.length === 1) {
+    if (method === "GET") return json({ contacts: await registry(env).operatorContacts() });
+    if (method === "POST" || method === "PUT") {
+      const { contacts } = await body();
+      if (!Array.isArray(contacts)) return json({ error: "contacts is a list of { connector: \"feishu\", app_id, open_id }" }, 400);
+      try {
+        await registry(env).setOperatorContacts(contacts.map((each: any) => ({ connector: String(each?.connector ?? "feishu"), app_id: String(each?.app_id ?? ""), open_id: String(each?.open_id ?? "") })));
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+      return json({ contacts: await registry(env).operatorContacts() });
+    }
+  }
   // What the branches the tenant's sandbox work pushes to begin with (null: back to the default, agent/).
   if (path[0] === "tenants" && path[2] === "branch-prefix" && path.length === 3) {
     if (method === "GET") return json({ prefix: (await registry(env).branchPrefix(path[1])) ?? null });

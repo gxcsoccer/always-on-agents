@@ -61,6 +61,34 @@ export async function sendToPerson(env: Env, appId: string, openId: string, idem
   if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`);
 }
 
+/**
+ * Sends a card from the bot to one person, in their direct chat with it, as sendToPerson does: and says the message's id,
+ * by which the card is written over later (see updateCard).
+ */
+export async function sendCardToPerson(env: Env, appId: string, openId: string, idem: string, card: unknown): Promise<string> {
+  const token = await tenantAccessToken(env, appId);
+  const response = await fetch(`${API}/im/v1/messages?receive_id_type=open_id`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+    body: JSON.stringify({ receive_id: openId, msg_type: "interactive", content: JSON.stringify(card), uuid: (await hex(idem)).slice(0, 40) }),
+  });
+  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; data?: { message_id?: unknown } };
+  if (!response.ok || result.code !== 0 || typeof result.data?.message_id !== "string") throw new Error(`Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`);
+  return result.data.message_id;
+}
+
+/** Writes a card the bot sent over with another. */
+export async function updateCard(env: Env, appId: string, messageId: string, card: unknown): Promise<void> {
+  const token = await tenantAccessToken(env, appId);
+  const response = await fetch(`${API}/im/v1/messages/${encodeURIComponent(messageId)}`, {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+    body: JSON.stringify({ content: JSON.stringify(card) }),
+  });
+  const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string };
+  if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`);
+}
+
 export async function hex(text: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
