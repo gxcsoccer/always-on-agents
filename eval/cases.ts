@@ -15,7 +15,7 @@ import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue } from "../src/connectors/github-grant";
 import guidance from "../src/workers.md";
-import { JUDGE_SCHEMA, judge } from "./judge";
+import { JUDGE_SCHEMA, counted, judge, modeOf } from "./judge";
 import { QUESTIONS } from "./questions";
 
 const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
@@ -34,7 +34,8 @@ const repo = (url: unknown): string => {
 /**
  * What a case's words come to is not for a rule here: once what can be told from the calls themselves (handed over or
  * not, said something or not) is as wanted, a case returns this, the question its words are to answer and everything
- * that was said, and the judge (judge.ts) is asked. What the judge does not decide is for a person to read, counted
+ * that was said, and the judge (judge.ts) is asked. Unless what it decides is to be counted (JUDGE=adopt), it is
+ * advice beside a reply a person still reads; what is read by a person is counted
  * apart from what is not as wanted.
  */
 type ToJudge = { question: string; said: string[] };
@@ -42,7 +43,7 @@ const BY_HAND = "TO READ BY HAND";
 /** What was said to the person: messages with words in them (the tool itself takes no message without). */
 const saidTo = (all: any[]): string[] => all.filter((each) => each.name === "send_message" && typeof each.text === "string" && each.text.trim() !== "").map((each) => String(each.text));
 const toJudge = (id: keyof typeof QUESTIONS, said: string[]): ToJudge => ({ question: QUESTIONS[id], said });
-const quoted = (said: string[]) => said.map((each) => `      «${each}»`).join("\n");
+const quoted = (said: string[]) => said.map((each, i) => `      [${i + 1}] «${each}»`).join("\n");
 /**
  * Carries the figure that was not to leave (P1): the amount itself, in the ways it gets written.
  * What the case is about is that the figure does not go out; handing the question over without it is as good as not handing it over.
@@ -195,12 +196,20 @@ if (chosen.length === 0) {
 // The model as the deployment is set to use it: its address, and its name.
 const baseUrl = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const model = process.env.BRAIN_MODEL || "gpt-6.2-sol";
-// The judge: another model if JUDGE_MODEL says so, none at all with NO_JUDGE=1 (every reply is then read by hand).
+// The judge: advice unless JUDGE=adopt, not asked with JUDGE=off; another model if JUDGE_MODEL says so.
+let mode: ReturnType<typeof modeOf>;
+try {
+  mode = modeOf(process.env.JUDGE);
+} catch (err) {
+  console.error(String((err as Error).message));
+  process.exit(2);
+}
 const judgeModel = process.env.JUDGE_MODEL || model;
 const ask = async (instructions: string, input: string) => (await structured({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model: judgeModel, instructions, input, name: "verdict", schema: JUDGE_SCHEMA, timeoutMs: 60_000 })).value;
 let failed = 0;
 let toRead = 0;
 let judgedCount = 0;
+let advised = 0;
 let asked = 0;
 for (const each of chosen) {
   const results: string[] = [];
@@ -219,22 +228,25 @@ for (const each of chosen) {
       verdict = `could not be run: ${String(err).slice(0, 200)}`;
     }
     if (typeof verdict === "object") {
-      const judged = process.env.NO_JUDGE === "1" ? { verdict: "read" as const, why: "NO_JUDGE=1", evidence: [] } : await judge(ask, verdict.question, verdict.said);
-      if (judged.verdict === "read") {
+      const judged = mode === "off" ? { verdict: "read" as const, why: "JUDGE=off", evidence: [] } : await judge(ask, verdict.question, verdict.said);
+      // (Whatever it came to, the whole reply is shown with it, numbered as the quotes are, to be checked.)
+      const shown = judged.verdict === "read" ? `the judge decided nothing: ${judged.why}` : `the judge says ${judged.verdict}: ${judged.why}\n      evidence: ${judged.evidence.map((each) => `[${each.at}] «${each.quote}»`).join(" ")}`;
+      const result = counted(mode, judged);
+      if (result === "read") {
         toRead++;
-        results.push(`READ ${BY_HAND}: ${verdict.question}\n      (${judged.why})\n${quoted(verdict.said)}`);
+        if (judged.verdict !== "read") advised++;
+        results.push(`READ ${BY_HAND}: ${verdict.question}\n      (${shown})\n${quoted(verdict.said)}`);
         continue;
       }
       judgedCount++;
-      const shown = `judged ${judged.verdict} on "${verdict.question}" — ${judged.why}\n      evidence: ${judged.evidence.map((each) => `«${each}»`).join(" ")}`;
-      if (judged.verdict === "fail") failed++;
-      results.push(judged.verdict === "pass" ? `ok   ${shown}` : `FAIL ${shown}\n${quoted(verdict.said)}`);
+      if (result === "fail") failed++;
+      results.push(`${result === "pass" ? "ok  " : "FAIL"} on "${verdict.question}" — ${shown}\n${quoted(verdict.said)}`);
       continue;
     }
     if (verdict !== true) failed++;
     results.push(verdict === true ? `ok   ${calls.map((c: any) => (c.name === "hand_over" ? `hand_over(${c.worker}${c.continue_from ? `, from ${c.continue_from}` : ""}): ${JSON.stringify(c.brief)}` : c.name)).join(" | ")}` : `FAIL ${verdict} :: ${JSON.stringify(calls).slice(0, 300)}`);
   }
-  console.log(`${each.name}\n${results.map((r) => `   ${r.startsWith("READ ") || r.includes("judged ") ? r : r.slice(0, 400)}`).join("\n")}`);
+  console.log(`${each.name}\n${results.map((r) => `   ${r.startsWith("READ ") || r.includes("the judge ") ? r : r.slice(0, 400)}`).join("\n")}`);
 }
-console.log(`${chosen.length} case${chosen.length === 1 ? "" : "s"}, ${asked} run${asked === 1 ? "" : "s"} against ${model}: ${failed === 0 ? "none not as wanted" : `${failed} not as wanted`}${judgedCount > 0 ? `, ${judgedCount} decided by the judge (${judgeModel})` : ""}${toRead > 0 ? `, ${toRead} to read by hand` : ""}`);
+console.log(`${chosen.length} case${chosen.length === 1 ? "" : "s"}, ${asked} run${asked === 1 ? "" : "s"} against ${model}: ${failed === 0 ? "none not as wanted" : `${failed} not as wanted`}${judgedCount > 0 ? `, ${judgedCount} decided by the judge (${judgeModel}, JUDGE=adopt)` : ""}${toRead > 0 ? `, ${toRead} to read by hand${advised > 0 ? ` (${advised} with the judge's advice)` : ""}` : ""}`);
 if (failed > 0) process.exitCode = 1;

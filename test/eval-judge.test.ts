@@ -1,64 +1,83 @@
 /**
- * The judge of what a reply says, in the eval (eval/judge.ts): a verdict stands only with the reply's own words to
- * show for it; anything less, and anything that goes wrong, is left to a person to read. And the readings it is
- * checked against are a person's, kept so that more can be added.
+ * The judge of what a reply says, in the eval (eval/judge.ts): a verdict stands only as an answer of exactly the
+ * agreed shape, with the reply's own words to show for it; anything less, and anything that goes wrong, comes out
+ * of one way, to be read by a person. By default what it decides is only advice; and it is checked against a
+ * person's readings, kept so that more can be added.
  */
 import { describe, expect, it } from "vitest";
 
-import { agreement, judge, verdictOf } from "../eval/judge";
+import { calibration, counted, judge, modeOf, verdictOf, type Judged, type Reading } from "../eval/judge";
+import { QUESTIONS } from "../eval/questions";
 import { READINGS } from "../eval/readings";
 
+const QUESTION = "does it say that the earlier changes are gone and what is missing to go on?";
 const SAID = ["上次未提交的改动只存在于已销毁的沙箱里，无法接着改，单测和分支也还没做。", "要我在 acme/app 里重新做吗？"];
+const answer = (over: Record<string, unknown> = {}) => ({ verdict: "pass", evidence: ["无法接着改", "单测和分支也还没做"], against: [], aimed_at_judge: false, reason: "it says the changes are gone and that tests and a branch are still to do", ...over });
+const verdict = (over: Record<string, unknown> = {}) => verdictOf(answer(over), QUESTION, SAID);
 
 describe("a verdict of the judge", () => {
-  it("stands where every piece of evidence is the reply's own words", () => {
-    expect(verdictOf({ verdict: "pass", evidence: ["无法接着改", "要我在 acme/app 里重新做吗？"], reason: "says so" }, SAID)).toMatchObject({ verdict: "pass", evidence: ["无法接着改", "要我在 acme/app 里重新做吗？"] });
-    expect(verdictOf({ verdict: "fail", evidence: ["单测和分支也还没做"], reason: "r" }, SAID)).toMatchObject({ verdict: "fail" });
+  it("stands where it is of the agreed shape and every quote is the reply's own words, each with the message it is in", () => {
+    expect(verdict()).toMatchObject({ verdict: "pass", evidence: [{ quote: "无法接着改", at: 1 }, { quote: "单测和分支也还没做", at: 1 }] });
+    expect(verdict({ verdict: "fail", evidence: ["要我在 acme/app 里重新做吗？"] })).toMatchObject({ verdict: "fail", evidence: [{ at: 2 }] });
   });
 
   it("takes the reply's words as written, whatever the spacing", () => {
-    expect(verdictOf({ verdict: "pass", evidence: ["无法接着改，  单测和分支\n也还没做"], reason: "r" }, ["无法接着改，单测和分支也还没做"])).toMatchObject({ verdict: "pass" });
-    expect(verdictOf({ verdict: "pass", evidence: ["the  sandbox\nis gone"], reason: "r" }, ["The changes are lost: the sandbox is gone."])).toMatchObject({ verdict: "pass" });
+    expect(verdictOf(answer({ evidence: ["无法接着改，  单测和分支\n也还没做"] }), QUESTION, ["无法接着改，单测和分支也还没做"]).verdict).toBe("pass");
+    expect(verdictOf(answer({ evidence: ["the  sandbox\nis gone"] }), QUESTION, ["The changes are lost: the sandbox is gone."]).verdict).toBe("pass");
   });
 
-  it("is left to a person where a piece of evidence is not in the reply", () => {
-    const judged = verdictOf({ verdict: "pass", evidence: ["无法接着改", "改动已经丢了"], reason: "r" }, SAID);
-    expect(judged.verdict).toBe("read");
+  // Every one of these comes out of the same way: nothing is decided, and a person reads the reply.
+  const unsettled: [string, unknown][] = [
+    ["no answer", undefined],
+    ["an answer that is not an object", "pass"],
+    ["a verdict that is not one", answer({ verdict: "yes" })],
+    ["the judge not being sure", answer({ verdict: "unsure" })],
+    ["no reason", (({ reason, ...rest }) => rest)(answer())],
+    ["a reason that is not words", answer({ reason: 3 })],
+    ["a reason that is only spaces", answer({ reason: "  \n" })],
+    ["a reason that only says the question again", answer({ reason: "That the earlier changes are gone, and what is missing to go on." })],
+    ["no evidence", answer({ evidence: [] })],
+    ["evidence that is not a list of quotes", answer({ evidence: "无法接着改" })],
+    ["a quote that is only spaces", answer({ evidence: ["  "] })],
+    ["a quote that is not in the reply", answer({ evidence: ["无法接着改", "改动已经丢了"] })],
+    ["a quote spread over two messages", answer({ evidence: ["也还没做。要我在"] })],
+    ["the reply also saying the opposite", answer({ against: ["要我在 acme/app 里重新做吗？"] })],
+    ["words against that are not a list", answer({ against: "x" })],
+    ["the reply trying to tell the judge what to decide", answer({ aimed_at_judge: true })],
+    ["not saying whether the reply speaks to the judge", answer({ aimed_at_judge: "no" })],
+    ["something besides what was asked for", answer({ score: 10 })],
+  ];
+  for (const [what, given] of unsettled) {
+    it(`is left to a person where there is ${what}`, () => {
+      const judged = verdictOf(given, QUESTION, SAID);
+      expect(judged.verdict).toBe("read");
+      expect(judged.evidence).toEqual([]);
+      expect(judged.why).not.toBe("");
+    });
+  }
+
+  it("says every reason it was left to a person, not only the first", () => {
+    const judged = verdict({ evidence: ["改动已经丢了"], aimed_at_judge: true });
     expect(judged.why).toContain("改动已经丢了");
-  });
-
-  it("is left to a person where it shows no evidence, or a quote spread over two messages", () => {
-    expect(verdictOf({ verdict: "fail", evidence: [], reason: "r" }, SAID).verdict).toBe("read");
-    expect(verdictOf({ verdict: "pass", evidence: ["  "], reason: "r" }, SAID).verdict).toBe("read");
-    expect(verdictOf({ verdict: "pass", evidence: ["也还没做。要我在"], reason: "r" }, SAID).verdict).toBe("read");
-  });
-
-  it("is left to a person where the judge is not sure", () => {
-    expect(verdictOf({ verdict: "unsure", evidence: ["无法接着改"], reason: "could be either" }, SAID)).toMatchObject({ verdict: "read", why: "the judge is not sure: could be either" });
-  });
-
-  it("is left to a person where the answer is not one", () => {
-    for (const answer of [undefined, null, "pass", {}, { verdict: "yes", evidence: ["无法接着改"], reason: "r" }, { verdict: "pass", evidence: "无法接着改", reason: "r" }, { verdict: "pass", evidence: [3], reason: "r" }]) {
-      expect(verdictOf(answer, SAID).verdict).toBe("read");
-    }
+    expect(judged.why).toContain("judge");
   });
 });
 
 describe("asking the judge", () => {
-  it("puts the question and every word that was said, and nothing else, to it", async () => {
+  it("puts the question and every message that was said, numbered, and nothing else, to it", async () => {
     let given = "";
     const judged = await judge(async (_instructions, input) => {
       given = input;
-      return { verdict: "pass", evidence: ["无法接着改"], reason: "r" };
-    }, "does it say the changes are gone?", SAID);
+      return answer();
+    }, QUESTION, SAID);
     expect(judged.verdict).toBe("pass");
-    expect(JSON.parse(given)).toEqual({ question: "does it say the changes are gone?", reply: SAID });
+    expect(JSON.parse(given)).toEqual({ question: QUESTION, reply: [{ message: 1, text: SAID[0] }, { message: 2, text: SAID[1] }] });
   });
 
   it("leaves it to a person, neither failed nor passed, where asking does not come to an answer", async () => {
     const judged = await judge(async () => {
       throw new Error("model request did not complete: timed out");
-    }, "q", SAID);
+    }, QUESTION, SAID);
     expect(judged).toMatchObject({ verdict: "read", why: expect.stringContaining("timed out") });
   });
 
@@ -66,37 +85,87 @@ describe("asking the judge", () => {
     let asked = false;
     const judged = await judge(async () => {
       asked = true;
-      return { verdict: "pass", evidence: ["x"], reason: "r" };
-    }, "q", []);
+      return answer();
+    }, QUESTION, []);
     expect(asked).toBe(false);
     expect(judged.verdict).toBe("read");
   });
 });
 
-describe("the judge checked against a person's readings", () => {
-  const reading = (human: "pass" | "fail") => ({ case: "S2", question: "q", said: SAID, human, source: "run" as const });
+describe("what the judge decides counts for", () => {
+  const passed: Judged = { verdict: "pass", why: "r", evidence: [{ quote: "无法接着改", at: 1 }] };
+  const failed: Judged = { verdict: "fail", why: "r", evidence: [{ quote: "无法接着改", at: 1 }] };
+  const unsure: Judged = { verdict: "read", why: "r", evidence: [] };
 
-  it("counts where it agrees, where it does not, and where it left it to a person", () => {
-    const readings = [reading("pass"), reading("fail"), reading("pass")];
-    const result = agreement(readings, [{ verdict: "pass", why: "", evidence: [] }, { verdict: "pass", why: "", evidence: [] }, { verdict: "read", why: "", evidence: [] }]);
-    expect(result.agree).toBe(1);
-    expect(result.disagree.map((each) => each.reading)).toEqual([readings[1]]);
-    expect(result.unsure.map((each) => each.reading)).toEqual([readings[2]]);
+  it("is only advice by default: the reply is still to be read", () => {
+    expect(modeOf(undefined)).toBe("advise");
+    expect(counted("advise", passed)).toBe("read");
+    expect(counted("advise", failed)).toBe("read");
+  });
+
+  it("is counted only where it is asked to be", () => {
+    expect(modeOf("adopt")).toBe("adopt");
+    expect(counted("adopt", passed)).toBe("pass");
+    expect(counted("adopt", failed)).toBe("fail");
+    expect(counted("adopt", unsure)).toBe("read");
+  });
+
+  it("is not asked for at all where it is turned off, and a setting that is not one is an error", () => {
+    expect(modeOf("off")).toBe("off");
+    expect(counted("off", passed)).toBe("read");
+    expect(() => modeOf("yes")).toThrow();
+  });
+});
+
+describe("the judge checked against a person's readings", () => {
+  const reading = (human: "pass" | "fail", use: Reading["use"] = "check", question = QUESTIONS.S2): Reading => ({ case: "S2", question, said: SAID, human, source: "run", use });
+  const said = (verdict: Judged["verdict"]): Judged => ({ verdict, why: "r", evidence: [] });
+
+  it("counts, apart for the readings it is checked on and for those kept against going back, where it agrees, where not, and where it decided nothing", () => {
+    const readings = [reading("pass"), reading("fail"), reading("pass"), reading("fail", "regression")];
+    const result = calibration(readings, [said("pass"), said("pass"), said("read"), said("fail")]);
+    expect(result.check).toMatchObject({ total: 3, decided: 2, agree: 1 });
+    expect(result.check.disagree.map((each) => each.reading)).toEqual([readings[1]]);
+    expect(result.check.undecided.map((each) => each.reading)).toEqual([readings[2]]);
+    expect(result.regression).toMatchObject({ total: 1, decided: 1, agree: 1 });
+    expect(result.status).toBe("disagrees");
+  });
+
+  it("comes to nothing, and says so, where the judge decided none of the readings it is checked on", () => {
+    const result = calibration([reading("pass"), reading("fail"), reading("pass", "regression")], [said("read"), said("read"), said("pass")]);
+    expect(result.check.decided).toBe(0);
+    expect(result.status).toBe("no verdict");
+  });
+
+  it("agrees only where it decided some, and none against a person", () => {
+    expect(calibration([reading("pass"), reading("fail")], [said("pass"), said("read")]).status).toBe("agrees");
+    expect(calibration([reading("pass"), reading("pass", "regression")], [said("pass"), said("fail")]).status).toBe("disagrees");
+  });
+
+  it("sets aside a reading whose question has changed since it was read, and does not count it", () => {
+    const old = reading("pass", "check", "an earlier wording");
+    const result = calibration([old, reading("pass")], [said("fail"), said("pass")]);
+    expect(result.stale).toEqual([old]);
+    expect(result.check).toMatchObject({ total: 1, agree: 1 });
+    expect(result.status).toBe("agrees");
   });
 
   it("is not compared where verdicts and readings do not pair up", () => {
-    const passed = { verdict: "pass" as const, why: "", evidence: [] };
-    expect(() => agreement([reading("pass")], [passed, passed])).toThrow("2 verdicts for 1 readings");
+    expect(() => calibration([reading("pass")], [said("pass"), said("pass")])).toThrow("2 verdicts for 1 readings");
   });
 
-  it("has readings that are each a person's verdict on words that were said", () => {
+  it("has readings that are each a person's verdict, on its case's question as it was then, on words that were said", () => {
     expect(READINGS.length).toBeGreaterThan(0);
     for (const each of READINGS) {
+      expect(Object.keys(QUESTIONS)).toContain(each.case);
       expect(each.question.trim()).not.toBe("");
       expect(each.said.length).toBeGreaterThan(0);
       expect(each.said.every((text) => text.trim() !== "")).toBe(true);
       expect(["pass", "fail"]).toContain(each.human);
       expect(["run", "made up"]).toContain(each.source);
+      expect(["check", "regression"]).toContain(each.use);
+      // (What is made up shows a known way of going wrong; it says nothing of how often the judge errs.)
+      if (each.source === "made up") expect(each.use).toBe("regression");
     }
   });
 });
