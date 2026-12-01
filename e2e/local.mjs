@@ -560,7 +560,7 @@ const scenarios = {
       const w = await groupWorld(base, stood);
       const eve = w.f.someone("eve");
       const pub = w.repo("site", false);
-      const [core, infra] = [w.repo("core", true, [eve]), w.repo("infra", true, [eve])];
+      const [core, infra, tools] = [w.repo("core", true, [eve]), w.repo("infra", true, [eve]), w.repo("tools", true, [eve])];
       const asEve = (each) => each.credential.kind === "user" && each.credential.account === eve.account;
       // (a) The earlier work has ended: going on, with a private one added, asks her to authorise, then starts anew, lent.
       const first = await eve.says(`交给沙箱：克隆 ${pub.url}，读 README.md 里 marker: 后面的值，原样告诉我。`, { chat: w.chat });
@@ -607,8 +607,27 @@ const scenarios = {
         earlier_answered: Boolean(slowEnded),
       };
       // (Her card alone: shown to her in the group, or sent to her directly, as for any GitHub authorisation: see group-sandbox-first-auth.)
-      const ok = a.card_to.length === 1 && (a.card_to[0] === `only:${w.chat}:${eve.openId}` || a.card_to[0] === eve.openId) && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
-      return { ok, a, b, work: (await w.tasks()).map((each) => each.status) };
+      // (c) A line of three: the second waits behind the first (still running), the third behind the second, adding a
+      // private one she names. The third reads it with her authorisation once its turn comes, started anew.
+      await w.until(async () => (await w.tasks()).every((each) => !["running", "queued", "dispatching"].includes(each.status)), 300_000);
+      const ghC0 = stood.state.github.length;
+      const head = await eve.says(`交给沙箱：克隆 ${pub.url}，先在沙箱里运行 sleep 120，结束后再读 README.md 里 marker: 后面的值告诉我。`, { chat: w.chat });
+      if (!(await w.until(() => w.fetches(ghC0, pub.name).length > 0, 900_000))) return { ok: false, a, b, c: "the first of the line never cloned" };
+      const middle = await eve.says(`接着刚才那个还在跑的沙箱任务继续做（从它接着做）：在原来的工作区里再把 README.md 第一行原样告诉我。`, { chat: w.chat });
+      const second = await w.until(async () => (await w.tasks()).find((each) => each.status === "queued"), 180_000);
+      const ghC = stood.state.github.length;
+      const tail = await eve.says(`接着刚才那个正在排队的沙箱任务（第二个，ID ${second?.id ?? "?"}，从它接着做），再加上私有仓库 ${tools.url}：把两个仓库 README.md 里 marker: 后面的值都告诉我。`, { chat: w.chat });
+      const queuedTwo = await w.until(async () => (await w.tasks()).filter((each) => each.status === "queued").length >= 2, 180_000);
+      const resultC = await w.f.sent((each) => each.to === `reply:${tail}` && each.text.includes(tools.mark), 1_200_000);
+      const c = {
+        two_waiting_at_once: Boolean(queuedTwo),
+        result: Boolean(resultC),
+        private_with_her_token: w.fetches(ghC, tools.name).some(asEve),
+        private_otherwise: w.fetches(ghC, tools.name).filter((each) => !asEve(each)).length,
+        answers: { head: Boolean(stood.state.sent.find((each) => each.to === `reply:${head}`)), middle: Boolean(stood.state.sent.find((each) => each.to === `reply:${middle}`)) },
+      };
+      const ok = c.two_waiting_at_once && c.result && c.private_with_her_token && c.private_otherwise === 0 && a.card_to.length === 1 && (a.card_to[0] === `only:${w.chat}:${eve.openId}` || a.card_to[0] === eve.openId) && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
+      return { ok, a, b, c, work: (await w.tasks()).map((each) => each.status) };
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
