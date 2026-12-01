@@ -19,7 +19,7 @@
 import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
-import { type FeishuApp, registry } from "../registry";
+import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
 import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
@@ -57,8 +57,16 @@ export const feishuConnector: Connector = {
     }
     // Whether listening in a group may be turned on for this app's chats (#165). Off, it ends in every one.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "ambient" && path.length === 3 && method === "POST") {
-      const { allowed, default_on: defaultOn, backfill, cursor, announce } = await body();
+      const { allowed, default_on: defaultOn, backfill, cursor, announce, speak_default: speakDefault, goal } = await body();
       if (announce !== undefined && typeof announce !== "boolean") return json({ error: "announce must be true or false" }, 400);
+      // How proactive replies are set for the app (#165 step 2): on or off where a chat was not set apart, and the scope. On its own.
+      if (speakDefault !== undefined || goal !== undefined) {
+        if (allowed !== undefined || announce !== undefined || defaultOn !== undefined || backfill !== undefined || cursor !== undefined) return json({ error: "speak_default and goal go on their own" }, 400);
+        if (speakDefault !== undefined && typeof speakDefault !== "boolean") return json({ error: "speak_default must be true or false" }, 400);
+        if (goal !== undefined && goal !== null && (typeof goal !== "string" || goal.length > AMBIENT_GOAL_MAX)) return json({ error: `goal must be text of at most ${AMBIENT_GOAL_MAX} characters, or null for the built-in scope` }, 400);
+        const now = await registry(env).setFeishuAmbientSpeak(path[1], { speakDefault, goal });
+        return now === null ? json({ error: "unknown app" }, 404) : json(now);
+      }
       // (Whether turning on posts a card, on its own: nothing else about the app is changed.)
       if (allowed === undefined && announce !== undefined) {
         if (defaultOn !== undefined || backfill !== undefined || cursor !== undefined) return json({ error: "default_on, backfill and cursor go with allowed" }, 400);
@@ -77,11 +85,19 @@ export const feishuConnector: Connector = {
       if (!/^oc_[A-Za-z0-9_-]{1,100}$/.test(path[3])) return json({ error: "not a chat id" }, 400);
       if (method === "GET") {
         const state = await registry(env).chatAmbient(path[1], path[3]);
+        const config = state ? await registry(env).ambientConfig(path[1], path[3]) : null;
         // (Whether turning on is done: the group told and its Brain on; and how far each step got, for an operator finishing one cut short.)
-        return json(state ? { on: state.on, ready: state.on && state.announced_gen === state.gen && state.ready_gen === state.gen, gen: state.gen, by: state.by, at: state.at, retention_ms: state.retention_ms, announced_gen: state.announced_gen, ready_gen: state.ready_gen, cleared_gen: state.cleared_gen, decided: state.decided, announce: state.announce } : { on: false });
+        return json(state ? { on: state.on, ready: state.on && state.announced_gen === state.gen && state.ready_gen === state.gen, gen: state.gen, by: state.by, at: state.at, retention_ms: state.retention_ms, announced_gen: state.announced_gen, ready_gen: state.ready_gen, cleared_gen: state.cleared_gen, decided: state.decided, announce: state.announce, ...(config ? { speak: config.speak, speak_since: config.since, goal: config.goal } : {}) } : { on: false });
       }
       if (method !== "POST") return json({ error: "GET or POST" }, 405);
-      const { on, retention_hours: hours } = await body();
+      const { on, retention_hours: hours, speak } = await body();
+      // Proactive replies in this chat, apart from the app's default (null: as the app has it), on their own.
+      if (speak !== undefined && (on !== undefined || hours !== undefined)) return json({ error: "speak goes on its own, not with on or retention_hours" }, 400);
+      if (speak !== undefined) {
+        if (speak !== null && typeof speak !== "boolean") return json({ error: "speak must be true, false or null" }, 400);
+        const now = await registry(env).setChatSpeak(path[1], path[3], speak);
+        return now === null ? json({ error: "recording was never turned on in this chat" }, 404) : json({ speak: now.speak, speak_since: now.since, goal: now.goal });
+      }
       if (typeof on !== "boolean") return json({ error: "give on: true or false" }, 400);
       if (hours !== undefined && (typeof hours !== "number" || !Number.isInteger(hours))) return json({ error: "retention_hours must be a whole number of hours" }, 400);
       if (!on) {
