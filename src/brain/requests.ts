@@ -666,7 +666,9 @@ export class Requests implements Wakes {
         if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice("notAuthorised", now.session_id), undefined, undefined, { target: now.target });
         return drop();
       }
-      if (!changed && (answer.state !== "holds" || !(answer.since < now.until))) {
+      // (Taken up on the tool's look only while it is still in time as it is taken up: the look may have taken a while.)
+      const going = changed && Date.now() < now.until;
+      if (!going && (answer.state !== "holds" || !(answer.since < now.until))) {
         if (Date.now() >= now.until) {
           this.endRequest(id, "expired", "it was not done in time");
           tell("underWayOver");
@@ -681,7 +683,7 @@ export class Requests implements Wakes {
       const callId = `resume_${runId.replace(/-/g, "")}`;
       // (Taken up on the tool's word now rather than on what it waited for: that no longer stands for it, and nothing is
       // held to it from here on. The call made again is settled by the tool, as any call is.)
-      this.#s.sql.exec("UPDATE continuations SET status = 'resuming', run_id = ?, call_id = ?, claimed_at = ?, condition = CASE WHEN ? THEN '' ELSE condition END WHERE id = ?", runId, callId, Date.now(), changed ? 1 : 0, id);
+      this.#s.sql.exec("UPDATE continuations SET status = 'resuming', run_id = ?, call_id = ?, claimed_at = ?, condition = CASE WHEN ? THEN '' ELSE condition END WHERE id = ?", runId, callId, Date.now(), going ? 1 : 0, id);
       // Whose request it is, worked out again from what they wrote, not remembered.
       const basis = this.basis(runId);
       // And it has to be the person it was kept for.

@@ -52,6 +52,8 @@ const world = {
   searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
   gitDown: false,
+  /** How long git takes to answer a stranger's look, where a test says (ms). */
+  gitSlow: 0,
   appDown: false,
   issues: [] as { repo: string; number: number; html_url: string; title: string; body: string; user: { id: number }; state?: string; state_reason?: string }[],
   /** Repositories one account in particular cannot see (whatever the others can), as "owner/name:account". */
@@ -245,6 +247,7 @@ function installWorld() {
     }
     // Git, asked as a stranger would: only what anyone may read is there.
     const git = url.host === "github.com" ? /^\/([^/]+\/[^/]+?)\.git\/info\/refs$/.exec(url.pathname) : null;
+    if (git && world.gitSlow > 0) await new Promise((done) => setTimeout(done, world.gitSlow));
     if (git) return world.gitDown ? new Response("", { status: 503 }) : world.repos.get(git[1].toLowerCase())?.private === false ? new Response("refs") : new Response("", { status: 401 });
     if (url.host !== "api.github.com") throw new Error(`unexpected fetch to ${url.href}`);
     // The App asks for a token of one installation, for one repository: only where that installation covers it.
@@ -5832,4 +5835,27 @@ describe("a request that waits, asked again as things are now", () => {
     expect(await statusOf(hers.stub, request)).toEqual({ status: "waiting", condition });
     expect(ann.directly("interactive")).toHaveLength(cards);
   });
+
+  it("is not taken up where its time ran out while the tool was being asked, however that came out (review of 83aa27c)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const { hers, request, subject } = await keptOnLink(ann);
+    // Public now, so the look would go ahead; but the look takes longer than the time the request has left.
+    world.repos.get(PRIVATE)!.private = false;
+    world.gitSlow = 600;
+    await runInDurableObject(hers.stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE continuations SET until = ? WHERE id = ?", Date.now() + 200, request));
+    // (Replies for a run that carries it on, were it taken up: none should be.)
+    const left = model.remaining();
+    model.replies(...done("开始看了"));
+    try {
+      await hers.stub.conditionReported("feishu", subject, "slow");
+      await rest(hers.stub);
+    } finally {
+      world.gitSlow = 0;
+      world.repos.get(PRIVATE)!.private = true;
+    }
+    expect((await statusOf(hers.stub, request)).status).toBe("expired");
+    expect(await tasksOf(hers.stub)).toEqual([]);
+    model.keep(left);
+  }, 20_000);
 });
