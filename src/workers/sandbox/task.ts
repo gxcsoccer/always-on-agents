@@ -161,7 +161,7 @@ export interface TaskState {
       incomplete: number;
       /** Each search by itself (the same query, sorted and paged the same way): which of its pages were read, whether one of them was its last, whether any was not complete. No more than a few dozen are told apart; `others` says there were more. */
       /** `cut`: GitHub found more than it gives, so its pages are not all there is. `unsure`: more pages were read than are kept track of, so it cannot be told that none was left out. */
-      each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true }>;
+      each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true; repo?: string }>;
       others?: true;
     };
     other: { by_status: Record<string, number> };
@@ -1094,6 +1094,15 @@ export class TaskSandbox extends DurableObject<Env> {
     return (await this.#tenant("read", source.right)) ?? (by === "git" && !this.env.GITHUB_APP_ID && !this.env.GITHUB_APP_PRIVATE_KEY ? this.#tenant("write", source.right) : undefined);
   }
 
+  /**
+   * What this task is on (owner/name, lower case, the first first), and whether it reads with a person's own
+   * authorisation: whether or not it has ended, for preparing work that is to go on from it (see github-lend.ts).
+   */
+  async workedOn(): Promise<{ lent: boolean; repositories: string[] } | null> {
+    const state = this.#state();
+    return state ? { lent: state.lend !== undefined, repositories: [state.repository, ...(state.others ?? [])].map((each) => repositoryNamed(each ?? "")).filter((each) => each !== "") } : null;
+  }
+
   /** Whether a repository of this task's is read with a person's own authorisation (so only what that is lent for, on the API). */
   async lentToPerson(repo: string): Promise<boolean> {
     return this.#plan().repos[repo]?.by === "person";
@@ -1168,7 +1177,7 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** What the proxy saw of one read of GitHub's API. `status` 0: it was never answered. */
-  async noteGithubRead(kind: "search" | "other", status: number, seen: { incomplete?: boolean; read?: boolean; more?: boolean; none?: boolean; of?: string; page?: number; cut?: boolean; rejected?: boolean }): Promise<void> {
+  async noteGithubRead(kind: "search" | "other", status: number, seen: { incomplete?: boolean; read?: boolean; more?: boolean; none?: boolean; of?: string; page?: number; cut?: boolean; rejected?: boolean; repo?: string }): Promise<void> {
     const state = this.#state();
     if (!state) return;
     const reads = state.github_reads ?? { search: { by_status: {}, read: 0, more: 0, none: 0, incomplete: 0 }, other: { by_status: {} } };
@@ -1180,7 +1189,8 @@ export class TaskSandbox extends DurableObject<Env> {
       const each = (reads.search.each ??= {});
       if (!(seen.of in each) && Object.keys(each).length >= MAX_SEARCHES_TOLD_APART) reads.search.others = true;
       else {
-        const one = (each[seen.of] ??= { pages: [], last: false, incomplete: false });
+        // (Of which repository: what it shows is of that one alone.)
+        const one = (each[seen.of] ??= { pages: [], last: false, incomplete: false, ...(seen.repo ? { repo: seen.repo } : {}) });
         if (!one.pages.includes(seen.page ?? 1)) {
           if (one.pages.length < MAX_PAGES_KEPT) one.pages.push(seen.page ?? 1);
           else one.unsure = true;

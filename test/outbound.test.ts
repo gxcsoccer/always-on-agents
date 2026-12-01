@@ -670,6 +670,8 @@ describe("GitHub's API over the proxy", () => {
     expect(await (await send(search("nothing like it"))).json()).toEqual({ total_count: 0, incomplete_results: false, items: [] });
     // Which search each page was of, and which page: the same search for the pages of "dst", another for the other words.
     const pages = await recorded("searchPage");
+    // (Each said to be of the repository searched: what it shows is of that one alone.)
+    expect(new Set(pages.map((each: any) => each.repo))).toEqual(new Set(["acme/demo"]));
     expect(pages.map((each: any) => [each.of.split("\n")[0], each.page, each.more])).toEqual([["repo:acme/demo dst", 1, true], ["repo:acme/demo dst", 2, false], ["repo:acme/demo dst", 3, false], ["repo:acme/demo dst", 1, false], ["repo:acme/demo nothing like it", 2, false], ["repo:acme/demo common word", 1, false], ["repo:acme/demo nothing like it", 1, false]]);
     // The first page, with more after it; the last; and one that was all there is and held nothing.
     expect(await recorded("noteGithubRead")).toEqual([

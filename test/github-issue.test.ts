@@ -3057,7 +3057,14 @@ describe("doing for a person what they asked to have done once some work has bee
     expect((await tried(undefined)).error).toContain("made no search of the repository's issues that was read");
     expect(world.writes).toHaveLength(before);
     // One search, read from its first page to its last, with nothing found: opened, as her.
+    // A search of another repository of the work's, read whole: no evidence of this one (review of 4714843, 3).
+    expect((await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/elsewhere 时区": { pages: [1], last: true, incomplete: false, repo: "acme/elsewhere" } } }, other: { by_status: {} } })).error).toContain("made no search of the repository's issues that was read");
+    expect(world.writes).toHaveLength(before);
     expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区 内部代号": { pages: [1], last: true, incomplete: false } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    expect(world.writes).toHaveLength(before + 1);
+    // (And one said to be of this repository: the same.)
+    expect(await tried({ search: { by_status: { "200": 1 }, read: 1, more: 0, none: 1, incomplete: 0, each: { "repo:acme/core 时区": { pages: [1], last: true, incomplete: false, repo: PRIVATE } } }, other: { by_status: {} } })).toMatchObject({ created: true });
+    world.writes.pop();
     expect(world.writes).toHaveLength(before + 1);
     expect(world.writes.at(-1)).toMatchObject({ repo: PRIVATE });
     // (What was searched for is not kept with the event: only that a search was made, and how it fared.)
@@ -3827,6 +3834,42 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect((again as { record: PersonLend }).record.repo).toBe(PRIVATE);
   });
 
+  it("prepares going on from work still under way as it would once it has ended: a private one added is lent the asker's (review of 4714843, 1)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    const stub = (env as any).TASKS.getByName(earlier);
+    await stub.start({ id: earlier, repository: url(PUBLIC) });
+    await stub.configure({ running: true });
+    const prepared = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 7, text: `接着看，加上 ${PRIVATE}，还有 ${PUBLIC}` }] }));
+    expect(prepared).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
+  });
+
+  it("takes as named by the asker only what their own words name, not what earlier work of theirs was on (review of 4714843, 2)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
+    // Going on with nothing of theirs naming it: refused, and the refusal says which to have them name.
+    const unnamed = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(unnamed).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
+    // Named in their own words of the last day (or the message they replied to): as ever.
+    const named = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }));
+    expect(named).toMatchObject({ kind: "bound" });
+  });
+
+  it("goes on anonymously, anew, from work that read with the asker's authorisation where every repository is now public (review of 4714843, 4)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const url = (repo: string) => `https://github.com/${repo}`;
+    const earlier = `task-${Math.random().toString(36).slice(2)}`;
+    await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC), lend: { v: 1, kind: "github-person" } });
+    const prepared = await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, options: {} }));
+    expect(prepared).toMatchObject({ kind: "ordinary", note: expect.stringContaining("started as new work") });
+  });
+
   describe("in a group chat of the organisation's own (RFC #170)", () => {
     const OTHER = "acme/infra";
     const CHAT = "oc_lend_group";
@@ -4449,6 +4492,29 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(kept.status).toBe("failed");
       expect(kept.result).not.toContain("时区");
       expect(JSON.stringify(await rowsOf(alone.stub, "SELECT text FROM inbox WHERE source = 'worker'"))).not.toContain("时区");
+    });
+
+    it("puts work going on from work still under way, with a private one added, after it lent the asker's: started anew once that ends (review of 4714843, 1)", async () => {
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看它的构建。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PUBLIC} 的构建`);
+      const first = toolOutputs().at(-1).work_id as string;
+      // (Still under way, as the real task is: nothing left yet to go on from.)
+      await (env as any).TASKS.getByName(first).configure({ running: true });
+      model.replies([call("hand_over", { worker: "sandbox", title: "一起看", brief: "再加上私有的一起看。", continue_from: first, repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await alone.says(`接着看，把 ${PRIVATE} 也加上`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "queued", note: expect.stringContaining("started as new work") });
+      expect(await startsOf(next.work_id)).toEqual([]);
+      // The one before it ends well: this one is started, lent theirs, on both, with nothing of what was left.
+      await (env as any).TASKS.getByName(first).configure({});
+      model.replies([say("")], [say("")], [say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "构建正常。" });
+      await rest(alone.stub);
+      const [start] = await startsOf(next.work_id);
+      expect(start?.args).toMatchObject({ repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }) });
+      expect(start.args.seed).toBeUndefined();
     });
 
     it("takes in what the work came to while the authorisation stands", async () => {

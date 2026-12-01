@@ -366,7 +366,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     const first = (url.searchParams.get("page") ?? "1") === "1";
     // Which search it was a page of: the same query, sorted and cut into pages the same way. So that it can be told, of each search, whether it was read to its end.
     const of = ["q", "sort", "order", "per_page"].map((name) => target.searchParams.get(name) ?? "").join("\n");
-    await this.#task.noteGithubRead(kind, answer.status, { incomplete, read: true, more, none: first && !incomplete && !more && items.length === 0 && found.total_count === 0, of, page: Number(url.searchParams.get("page") ?? "1") || 1, cut: typeof found.total_count === "number" && found.total_count > SEARCH_GIVES_AT_MOST });
+    await this.#task.noteGithubRead(kind, answer.status, { incomplete, read: true, more, none: first && !incomplete && !more && items.length === 0 && found.total_count === 0, of, page: Number(url.searchParams.get("page") ?? "1") || 1, repo: own, cut: typeof found.total_count === "number" && found.total_count > SEARCH_GIVES_AT_MOST });
     const { total_count: total, ...rest } = found;
     return passed(answer, JSON.stringify({ ...rest, ...(mixed ? {} : { total_count: total }), incomplete_results: incomplete, items }));
   }

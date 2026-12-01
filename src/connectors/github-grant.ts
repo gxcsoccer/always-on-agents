@@ -1165,9 +1165,11 @@ function receipt(op: Op, name = op.repo): Record<string, unknown> | undefined {
 }
 
 /** Why what was counted of some work's searches of issues does not show that it looked through them all; nothing where it does. */
-function unsearched(reads: unknown): string | undefined {
-  const search = (reads as { search?: { each?: Record<string, { pages?: unknown; last?: unknown; incomplete?: unknown }>; others?: unknown } } | undefined)?.search;
-  const each = Object.values(search?.each ?? {});
+function unsearched(reads: unknown, repo: string): string | undefined {
+  const search = (reads as { search?: { each?: Record<string, { pages?: unknown; last?: unknown; incomplete?: unknown; repo?: unknown }>; others?: unknown } } | undefined)?.search;
+  // Only searches of that very repository show anything of it: work on several may have searched another. (One that does
+  // not say which was made by work on one repository, before it was said: of that one.)
+  const each = Object.values(search?.each ?? {}).filter((one) => one.repo === undefined || one.repo === repo);
   // A search that was refused, or failed, or was never answered is in no page that was read: it
   // is in the count of how the searches were answered. One such, and it was not all looked
   // through, whatever GitHub's reason (it answers 422 for what may not be seen, too). Only a
@@ -1276,7 +1278,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       // not by what the worker says: there was a search; every one was complete and read from
       // its first page to its last. Anything short of that is "could not find out".
       if (kind === "issue" && context.after.only_if === "if_none_found") {
-        const short = unsearched((context.after.seen as { github_reads?: unknown } | undefined)?.github_reads);
+        const short = unsearched((context.after.seen as { github_reads?: unknown } | undefined)?.github_reads, repo);
         if (short) return { error: `the work ${short}, so it has not shown that there is no such issue; nothing was created. Tell the person what it did find and that it could not be found out whether there is one already; they can ask again` };
       }
     }

@@ -344,9 +344,10 @@ export class Tasks implements Wakes {
     // (see Worker.prepareStart). It may ask others, which takes time: so it comes first, and
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
     // run) is looked at once it is back, with nothing awaited before the task is written.
-    let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown>; note?: string } | undefined;
-    // (What the worker said of it for the model, as it looked at it: told with how it stands.)
-    const answer = (row: Row) => (bound?.note ? { ...this.#told(row), note: bound.note } : this.#told(row));
+    let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
+    /** What the worker said of it for the model, as it looked at it: told with how it stands. */
+    let said: string | undefined;
+    const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
       offered.accepts?.(mine, scope);
@@ -389,6 +390,7 @@ export class Tasks implements Wakes {
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
+      if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
 
       if (prepared.kind === "bound") {
         // (Something may be named to follow work that is bound, as any other: it is done by the run that brings the
@@ -408,7 +410,7 @@ export class Tasks implements Wakes {
         const now = asked();
         const shared = prepared.shared === true;
         if (!shared && (by === null || now.length !== 1 || now[0] !== by || (actor !== undefined && actor.person !== by))) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
-        bound = { record: kept, by, shared, options: mine, ...(typeof prepared.note === "string" ? { note: prepared.note } : {}) };
+        bound = { record: kept, by, shared, options: mine };
       }
       // Work that goes on from work bound to something of the conversation's is bound to the same, as it was kept with
       // that work: lent under it and no other, and what it says is said only while it stands.

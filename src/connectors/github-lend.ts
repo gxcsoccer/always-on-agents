@@ -134,21 +134,30 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
  * Otherwise as ever: what it goes on from is the worker's to look at.
  */
 async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], from: string, asked: string[]): Promise<Prepared> {
-  const left = await env.TASKS.getByName(from).snapshot().catch(() => null);
-  if (!left) return ORDINARY;
-  const earlier = ("lent" in left ? left.repositories : [left.repository, ...(left.others ?? [])]).map(nameOf).filter((each) => each !== "");
+  // (What it is on, also while it is still under way: work put after it is prepared now, and started only once it ends.)
+  const on = await (async () => env.TASKS.getByName(from).workedOn())().catch(() => null);
+  if (!on) return ORDINARY;
+  const earlier = on.repositories.map(nameOf).filter((each) => each !== "");
   const union = [...new Set([...earlier, ...asked])];
   const added = union.filter((each) => !earlier.includes(each));
-  if (!("lent" in left) && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
-  const prepared = await personForStart(env, about, union, earlier);
-  return prepared.kind === "bound" ? { ...prepared, note: FRESH } : prepared;
+  if (!on.lent && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
+  // Read with the asker's own authorisation from here on: only for repositories their own words name (what they said, the
+  // message they replied to, their words of the last day), as for any work. That earlier work of theirs was on one does
+  // not say they meant it to be read so: it may have been read under a chat's link, or as anyone would. (Those anyone
+  // may read need no naming: they are read as anyone would, also in a chat.)
+  const prepared = await personForStart(env, about, union, true);
+  if (prepared.kind === "bound") return { ...prepared, note: FRESH };
+  // Every one anyone may read after all, of work that read with the asker's: started anew as anyone would read them.
+  return prepared.kind === "ordinary" && on.lent ? { kind: "ordinary", note: FRESH_PUBLIC } : prepared;
 }
 
 const FRESH =
   "This is started as new work, not from what the earlier piece left: it reads with the asker's own GitHub authorisation, and work that does keeps no files. It is on every repository the earlier piece was on, and those newly asked for. Say so to them if it matters, and put in the brief what it needs to know from before.";
+const FRESH_PUBLIC =
+  "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
 
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], theirs: string[] = []): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], namedOnlyWhereLent = false): Promise<Prepared> {
   const { scope, actor } = about;
   const group = scope.kind === "chat";
   if ((scope.kind !== "user" && !group) || !actor) return ORDINARY;
@@ -162,11 +171,15 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repositories are the person's to say: each named whole in their own words.
   const said = [...actor.said, ...actor.recent];
-  // (Those of earlier work of theirs that this goes on from count as named by them: it was asked for by them.)
-  const named = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (theirs.includes(repo) ? { ref: said[0]?.ref ?? 0, text: "" } : undefined));
+  const named = await Promise.all(repos.map(async (repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (namedOnlyWhereLent && (await anyoneReads(repo)) === true ? { ref: 0, text: "" } : undefined)));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
-  if (named.some((each) => each === undefined)) return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;
+  if (named.some((each) => each === undefined)) {
+    const unnamed = repos.filter((_repo, at) => named[at] === undefined);
+    // (Going on from earlier work: said which, so that the person can be asked for just those.)
+    if (namedOnlyWhereLent) return refused(`to go on from that earlier piece of work it has to read ${unnamed.join(", ")} with the asker's own GitHub authorisation, and they have not named ${unnamed.length > 1 ? "these" : "it"} themselves here; nothing was started. Ask them to say ${unnamed.length > 1 ? "each one" : "it"} (as owner/name or by its address), then hand it over again`);
+    return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;
+  }
   // First, for every one alike, what a stranger could find out: one anyone may read needs nothing, wherever it is asked.
   const open = await Promise.all(repos.map((repo) => anyoneReads(repo)));
   if (open.every((each) => each === true)) return ORDINARY;

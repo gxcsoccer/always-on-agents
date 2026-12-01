@@ -980,8 +980,12 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     expect(await sandboxWorker.start!(envOf(left), { ...work, id: "anew-added", options: { repositories: ["https://github.com/acme/infra"] } } as never)).toEqual({ state: "started" });
     expect(starts.at(-1)).toMatchObject({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"], lend });
     expect(starts.at(-1).seed).toBeUndefined();
-    // Earlier work that read with theirs, and nothing lent now (as preparation never leaves it): not gone on from.
-    expect(await sandboxWorker.start!(envOf({ lent: true, repositories: ["https://github.com/acme/core"] }), { ...work, lend: undefined, id: "anew-unlent", options: {} } as never)).toMatchObject({ state: "refused" });
+    // Earlier work that read with theirs, and nothing lent now (every one public now, as its preparation found): started
+    // anew all the same, in an empty sandbox, read as anyone would. (Refused at 4714843: review of 4714843, 4.)
+    expect(await sandboxWorker.start!(envOf({ lent: true, repositories: ["https://github.com/acme/core"] }), { ...work, lend: undefined, id: "anew-unlent", options: {} } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1)).toMatchObject({ repository: "https://github.com/acme/core", plan: { repos: { "acme/core": { by: "anyone" } }, push: false } });
+    expect(starts.at(-1).seed).toBeUndefined();
+    expect(starts.at(-1).lend).toBeUndefined();
   });
 
   it("goes on with the first alone, after work on it and another, in a chat linked to the first: never under the link", async () => {

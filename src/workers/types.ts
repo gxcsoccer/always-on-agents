@@ -39,7 +39,7 @@ export interface Actor {
  * checks as it reads it: the Brain only keeps it.
  */
 export type Prepared =
-  | { kind: "ordinary" }
+  | { kind: "ordinary"; note?: string }
   | { kind: "refused"; reason: string }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
