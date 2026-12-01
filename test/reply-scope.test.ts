@@ -278,3 +278,43 @@ describe("after Codex's second review of #199: the decision on record is what ev
     expect(Number(spent)).toBe(45);
   });
 });
+
+describe("after Codex's third review of #199", () => {
+  const audits = (stub: any) => rows(stub, "SELECT action FROM audit WHERE action = 'reply_scope.changed'");
+  const receipts = async (stub: any) => (await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'reply-scope:%'")).map((each: any) => String(each.text));
+
+  it("answers a decision on record also where this Brain was told since that recording is off", async () => {
+    const { app, chat, stub } = await recorded();
+    const now = await registry().ambientConfig(app, chat);
+    await registry().decideChatGoal(app, chat, "om_decided_off", { action: "set", goal: "只聊排期" }, now, "ou_ann");
+    const ended = await registry().disableChatAmbient(app, chat);
+    await stub.ambient({ on: false, gen: ended.gen, retention_ms: AMBIENT_RETENTION_MS }, []);
+    model.replies([call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "以后只聊排期", { id: "om_decided_off" }));
+    await wake(stub);
+    expect(await receipts(stub)).toEqual([expect.stringMatching(/只聊排期/)]);
+    expect(await audits(stub)).toHaveLength(1);
+  });
+
+  it("does not say it was done, nor record it, where the group could not be told", async () => {
+    const { app, stub } = await recorded();
+    model.replies([call("reply_scope_set", {})], [say(JSON.stringify({ action: "set", goal: "只聊部署" }))], [say("")]);
+    // (A message with nowhere to answer: telling the group cannot be put in the outbox.)
+    await stub.ingest({ ...mention(app, "以后只聊部署"), reply_to: undefined });
+    await wake(stub);
+    expect(outputs().at(-1).error).toBeDefined();
+    expect(await audits(stub)).toHaveLength(0);
+  });
+
+  it("counts what a call spent also where its answer did not come whole", async () => {
+    const { app, chat, stub } = await recorded();
+    model.replies([call("reply_scope_set", {})]);
+    model.fails(200, JSON.stringify({ status: "incomplete", output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }));
+    model.replies([say("")]);
+    await stub.ingest(mention(app, "以后只聊部署"));
+    await wake(stub);
+    expect(await registry().ambientConfig(app, chat)).toMatchObject({ goal: null });
+    const spent = (await rows(stub, "SELECT value FROM meta WHERE key = ?", `tokens:${new Date().toISOString().slice(0, 10)}`))[0]?.value;
+    expect(Number(spent)).toBe(45);
+  });
+});

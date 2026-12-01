@@ -131,8 +131,8 @@ export async function structured(request: { baseUrl: string; apiKey: string; mod
   const text = await response.text();
   if (!response.ok) throw new ModelError(`model returned ${response.status}: ${text.slice(0, 500)}`, response.status, response.status === 429 || response.status >= 500);
   const body = JSON.parse(text) as { status?: string; output?: Item[]; usage?: any };
-  if (body.status !== "completed" || !Array.isArray(body.output)) throw new ModelError(`model response was ${body.status}`, 200, false);
-  const said = body.output.map(messageText).join("");
+  // (An answer that did not come whole is no answer; what it spent is said all the same.)
+  const said = body.status === "completed" && Array.isArray(body.output) ? body.output.map(messageText).join("") : "";
   // (What it answered is the caller's to judge; what it spent is said either way, to be counted.)
   let value: unknown;
   try {

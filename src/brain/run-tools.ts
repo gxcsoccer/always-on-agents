@@ -520,7 +520,7 @@ export class RunTools {
       replyScopeSet: async () => {
         // Decided where it is carried out, as for any tool a run may not have: this chat, recording on, and this run's
         // own request, mentioning the agent, by the one person who made it (and nothing else of the conversation).
-        const asker = this.#s.scope().kind === "chat" && this.#b.sideChat.listening() ? this.#b.scopeAsker(run.id) : undefined;
+        const asker = this.#s.scope().kind === "chat" ? this.#b.scopeAsker(run.id) : undefined;
         if (!asker) throw new Error('there is no tool "reply_scope_set" in this run');
         const chat = this.#s.scope().id;
         const kept = registry(this.#b.env);
@@ -530,7 +530,8 @@ export class RunTools {
         if (decided && decided.person !== asker.person) throw new Error("that request was someone else's: nothing is answered from it here");
         const again = decided !== null;
         if (!decided) {
-          const now = await kept.ambientConfig(asker.app, chat);
+          // (Whether recording is on, here as told and in the registry, bears on a new decision only.)
+          const now = this.#b.sideChat.listening() ? await kept.ambientConfig(asker.app, chat) : null;
           if (!now?.on) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
           // (What the call spent is counted whatever it answered: it is judged only after.)
           const answer = await this.#b.charged(async () => {
@@ -540,12 +541,15 @@ export class RunTools {
           if (answer === "spent") throw new Error("today's allowance for this conversation is used up, so their words could not be worked out; nothing was changed");
           decided = await kept.decideChatGoal(asker.app, chat, asker.message, scopeChangeOf(answer), now, asker.person);
         }
-        // Told, and recorded, once for the message: from what was decided.
+        // Told, and recorded, once for the message, from what was decided, as one write: where the group cannot be
+        // told, that is thrown, and nothing is said to have been done or recorded.
         const idem = `reply-scope:${asker.source}:${asker.message}`;
-        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length === 0) {
-          if (decided.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: decided.action });
-          this.#b.outbox.notify(idem, run.session_id, run.id, scopeLine(decided.outcome, decided.shown, /[\u4e00-\u9fff]/.test(asker.words)));
-        }
+        const answer = decided;
+        this.#s.transaction(() => {
+          if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return;
+          this.#b.outbox.enqueue(idem, run.session_id, run.id, scopeLine(answer.outcome, answer.shown, /[\u4e00-\u9fff]/.test(asker.words)));
+          if (answer.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: answer.action });
+        });
         return { ok: decided.outcome !== "stale", changed: decided.outcome === "applied", scope: decided.shown ?? "default", ...(again ? { again: true } : {}), note: SETTLED_NOTE };
       },
       readHistory: (ask) => {
