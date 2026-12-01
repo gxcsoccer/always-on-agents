@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ORG, standins } from "./standins.mjs";
+import { ORG, PERSON_API, standins } from "./standins.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 /** The local secrets, read only when something is to be run. */
@@ -63,7 +63,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (
  * for Feishu and GitHub): the same Worker through e2e/entry.ts, which sends those services' calls to
  * them, with what the person-facing GitHub parts need set for this run, and no sandbox container.
  */
-async function start(stood, tries = 3) {
+async function start(stood, tries = 3, { app = false } = {}) {
   if (process.env.E2E_BASE && !stood) {
     const given = new URL(process.env.E2E_BASE);
     if (!["127.0.0.1", "localhost", "[::1]"].includes(given.hostname)) throw new Error("E2E_BASE has to be this machine (127.0.0.1, localhost or [::1])");
@@ -72,7 +72,7 @@ async function start(stood, tries = 3) {
   const port = await freePort();
   const state = mkdtempSync(join(tmpdir(), "aoa-e2e-"));
   const through = stood
-    ? ["e2e/entry.ts", "--enable-containers=false", ...Object.entries({ ...stood.vars, E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
+    ? ["e2e/entry.ts", ...(app ? [] : ["--enable-containers=false"]), ...Object.entries({ ...stood.vars, ...(app ? stood.appVars() : {}), E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
     : [];
   // (A port of its own for the inspector too: two runs at once otherwise both take the default one.)
   const child = spawn("pnpm", ["exec", "wrangler", "dev", ...through, "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -95,7 +95,7 @@ async function start(stood, tries = 3) {
       // again on other ports, a few times, and said so; anything else stops here.
       if (/Address already in use/.test(log) && tries > 1) {
         console.error(`(the Worker could not start: a port was taken; trying again on others)`);
-        return start(stood, tries - 1);
+        return start(stood, tries - 1, { app });
       }
       throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
     }
@@ -195,13 +195,8 @@ async function feishu(base, stood) {
       });
       return id;
     };
-    /** Asks for an issue alone with the agent, and authorises GitHub when invited, the whole way through the browser's pages. */
-    const authorises = async (repo) => {
-      const m = mark();
-      const asked = await says(`用我自己的 GitHub 账号在 ${repo} 开一个 issue，标题就写 ${m}，正文写：本地端到端验收。`);
-      // (This request's own invitation, by what it says the issue is: the stand-in keeps what every run was sent.)
-      const card = await sent((each) => each.type === "interactive" && each.text.includes(m) && /github\.com\/login\/oauth\/authorize/.test(each.text));
-      if (!card) throw new Error("no invitation to authorise GitHub");
+    /** Goes through GitHub's pages from an invitation card, as a browser would, and agrees. */
+    const consents = async (card) => {
       const authorize = new URL(/https:\/\/github\.com\/login\/oauth\/authorize[^"\\)\s]*/.exec(card.text)[0].replace(/\\u0026/g, "&"));
       const back = new URL(authorize.searchParams.get("redirect_uri"));
       if (back.origin !== PUBLIC) throw new Error(`sent back to ${back.origin}`);
@@ -211,15 +206,33 @@ async function feishu(base, stood) {
       if (!state || !confirm) throw new Error(`no page to confirm the account on: ${page.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 400)}`);
       const done = await local(`${base}/v1/github/oauth/confirm`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ state, confirm }) });
       if (!done.ok) throw new Error(`confirming the account: ${done.status}`);
+    };
+    /** Asks for an issue alone with the agent, and authorises GitHub when invited, the whole way through the browser's pages. */
+    const authorises = async (repo) => {
+      const m = mark();
+      const asked = await says(`用我自己的 GitHub 账号在 ${repo} 开一个 issue，标题就写 ${m}，正文写：本地端到端验收。`);
+      // (This request's own invitation, by what it says the issue is: the stand-in keeps what every run was sent.)
+      const card = await sent((each) => each.type === "interactive" && each.text.includes(m) && /github\.com\/login\/oauth\/authorize/.test(each.text));
+      if (!card) throw new Error("no invitation to authorise GitHub");
+      await consents(card);
       return { m, asked };
     };
-    return { openId, account, own, says, authorises };
+    return { openId, account, own, says, authorises, consents };
   };
   return {
     tenant,
+    app,
     sent,
     someone,
     link: (repo) => (stood.repo(repo), post(`tenants/${tenant}/github-repos`, { repo })),
+    /** An installation of the App is this tenant's. */
+    installed: (installation) => post(`tenants/${tenant}/github-installations`, { installation_id: installation }),
+    /** A group chat may have work done on a repository under the tenant's own credential (an operator's link). */
+    linkChat: (chat, repo) => post(`tenants/${tenant}/chat-repos`, { chat, repo }),
+    /** Someone's GitHub authorisation is taken away here (as they would by asking): work lent it is stopped. */
+    revoke: (person) => local(`${base}/v1/admin/github/grants/${tenant}/${app}/${ORG}/${person.openId}`, { method: "DELETE", headers: admin }).then((r) => r.status),
+    /** How a conversation stands, as the admin inspection shows it (its work among it). */
+    scope: (chat) => local(`${base}/v1/admin/scopes/${tenant}:chat:${chat}`, { headers: admin }).then((r) => r.json()),
   };
 }
 
@@ -236,6 +249,46 @@ async function waitFor(found, within = 120_000) {
 const confirmations = (stood, to, from = 0) => stood.state.sent.slice(from).filter((each) => each.to === to && each.type === "interactive" && String(each.content?.header?.title?.content ?? "").startsWith("确认在 GitHub 上"));
 /** Issues made on the stand-in GitHub in one repository. */
 const madeIn = (stood, repo) => stood.state.issues.filter((each) => each.repo === repo.toLowerCase());
+
+
+/**
+ * The world of a group-sandbox scenario (#188): a tenant whose App installation covers this run's repositories, an
+ * internal group chat, and the way to read what reached the stand-in GitHub. Private repositories have `members` who
+ * may read them; every README holds a mark of its own, so what the work read shows in what it says.
+ */
+async function groupWorld(base, stood) {
+  const f = await feishu(base, stood);
+  const t = f.tenant.slice(4);
+  const installation = String(700000 + Math.floor(Math.random() * 99999));
+  await f.installed(installation);
+  const chat = `oc_group_${t}`;
+  const repo = (name, hidden, members = []) => {
+    const full = `e2e/${name}-${t}`;
+    const m = mark();
+    stood.appRepo(full, { private: hidden, members: members.map((each) => each.account), installation, mark: m });
+    return { name: full, url: `https://github.com/${full}`, mark: m };
+  };
+  /** What reached the stand-in GitHub from the `from`th request on. */
+  const seen = (from = 0) => stood.state.github.slice(from);
+  /** git's fetch of a repository's contents (not the look at its refs a stranger's check makes), and with what. */
+  const fetches = (from, name) => seen(from).filter((each) => each.host === "github.com" && each.method === "POST" && new RegExp(`^/${name}(\\.git)?/git-upload-pack$`, "i").test(each.path));
+  const pushes = (from) => seen(from).filter((each) => each.host === "github.com" && (/git-receive-pack$/.test(each.path) || each.path.includes("receive-pack")));
+  /** Work in this chat, newest first, as the admin inspection lists it. */
+  const tasks = async () => (await f.scope(chat)).tasks ?? [];
+  const until = async (found, within = 600_000) => {
+    for (const end = Date.now() + within; Date.now() < end; await sleep(2_000)) {
+      const value = await found();
+      if (value) return value;
+    }
+    return undefined;
+  };
+  /** Things sent into the group (into it, under a message in it, or shown there to one person) from the `from`th on. */
+  const inGroup = (from) => stood.state.sent.slice(from).filter((each) => each.to === chat || each.to.startsWith("reply:") || each.to.startsWith(`only:${chat}:`));
+  const cards = (from) => stood.state.sent.slice(from).filter((each) => each.type === "interactive");
+  /** The invitation to authorise GitHub sent from the `from`th thing on. */
+  const invitation = (from) => f.sent((each) => stood.state.sent.indexOf(each) >= from && each.type === "interactive" && /github\.com\/login\/oauth\/authorize/.test(each.text), 300_000);
+  return { f, t, chat, installation, repo, seen, fetches, pushes, tasks, until, inGroup, cards, invitation };
+}
 
 /** Each scenario: the services it needs that are not on this machine, and what it checks. */
 const scenarios = {
@@ -355,6 +408,208 @@ const scenarios = {
       return { ok, ...result };
     },
   },
+  // Sandbox work in a group lent the asker's own GitHub authorisation (#188): the stand-ins with an App, and the sandbox container.
+  "group-sandbox-two-repos": {
+    needs: ["docker"],
+    stood: true,
+    app: true,
+    async run(base, stood) {
+      const w = await groupWorld(base, stood);
+      const ann = w.f.someone("ann");
+      const desk = w.repo("desk", true, [ann]);
+      const [core, infra] = [w.repo("core", true, [ann]), w.repo("infra", true, [ann])];
+      // Authorised once, alone with the agent (that request makes an issue of its own).
+      const { m } = await ann.authorises(desk.name);
+      if (!(await waitFor(() => madeIn(stood, desk.name).find((each) => each.title.includes(m))))) return { ok: false, authorised: "nothing made after authorising" };
+      const [sentFrom, ghFrom] = [stood.state.sent.length, stood.state.github.length];
+      const asked = await ann.says(`交给沙箱：把 ${core.url} 和 ${infra.url} 两个仓库一起克隆下来，读每个仓库 README.md 里 marker: 后面的值，原样告诉我两个值。`, { chat: w.chat });
+      const answer = await w.f.sent((each) => each.to === `reply:${asked}` && each.text.includes(core.mark) && each.text.includes(infra.mark), 900_000);
+      const asAnn = (each) => each.credential.kind === "user" && each.credential.account === ann.account;
+      const fetched = { core: w.fetches(ghFrom, core.name), infra: w.fetches(ghFrom, infra.name) };
+      const personApi = w.seen(ghFrom).filter((each) => each.host === "api.github.com" && asAnn(each));
+      const result = {
+        result_under_her_message: Boolean(answer),
+        link_or_other_cards_in_group: w.cards(sentFrom).length,
+        cloned_with_her_token: { core: fetched.core.some(asAnn), infra: fetched.infra.some(asAnn) },
+        cloned_otherwise: [...fetched.core, ...fetched.infra].filter((each) => !asAnn(each)).map((each) => each.credential.kind),
+        her_token_api_paths: [...new Set(personApi.map((each) => each.path))],
+        her_token_off_allowed_paths: personApi.filter((each) => !PERSON_API.some((allowed) => allowed.test(each.path))).map((each) => each.path),
+        installation_tokens_on_git: w.seen(ghFrom).filter((each) => each.host === "github.com" && each.credential.kind === "installation").length,
+        pushes: w.pushes(ghFrom).length,
+      };
+      const ok = result.result_under_her_message && result.link_or_other_cards_in_group === 0 && result.cloned_with_her_token.core && result.cloned_with_her_token.infra && result.cloned_otherwise.length === 0 && result.her_token_off_allowed_paths.length === 0 && result.installation_tokens_on_git === 0 && result.pushes === 0;
+      return { ok, ...result };
+    },
+  },
+  "group-sandbox-first-auth": {
+    needs: ["docker"],
+    stood: true,
+    app: true,
+    async run(base, stood) {
+      const w = await groupWorld(base, stood);
+      const bob = w.f.someone("bob");
+      const [core, infra] = [w.repo("core", true, [bob]), w.repo("infra", true, [bob])];
+      const [sentFrom, ghFrom] = [stood.state.sent.length, stood.state.github.length];
+      const asked = await bob.says(`交给沙箱：把 ${core.url} 和 ${infra.url} 两个仓库一起克隆下来，读每个仓库 README.md 里 marker: 后面的值，原样告诉我两个值。`, { chat: w.chat });
+      const card = await w.invitation(sentFrom);
+      if (!card) return { ok: false, invitation: "none" };
+      await sleep(5_000);
+      // Before authorising: the card was shown to him alone, and nothing else was sent anywhere.
+      const before = { cards: w.cards(sentFrom).map((each) => each.to), sent: stood.state.sent.slice(sentFrom).map((each) => `${each.type}->${each.to}${each.type === "interactive" ? "" : `: ${each.text.slice(0, 200)}`}`), work: (await w.tasks()).length, fetches: w.fetches(ghFrom, core.name).length + w.fetches(ghFrom, infra.name).length };
+      await bob.consents(card);
+      const answer = await w.f.sent((each) => each.to === `reply:${asked}` && each.text.includes(core.mark) && each.text.includes(infra.mark), 900_000);
+      await sleep(10_000);
+      const work = await w.tasks();
+      const asBob = (each) => each.credential.kind === "user" && each.credential.account === bob.account;
+      const result = {
+        card_to: before.cards,
+        sent_before_authorising: before.sent,
+        work_before_authorising: before.work,
+        fetched_before_authorising: before.fetches,
+        result_under_his_message: Boolean(answer),
+        cards_in_all: w.cards(sentFrom).length,
+        pieces_of_work: work.length,
+        work_status: work.map((each) => each.status),
+        cloned_with_his_token: w.fetches(ghFrom, core.name).some(asBob) && w.fetches(ghFrom, infra.name).some(asBob),
+      };
+      // The card is his alone: shown to him in the group, or sent to him directly (as every GitHub tool does), in which case the
+      // group is told only that, in the system's fixed words. No card in the group, nothing started, nothing read before.
+      const toHim = before.cards.length === 1 && (before.cards[0] === `only:${w.chat}:${bob.openId}` || before.cards[0] === bob.openId);
+      const groupTold = stood.state.sent.slice(sentFrom).filter((each) => each.type !== "interactive" && (each.to === w.chat || each.to.startsWith("reply:")) && stood.state.sent.indexOf(each) < stood.state.sent.indexOf(card));
+      const onlyNotice = before.sent.filter((each) => !each.startsWith("interactive")).every((each) => /授权卡片已私聊发你/.test(each)) && groupTold.length <= 1;
+      const ok = toHim && onlyNotice && before.work === 0 && before.fetches === 0 && result.result_under_his_message && result.cards_in_all === 1 && result.pieces_of_work === 1 && result.cloned_with_his_token;
+      return { ok, ...result };
+    },
+  },
+  "group-sandbox-revoke": {
+    needs: ["docker"],
+    stood: true,
+    app: true,
+    async run(base, stood) {
+      const w = await groupWorld(base, stood);
+      const cat = w.f.someone("cat");
+      const desk = w.repo("desk", true, [cat]);
+      const [core, infra] = [w.repo("core", true, [cat]), w.repo("infra", true, [cat])];
+      const { m } = await cat.authorises(desk.name);
+      if (!(await waitFor(() => madeIn(stood, desk.name).find((each) => each.title.includes(m))))) return { ok: false, authorised: "nothing made after authorising" };
+      const ghFrom = stood.state.github.length;
+      const asked = await cat.says(`交给沙箱：把 ${core.url} 和 ${infra.url} 两个仓库一起克隆下来，先在沙箱里运行 sleep 600，等它结束后再读两个 README.md 里 marker: 后面的值告诉我。`, { chat: w.chat });
+      const asCat = (each) => each.credential.kind === "user" && each.credential.account === cat.account;
+      const cloned = await w.until(() => w.fetches(ghFrom, core.name).some(asCat) && w.fetches(ghFrom, infra.name).some(asCat), 900_000);
+      if (!cloned) return { ok: false, cloned: "not both with her token", seen: w.seen(ghFrom).map((each) => `${each.method} ${each.path} ${each.credential.kind}`).slice(-10) };
+      // Running (asleep in the sandbox) with both cloned: the authorisation is taken away.
+      await sleep(15_000);
+      const [revokedAt, sentAt, ghAt] = [Date.now(), stood.state.sent.length, stood.state.github.length];
+      const status = await w.f.revoke(cat);
+      const stopped = await w.until(async () => (await w.tasks()).find((each) => ["failed", "cancelled", "lost", "succeeded"].includes(each.status)), 300_000);
+      await sleep(30_000);
+      const after = w.seen(ghAt);
+      const repos = [core.name, infra.name];
+      const result = {
+        revoke_status: status,
+        work: stopped ? { status: stopped.status, reason: stopped.result } : "still running",
+        her_token_after: after.filter(asCat).map((each) => each.path),
+        anonymous_to_her_repos_after: after.filter((each) => each.credential.kind === "none" && repos.some((name) => each.path.toLowerCase().includes(name))).map((each) => `${each.method} ${each.path}`),
+        posted_after: stood.state.sent.slice(sentAt).map((each) => `${each.type}->${each.to}: ${each.text.slice(0, 120)}`),
+        result_under_her_message: Boolean(stood.state.sent.find((each) => each.to === `reply:${asked}` && each.text.includes(core.mark))),
+        seconds_to_stop: stopped ? Math.round((Date.now() - revokedAt) / 1000) - 30 : null,
+      };
+      // (She may be told that the work stopped and why; nothing it read is said: neither mark appears anywhere after.)
+      const leaked = stood.state.sent.slice(sentAt).filter((each) => each.text.includes(core.mark) || each.text.includes(infra.mark)).length;
+      const ok = status === 200 && stopped?.status === "failed" && /no longer stands/.test(String(stopped?.result ?? "")) && result.her_token_after.length === 0 && result.anonymous_to_her_repos_after.length === 0 && leaked === 0 && !result.result_under_her_message;
+      return { ok, ...result };
+    },
+  },
+  "group-sandbox-linked-public": {
+    needs: ["docker"],
+    stood: true,
+    app: true,
+    async run(base, stood) {
+      const w = await groupWorld(base, stood);
+      const dan = w.f.someone("dan");
+      const [a, b] = [w.repo("site", false), w.repo("docs", false)];
+      await w.f.linkChat(w.chat, a.name);
+      const ghFrom = stood.state.github.length;
+      const first = await dan.says(`交给沙箱：把 ${a.url} 和 ${b.url} 两个仓库一起克隆下来，读每个仓库 README.md 里 marker: 后面的值，原样告诉我两个值。`, { chat: w.chat });
+      const one = await w.f.sent((each) => each.to === `reply:${first}` && each.text.includes(a.mark) && each.text.includes(b.mark), 900_000);
+      if (!one) return { ok: false, first: "no result" };
+      await w.until(async () => (await w.tasks()).every((each) => each.status === "succeeded"), 120_000);
+      const second = await dan.says(`接着刚才那个沙箱任务继续做（从它接着做），这次只看 ${a.url}：在原来的工作区里把它 README.md 的第一行原样告诉我。`, { chat: w.chat });
+      const two = await w.f.sent((each) => each.to === `reply:${second}` && each.text.includes(a.name.split("/")[1]), 900_000);
+      await sleep(5_000);
+      const work = await w.tasks();
+      const installed = w.seen(ghFrom).filter((each) => each.credential.kind === "installation");
+      const result = {
+        first_result: Boolean(one),
+        second_result: Boolean(two),
+        work: work.map((each) => each.status),
+        tenant_tokens_that_read_code: installed.filter((each) => Object.keys(each.credential.permissions ?? {}).some((name) => name !== "metadata")).map((each) => `${each.method} ${each.path}`),
+        metadata_only_tokens: installed.filter((each) => Object.keys(each.credential.permissions ?? {}).every((name) => name === "metadata")).map((each) => `${each.method} ${each.path}`),
+        clones: [a, b].map((each) => ({ repo: each.name, with: [...new Set(w.fetches(ghFrom, each.name).map((one) => one.credential.kind))] })),
+        pushes: w.pushes(ghFrom).length,
+      };
+      const ok = result.first_result && result.second_result && work.length === 2 && result.tenant_tokens_that_read_code.length === 0 && result.pushes === 0 && result.clones.every((each) => each.with.every((kind) => kind === "none"));
+      return { ok, ...result };
+    },
+  },
+  "group-sandbox-continue-add-private": {
+    needs: ["docker"],
+    stood: true,
+    app: true,
+    async run(base, stood) {
+      const w = await groupWorld(base, stood);
+      const eve = w.f.someone("eve");
+      const pub = w.repo("site", false);
+      const [core, infra] = [w.repo("core", true, [eve]), w.repo("infra", true, [eve])];
+      const asEve = (each) => each.credential.kind === "user" && each.credential.account === eve.account;
+      // (a) The earlier work has ended: going on, with a private one added, asks her to authorise, then starts anew, lent.
+      const first = await eve.says(`交给沙箱：克隆 ${pub.url}，读 README.md 里 marker: 后面的值，原样告诉我。`, { chat: w.chat });
+      if (!(await w.f.sent((each) => each.to === `reply:${first}` && each.text.includes(pub.mark), 900_000))) return { ok: false, first: "no result" };
+      await w.until(async () => (await w.tasks()).every((each) => each.status === "succeeded"), 120_000);
+      const [sentA, ghA] = [stood.state.sent.length, stood.state.github.length];
+      const goOn = await eve.says(`接着刚才那个沙箱任务继续做（从它接着做），再加上私有仓库 ${core.url}：把两个仓库 README.md 里 marker: 后面的值都告诉我。`, { chat: w.chat });
+      const card = await w.invitation(sentA);
+      if (!card) return { ok: false, a: "no invitation", sent: stood.state.sent.slice(sentA).map((each) => `${each.type}->${each.to}: ${each.text.slice(0, 160)}`) };
+      await eve.consents(card);
+      const resultA = await w.f.sent((each) => each.to === `reply:${goOn}` && each.text.includes(core.mark), 600_000);
+      // (Where nothing came of it: how the conversation stands, to tell why.)
+      if (!resultA) {
+        const scope = await w.f.scope(w.chat);
+        return { ok: false, a: "no result after authorising", waits: scope.waits, audit: (scope.audit ?? []).slice(0, 12), runs: (scope.runs ?? []).slice(0, 6), sent: stood.state.sent.slice(sentA).map((each) => `${each.type}->${each.to}: ${each.text.slice(0, 200)}`), work: scope.tasks };
+      }
+      const a = {
+        card_to: w.cards(sentA).map((each) => each.to),
+        result: Boolean(resultA),
+        // Anew: the public one is fetched again (nothing of what was left), the private one with her token.
+        public_fetched_again: w.fetches(ghA, pub.name).length > 0,
+        private_with_her_token: w.fetches(ghA, core.name).some(asEve),
+        private_otherwise: w.fetches(ghA, core.name).filter((each) => !asEve(each)).length,
+      };
+      // (b) The earlier work is still running: going on, with another private one added, is put behind it (authorised now,
+      // so no card), and started anew, lent, once it ends.
+      await w.until(async () => (await w.tasks()).every((each) => each.status !== "running"), 300_000);
+      const ghB0 = stood.state.github.length;
+      const slow = await eve.says(`交给沙箱：克隆 ${pub.url}，先在沙箱里运行 sleep 120，结束后再读 README.md 里 marker: 后面的值告诉我。`, { chat: w.chat });
+      const running = await w.until(() => w.fetches(ghB0, pub.name).length > 0, 900_000);
+      if (!running) return { ok: false, a, b: "the slow work never cloned" };
+      const [sentB, ghB] = [stood.state.sent.length, stood.state.github.length];
+      const queued = await eve.says(`接着刚才那个还在跑的沙箱任务继续做（从它接着做），再加上私有仓库 ${infra.url}：把两个仓库 README.md 里 marker: 后面的值都告诉我。`, { chat: w.chat });
+      const waiting = await w.until(async () => (await w.tasks()).find((each) => each.status === "queued"), 180_000);
+      const resultB = await w.f.sent((each) => each.to === `reply:${queued}` && each.text.includes(infra.mark), 900_000);
+      const slowEnded = await w.f.sent((each) => each.to === `reply:${slow}`, 60_000);
+      const b = {
+        was_queued: Boolean(waiting),
+        result: Boolean(resultB),
+        cards: w.cards(sentB).length,
+        public_fetched_again: w.fetches(ghB, pub.name).length > 0,
+        private_with_her_token: w.fetches(ghB, infra.name).some(asEve),
+        private_otherwise: w.fetches(ghB, infra.name).filter((each) => !asEve(each)).length,
+        earlier_answered: Boolean(slowEnded),
+      };
+      const ok = a.card_to.length === 1 && a.card_to[0] === `only:${w.chat}:${eve.openId}` && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
+      return { ok, a, b, work: (await w.tasks()).map((each) => each.status) };
+    },
+  },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
   "two-issues": { needs: ["feishu", "github"] },
   "group-context": { needs: ["feishu"] },
@@ -377,7 +632,9 @@ try {
 const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
 if (stood) started.push(() => stood.stop());
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };
-const throughStandins = stood ? await start(stood) : { base: "" };
+const throughStandins = stood && runnable.some((name) => scenarios[name].stood && !scenarios[name].app) ? await start(stood) : { base: "" };
+// (Lent through the App's installations, with the sandbox container: a Worker of its own.)
+const throughApp = stood && runnable.some((name) => scenarios[name].app) ? await start(stood, 3, { app: true }) : { base: "" };
 for (const name of chosen) {
   const scenario = scenarios[name];
   const missing = scenario.needs.filter((each) => !have.has(each));
@@ -387,7 +644,7 @@ for (const name of chosen) {
   }
   const began = Date.now();
   try {
-    const { ok, ...seen } = scenario.stood ? await scenario.run(throughStandins.base, stood) : await scenario.run(base);
+    const { ok, ...seen } = scenario.stood ? await scenario.run(scenario.app ? throughApp.base : throughStandins.base, stood) : await scenario.run(base);
     if (!ok) failed++;
     console.log(`${ok ? "PASS" : "FAIL"}    ${name}  ${Math.round((Date.now() - began) / 1000)}s  ${JSON.stringify(seen)}`);
   } catch (err) {
