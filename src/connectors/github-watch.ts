@@ -53,7 +53,7 @@ export type Dest = { connector: string; app_id: string; chat: string };
 
 type Repository = { id: number; full_name: string; private: boolean; owner: number; created_at: number };
 /** How a repository stands for a chat now: it may be told of it (read with this token, from then on), or not (why), or that is not known. */
-type Standing = { state: "open"; repo: Repository; token?: string; since: number; tenant?: string } | { state: "ended"; reason: string } | { state: "held" };
+type Standing = { state: "open"; repo: Repository; token?: string; since: number; tenant?: string } | { state: "ended"; reason: string; whole?: true } | { state: "held" };
 
 async function ask(path: string, token?: string): Promise<Response | undefined> {
   try {
@@ -87,19 +87,20 @@ async function repositoryAs(path: string, token?: string): Promise<Repository | 
 /**
  * The bot is in the chat, and the chat is the organisation's own, as the chat service says now: "outside" where it
  * says the chat, of this organisation, has people from outside it in it (repositories are watched only in its own
- * groups), and then every watch the chat has is ended, at once, whichever way this was asked. What the chat service
- * says counts only of a chat it says is of the organisation the chat's watches were set up in (`tenantKey`, or as
- * they keep it): of any other, or with none to go by, nothing is decided.
+ * groups), and then every watch the chat has is ended, at once, whichever way this was asked. The bot not being in it
+ * is taken first, as the chat service says it outright (of a chat the bot is not in, it tells nothing else). Whether
+ * outsiders are in it counts only of a chat it says is of the organisation the asking comes from (`tenantKey`): of
+ * any other, or with none to go by, nothing is decided.
  */
-async function present(env: Env, tenant: string, dest: Dest, tenantKey?: string | null): Promise<"yes" | "no" | "outside" | "unknown"> {
+async function present(env: Env, tenant: string, dest: Dest, tenantKey: string | null): Promise<"yes" | "no" | "outside" | "unknown"> {
   if ((await registry(env).feishuApp(dest.app_id))?.tenant !== tenant) return "no";
   try {
-    const key = tenantKey ?? (await registry(env).repoWatches(tenant, dest.chat)).find((each) => each.tenant_key)?.tenant_key;
     const facts = await chatFactsFor(env, dest.app_id, dest.chat);
-    if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean" || !key || facts.info.tenant_key !== key) return "unknown";
+    const answered = facts.member.status === 200 && facts.member.code === 0;
+    if (answered && facts.member.is_in_chat === false) return "no";
+    if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean" || !tenantKey || facts.info.tenant_key !== tenantKey) return "unknown";
     if (facts.info.external) return (await registry(env).endChatWatches(tenant, dest.chat, OUTSIDE_REASON), "outside");
-    if (facts.member.status !== 200 || facts.member.code !== 0) return "unknown";
-    return facts.member.is_in_chat === true ? "yes" : facts.member.is_in_chat === false ? "no" : "unknown";
+    return answered && facts.member.is_in_chat === true ? "yes" : "unknown";
   } catch {
     return "unknown";
   }
@@ -110,11 +111,11 @@ async function present(env: Env, tenant: string, dest: Dest, tenantKey?: string 
  * anyone (through the tenant's installation where there is one, else as anyone), then, for one that is not public,
  * with the tenant's credential to read it, where the chat's link to it stands and is for that very repository.
  */
-async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, botThere = false, tenantKey?: string | null): Promise<Standing> {
+async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, tenantKey: string | null, botThere = false): Promise<Standing> {
   // (`botThere`: found out just now by the caller, for several repositories at once: not asked again for each.)
   const here = botThere ? "yes" : await present(env, tenant, dest, tenantKey);
   if (here === "no") return { state: "ended", reason: GONE_FROM_CHAT };
-  if (here === "outside") return { state: "ended", reason: OUTSIDE_REASON };
+  if (here === "outside") return { state: "ended", reason: OUTSIDE_REASON, whole: true };
   if (here === "unknown") return { state: "held" };
   let unknown = false;
   const token = async (to: "public" | "cover") => githubTokenFor(env, tenant, name, to).catch(() => void (unknown = true));
@@ -242,9 +243,10 @@ export async function noticeOf(env: Env, tenant: string, dest: Dest, item: Opene
   const kinds = await watched(env, tenant, dest.chat, item.repo_id);
   const kind = kinds.find((each) => each.kind === item.kind);
   if (!kind) return { drop: true };
-  const stand = await standing(env, tenant, dest, item.repo_id, kind.repo);
+  const stand = await standing(env, tenant, dest, item.repo_id, kind.repo, kind.tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return { end: stand.reason };
+  // (Where the whole chat's watching has just been ended, there is nothing more to end.)
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   if (stand.repo.full_name.toLowerCase() !== kind.repo) await registry(env).renameWatchedRepo(tenant, item.repo_id, stand.repo.full_name);
   if (!covers(item.opened_at, kind.enabled_at, stand.since)) return { drop: true };
   const now = await itemNow(env, stand, item.kind, item.number, item.object_id);
@@ -264,9 +266,9 @@ export async function noticeOf(env: Env, tenant: string, dest: Dest, item: Opene
 export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: number, items: { kind: WatchKind; opened_at: number; received_at?: number }[]): Promise<Notice> {
   const kinds = await watched(env, tenant, dest.chat, repoId);
   if (kinds.length === 0) return { drop: true };
-  const stand = await standing(env, tenant, dest, repoId, kinds[0].repo);
+  const stand = await standing(env, tenant, dest, repoId, kinds[0].repo, kinds[0].tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   if (stand.repo.full_name.toLowerCase() !== kinds[0].repo) await registry(env).renameWatchedRepo(tenant, repoId, stand.repo.full_name);
   const counted = items.filter((each) => stillDue(each) && kinds.some((kind) => kind.kind === each.kind && covers(each.opened_at, kind.enabled_at, stand.since)));
   if (counted.length === 0) return { drop: true };
@@ -284,7 +286,7 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
   // (Of a chat that never watched anything there is nothing to keep from it, and nothing to tell its organisation by.)
   const all = await registry(env).repoWatches(tenant, dest.chat);
   if (all.length === 0) return { say: "这个群目前没有关注任何仓库。" };
-  const here = await present(env, tenant, dest);
+  const here = await present(env, tenant, dest, all.find((each) => each.tenant_key)?.tenant_key ?? null);
   if (here === "no") return { drop: true };
   if (here === "unknown") return { hold: true };
   if (here === "outside") return { say: "这个群有组织外的成员，不能在这里关注仓库；这个群原有的关注都已停止。" };
@@ -297,7 +299,7 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
       hidden++;
       continue;
     }
-    const stand = await standing(env, tenant, dest, id, kinds[0].repo, true);
+    const stand = await standing(env, tenant, dest, id, kinds[0].repo, kinds[0].tenant_key, true);
     if (stand.state === "open" && stand.repo.full_name.toLowerCase() !== kinds[0].repo) await registry(env).renameWatchedRepo(tenant, id, stand.repo.full_name);
     const day = (at: number | null) => (at ? new Date(at).toISOString().slice(0, 10) : "");
     if (stand.state === "open") shown.push(`- ${plainLine(stand.repo.full_name, 100)}（${kinds.map((each) => `${each.kind === "pr" ? "PR" : "issue"}${each.status === "waiting" ? `：等待开通，到 ${day(each.until)}` : ""}`).join("、")}）`);
@@ -396,7 +398,7 @@ async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[
  * that kind can be read. Not known: held.
  */
 export async function waitingStill(env: Env, tenant: string, dest: Dest, repoId: number, name: string, kind: WatchKind, installation: string, tenantKey: string | null): Promise<"open" | "held" | "ended"> {
-  const stand = await standing(env, tenant, dest, repoId, name, false, tenantKey);
+  const stand = await standing(env, tenant, dest, repoId, name, tenantKey);
   if (stand.state !== "open") return stand.state;
   // (The very installation it waited on still covers this very repository, whatever kind it is: else GitHub's word of
   // it would not reach here through it. Not so, or not known: it waits on, and is looked at again.)
@@ -426,7 +428,7 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   if (notice.what === "waiting" || notice.what === "more") kinds = kinds.filter((each) => named_("waiting").includes(each));
   if (notice.what === "over" || notice.what === "notset") kinds = kinds.filter((each) => !rows.some((row) => row.kind === each && !ids.has(row.watch_id) && row.status !== "ended"));
   if (kinds.length === 0) return { drop: true };
-  const stand = await standing(env, tenant, dest, notice.repo_id, notice.repo, false, d.tenant_key);
+  const stand = await standing(env, tenant, dest, notice.repo_id, notice.repo, d.tenant_key ?? null);
   if (stand.state === "held") return { hold: true };
   const named = plainLine(stand.state === "open" ? stand.repo.full_name : notice.repo, 100);
   d.kinds = kinds;
@@ -434,7 +436,7 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   // a chat with people from outside in it, whose watches all ended at once); of anything else, nothing.
   if (stand.state === "ended") {
     // (Where the bot is no longer, or the chat has people from outside it in it: nothing is said there.)
-    if (stand.reason === OUTSIDE_REASON || stand.reason === GONE_FROM_CHAT) return { drop: true };
+    if (stand.whole || stand.reason === GONE_FROM_CHAT) return { drop: true };
     // (Not naming the repository: it may not be seen from here now.)
     if (notice.what === "over" || notice.what === "notset") return { say: "这个群的一项关注没有设成：现在无法从这个群确认那个仓库。" };
     return { end: stand.reason };
@@ -513,11 +515,12 @@ export const githubWatchRepo: ConnectorTool = {
     // Whether this chat may see it now comes first, for watching and stopping alike, and is the same answer every way it
     // is not shown: what is said after it (stopped or not, what reaches here, the places left) is only of one it may see.
     const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };
-    const here = await present(env, scope.tenant, dest, origin.tenant_key ?? null);
+    const key = origin.tenant_key ?? null;
+    const here = await present(env, scope.tenant, dest, key);
     if (here === "outside") return { error: OUTSIDE };
     if (here !== "yes") return { error: UNSEEN };
     const found = await numberOf(env, scope.tenant, name);
-    const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, true) : undefined;
+    const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, key, true) : undefined;
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
     if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason);
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
