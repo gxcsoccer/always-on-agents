@@ -238,10 +238,10 @@ export class Tasks implements Wakes {
    * where it may not. Looked at before a worker is asked anything about the new work (nothing of
    * an earlier piece that is not the asker's is said to it), and again as the task is written.
    */
-  #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string): Row {
+  #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string, people: string[]): Row {
     const earlier = this.#s.rows<Row>("SELECT worker, session_key, status, requested_by FROM tasks WHERE id = ?", from)[0];
     // Whose it was: the one person who asked for it, and it is theirs alone to go on from. Being in the same conversation is not enough.
-    const people = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
+    // (Whose call this is, as dispatch has it: the run's own people, or, made again after a wait, the one it was kept for.)
     const asker = people.length === 1 ? people[0] : null;
     if (!offered?.goes_on) throw new Error(`the worker "${offered?.name ?? name}" cannot go on with an earlier piece of work; hand this over as something new, and say in the brief what it follows`);
     // (Work nobody in particular asked for, or a run that is not one person's, has nobody whose it is: it is not gone on from.)
@@ -355,7 +355,7 @@ export class Tasks implements Wakes {
       // had here at all, and what this is to go on from, which has to be the asker's own before a
       // word of it reaches the worker. (Both are looked at again as the task is written.)
       if (this.#limits().scope_active_tasks === 0) throw new Error(NONE_HERE);
-      if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from);
+      if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from, asked());
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
@@ -425,7 +425,7 @@ export class Tasks implements Wakes {
     // one that ended well; and the worker has to be one that goes on at all. Whoever asks, and
     // whatever was approved then, are this new piece's own: nothing of the earlier one's is carried.
     if (!task && from !== null) {
-      const earlier = this.#goesOnFrom(run, sessionKey, offered, name, from);
+      const earlier = this.#goesOnFrom(run, sessionKey, offered, name, from, asked());
       // Not ended yet: this is put after it, to be started when it has ended well. One line, with no branches: a piece
       // of work has one waiting behind it, and the next goes behind that one. (Looked at and written with nothing awaited between.)
       if (!TERMINAL_TASK.has(String(earlier.status))) {

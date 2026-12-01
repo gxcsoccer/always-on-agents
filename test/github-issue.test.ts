@@ -4494,6 +4494,32 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(JSON.stringify(await rowsOf(alone.stub, "SELECT text FROM inbox WHERE source = 'worker'"))).not.toContain("时区");
     });
 
+    it("starts work going on from earlier work, with a private one added, once the asker has authorised: the request made again is still theirs (found on the local run)", async () => {
+      const ann = someone();
+      const alone = ann.at();
+      model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看它的构建。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await alone.says(`看下 ${PUBLIC} 的构建`);
+      const first = toolOutputs().at(-1).work_id as string;
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "构建正常。" });
+      await rest(alone.stub);
+      // Going on with a private one added: they are asked to authorise, and it waits.
+      model.replies([call("hand_over", { worker: "sandbox", title: "一起看", brief: "再加上私有的一起看。", continue_from: first, repository: `https://github.com/${PUBLIC}`, repositories: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      const cards = alone.cards().length;
+      await alone.says(`接着看，把 ${PRIVATE} 也加上`);
+      expect(alone.cards().length).toBe(cards + 1);
+      expect(await startsOf(first)).toHaveLength(1);
+      // They authorise: the request is made again, for them, and the work is started anew, lent theirs.
+      model.replies([say("")], [say("")], [say("")]);
+      expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+      await alone.settle();
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running", note: expect.stringContaining("started as new work") });
+      const start = (await startsOf(next.work_id))[0]?.args;
+      expect(start).toMatchObject({ repositories: [`https://github.com/${PRIVATE}`], lend: expect.objectContaining({ kind: "github-person", repo: PRIVATE }) });
+      expect(start.seed).toBeUndefined();
+    });
+
     it("puts work going on from work still under way, with a private one added, after it lent the asker's: started anew once that ends (review of 4714843, 1)", async () => {
       const ann = someone();
       const alone = await authorised(ann);
