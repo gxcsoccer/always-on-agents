@@ -18,6 +18,7 @@ import { placeOfTimer } from "./timers";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
+import { MAX_OWN_TEXT } from "./reply-scope";
 import type { Outbox } from "./outbox";
 import { type Reminders, placeOf } from "./reminders";
 import { buildInstructions } from "./prompt";
@@ -1633,8 +1634,10 @@ export class Runner {
       .filter(({ data }) => data.mentioned_agent === true && typeof data.own_text === "string" && data.own_text !== "");
     const first = mine[0];
     const app = (first?.data.origin as { app_id?: unknown } | undefined)?.app_id;
-    if (!first || typeof app !== "string") return undefined;
-    return { person, app, source: first.event.source, message: first.event.source_id, words: mine.map(({ data }) => String(data.own_text)).join("\n").slice(0, 2_000) };
+    const words = mine.map(({ data }) => String(data.own_text)).join("\n");
+    // (Whole or not at all, as each message's own words are.)
+    if (!first || typeof app !== "string" || words.length > MAX_OWN_TEXT) return undefined;
+    return { person, app, source: first.event.source, message: first.event.source_id, words };
   }
 
   #sessionKeyOf(runId: string): string {
@@ -1789,6 +1792,30 @@ export class Runner {
   }
 
   /** Counts tokens against this scope's daily budget, at once: the count the run loop checks. */
+  /**
+   * One call of the model made apart from a run's own steps (working out a change of scope, say), within the same
+   * allowance as every other: the tenant's share reserved before it and trued up after, and this scope's day counted.
+   * "spent" where either is used up, and then the call is not made.
+   */
+  async charged<T>(call: () => Promise<{ value: T; tokens: number }>): Promise<T | "spent"> {
+    const tenant = await this.#b.registry().recordUsage(this.#s.scope().tenant, MODEL_CALL_RESERVE);
+    const adjust = (by: number) => this.#b.registry().adjustUsage(this.#s.scope().tenant, by, tenant.day).catch(() => undefined);
+    if (!tenant.allowed || this.tokensToday() >= limitsFrom((tenant as { limits?: unknown }).limits).scope_daily_tokens) {
+      await adjust(-MODEL_CALL_RESERVE);
+      return "spent";
+    }
+    let done: { value: T; tokens: number };
+    try {
+      done = await call();
+    } catch (err) {
+      await adjust(-MODEL_CALL_RESERVE);
+      throw err;
+    }
+    this.spend(done.tokens);
+    await adjust(done.tokens - MODEL_CALL_RESERVE);
+    return done.value;
+  }
+
   spend(tokens: number): void {
     this.#s.setMeta(`tokens:${today()}`, String(this.tokensToday() + tokens));
   }

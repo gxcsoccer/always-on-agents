@@ -7,6 +7,9 @@ import type { Env } from "../env";
 import { AMBIENT_GOAL_MAX } from "../registry";
 import { structured } from "../model/openai";
 
+/** The most of a sender's own words a message carries for the agent to act on as theirs; longer, none (never cut short). */
+export const MAX_OWN_TEXT = 2_000;
+
 /** The scope where neither the app nor the chat has one of its own (the user's own words, with the first version's limit). */
 export const BUILT_IN_SCOPE =
   "只在这些时候开口：有人在问问题，看起来是在问你但忘了 @ 你；有人问的事，你根据这个群之前的讨论或你能查到的仓库和文档可以准确回答，而群里没人回答或答错了；有人提到要你做事但没 @ 你，这时只回一句确认要不要做，不直接去做。不开口：闲聊、表态、感谢；已经有人答对了；你不确定的；人们在互相讨论、并不需要你的时候。\n只根据当前话题内此刻仍可见的讨论、消息和已送达的答复作答，其中可以包括此前已在群里公开、现在仍可复用的仓库或文档结论。需要重新查询才能确定时保持沉默。有人明确要你代办时，可以回一句请对方 @ 你继续。";
@@ -46,9 +49,10 @@ export async function workOutScope(env: Env, current: string | null, words: stri
   throw new Error("the scope worked out from their words was not one");
 }
 
-/** The system's own line on the scope, in their language as far as their words tell. */
-export function scopeLine(change: ScopeChange["action"] | "again", scope: string | null, zh: boolean): string {
+/** The system's own line on what a request about the scope came to, in their language as far as their words tell. */
+export function scopeLine(outcome: "applied" | "kept" | "stale", scope: string | null, zh: boolean): string {
   const shown = scope ?? (zh ? "默认范围" : "the default scope");
-  if (change === "keep") return zh ? `主动回复的范围没有改，现在是：${shown}` : `The scope of proactive replies is unchanged: ${shown}`;
+  if (outcome === "stale") return zh ? "群聊记录的设置在这期间变了，主动回复的范围没有改。需要的话请再说一次。" : "How recording is set here changed meanwhile, so the scope of proactive replies was not changed. Ask again if you still want it.";
+  if (outcome === "kept") return zh ? `主动回复的范围没有改，现在是：${shown}` : `The scope of proactive replies is unchanged: ${shown}`;
   return zh ? `主动回复的范围已更新为：${shown}` : `The scope of proactive replies is now: ${shown}`;
 }

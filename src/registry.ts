@@ -82,6 +82,13 @@ export interface AmbientConfig {
   version: string;
 }
 
+/** What a member's request about a chat's scope came to: what they asked, and whether it was done ("applied"), was no change ("kept"), or came too late ("stale"). */
+export interface GoalDecision {
+  action: "keep" | "default" | "set";
+  goal: string | null;
+  outcome: "applied" | "kept" | "stale";
+}
+
 /** The longest scope for proactive replies, in characters. */
 export const AMBIENT_GOAL_MAX = 500;
 
@@ -274,8 +281,9 @@ export class Registry extends DurableObject<Env> {
     if (this.#addColumn("chat_ambient", "speak_since INTEGER")) this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak_since = ?", Date.now());
     this.#addColumn("chat_ambient", "goal TEXT");
     this.#addColumn("chat_ambient", "speak_conf INTEGER NOT NULL DEFAULT 0");
-    // A member's change of a chat's scope, by the message it was asked for in: done once (see setChatGoalBy).
-    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_goal_by (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, goal TEXT, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
+    // What was decided of a member's request about a chat's scope, by the message it was made in, with what it was
+    // decided against: made once, and only ever answered from again (see decideChatGoal).
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_goal_decisions (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, action TEXT NOT NULL, goal TEXT, outcome TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -488,30 +496,34 @@ export class Registry extends DurableObject<Env> {
     }
   }
 
-  /**
-   * A chat's own scope for proactive replies, as a member asked for it in one message (null: back to the app's).
-   * Done once for that message: asked again, it is answered with what was done then (`again`), and nothing changes.
-   * Null for a chat recording was never turned on in.
-   */
-  async setChatGoalBy(appId: string, chat: string, messageId: string, goal: string | null): Promise<{ config: AmbientConfig; again: boolean } | null> {
-    if (goal !== null && (typeof goal !== "string" || goal.length > AMBIENT_GOAL_MAX)) throw new Error(`goal must be text of at most ${AMBIENT_GOAL_MAX} characters, or null`);
-    const again = this.ctx.storage.transactionSync(() => {
-      if (!this.#ambientConfig(appId, chat)) return undefined;
-      if (this.ctx.storage.sql.exec("SELECT 1 FROM ambient_goal_by WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray().length > 0) return true;
-      this.ctx.storage.sql.exec("DELETE FROM ambient_goal_by WHERE at < ?", Date.now() - 7 * 86_400_000);
-      this.ctx.storage.sql.exec("INSERT INTO ambient_goal_by (app_id, message_id, chat, goal, at) VALUES (?, ?, ?, ?, ?)", appId, messageId, chat, goal, Date.now());
-      const before = this.#inForce(appId, chat);
-      this.ctx.storage.sql.exec("UPDATE chat_ambient SET goal = ? WHERE app_id = ? AND chat = ?", goal, appId, chat);
-      this.#settleSpeak(appId, before, chat);
-      return false;
-    });
-    if (again === undefined) return null;
-    return { config: this.#ambientConfig(appId, chat)!, again };
+  /** What was decided of a member's request about a chat's scope, in this message; null where nothing was yet. */
+  async goalDecision(appId: string, chat: string, messageId: string): Promise<GoalDecision | null> {
+    return (this.ctx.storage.sql.exec("SELECT action, goal, outcome FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined) ?? null;
   }
 
-  /** Whether a chat's scope was changed as asked in this message already (see setChatGoalBy). */
-  async goalChangedBy(appId: string, chat: string, messageId: string): Promise<boolean> {
-    return this.ctx.storage.sql.exec("SELECT 1 FROM ambient_goal_by WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray().length > 0;
+  /**
+   * Records what a member's request in one message comes to, and does it: once for that message. Done only where how
+   * proactive replies stand is still what it was worked out against (`against`: recording on, under that generation and
+   * version); otherwise it is kept as "stale" and nothing changes. Asked again for the same message, what was decided then.
+   */
+  async decideChatGoal(appId: string, chat: string, messageId: string, decision: { action: "keep" | "default" | "set"; goal?: string }, against: { on: boolean; gen: number; version: string }): Promise<GoalDecision> {
+    if (decision.action === "set" && (typeof decision.goal !== "string" || decision.goal === "" || decision.goal.length > AMBIENT_GOAL_MAX)) throw new Error(`goal must be text of at most ${AMBIENT_GOAL_MAX} characters`);
+    return this.ctx.storage.transactionSync(() => {
+      const kept = this.ctx.storage.sql.exec("SELECT action, goal, outcome FROM ambient_goal_decisions WHERE app_id = ? AND message_id = ? AND chat = ?", appId, messageId, chat).toArray()[0] as unknown as GoalDecision | undefined;
+      if (kept) return kept;
+      const now = this.#ambientConfig(appId, chat);
+      const stands = now !== null && now.on && against.on && now.gen === against.gen && now.version === against.version;
+      const outcome: GoalDecision["outcome"] = !stands ? "stale" : decision.action === "keep" ? "kept" : "applied";
+      const goal = decision.action === "set" ? decision.goal! : null;
+      if (outcome === "applied") {
+        const before = this.#inForce(appId, chat);
+        this.ctx.storage.sql.exec("UPDATE chat_ambient SET goal = ? WHERE app_id = ? AND chat = ?", goal, appId, chat);
+        this.#settleSpeak(appId, before, chat);
+      }
+      this.ctx.storage.sql.exec("DELETE FROM ambient_goal_decisions WHERE at < ?", Date.now() - 7 * 86_400_000);
+      this.ctx.storage.sql.exec("INSERT INTO ambient_goal_decisions (app_id, message_id, chat, action, goal, outcome, at) VALUES (?, ?, ?, ?, ?, ?, ?)", appId, messageId, chat, decision.action, goal, outcome, Date.now());
+      return { action: decision.action, goal, outcome };
+    });
   }
 
   /** How proactive replies stand in one chat, as in force now; null where recording was never turned on in it. */

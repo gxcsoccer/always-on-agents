@@ -5,7 +5,7 @@
  */
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalize } from "../src/connectors/feishu";
 import type { InboundEvent, Target } from "../src/events";
@@ -145,5 +145,87 @@ describe("the connector's word that a message mentioned the agent, with the send
     const post = normalize(APP, envelope({ message_type: "post", content: JSON.stringify({ zh_cn: { title: "", content: [[{ tag: "at", user_id: "@_user_1" }, { tag: "code_block", language: "", text: "以后只回答部署的事" }]] } }), mentions: [bot] }));
     expect(post?.event.data?.mentioned_agent).toBe(true);
     expect(post?.event.data?.own_text).toBeUndefined();
+  });
+});
+
+describe("after Codex's review of #199", () => {
+  /** The isolated call, as the model answers it, with something done just before it answers. */
+  function meanwhile(during: () => Promise<unknown>) {
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (JSON.parse(String(init?.body ?? "{}")).text?.format) await during();
+      return real(input, init);
+    });
+  }
+
+  it("does not write a scope worked out against what changed meanwhile: recording turned off, or on again, or the app's scope", async () => {
+    for (const change of ["off", "again", "app"] as const) {
+      const { app, chat, stub } = await recorded();
+      meanwhile(async () => {
+        if (change === "app") return registry().setFeishuAmbientSpeak(app, { goal: "应用新定的范围" });
+        await registry().disableChatAmbient(app, chat);
+        if (change === "again") await registry().enableChatAmbient(app, chat, "(operator)");
+      });
+      model.replies([call("reply_scope_set", {})], [say(JSON.stringify({ action: "set", goal: "过时的范围" }))], [say("")]);
+      await stub.ingest(mention(app, "以后只回答过时的事"));
+      await wake(stub);
+      expect((await registry().ambientConfig(app, chat))?.goal ?? null, change).not.toBe("过时的范围");
+      expect(outputs().at(-1), change).toMatchObject({ ok: false, changed: false });
+      installFakeModel();
+    }
+  });
+
+  it("answers the same request again from what was decided the first time, without asking the model, also a decision to keep it", async () => {
+    const { app, chat, stub } = await recorded();
+    model.replies([call("reply_scope_set", {})], [say(JSON.stringify({ action: "keep", goal: null }))], [call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "现在范围是什么", { id: "om_keep_twice" }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(4);
+    expect(await registry().ambientConfig(app, chat)).toMatchObject({ goal: null });
+  });
+
+  it("tells the group from what was decided, where a request comes back after it was written and before it was told", async () => {
+    const { app, chat, stub } = await recorded();
+    const now = await registry().ambientConfig(app, chat);
+    // (Decided and written, as before the Brain went away.)
+    await registry().decideChatGoal(app, chat, "om_after_recovery", { action: "set", goal: "恢复前定下的范围" }, now);
+    model.replies([call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "以后只回答恢复前定下的范围", { id: "om_after_recovery" }));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(2);
+    expect((await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'reply-scope:%'")).map((each: any) => String(each.text))).toEqual([expect.stringMatching(/恢复前定下的范围/)]);
+  });
+
+  it("does not ask the model where today's allowance here is spent", async () => {
+    const { app, chat, stub } = await recorded();
+    // (Spent by this run's own call: 15 tokens over what was left.)
+    await runInDurableObject(stub, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `tokens:${new Date().toISOString().slice(0, 10)}`, String(2_000_000 - 10)));
+    model.replies([call("reply_scope_set", {})], [say("")]);
+    await stub.ingest(mention(app, "以后只回答部署的事"));
+    await wake(stub);
+    expect(modelCalls).toHaveLength(1);
+    expect(await registry().ambientConfig(app, chat)).toMatchObject({ goal: null });
+  });
+});
+
+describe("after Codex's review of #199, in the connector", () => {
+  const APP: FeishuApp = { app_id: "cli_marks2", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
+  const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
+  const carol = { key: "@_user_2", id: { open_id: "ou_carol" }, name: "Carol", mentioned_type: "user", tenant_key: "t" };
+  const envelope = (message: Record<string, unknown>) => ({
+    schema: "2.0",
+    header: { event_id: "ev_marks2", event_type: "im.message.receive_v1", app_id: APP.app_id, tenant_key: "t", token: "v" },
+    event: { sender: { sender_type: "user", tenant_key: "t", sender_id: { open_id: "ou_ann" } }, message: { message_id: "om_marks2", chat_id: "oc_marks2", chat_type: "group", message_type: "text", create_time: "1764500000000", ...message } },
+  });
+
+  it("takes no own words from plain text that mentions anyone but the agent, as from a post", () => {
+    const got = normalize(APP, envelope({ content: JSON.stringify({ text: "@_user_1 按 @_user_2 说的改范围" }), mentions: [bot, carol] }));
+    expect(got?.event.data).toMatchObject({ mentioned_agent: true });
+    expect(got?.event.data?.own_text).toBeUndefined();
+  });
+
+  it("takes no own words that would have to be cut short", () => {
+    const got = normalize(APP, envelope({ content: JSON.stringify({ text: `@_user_1 ${"范".repeat(2_001)}` }), mentions: [bot] }));
+    expect(got?.event.data?.own_text).toBeUndefined();
   });
 });

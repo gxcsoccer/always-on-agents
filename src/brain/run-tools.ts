@@ -50,6 +50,8 @@ export interface RunToolsHost {
   soleAsker(runId: string): string | undefined;
   /** The one person whose own words, mentioning the agent, alone started this run, with those words: see Runner.scopeAsker. */
   scopeAsker(runId: string): { person: string; app: string; source: string; message: string; words: string } | undefined;
+  /** One call of the model apart from the run's own steps, within the same allowance: see Runner.charged. */
+  charged<T>(call: () => Promise<{ value: T; tokens: number }>): Promise<T | "spent">;
   /** What was heard here where listening is on. */
   readonly sideChat: Pick<SideChat, "listening" | "read">;
   /** A connector's tools. */
@@ -524,20 +526,22 @@ export class RunTools {
         const kept = registry(this.#b.env);
         const now = await kept.ambientConfig(asker.app, chat);
         if (!now?.on) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
-        // Asked for once in this message: what was done then, and nothing again.
-        if (await kept.goalChangedBy(asker.app, chat, asker.message)) return { ok: true, scope: now.goal ?? "default", again: true, note: SETTLED_NOTE };
-        const { change, tokens } = await workOutScope(this.#b.env, now.goal, asker.words);
-        await kept.recordUsage(this.#s.scope().tenant, tokens).catch(() => undefined);
-        const zh = /[\u4e00-\u9fff]/.test(asker.words);
-        if (change.action === "keep") {
-          this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine("keep", now.goal, zh));
-          return { ok: true, scope: now.goal ?? "default", changed: false, note: SETTLED_NOTE };
+        // One decision per message, made once against how things stood, and only ever answered from again: also where
+        // this comes back after it was made (a run carried on, the Brain started again) and before the group was told.
+        let decided = await kept.goalDecision(asker.app, chat, asker.message);
+        const again = decided !== null;
+        if (!decided) {
+          const change = await this.#b.charged(async () => {
+            const worked = await workOutScope(this.#b.env, now.goal, asker.words);
+            return { value: worked.change, tokens: worked.tokens };
+          });
+          if (change === "spent") throw new Error("today's allowance for this conversation is used up, so their words could not be worked out; nothing was changed");
+          decided = await kept.decideChatGoal(asker.app, chat, asker.message, change, now);
+          if (decided.outcome === "applied") this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: decided.action });
         }
-        const done = await kept.setChatGoalBy(asker.app, chat, asker.message, change.action === "set" ? change.goal : null);
-        if (!done) throw new Error("recording is not on in this chat, so there is no scope of proactive replies to change");
-        this.#s.audit(asker.person, "reply_scope.changed", { message: asker.message, to: change.action });
-        this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine(change.action, done.config.goal, zh));
-        return { ok: true, scope: done.config.goal ?? "default", changed: true, note: SETTLED_NOTE };
+        const scope = (await kept.ambientConfig(asker.app, chat))?.goal ?? null;
+        this.#b.outbox.notify(`reply-scope:${asker.source}:${asker.message}`, run.session_id, run.id, scopeLine(decided.outcome, decided.outcome === "applied" ? decided.goal ?? scope : scope, /[\u4e00-\u9fff]/.test(asker.words)));
+        return { ok: decided.outcome !== "stale", changed: decided.outcome === "applied", scope: scope ?? "default", ...(again ? { again: true } : {}), note: SETTLED_NOTE };
       },
       readHistory: (ask) => {
         // Decided where it is carried out, as for any tool a run may not have: not by what was offered.
