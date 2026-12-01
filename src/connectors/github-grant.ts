@@ -1175,8 +1175,11 @@ function unsearched(reads: unknown, repo: string): string | undefined {
   // through, whatever GitHub's reason (it answers 422 for what may not be seen, too). Only a
   // query the proxy itself turned away as not a query, before asking GitHub anything, was no
   // search: what it was put right into is what counts.
-  const by = Object.entries((search as { by_status?: Record<string, unknown> } | undefined)?.by_status ?? {});
-  if (by.some(([status, count]) => Number(count) > 0 && !/^2/.test(status) && status !== "rejected")) return "made a search that was refused or failed";
+  // (Of that repository, or of none said: one said to be of another says nothing of this one.)
+  const failed = Object.entries((search as { by_status?: Record<string, unknown> } | undefined)?.by_status ?? {}).reduce((sum, [status, count]) => sum + (!/^2/.test(status) && status !== "rejected" ? Number(count) || 0 : 0), 0);
+  const of = Object.entries((search as { failed_of?: Record<string, unknown> } | undefined)?.failed_of ?? {});
+  const elsewhere = of.reduce((sum, [where, count]) => sum + (where !== repo ? Number(count) || 0 : 0), 0);
+  if (failed - elsewhere > 0) return "made a search that was refused or failed";
   if (!search || each.length === 0) return "made no search of the repository's issues that was read";
   if (search.others) return "made more searches than were told apart";
   if (each.some((one) => one.incomplete === true)) return "made a search that was not complete";

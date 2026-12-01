@@ -55,13 +55,6 @@ export class FakeTask extends DurableObject {
     // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
-  /** As the real task: what it is on, and whether it reads with a person's authorisation, whether or not it has ended. */
-  async workedOn() {
-    const first = ((this.ctx.storage.kv.get("calls") as { method: string; args: any }[] | undefined) ?? []).find((each) => each.method === "start")?.args;
-    if (!first) return null;
-    const lent = first.lend !== undefined && first.lend?.kind !== "github-chat";
-    return { lent, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean).map((each: string) => each.replace(/^https:\/\/github\.com\//i, "").toLowerCase()) };
-  }
   /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
   async cameUnder(): Promise<{ repo: string; under: string } | undefined> {
     return (this.#policy() as { cameUnder?: { repo: string; under: string } }).cameUnder;

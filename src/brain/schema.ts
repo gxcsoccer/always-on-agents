@@ -502,6 +502,9 @@ export const MIGRATIONS: string[] = [
   `SELECT 1;`,
   // 53: the same again, for a database that ran step 52 in an earlier form of it (without guessed_at).
   `SELECT 1;`,
+  // 54: what each piece of work was handed (its worker's own options), kept for as long as the work is: so that what
+  // work going on from it is on can be told from here, before that work has started or however far down a line it waits.
+  `CREATE TABLE IF NOT EXISTS task_handed (task_id TEXT PRIMARY KEY, options TEXT NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

@@ -203,6 +203,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!own || !given.includes(own)) return this.#refuse(request, url, "only the repositories this task was given can be read on api.github.com");
 
     const kind = "search" in api ? "search" : "other";
+    // (Each said to be of the repository it was of: what it shows, or that it failed, is of that one alone.)
+    const note = (status: number, seen: { incomplete?: boolean; read?: boolean; more?: boolean; none?: boolean; of?: string; page?: number; cut?: boolean; rejected?: boolean } = {}) => this.#task.noteGithubRead(kind, status, { ...seen, repo: own });
     const target = new URL(url);
     if ("search" in api) {
       // Wherever the query says to look, it is this repository: what it names is taken out and
@@ -211,7 +213,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       const held = searchOf(url.searchParams.get("q") ?? "", own);
       if (held === undefined) {
         // Turned away here, before anything was asked of GitHub: told apart from what GitHub itself refuses.
-        await this.#task.noteGithubRead(kind, 400, { rejected: true });
+        await note(400, { rejected: true });
         return new Response("this search is not a query once the repositories, organisations and users it names are taken out (the search is of this task's repository only); nothing was searched. Text to look for that has brackets in it goes in double quotes\n", { status: 400 });
       }
       target.searchParams.set("q", held);
@@ -243,17 +245,17 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
       // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
       // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
-      if (!open && (await this.#task.lentToPerson(own))) return (await this.#task.noteGithubRead(kind, 403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
+      if (!open && (await this.#task.lentToPerson(own))) return (await note(403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
       const lent = await this.#task.githubReadToken(own);
       // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
-      if (lent === false) return (await this.#task.noteGithubRead(kind, 403, {}), this.#refuse(request, url, "what this task read this repository with is no longer lent to it"));
+      if (lent === false) return (await note(403, {}), this.#refuse(request, url, "what this task read this repository with is no longer lent to it"));
       token = lent;
       if (token === undefined && open && own === started) {
         token = await this.#task.githubPublicToken();
         optional = token !== undefined;
       }
     } catch {
-      await this.#task.noteGithubRead(kind, 0, {});
+      await note(0, {});
       return new Response("a credential to read GitHub with could not be had just now; nothing was read\n", { status: 502 });
     }
     // Lending took a moment, and no credential is also what a task that has ended is given.
@@ -293,14 +295,14 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
         }
       }
     } catch {
-      await this.#task.noteGithubRead(kind, 0, {});
+      await note(0, {});
       return new Response("GitHub could not be reached; nothing was read\n", { status: 502 });
     }
     // Sent somewhere else for it: an address made for whoever holds it (an archive, a file), good
     // for a while without any credential. It is not handed into the sandbox.
     const elsewhere = answer.status >= 300 && answer.status < 400 && !sameOrigin(answer.headers.get("location"), url);
     if (elsewhere) {
-      await this.#task.noteGithubRead(kind, answer.status, {});
+      await note(answer.status, {});
       return new Response("GitHub answers this with a download address somewhere else, which is not passed into this sandbox; use git for the files of the repository\n", { status: 403 });
     }
     if (!("search" in api) || !answer.ok || request.method === "HEAD") {
@@ -315,10 +317,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
           listed = JSON.parse(await answer.text());
         } catch {
           // Counted as what the guest is told: not as a read that went well.
-          await this.#task.noteGithubRead(kind, 502, {});
+          await note(502, {});
           return new Response("GitHub's answer could not be read\n", { status: 502 });
         }
-        await this.#task.noteGithubRead(kind, answer.status, {});
+        await note(answer.status, {});
         return passed(answer, JSON.stringify(withoutDownloads(listed)));
       }
       // Read with the credential the task has no right to: what only some may see of an issue
@@ -329,28 +331,28 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
         try {
           listed = JSON.parse(await answer.text());
         } catch {
-          await this.#task.noteGithubRead(kind, 502, {});
+          await note(502, {});
           return new Response("GitHub's answer could not be read\n", { status: 502 });
         }
-        await this.#task.noteGithubRead(kind, answer.status, {});
+        await note(answer.status, {});
         return passed(answer, JSON.stringify(withoutFields(listed)));
       }
       // (Anything else read with that credential is not a description that can be gone through: not passed on, and counted as that.)
       if (optional && answer.ok && request.method === "GET") {
         // (Letting go of it can fail too, where it broke off on its way: counted and told all the same.)
         await answer.body?.cancel().catch(() => undefined);
-        await this.#task.noteGithubRead(kind, 502, {});
+        await note(502, {});
         return new Response("GitHub's answer is not one that can be passed on here\n", { status: 502 });
       }
       // (A search asked for by its headers alone, or refused, read nothing: counted, and not as a search that was read.)
-      await this.#task.noteGithubRead(kind, answer.status, {});
+      await note(answer.status, {});
       return passed(answer, answer.body);
     }
     const found = (await answer.json().catch(() => undefined)) as { items?: unknown; incomplete_results?: unknown; total_count?: unknown } | undefined;
     const rows = found && Array.isArray(found.items) ? (found.items as { repository_url?: unknown }[]) : undefined;
     if (!found || !rows || rows.some((each) => typeof each?.repository_url !== "string")) {
       // Not passed on as a list of nothing, nor with rows quietly left out: "none found" is what an issue gets opened on.
-      await this.#task.noteGithubRead(kind, 502, {});
+      await note(502, {});
       return new Response("GitHub's answer to this search could not be read; it is not known what there is\n", { status: 502 });
     }
     const mine = rows.filter((each) => (each.repository_url as string).toLowerCase() === `https://api.github.com/repos/${own}`);
@@ -366,7 +368,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     const first = (url.searchParams.get("page") ?? "1") === "1";
     // Which search it was a page of: the same query, sorted and cut into pages the same way. So that it can be told, of each search, whether it was read to its end.
     const of = ["q", "sort", "order", "per_page"].map((name) => target.searchParams.get(name) ?? "").join("\n");
-    await this.#task.noteGithubRead(kind, answer.status, { incomplete, read: true, more, none: first && !incomplete && !more && items.length === 0 && found.total_count === 0, of, page: Number(url.searchParams.get("page") ?? "1") || 1, repo: own, cut: typeof found.total_count === "number" && found.total_count > SEARCH_GIVES_AT_MOST });
+    await note(answer.status, { incomplete, read: true, more, none: first && !incomplete && !more && items.length === 0 && found.total_count === 0, of, page: Number(url.searchParams.get("page") ?? "1") || 1, cut: typeof found.total_count === "number" && found.total_count > SEARCH_GIVES_AT_MOST });
     const { total_count: total, ...rest } = found;
     return passed(answer, JSON.stringify({ ...rest, ...(mixed ? {} : { total_count: total }), incomplete_results: incomplete, items }));
   }

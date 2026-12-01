@@ -14,7 +14,9 @@ import type { registry } from "../registry";
 import { type RefUpdate, standingEligible } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
-import type { Actor, Prepared } from "../workers/types";
+import type { Actor, Handed, Prepared } from "../workers/types";
+/** How far back a line of work going on from work is followed (it is a day's work at most). */
+const MAX_LINE = 50;
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
@@ -238,6 +240,21 @@ export class Tasks implements Wakes {
    * where it may not. Looked at before a worker is asked anything about the new work (nothing of
    * an earlier piece that is not the asker's is said to it), and again as the task is written.
    */
+  /**
+   * What a piece of work, and each it went on from in turn, was handed and bound to: from the Brain's own record, so the
+   * same whether or not any of it has started (see Handed). Work from before this was kept gives nothing.
+   */
+  #handed(from: string): Handed[] {
+    const line: Handed[] = [];
+    for (let id: string | undefined = from; id !== undefined && line.length < MAX_LINE; ) {
+      const kept = this.#s.rows<{ options: string }>("SELECT options FROM task_handed WHERE task_id = ?", id)[0];
+      const lend = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", id)[0];
+      if (kept) line.push({ options: JSON.parse(kept.options) as Record<string, unknown>, ...(lend ? { lend: JSON.parse(lend.record) as unknown } : {}) });
+      id = this.#s.rows<{ from_id: string }>("SELECT from_id FROM task_follows WHERE task_id = ?", id)[0]?.from_id;
+    }
+    return line;
+  }
+
   #goesOnFrom(run: RunRow, sessionKey: string, offered: Worker | undefined, name: string | null, from: string, people: string[]): Row {
     const earlier = this.#s.rows<Row>("SELECT worker, session_key, status, requested_by FROM tasks WHERE id = ?", from)[0];
     // Whose it was: the one person who asked for it, and it is theirs alone to go on from. Being in the same conversation is not enough.
@@ -360,7 +377,7 @@ export class Tasks implements Wakes {
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(actor ? { actor } : {}), call: callId });
+        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -495,6 +512,8 @@ export class Tasks implements Wakes {
         this.#s.sql.exec("INSERT OR IGNORE INTO task_run (task_id, run_id) VALUES (?, ?)", id, run.id);
         // What its worker is to be given is kept with one that waits: it is started later, by settle, with nobody calling.
         if (waits) this.#s.sql.exec("INSERT INTO task_queued (task_id, options, next_at) VALUES (?, ?, ?)", id, JSON.stringify(options), this.#queuedUntil(String(from)) ?? now + QUEUED_PLACE_MS);
+        // (And what it was handed, for work that may go on from it: see #handed.)
+        this.#s.sql.exec("INSERT OR IGNORE INTO task_handed (task_id, options) VALUES (?, ?)", id, JSON.stringify(offered ? own(offered, options) : options));
         // How far it may go, by the tenant's limits as they stand at this moment: fixed here, for good.
         if (from !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_follows (task_id, from_id) VALUES (?, ?)", id, from);
         // The messages attached to it, and whether what it goes on from was given any: kept with it, and

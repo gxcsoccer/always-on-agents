@@ -163,6 +163,8 @@ export interface TaskState {
       /** `cut`: GitHub found more than it gives, so its pages are not all there is. `unsure`: more pages were read than are kept track of, so it cannot be told that none was left out. */
       each?: Record<string, { pages: number[]; last: boolean; incomplete: boolean; cut?: true; unsure?: true; repo?: string }>;
       others?: true;
+      /** Of the searches that were refused, failed or never answered, how many were of each repository. */
+      failed_of?: Record<string, number>;
     };
     other: { by_status: Record<string, number> };
   };
@@ -1094,15 +1096,6 @@ export class TaskSandbox extends DurableObject<Env> {
     return (await this.#tenant("read", source.right)) ?? (by === "git" && !this.env.GITHUB_APP_ID && !this.env.GITHUB_APP_PRIVATE_KEY ? this.#tenant("write", source.right) : undefined);
   }
 
-  /**
-   * What this task is on (owner/name, lower case, the first first), and whether it reads with a person's own
-   * authorisation: whether or not it has ended, for preparing work that is to go on from it (see github-lend.ts).
-   */
-  async workedOn(): Promise<{ lent: boolean; repositories: string[] } | null> {
-    const state = this.#state();
-    return state ? { lent: state.lend !== undefined, repositories: [state.repository, ...(state.others ?? [])].map((each) => repositoryNamed(each ?? "")).filter((each) => each !== "") } : null;
-  }
-
   /** Whether a repository of this task's is read with a person's own authorisation (so only what that is lent for, on the API). */
   async lentToPerson(repo: string): Promise<boolean> {
     return this.#plan().repos[repo]?.by === "person";
@@ -1184,6 +1177,8 @@ export class TaskSandbox extends DurableObject<Env> {
     // ("rejected": turned away by the proxy itself as not a query, and never asked of GitHub.)
     const key = seen.rejected ? "rejected" : status === 0 ? "failed" : String(status);
     reads[kind].by_status[key] = (reads[kind].by_status[key] ?? 0) + 1;
+    // (A search refused, failed or never answered, by the repository it was of: it says nothing of another.)
+    if (kind === "search" && key !== "rejected" && !/^2/.test(key) && seen.repo) reads.search.failed_of = { ...reads.search.failed_of, [seen.repo]: (reads.search.failed_of?.[seen.repo] ?? 0) + 1 };
     if (kind === "search") for (const each of ["incomplete", "read", "more", "none"] as const) if (seen[each]) reads.search[each] += 1;
     if (kind === "search" && seen.read && seen.of !== undefined) {
       const each = (reads.search.each ??= {});

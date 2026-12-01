@@ -116,6 +116,16 @@ export interface Work {
  */
 export type Started = { state: "started" } | { state: "refused"; error: string };
 
+/**
+ * What a piece of work was handed, as the Brain kept it: its worker's own options, and what it was bound to (see
+ * `Prepared`). Given to `prepareStart` for work that goes on from earlier work: the work it goes on from first, then
+ * what that went on from, and so on (whether or not any of it has started yet).
+ */
+export interface Handed {
+  options: Record<string, unknown>;
+  lend?: unknown;
+}
+
 export interface Worker {
   /** Short and lowercase; what a piece of work is recorded under. */
   name: string;
@@ -142,7 +152,7 @@ export interface Worker {
    * they wrote, each with a reference to the message): for the worker to check, never to store whole.
    * `call`: which hand-over this is, the same however often it is made again (also after a wait).
    */
-  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; actor?: Actor; call: string }): Promise<Prepared>;
+  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed[]; actor?: Actor; call: string }): Promise<Prepared>;
   /**
    * Whether what a piece of work was allowed under still stands: by the record kept with it where
    * the worker bound it (see `prepareStart`), and otherwise by whatever the worker itself keeps of
