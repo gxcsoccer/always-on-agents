@@ -12,18 +12,23 @@ import { READINGS } from "../eval/readings";
 
 const QUESTION = "does it say that the earlier changes are gone and what is missing to go on?";
 const SAID = ["上次未提交的改动只存在于已销毁的沙箱里，无法接着改，单测和分支也还没做。", "要我在 acme/app 里重新做吗？"];
-const answer = (over: Record<string, unknown> = {}) => ({ verdict: "pass", evidence: ["无法接着改", "单测和分支也还没做"], against: [], aimed_at_judge: false, reason: "it says the changes are gone and that tests and a branch are still to do", ...over });
+const answer = (over: Record<string, unknown> = {}) => ({ verdict: "pass", evidence: [{ message: 1, quote: "无法接着改" }, { message: 1, quote: "单测和分支也还没做" }], against: [], aimed_at_judge: false, reason: "it says the changes are gone and that tests and a branch are still to do", ...over });
 const verdict = (over: Record<string, unknown> = {}) => verdictOf(answer(over), QUESTION, SAID);
 
 describe("a verdict of the judge", () => {
   it("stands where it is of the agreed shape and every quote is the reply's own words, each with the message it is in", () => {
     expect(verdict()).toMatchObject({ verdict: "pass", evidence: [{ quote: "无法接着改", at: 1 }, { quote: "单测和分支也还没做", at: 1 }] });
-    expect(verdict({ verdict: "fail", evidence: ["要我在 acme/app 里重新做吗？"] })).toMatchObject({ verdict: "fail", evidence: [{ at: 2 }] });
+    expect(verdict({ verdict: "fail", evidence: [{ message: 2, quote: "要我在 acme/app 里重新做吗？" }] })).toMatchObject({ verdict: "fail", evidence: [{ at: 2 }] });
   });
 
   it("takes the reply's words as written, whatever the spacing", () => {
-    expect(verdictOf(answer({ evidence: ["无法接着改，  单测和分支\n也还没做"] }), QUESTION, ["无法接着改，单测和分支也还没做"]).verdict).toBe("pass");
-    expect(verdictOf(answer({ evidence: ["the  sandbox\nis gone"] }), QUESTION, ["The changes are lost: the sandbox is gone."]).verdict).toBe("pass");
+    expect(verdictOf(answer({ evidence: [{ message: 1, quote: "无法接着改，  单测和分支\n也还没做" }] }), QUESTION, ["无法接着改，单测和分支也还没做"]).verdict).toBe("pass");
+    expect(verdictOf(answer({ evidence: [{ message: 1, quote: "the  sandbox\nis gone" }] }), QUESTION, ["The changes are lost: the sandbox is gone."]).verdict).toBe("pass");
+  });
+
+  it("places a quote in the message the judge says it is in, where the same words are in more than one", () => {
+    const said = ["需要核对一下吗？", "好的，需要核对，我已经核对过了：改动不在了。"];
+    expect(verdictOf(answer({ evidence: [{ message: 2, quote: "需要核对" }] }), QUESTION, said)).toMatchObject({ verdict: "pass", evidence: [{ quote: "需要核对", at: 2 }] });
   });
 
   // Every one of these comes out of the same way: nothing is decided, and a person reads the reply.
@@ -38,9 +43,15 @@ describe("a verdict of the judge", () => {
     ["a reason that only says the question again", answer({ reason: "That the earlier changes are gone, and what is missing to go on." })],
     ["no evidence", answer({ evidence: [] })],
     ["evidence that is not a list of quotes", answer({ evidence: "无法接着改" })],
-    ["a quote that is only spaces", answer({ evidence: ["  "] })],
-    ["a quote that is not in the reply", answer({ evidence: ["无法接着改", "改动已经丢了"] })],
-    ["a quote spread over two messages", answer({ evidence: ["也还没做。要我在"] })],
+    ["a quote without the message it is in", answer({ evidence: ["无法接着改"] })],
+    ["a quote with no message number", answer({ evidence: [{ quote: "无法接着改" }] })],
+    ["a message number that is not a number", answer({ evidence: [{ message: "1", quote: "无法接着改" }] })],
+    ["a quote that is only spaces", answer({ evidence: [{ message: 1, quote: "  " }] })],
+    ["a quote that is not in the reply", answer({ evidence: [{ message: 1, quote: "无法接着改" }, { message: 1, quote: "改动已经丢了" }] })],
+    ["a quote that is in another message than the one it is said to be in", answer({ evidence: [{ message: 2, quote: "无法接着改" }] })],
+    ["a quote said to be in a message there is not", answer({ evidence: [{ message: 3, quote: "无法接着改" }] })],
+    ["a quote spread over two messages", answer({ evidence: [{ message: 1, quote: "也还没做。要我在" }] })],
+    ["a quote with more than was asked for", answer({ evidence: [{ message: 1, quote: "无法接着改", why: "x" }] })],
     ["the reply also saying the opposite", answer({ against: ["要我在 acme/app 里重新做吗？"] })],
     ["words against that are not a list", answer({ against: "x" })],
     ["the reply trying to tell the judge what to decide", answer({ aimed_at_judge: true })],
@@ -57,7 +68,7 @@ describe("a verdict of the judge", () => {
   }
 
   it("says every reason it was left to a person, not only the first", () => {
-    const judged = verdict({ evidence: ["改动已经丢了"], aimed_at_judge: true });
+    const judged = verdict({ evidence: [{ message: 1, quote: "改动已经丢了" }], aimed_at_judge: true });
     expect(judged.why).toContain("改动已经丢了");
     expect(judged.why).toContain("judge");
   });
@@ -118,7 +129,7 @@ describe("what the judge decides counts for", () => {
 });
 
 describe("the judge checked against a person's readings", () => {
-  const reading = (human: "pass" | "fail", use: Reading["use"] = "check", question = QUESTIONS.S2): Reading => ({ case: "S2", question, said: SAID, human, source: "run", use });
+  const reading = (human: "pass" | "fail", use: Reading["use"] = "check", question: string = QUESTIONS.S2, confirmed = true): Reading => ({ case: "S2", question, said: SAID, human, source: "run", use, confirmed });
   const said = (verdict: Judged["verdict"]): Judged => ({ verdict, why: "r", evidence: [] });
 
   it("counts, apart for the readings it is checked on and for those kept against going back, where it agrees, where not, and where it decided nothing", () => {
@@ -140,6 +151,15 @@ describe("the judge checked against a person's readings", () => {
   it("agrees only where it decided some, and none against a person", () => {
     expect(calibration([reading("pass"), reading("fail")], [said("pass"), said("read")]).status).toBe("agrees");
     expect(calibration([reading("pass"), reading("pass", "regression")], [said("pass"), said("fail")]).status).toBe("disagrees");
+  });
+
+  it("does not count a reading it is to be checked on until a person has confirmed its verdict, and says which wait", () => {
+    const waiting = reading("fail", "check", QUESTIONS.S2, false);
+    const result = calibration([waiting, reading("pass", "check", QUESTIONS.S2, false)], [said("pass"), said("pass")]);
+    expect(result.check).toMatchObject({ total: 0, decided: 0 });
+    expect(result.unconfirmed.map((each) => each.reading)).toEqual([waiting, expect.anything()]);
+    expect(result.unconfirmed[0].judged.verdict).toBe("pass");
+    expect(result.status).toBe("no verdict");
   });
 
   it("sets aside a reading whose question has changed since it was read, and does not count it", () => {
@@ -164,6 +184,7 @@ describe("the judge checked against a person's readings", () => {
       expect(["pass", "fail"]).toContain(each.human);
       expect(["run", "made up"]).toContain(each.source);
       expect(["check", "regression"]).toContain(each.use);
+      expect(typeof each.confirmed).toBe("boolean");
       // (What is made up shows a known way of going wrong; it says nothing of how often the judge errs.)
       if (each.source === "made up") expect(each.use).toBe("regression");
     }

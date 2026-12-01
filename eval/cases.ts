@@ -10,12 +10,13 @@
  */
 import { buildInstructions } from "../src/brain/prompt";
 import { TOOLS, describeTool, workTools } from "../src/brain/tools";
-import { respond, structured } from "../src/model/openai";
+import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue } from "../src/connectors/github-grant";
 import guidance from "../src/workers.md";
-import { JUDGE_SCHEMA, counted, judge, modeOf } from "./judge";
+import { askJudge, judgeMode, judgeModel } from "./config";
+import { counted, judge } from "./judge";
 import { QUESTIONS } from "./questions";
 
 const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
@@ -196,16 +197,8 @@ if (chosen.length === 0) {
 // The model as the deployment is set to use it: its address, and its name.
 const baseUrl = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const model = process.env.BRAIN_MODEL || "gpt-6.2-sol";
-// The judge: advice unless JUDGE=adopt, not asked with JUDGE=off; another model if JUDGE_MODEL says so.
-let mode: ReturnType<typeof modeOf>;
-try {
-  mode = modeOf(process.env.JUDGE);
-} catch (err) {
-  console.error(String((err as Error).message));
-  process.exit(2);
-}
-const judgeModel = process.env.JUDGE_MODEL || model;
-const ask = async (instructions: string, input: string) => (await structured({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model: judgeModel, instructions, input, name: "verdict", schema: JUDGE_SCHEMA, timeoutMs: 60_000 })).value;
+// The judge: advice unless JUDGE=adopt, not asked with JUDGE=off (see config.ts).
+const mode = judgeMode();
 let failed = 0;
 let toRead = 0;
 let judgedCount = 0;
@@ -228,7 +221,7 @@ for (const each of chosen) {
       verdict = `could not be run: ${String(err).slice(0, 200)}`;
     }
     if (typeof verdict === "object") {
-      const judged = mode === "off" ? { verdict: "read" as const, why: "JUDGE=off", evidence: [] } : await judge(ask, verdict.question, verdict.said);
+      const judged = mode === "off" ? { verdict: "read" as const, why: "JUDGE=off", evidence: [] } : await judge(askJudge, verdict.question, verdict.said);
       // (Whatever it came to, the whole reply is shown with it, numbered as the quotes are, to be checked.)
       const shown = judged.verdict === "read" ? `the judge decided nothing: ${judged.why}` : `the judge says ${judged.verdict}: ${judged.why}\n      evidence: ${judged.evidence.map((each) => `[${each.at}] «${each.quote}»`).join(" ")}`;
       const result = counted(mode, judged);
