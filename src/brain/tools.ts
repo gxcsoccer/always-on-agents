@@ -42,6 +42,7 @@ export interface ToolHost {
   readSideChat(callId: string, ask: { query?: string; before?: string; limit?: number }): unknown;
   /** The scope of proactive replies here, as the one who asked in this run would have it: see reply-scope.ts. */
   replyScopeSet(callId: string): Promise<unknown>;
+  listRepoWatches(callId: string): Promise<unknown>;
 }
 
 /** The longest message the Brain can send. */
@@ -95,6 +96,12 @@ export const READ_SIDE_CHAT: ToolDefinition = tool(
 export const REPLY_SCOPE_SET: ToolDefinition = tool(
   "reply_scope_set",
   "Change when you speak up in this group without being mentioned (the scope of your proactive replies), as the person who mentioned you here asks: for example \"only chime in on deployment questions\", or \"go back to the default\". Call it only when what they asked of you is that. You give nothing: the system works out the new scope from their own words, changes it, and tells the group in its own words, so do not repeat it.",
+  {},
+);
+
+export const LIST_REPO_WATCHES: ToolDefinition = tool(
+  "list_repo_watches",
+  "Say which GitHub repositories this group chat watches for new issues and pull requests (see github_watch_repo), when someone here asks. You give nothing: the system says the list here itself, as it stands when it is sent, so do not repeat it or guess at it.",
   {},
 );
 
@@ -330,6 +337,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       });
     case "reply_scope_set":
       return host.replyScopeSet(call.call_id);
+    case "list_repo_watches":
+      return host.listRepoWatches(call.call_id);
     case "cancel_request":
       return host.cancelRequest(call.call_id, text(a.request_id, "request_id", 200), typeof a.ask === "string" ? a.ask.slice(0, 300) : "");
     default:

@@ -6,7 +6,7 @@
 // Needs: Docker (DOCKER_HOST), and OPENAI_API_KEY and ADMIN_KEY in .dev.vars.
 // E2E_BASE=http://127.0.0.1:8798 uses a local Worker already running instead of starting one.
 import { spawn } from "node:child_process";
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -628,6 +628,38 @@ const scenarios = {
       };
       const ok = c.two_waiting_at_once && c.result && c.private_with_her_token && c.private_otherwise === 0 && a.card_to.length === 1 && (a.card_to[0] === `only:${w.chat}:${eve.openId}` || a.card_to[0] === eve.openId) && a.result && a.public_fetched_again && a.private_with_her_token && a.private_otherwise === 0 && b.was_queued && b.result && b.cards === 0 && b.public_fetched_again && b.private_with_her_token && b.private_otherwise === 0 && w.pushes(ghA).length === 0;
       return { ok, a, b, c, work: (await w.tasks()).map((each) => each.status) };
+    },
+  },
+  // RFC #201: a group chat nobody has talked to the agent in asks it to watch a public repository whose GitHub word
+  // reaches here through a webhook of the repository's own; something opened there is then said in the chat, by the system.
+  "repo-watch-cold-chat": {
+    needs: [],
+    stood: true,
+    async run(base, stood) {
+      const f = await feishu(base, stood);
+      const t = f.tenant.slice(4);
+      const chat = `oc_watch_${t}`;
+      const repo = stood.watchedRepo(`e2e/watched-${t}`);
+      const admin = { authorization: `Bearer ${vars.ADMIN_KEY}`, "content-type": "application/json" };
+      const { webhook_secret: secret } = await local(`${base}/v1/admin/tenants/${f.tenant}/github-repos`, { method: "POST", headers: admin, body: JSON.stringify({ repo: repo.full_name }) }).then((r) => r.json());
+      const hook = async (event, payload) => {
+        const raw = JSON.stringify(payload);
+        const signature = `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
+        const r = await local(`${base}/v1/github/webhook`, { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, "x-hub-signature-256": signature }, body: raw });
+        return r.status;
+      };
+      const pinged = await hook("ping", { zen: "e2e", hook: { id: 1, active: true, events: ["issues", "pull_request"] }, repository: { id: repo.id, full_name: repo.full_name } });
+      const amy = f.someone("amy");
+      await amy.says(`${repo.full_name} 有新的 issue 或 PR 就在这里提醒一下`, { chat });
+      let watches;
+      for (const end = Date.now() + 180_000; !watches && Date.now() < end; await sleep(1_000)) {
+        const got = await local(`${base}/v1/admin/feishu-apps/${f.app}/chats/${chat}/watches`, { headers: admin }).then((r) => r.json());
+        if (got.watches?.length > 0) watches = got.watches;
+      }
+      const m = mark();
+      const delivered = await hook("issues", stood.openIssue(repo, `登录页白屏 ${m}`));
+      const told = await f.sent((each) => each.to === chat && each.text.includes(m), 120_000);
+      return { ok: Boolean(watches) && Boolean(told) && pinged === 202 && delivered === 202, pinged, watched: watches?.map((each) => `${each.repo}:${each.kind}:${each.status}`), delivered, told: told?.text };
     },
   },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.

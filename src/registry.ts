@@ -288,6 +288,25 @@ export class Registry extends DurableObject<Env> {
     // What was decided of a member's request about a chat's scope, by the message it was made in, with what it was
     // decided against: made once, and only ever answered from again (see decideChatGoal).
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS ambient_goal_decisions (app_id TEXT NOT NULL, message_id TEXT NOT NULL, chat TEXT NOT NULL, person TEXT NOT NULL, action TEXT NOT NULL, goal TEXT, outcome TEXT NOT NULL, shown TEXT, at INTEGER NOT NULL, PRIMARY KEY (app_id, message_id))");
+    // Where a link's repository number came from (RFC #201 §2b): "verified", as GitHub bore it out when the link was
+    // made (every link that had one before this); "inferred", worked out later for watching. Only a verified one lets
+    // whoever administers the repository take the link away by themselves.
+    this.#addColumn("chat_repo_links", "repo_id_source TEXT");
+    this.ctx.storage.sql.exec("UPDATE chat_repo_links SET repo_id_source = 'verified' WHERE repo_id IS NOT NULL AND repo_id_source IS NULL");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS repo_id_fills (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, repo_id INTEGER NOT NULL, evidence TEXT NOT NULL, at INTEGER NOT NULL)");
+    // A chat watching a repository for what is opened there (RFC #201): one row for each kind, each with when it
+    // began. One that ended by itself stays, with why; one taken away is gone.
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS chat_repo_watches (
+      tenant TEXT NOT NULL, chat TEXT NOT NULL, connector TEXT NOT NULL, app_id TEXT NOT NULL, tenant_key TEXT,
+      repo_id INTEGER NOT NULL, repo TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER NOT NULL, by_ TEXT NOT NULL,
+      status TEXT NOT NULL, ended_reason TEXT, ended_at INTEGER, PRIMARY KEY (tenant, chat, repo_id, kind))`);
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS chat_repo_watchers_by_kind ON chat_repo_watches (tenant, repo_id, kind, status, chat)");
+    // What was opened, kept as GitHub's word for it came, and handed on to each watching chat page by page from
+    // `cursor` (the last chat handed, by its id); each chat's handing kept by itself until its Brain has it.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_intake (key TEXT PRIMARY KEY, tenant TEXT NOT NULL, repo_id INTEGER NOT NULL, opened TEXT NOT NULL, received_at INTEGER NOT NULL, cursor TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0)");
+    // What a repository's own webhook said, the last time GitHub pinged it, of which events it is sent, and when.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS github_repo_pings (repo TEXT PRIMARY KEY, events TEXT NOT NULL, active INTEGER NOT NULL, at INTEGER NOT NULL)");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_handoffs (key TEXT NOT NULL, chat TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (key, chat))");
   }
 
   /** Adds a column to a table made by an earlier deploy. A no-op once it exists. Whether it was added now. */
@@ -799,7 +818,7 @@ export class Registry extends DurableObject<Env> {
     if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", tenant, chat).toArray().length >= MAX_CHAT_REPOS) throw new Error(`a chat can be linked to at most ${MAX_CHAT_REPOS} repositories; unlink one first`);
     const version = crypto.randomUUID();
     sql.exec(
-      "INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key, repo_id_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       tenant,
       chat,
       name,
@@ -810,6 +829,7 @@ export class Registry extends DurableObject<Env> {
       as.installation ?? null,
       as.app_id ?? null,
       as.tenant_key ?? null,
+      as.repo_id !== undefined ? "verified" : null,
     );
     return { version, made: true };
   }
@@ -846,7 +866,7 @@ export class Registry extends DurableObject<Env> {
   /** The repositories a chat's tasks may be lent a credential for (lowercase owner/name), each with its link as it was made. */
   async chatRepos(tenant: string, chat: string): Promise<ChatRepoLink[]> {
     return this.ctx.storage.sql
-      .exec<ChatRepoLink>("SELECT repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key FROM chat_repo_links WHERE tenant = ? AND chat = ? ORDER BY linked_at, repo", tenant, chat)
+      .exec<ChatRepoLink>("SELECT repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key, repo_id_source FROM chat_repo_links WHERE tenant = ? AND chat = ? ORDER BY linked_at, repo", tenant, chat)
       .toArray()
       .map((each) => ({ ...each }));
   }
@@ -1031,7 +1051,9 @@ export class Registry extends DurableObject<Env> {
     if (claim !== null && !claiming) return null;
     // (Nor is one connected for a repository an operator has meanwhile given, by name, to another tenant.)
     if (claiming && sql.exec("SELECT 1 FROM github_repos WHERE repo = ? AND tenant != ?", invitation.repo, invitation.tenant).toArray().length > 0) return null;
-    const there = sql.exec<{ version: string }>("SELECT version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];
+    const there = sql.exec<{ version: string; repo_id_source: string | null }>("SELECT version, repo_id_source FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", invitation.tenant, invitation.chat, invitation.repo).toArray()[0];
+    // (A link whose repository number was only worked out later is the operator's to take away, however it was asked for.)
+    if (invitation.kind === "unlink" && there && there.version === invitation.link_version && there.repo_id_source !== "verified") return null;
     let outcome: "linked" | "already" | "full" | "unlinked" | "changed";
     let version: string | undefined = there?.version;
     if (invitation.kind === "unlink") {
@@ -1048,7 +1070,7 @@ export class Registry extends DurableObject<Env> {
     else if (sql.exec("SELECT 1 FROM chat_repo_links WHERE tenant = ? AND chat = ?", invitation.tenant, invitation.chat).toArray().length >= MAX_CHAT_REPOS) outcome = "full";
     else {
       version = crypto.randomUUID();
-      sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", invitation.tenant, invitation.chat, invitation.repo, version, now, `github:${seen.login}`, seen.repo_id, seen.installation ?? null, invitation.app_id, invitation.tenant_key);
+      sql.exec("INSERT INTO chat_repo_links (tenant, chat, repo, version, linked_at, linked_by, repo_id, installation, app_id, tenant_key, repo_id_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified')", invitation.tenant, invitation.chat, invitation.repo, version, now, `github:${seen.login}`, seen.repo_id, seen.installation ?? null, invitation.app_id, invitation.tenant_key);
       outcome = "linked";
     }
     const claimed = claiming && outcome === "linked";
@@ -1138,9 +1160,153 @@ export class Registry extends DurableObject<Env> {
         sql.exec("UPDATE chat_link_invitations SET tell_at = NULL WHERE id = ?", due.id);
       } else sql.exec("UPDATE chat_link_invitations SET tell_tries = tell_tries + 1, tell_at = ? WHERE id = ?", Date.now() + CHAT_LINK_TOKEN_RETRY_MS, due.id);
     }
-    const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations)", CHAT_LINK_VISIT_MS).one().at;
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    // What was opened, handed on to the chats that watch: after everything above, apart, so that it never holds that up.
+    let more = false;
+    try {
+      more = await this.#handOn(now);
+    } catch (err) {
+      console.log(JSON.stringify({ watch: "hand_on_failed", kind: err instanceof Error ? err.name : typeof err }));
+    }
+    const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations UNION ALL SELECT MIN(next_at) FROM watch_handoffs UNION ALL SELECT MIN(received_at) FROM watch_intake WHERE done = 0)", CHAT_LINK_VISIT_MS).one().at;
+    if (more) await this.ctx.storage.setAlarm(Date.now());
+    else if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + (sql.exec("SELECT 1 FROM watch_intake WHERE done = 0 LIMIT 1").toArray().length > 0 ? 1_000 : 0)));
   }
+
+  // ------------------------------------------------------------------ watching repositories (RFC #201)
+
+  /**
+   * Sets which kinds of what is opened in a repository a chat watches (all of them, as now wanted: a kind left out
+   * is no longer watched). A kind already watched keeps when it began; one watched anew, or again after it ended,
+   * begins now. "full" where the chat already watches as many other repositories as it may.
+   */
+  async setRepoWatch(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, kinds: WatchKind[], by: string): Promise<"ok" | "full"> {
+    this.#requireTenant(tenant);
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
+    if (!Number.isSafeInteger(repo.id) || !/^[\w.-]+\/[\w.-]+$/.test(repo.name)) throw new Error("a repository is watched by GitHub's number for it and its name");
+    if (kinds.length === 0 || kinds.some((each) => each !== "issue" && each !== "pr")) throw new Error("kinds are issue and pr");
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      const others = sql.exec<{ n: number }>("SELECT COUNT(DISTINCT repo_id) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status = 'active' AND repo_id != ?", tenant, chat, repo.id).one().n;
+      if (others >= MAX_WATCHED_REPOS) return "full" as const;
+      const now = Date.now();
+      sql.exec(`DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind NOT IN (${kinds.map(() => "?").join(", ")})`, tenant, chat, repo.id, ...kinds);
+      for (const kind of kinds) {
+        sql.exec(
+          `INSERT INTO chat_repo_watches (tenant, chat, connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+           ON CONFLICT (tenant, chat, repo_id, kind) DO UPDATE SET connector = excluded.connector, app_id = excluded.app_id, tenant_key = excluded.tenant_key, repo = excluded.repo,
+             enabled_at = CASE WHEN status = 'active' THEN enabled_at ELSE excluded.enabled_at END, by_ = CASE WHEN status = 'active' THEN by_ ELSE excluded.by_ END, status = 'active', ended_reason = NULL, ended_at = NULL`,
+          tenant, chat, dest.connector, dest.app_id, dest.tenant_key, repo.id, repo.name.toLowerCase(), kind, now, by,
+        );
+      }
+      return "ok" as const;
+    });
+  }
+
+  /** Notes what a repository's own webhook said of itself when GitHub last pinged it. */
+  async notePing(repo: string, said: { events: string[]; active: boolean }): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT INTO github_repo_pings (repo, events, active, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo) DO UPDATE SET events = excluded.events, active = excluded.active, at = excluded.at", repo.toLowerCase(), JSON.stringify(said.events.slice(0, 100)), said.active ? 1 : 0, Date.now());
+  }
+
+  /** What a repository's own webhook last said of itself, and when: nothing where it was never pinged here. */
+  async repoPing(repo: string): Promise<{ events: string[]; active: boolean; at: number } | null> {
+    const row = this.ctx.storage.sql.exec<{ events: string; active: number; at: number }>("SELECT events, active, at FROM github_repo_pings WHERE repo = ?", repo.toLowerCase()).toArray()[0];
+    return row ? { events: JSON.parse(row.events) as string[], active: row.active === 1, at: row.at } : null;
+  }
+
+  /**
+   * Takes a chat's watching of a repository away, every kind of it, by GitHub's number for it alone: a name kept here
+   * may be one it no longer goes by, and another repository may go by it now. Says how many kinds there were.
+   */
+  async unwatchRepo(tenant: string, chat: string, repoId: number): Promise<number> {
+    return this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length;
+  }
+
+  /** Everything a chat watches, ended or not, each kind by itself. */
+  async repoWatches(tenant: string, chat: string): Promise<RepoWatch[]> {
+    return this.ctx.storage.sql
+      .exec<RepoWatch>("SELECT connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_ AS by, status, ended_reason, ended_at FROM chat_repo_watches WHERE tenant = ? AND chat = ? ORDER BY repo, kind", tenant, chat)
+      .toArray()
+      .map((each) => ({ ...each }));
+  }
+
+  /** Ends a chat's watching of a repository by itself (it may no longer be said there), with why: not taken away. */
+  async endRepoWatch(tenant: string, chat: string, repoId: number, reason: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", reason.slice(0, 200), Date.now(), tenant, chat, repoId);
+  }
+
+  /** The name a watched repository goes by now, as GitHub said it on reading it by its number. */
+  async renameWatchedRepo(tenant: string, repoId: number, name: string): Promise<void> {
+    if (/^[\w.-]+\/[\w.-]+$/.test(name)) this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET repo = ? WHERE tenant = ? AND repo_id = ? AND repo != ?", name.toLowerCase(), tenant, repoId, name.toLowerCase());
+  }
+
+  /**
+   * Takes in what GitHub said was opened, once: kept before anything is answered, and handed on to the chats that
+   * watch it afterwards (see #handOn). The same thing said again, by either hook, is the same row.
+   */
+  async takeOpened(tenant: string, opened: { repo_id: number; kind: WatchKind; object_id: number; opened_at: number }, whole: Record<string, unknown>): Promise<void> {
+    const key = `${tenant}:${opened.repo_id}:${opened.kind}:${opened.object_id}`;
+    const now = Date.now();
+    // (Only what was opened within the last day: anything older, delivered again or late, is not said anywhere.)
+    if (now - opened.opened_at > WATCH_DEADLINE_MS) return;
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at) VALUES (?, ?, ?, ?, ?)", key, tenant, opened.repo_id, JSON.stringify(whole), now);
+    await this.#seeTo(now);
+  }
+
+  /**
+   * Hands what was taken in on to the chats that watch its repository: a page of them at a time, by their ids from
+   * where the last page ended (never by a count, which a chat that stops watching meanwhile would shift). Each chat's
+   * handing is kept by itself before the page is passed, and tried until its Brain has it, without holding up the
+   * others. At most a few pages each time: whether there is more to do at once is said.
+   */
+  async #handOn(now: number): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM watch_intake WHERE done = 1 AND received_at < ?", now - WATCH_KEPT_MS);
+    sql.exec("DELETE FROM watch_handoffs WHERE key NOT IN (SELECT key FROM watch_intake)");
+    let pages = 0;
+    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string }>("SELECT key, tenant, repo_id, json_extract(opened, '$.kind') AS kind, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
+      // (No more pages this time; what was handed already is still tried below.)
+      if (pages >= WATCH_PAGES_AT_ONCE) break;
+      pages++;
+      // (Only the chats that watch this kind: no other is woken for it.)
+      const page = sql.exec<{ chat: string }>("SELECT DISTINCT chat FROM chat_repo_watches WHERE tenant = ? AND repo_id = ? AND kind = ? AND status = 'active' AND chat > ? ORDER BY chat LIMIT ?", intake.tenant, intake.repo_id, intake.kind, intake.cursor, WATCH_PAGE).toArray();
+      this.ctx.storage.transactionSync(() => {
+        for (const each of page) sql.exec("INSERT OR IGNORE INTO watch_handoffs (key, chat, next_at) VALUES (?, ?, ?)", intake.key, each.chat, now);
+        if (page.length < WATCH_PAGE) sql.exec("UPDATE watch_intake SET done = 1, cursor = ? WHERE key = ?", page.at(-1)?.chat ?? intake.cursor, intake.key);
+        else sql.exec("UPDATE watch_intake SET cursor = ? WHERE key = ?", page.at(-1)!.chat, intake.key);
+      });
+    }
+    for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
+      const dest = sql.exec<{ connector: string; app_id: string }>("SELECT connector, app_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? LIMIT 1", due.tenant, due.chat, (JSON.parse(due.opened) as { repo_id: number }).repo_id).toArray()[0];
+      // (With when it was taken in here: everything said of it, by itself or in a summary, is held to a day from then.)
+      // (Past its day, nothing of it is said: not handed on.)
+      const handed = !dest || now - due.received_at > WATCH_DEADLINE_MS ? true : await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, { ...JSON.parse(due.opened), received_at: due.received_at }).then(() => true, () => false);
+      if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
+      else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
+    }
+    return sql.exec("SELECT 1 FROM watch_intake WHERE done = 0 LIMIT 1").toArray().length > 0 && pages >= WATCH_PAGES_AT_ONCE;
+  }
+
+  /**
+   * Gives a link made before repositories were known by GitHub's number the number worked out for it (RFC #201 §2b):
+   * only where the link is still the very one that was read (same version, same installation, still without one),
+   * and the installation it was worked out through is still this tenant's; in one step with the record of it. Says
+   * "filled", "same" (the same number was given it already), or "stopped" (anything else: nothing is done).
+   */
+  async fillRepoId(tenant: string, chat: string, read: { repo: string; version: string; installation: string | null }, repoId: number, evidence: string, through: string): Promise<"filled" | "same" | "stopped"> {
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      if (sql.exec<{ tenant: string }>("SELECT tenant FROM github_installations WHERE installation_id = ?", through).toArray()[0]?.tenant !== tenant) return "stopped" as const;
+      const written = sql.exec("UPDATE chat_repo_links SET repo_id = ?, repo_id_source = 'inferred' WHERE tenant = ? AND chat = ? AND repo = ? AND version = ? AND installation IS ? AND repo_id IS NULL RETURNING repo", repoId, tenant, chat, read.repo, read.version, read.installation).toArray().length;
+      if (written > 0) {
+        sql.exec("INSERT INTO repo_id_fills (tenant, chat, repo, version, repo_id, evidence, at) VALUES (?, ?, ?, ?, ?, ?, ?)", tenant, chat, read.repo, read.version, repoId, evidence, Date.now());
+        return "filled" as const;
+      }
+      const now = sql.exec<{ version: string; repo_id: number | null }>("SELECT version, repo_id FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo = ?", tenant, chat, read.repo).toArray()[0];
+      return now && now.version === read.version && now.repo_id === repoId ? ("same" as const) : ("stopped" as const);
+    });
+  }
+
+  /** A tenant's name, as its operator gave it. */
 
   /** A tenant's name, as its operator gave it. */
   async tenantName(tenant: string): Promise<string | null> {
@@ -1382,6 +1548,18 @@ export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: 
 
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;
+/** How many repositories a chat may watch at once (RFC #201). */
+export const MAX_WATCHED_REPOS = 20;
+/** How many watching chats are handed something at a time, and how many such pages at most in one wake-up. */
+export const WATCH_PAGE = 25;
+const WATCH_PAGES_AT_ONCE = 4;
+/** How often a chat's handing is tried, and until when, and how long what was taken in is kept to be known again. */
+const WATCH_HANDOFF_TRIES = 8;
+export const WATCH_DEADLINE_MS = 24 * 60 * 60_000;
+const WATCH_KEPT_MS = 48 * 60 * 60_000;
+export type WatchKind = "issue" | "pr";
+/** One kind of what is opened in a repository, as a chat watches it. */
+export type RepoWatch = { connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "ended"; ended_reason: string | null; ended_at: number | null };
 
 /** How the word on the button of an invitation's card begins: it names an invitation, and is no person's own. */
 export const CHAT_LINK_PRESS = "link-";
@@ -1398,6 +1576,8 @@ export type ChatRepoLink = {
   installation: string | null;
   app_id: string | null;
   tenant_key: string | null;
+  /** Where its repo_id came from: borne out by GitHub as the link was made, or worked out later (see fillRepoId). */
+  repo_id_source: "verified" | "inferred" | null;
 };
 
 export function registry(env: Env) {

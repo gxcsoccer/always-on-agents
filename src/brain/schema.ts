@@ -506,6 +506,17 @@ export const MIGRATIONS: string[] = [
   // on, each with the asker's message it was lent their authorisation on), kept for as long as the work is: given to
   // work that goes on from it, whether or not it has started yet.
   `CREATE TABLE IF NOT EXISTS task_handed (task_id TEXT PRIMARY KEY, handed TEXT NOT NULL);`,
+  // 55: a chat's watching of repositories (RFC #201, see watch.ts): what is to be said of what was opened, by the
+  // outbox row that says it; what was let go in each hour (one by one, and summaries); and what waits for the hour's summary.
+  `CREATE TABLE IF NOT EXISTS watch_out (idem TEXT PRIMARY KEY, kind TEXT NOT NULL, item TEXT NOT NULL, dest TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_sent (idem TEXT PRIMARY KEY, hour INTEGER NOT NULL, repo_id INTEGER NOT NULL, kind TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, received_at INTEGER NOT NULL, dest TEXT NOT NULL, at INTEGER NOT NULL);
+   -- A connector's words of something set up outside (a chat's link to a repository, by its name) are private from now
+   -- on as they are kept: those kept before are made so too, and what was said of a failed attempt at any of them is
+   -- withheld, whatever it still waits for. Only one that went, or never will, loses its words: one still to go keeps
+   -- them, and how often and when it is tried again, as private words do until they have gone.
+   UPDATE outbox SET private = 1, error = CASE WHEN error IS NULL THEN NULL ELSE 'delivery failed; the details are not kept' END WHERE idem LIKE 'announce:%';
+   UPDATE outbox SET text = '', review = NULL WHERE idem LIKE 'announce:%' AND status IN ('sent', 'dead', 'unverified', 'void', 'withdrawn');`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

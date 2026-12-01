@@ -34,6 +34,8 @@ import { Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
+import { Watch } from "./watch";
+import type { Dest, Opened } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
 import { Runner } from "./runner";
@@ -76,6 +78,8 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #runner: Runner;
   /** What was heard here where listening is on. */
   readonly #side: SideChat;
+  /** Repositories this chat watches: what was opened there, said here (RFC #201). */
+  readonly #watch: Watch;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
@@ -83,6 +87,12 @@ export class BrainAgent extends DurableObject<Env> {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
     this.#side = new SideChat(this.#store);
+    this.#watch = new Watch(this.#store, {
+      get env() {
+        return brain.env;
+      },
+      enqueue: (idem, sessionId, text, target) => void this.#outbox.enqueue(idem, sessionId, null, text, undefined, undefined, { target, private: true }),
+    });
     this.#timers = new Timers(this.#store);
     this.#reminders = new Reminders(this.#store, {
       basis: (runId) => this.#requests.basis(runId),
@@ -163,6 +173,7 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      watchList: (name, dest) => this.#watch.list(name, dest),
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
@@ -194,6 +205,7 @@ export class BrainAgent extends DurableObject<Env> {
       sawOutside: (runId) => this.#runner.sawOutside(runId),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
+      watchGate: (row, window) => this.#watch.gate(row, window),
       // Built after this part: read when it is used.
       get requests() {
         return brain.#requests;
@@ -229,7 +241,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -517,6 +529,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#requests.deadlines(Date.now());
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
+      this.#watch.due(Date.now());
       await this.#outbox.flush();
       await this.#tasks.settle();
       // A few runs per wake-up at most, so one busy scope cannot hold an invocation forever.
@@ -736,7 +749,22 @@ export class BrainAgent extends DurableObject<Env> {
     // one message's, one thread's or one person's. Anything else is said nowhere.
     const scope = this.#store.scope();
     if (!session || scope.kind !== "chat" || chat.chat_id !== scope.id) return { ok: false };
-    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }) });
+    // (A connector's words of something set up outside: a repository's name, say, which not every reader of the record may see.)
+    this.#outbox.enqueue(`announce:${name}`, session.id, null, text.slice(0, 2_000), undefined, undefined, { target: JSON.stringify({ connector: chat.connector, address: { app_id: chat.app_id, chat_id: chat.chat_id } }), private: true });
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  /** Called by the registry: something was opened in a repository this chat watches (see Watch.opened). */
+  async watchOpened(dest: Dest, item: Opened): Promise<{ ok: true }> {
+    this.#watch.opened(dest, item);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  /** What this chat watches, to be said here by the system as it is when it is sent (see Watch.list). */
+  async listRepoWatches(name: string, dest: Dest): Promise<{ ok: true }> {
+    this.#watch.list(name, dest);
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

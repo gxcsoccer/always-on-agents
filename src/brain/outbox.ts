@@ -10,6 +10,7 @@ import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone,
 import { type Target, isPrivateSession } from "../events";
 import { type Continuation, type Requests, toldOf } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
+import { isWatchWords } from "./watch";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
 /**
@@ -80,6 +81,8 @@ export interface OutboxHost {
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
+  /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
+  watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
 }
 
 /**
@@ -111,6 +114,8 @@ export class Outbox implements Wakes {
       const about = row.interaction ?? toldOf(String(row.idem))?.interaction;
       if (about != null && aside.has(about)) continue;
       candidates.push(row.next_at);
+      // (The system's words of a watched repository step aside too: what else is said here does not wait for them.)
+      if (isWatchWords(row.idem)) continue;
       if (row.interaction == null) break;
       aside.add(row.interaction);
     }
@@ -136,7 +141,7 @@ export class Outbox implements Wakes {
     return { target: own ?? this.#s.meta("default_target") ?? undefined, own: own !== undefined };
   }
 
-  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null }): { ok: true } {
+  enqueue(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; mention?: (target: string) => string[]; names?: () => Record<string, string>; run?: string | null; private?: boolean }): { ok: true } {
     const { target, own } = this.whereTo(sessionId, { ...bound, run: bound?.run ?? runId });
     if (!target) throw new Error("there is nowhere to send a message in this conversation");
     const now = Date.now();
@@ -165,7 +170,9 @@ export class Outbox implements Wakes {
     if (mention.length > 0) this.#s.sql.exec("INSERT OR IGNORE INTO outbox_reminds (idem, mention) VALUES (?, ?)", idem, JSON.stringify(mention));
     // (With the names some of them were named by, kept beside it, for a channel that puts its mention where the words name the person.)
     if (mention.length > 0) this.names(idem, mention, bound?.names?.() ?? {});
-    if (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined)) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
+    // Private by what the words carry: what a run read from outside or did for one person, or the system's own words of
+    // something not every reader of the chat's record may see (a repository's, say), however they were kept.
+    if (bound?.private || (runId && (this.#b.sawOutside(runId) || this.#s.meta(`personal:${runId}`) !== undefined))) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE idem = ?", idem);
     if (runId) this.#b.requests.stampGuards(runId);
     return { ok: true };
   }
@@ -251,6 +258,26 @@ export class Outbox implements Wakes {
         // although we never heard so: it is set aside to be found and shown as closed (below).
         if (row.ask && row.closed) {
           this.#s.sql.exec("UPDATE outbox SET status = ?, error = NULL WHERE id = ? AND status = 'pending'", row.started ? "reconciling" : "withdrawn", row.id);
+          continue;
+        }
+        // The system's words of a watched repository: looked at afresh and written just before each attempt, and never
+        // holding up anything else here, whether they wait to be tried again or cannot be found out just now.
+        if (isWatchWords(row.idem)) {
+          if (row.next_at > Date.now()) {
+            aside.add(Number(row.id));
+            continue;
+          }
+          // (As any other words: one whose attempt may have arrived, past the time the channel drops a repeat, is not sent
+          // again. Judged there, by the clock as it is let go: see Watch.gate.)
+          const how = await this.#b.watchGate(row, dedupeWindow(JSON.parse(row.target) as Target));
+          if (how === "void") this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", row.uncertain ? "unverified" : "void", row.id);
+          else if (how !== "send") {
+            this.#s.sql.exec("UPDATE outbox SET next_at = ? WHERE id = ? AND status = 'pending'", how.hold ?? Date.now() + HELD_LONG_MS, row.id);
+            aside.add(Number(row.id));
+          } else {
+            const written = this.#s.rows<Row>("SELECT * FROM outbox WHERE id = ? AND status = 'pending'", row.id)[0];
+            if (written && !(await this.#attempt(written, "pending"))) aside.add(Number(row.id));
+          }
           continue;
         }
         if (row.next_at > Date.now()) {

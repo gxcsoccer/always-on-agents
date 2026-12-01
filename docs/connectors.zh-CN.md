@@ -43,7 +43,7 @@ agent 关注仓库，并在 PR 的评论里说话。一个仓库是一个作用�
 1. 创建一个 GitHub App。
    - Webhook 地址：`$B/v1/github/webhook`，并设置 webhook secret。
    - 仓库权限：Contents（读写）、Pull requests（读写）、Issues（读写）、Checks（只读）、Metadata（只读）。
-   - 订阅事件：Pull request、Issue comment、Check run。
+   - 订阅事件：Pull request、Issue comment、Check run、Issues（群关注仓库的新 issue 要用，见下）。
 2. 设置密钥（见[运维](operations.zh-CN.md)）：`GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY`、`GITHUB_WEBHOOK_SECRET`、`GITHUB_BOT_HANDLE`（App 的 slug）、`GITHUB_BOT_EMAIL`（`<机器人用户 id>+<slug>[bot]@users.noreply.github.com`，这样提交会记在机器人名下）。
 3. 把 App 安装到它要工作的仓库上，然后把这次安装登记到某个租户：
 
@@ -67,6 +67,29 @@ curl -X POST $B/v1/admin/tenants/acme/github-repos -H "authorization: Bearer $AD
 ```
 
 每个仓库有自己的 secret，所以知道其中一个，并不能伪造另一个仓库的事件。不用 App 时，要发评论和推送需要设置 `GITHUB_TOKEN`；这个令牌会用于所有仓库，所以只适合本地开发。
+
+### 群关注仓库：新 issue 和 PR 推到群里（RFC #201）
+
+群成员对机器人说一句"acme/app 有新的 issue 或 PR 在这里提醒一下"，这个群就关注了这个仓库（工具 `github_watch_repo`）。说"别再提醒了"就取消。问"这个群关注了哪些仓库"，列表由系统直接发出（`list_repo_watches`）。
+
+- **什么能关注**：公开仓库，任何群都能关注，包括外部群。不公开的仓库，只有已经绑定到这个群的内部群才能关注。对不能关注的仓库，回答都是同一句话，不透露它存不存在、有没有装 App。每个群最多关注 20 个仓库。
+- **怎么推**：GitHub 的 `issues.opened` 和 `pull_request.opened` 到达后，先记下来，然后分页交给关注它的各个群。这一步不经过模型，也不唤醒仓库自己的会话。每条通知在真正发出前都会现场核对一次：
+  - 群还在关注这一类；
+  - 东西是在开始关注、而且群获得查看权限之后才打开的；
+  - 机器人还在群里；
+  - 此刻这个群仍然能看到这个仓库。
+
+  标题和作者也在这时现场读取。
+- **限流**：同一个群、同一个仓库，每个整点小时里最多逐条发 9 条。超过的部分，以及停机期间积压的、已经打开超过一小时的，都在这个整点结束时合成一条汇总。汇总只写数量、起止时间和仓库的列表链接。
+- **GitHub 这边要做的**：App 要订阅 **Issues** 和 **Pull request** 事件。已有的 App 只能由所有者在设置页勾选，没有 API 可以改；App 原本就有 Issues 读写权限，所以只加订阅不需要各安装重新同意。只配了仓库 webhook 的，要在那个 webhook 上勾选 Issues 和 Pull requests；GitHub 每次 ping 它时，会记下它订阅了哪些事件。设关注时会核对这些，缺什么就直接说缺什么。
+- **后台查看**：
+
+  ```bash
+  curl $B/v1/admin/feishu-apps/$APP/chats/$CHAT/watches -H "authorization: Bearer $ADMIN_KEY"
+  ```
+
+  这个接口列出这个群关注的每个仓库、每一类事件，以及谁设的。已经失效的条目也会列出，并附上原因。
+- **老绑定**：没有记仓库数字 id 的老绑定，第一次用于关注时会自动补上 id：有绑定时间就核对仓库创建时间，有安装记录就核对安装，两样都没有就核对仓库所有者是不是当前安装的账户。这样补上的 id 只用于关注，这个绑定仍然只能由运维在后台解除。
 
 ### 谁是谁
 
