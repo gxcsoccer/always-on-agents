@@ -1,43 +1,101 @@
-/* aoa · 月光 v1 */
+/* aoa · 月光 v1 — 网页用的令牌。手工从 design/tokens.json 同步（生成脚本待做，见 DESIGN.md 第 11 节）；改令牌时一起改。 */
 :root {
   color-scheme: light dark;
   --aoa-canvas: #F3F3F1;
   --aoa-panel: #FCFCFB;
   --aoa-sidebar: rgb(247 247 245 / 88%);
+  --aoa-hover: #F1F0EF;
   --aoa-selected: #E9E8E6;
+  --aoa-line: #DAD9D6;
+  --aoa-control: #CFCECA;
   --aoa-ink: #21201C;
   --aoa-secondary: #63635E;
-  --aoa-line: #DAD9D6;
-  --aoa-focus: #5B5BD6;
-  --aoa-dot: #5B5BD6;
+  --aoa-accent: #5753C6;
+  --aoa-accent-dot: #5B5BD6;
+  --aoa-accent-soft: #E6E7FF;
+  --aoa-ok: #1B744D;
+  --aoa-ok-soft: #E6F6EB;
+  --aoa-diff-add: #1B744D;
+  --aoa-diff-add-bg: #E6F6EB;
+  --aoa-diff-del: #C2292E;
+  --aoa-diff-del-bg: #FEEBEC;
+  --aoa-warn: #9A5A00;
+  --aoa-warn-soft: #FFF7C2;
+  --aoa-focus: var(--aoa-accent-dot);
+  --aoa-dot: var(--aoa-accent-dot);
   --aoa-warm-core: #E9A981;
   --aoa-warm-edge: #F0D1B9;
   --aoa-home-grey: #DADBD7;
   --aoa-home-blue: #C7E4F2;
+  --aoa-warm-core-peak: 0.55;
+  --aoa-warm-edge-peak: 0.22;
+  --aoa-warm-blur: 20px;
   --aoa-warm-in: 240ms;
   --aoa-warm-out: 320ms;
-  --aoa-ui: Inter, "PingFang SC", -apple-system, sans-serif;
-  --aoa-mono: "JetBrains Mono", "SF Mono", monospace;
+  --aoa-ui: Inter, "PingFang SC", "Noto Sans SC", -apple-system, sans-serif;
+  --aoa-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  --aoa-space-1: 4px;
+  --aoa-space-2: 8px;
+  --aoa-space-3: 12px;
+  --aoa-space-4: 16px;
+  --aoa-space-6: 24px;
+  --aoa-space-8: 32px;
+  --aoa-space-12: 48px;
+  --aoa-space-pane: 16px;
+  --aoa-space-centre: 24px;
+  --aoa-space-label-column: 72px;
+  --aoa-space-row: 30px;
+  --aoa-space-row-two-line: 44px;
+  --aoa-radius-control: 6px;
+  --aoa-radius-row: 6px;
+  --aoa-radius-popover: 10px;
+  --aoa-radius-panel: 12px;
+  --aoa-shadow-popover: 0px 8px 24px 0px rgb(0 0 0 / 8%);
+  --aoa-motion-hover: 120ms;
+  --aoa-motion-state: 200ms;
+  --aoa-motion-reorder: 280ms;
+  --aoa-easing: cubic-bezier(0.2,0,0,1);
+  --aoa-focus-ring: 2px;
+  --aoa-type-caption: 400 12px/16px var(--aoa-ui);
+  --aoa-type-body: 400 13px/20px var(--aoa-ui);
+  --aoa-type-prose: 400 15px/24px var(--aoa-ui);
+  --aoa-type-decision: 600 20px/28px var(--aoa-ui);
+  --aoa-type-home: 600 28px/34px var(--aoa-ui);
+  --aoa-type-first: 300 32px/42px var(--aoa-ui);
+  --aoa-type-setup: 500 40px/48px var(--aoa-ui);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --aoa-canvas: #131519;
     --aoa-panel: #18191B;
     --aoa-sidebar: rgb(22 23 26 / 88%);
+    --aoa-hover: #212225;
     --aoa-selected: #272A2D;
+    --aoa-line: #2E3135;
+    --aoa-control: #43484E;
     --aoa-ink: #EDEEF0;
     --aoa-secondary: #B0B4BA;
-    --aoa-line: #2E3135;
-    --aoa-focus: #6E6ADE;
-    --aoa-home-grey: #25282D;
-    --aoa-home-blue: #233B50;
-    --aoa-dot: #6E6ADE;
+    --aoa-accent: #B1A9FF;
+    --aoa-accent-dot: #6E6ADE;
+    --aoa-accent-soft: #262A65;
+    --aoa-ok: #3DD68C;
+    --aoa-ok-soft: #132D21;
+    --aoa-diff-add: #3DD68C;
+    --aoa-diff-add-bg: #132D21;
+    --aoa-diff-del: #FF9592;
+    --aoa-diff-del-bg: #3B1219;
+    --aoa-warn: #FFCA16;
+    --aoa-warn-soft: #302008;
     --aoa-warm-core: #854D36;
     --aoa-warm-edge: #584039;
+    --aoa-home-grey: #25282D;
+    --aoa-home-blue: #233B50;
+    --aoa-warm-core-peak: 0.62;
+    --aoa-shadow-popover: 0px 8px 24px 0px rgb(0 0 0 / 40%);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :root { --aoa-warm-in: 0ms; --aoa-warm-out: 0ms; }
+  :root { --aoa-warm-in: 0ms; --aoa-warm-out: 0ms; --aoa-motion-hover: 0ms; --aoa-motion-state: 0ms; --aoa-motion-reorder: 0ms; }
 }
 @media (prefers-reduced-transparency: reduce) {
   :root { --aoa-sidebar: #F7F7F5; }
