@@ -1069,6 +1069,23 @@ describe("after Codex's review of #204 at 5d82e75", () => {
     expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
   });
 
+  it("withholds what was said of an earlier failed attempt at such words still being tried, and still sends them", async () => {
+    const chat = newChat();
+    const { migrate } = await import("../src/brain/schema");
+    const target = JSON.stringify({ connector: "feishu", address: { app_id: APP, chat_id: chat } });
+    const kept = await runInDurableObject(brainOf(chat), async (_o, state) => {
+      const sql = state.storage.sql;
+      sql.exec("INSERT INTO outbox (idem, target, text, status, next_at, created_at, private, attempts, error) VALUES ('announce:chat-link:p', ?, '这个群绑定了 GitHub 仓库 acme/core', 'pending', 12345, 0, 0, 2, 'Feishu returned 500: 这个群绑定了 GitHub 仓库 acme/core')", target);
+      sql.exec("UPDATE meta SET value = '54' WHERE key = 'schema_version'");
+      migrate(state.storage);
+      return sql.exec("SELECT private, text, attempts, next_at, error FROM outbox WHERE idem = 'announce:chat-link:p'").one();
+    });
+    expect(kept).toEqual({ private: 1, text: "这个群绑定了 GitHub 仓库 acme/core", attempts: 2, next_at: 12345, error: "delivery failed; the details are not kept" });
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.setAlarm(Date.now()));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual(["这个群绑定了 GitHub 仓库 acme/core"]);
+  });
+
   it("marks the connector's words of a chat's link kept before this as private: those still to go keep their words, the rest lose them", async () => {
     const chat = newChat();
     const { migrate } = await import("../src/brain/schema");

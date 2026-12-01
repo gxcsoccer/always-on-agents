@@ -512,10 +512,11 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE IF NOT EXISTS watch_sent (idem TEXT PRIMARY KEY, hour INTEGER NOT NULL, repo_id INTEGER NOT NULL, kind TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS watch_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, received_at INTEGER NOT NULL, dest TEXT NOT NULL, at INTEGER NOT NULL);
    -- A connector's words of something set up outside (a chat's link to a repository, by its name) are private from now
-   -- on as they are kept: those kept before are made so too. One still to go keeps its words, to be tried again; one
-   -- that went, or never will, loses them and what was said of its failing, as private words do once they have.
-   UPDATE outbox SET private = 1 WHERE idem LIKE 'announce:%' AND private = 0;
-   UPDATE outbox SET text = '', review = NULL, error = CASE WHEN error IS NULL THEN NULL ELSE 'delivery failed; the details are not kept' END WHERE idem LIKE 'announce:%' AND status IN ('sent', 'dead', 'unverified', 'void', 'withdrawn');`,
+   -- on as they are kept: those kept before are made so too, and what was said of a failed attempt at any of them is
+   -- withheld, whatever it still waits for. Only one that went, or never will, loses its words: one still to go keeps
+   -- them, and how often and when it is tried again, as private words do until they have gone.
+   UPDATE outbox SET private = 1, error = CASE WHEN error IS NULL THEN NULL ELSE 'delivery failed; the details are not kept' END WHERE idem LIKE 'announce:%';
+   UPDATE outbox SET text = '', review = NULL WHERE idem LIKE 'announce:%' AND status IN ('sent', 'dead', 'unverified', 'void', 'withdrawn');`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
