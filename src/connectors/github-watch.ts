@@ -345,10 +345,6 @@ const EVENT: Record<WatchKind, { event: string; permission: string; tick: string
   pr: { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
 };
 
-/** Of these kinds, the events that what is sent and allowed lacks: the event itself, or reading what it is of. */
-export function gapOf(allows: { events: string[]; permissions: Record<string, string> }, kinds: WatchKind[]): string[] {
-  return kinds.filter((kind) => !allows.events.includes(EVENT[kind].event) || !["read", "write"].includes(allows.permissions[EVENT[kind].permission] ?? "")).map((kind) => EVENT[kind].event).sort();
-}
 const ticks = (events: string[]) => events.map((each) => (each === "issues" ? "Issues" : "Pull requests")).join("、");
 
 /**
@@ -357,73 +353,99 @@ const ticks = (events: string[]) => events.map((each) => (each === "issues" ? "I
  * Through the App, a kind it does not reach yet waits (#223), with what is missing and who can turn it on. What is
  * missing otherwise, where nothing does or could.
  */
-/**
- * Whether GitHub's events of a kind arrive here for a repository: the App's installation is sent them (and allowed to
- * read them), or the repository's own webhook is (by what its last ping said; never pinged is not a no).
- */
-export async function kindArrives(env: Env, tenant: string, name: string, kind: WatchKind, allows: { events: string[]; permissions: Record<string, string> } | undefined): Promise<boolean> {
-  if (allows && gapOf(allows, [kind]).length === 0) return true;
-  if ((await registry(env).githubRepo(name))?.tenant !== tenant) return false;
-  const ping = await registry(env).repoPing(name);
-  return !ping || (ping.active && (ping.events.includes(EVENT[kind].event) || ping.events.includes("*")));
+/** Where GitHub's events of a repository arrive through its own webhook: by what its last ping said (never pinged is not a no). */
+async function hookFor(env: Env, tenant: string, name: string): Promise<{ linked: boolean; ping: { events: string[]; active: boolean; at: number } | null }> {
+  const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
+  return { linked, ping: linked ? await registry(env).repoPing(name) : null };
 }
+const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: boolean } | null }, kind: WatchKind) =>
+  hook.linked && (!hook.ping || (hook.ping.active && (hook.ping.events.includes(EVENT[kind].event) || hook.ping.events.includes("*"))));
+const grants = (permissions: Record<string, string>, kind: WatchKind) => ["read", "write"].includes(permissions[EVENT[kind].permission] ?? "");
 
-/** Whether what is opened of a kind in a repository that is not public can be read, as it is to be said: a token for that kind alone. */
-async function kindReadable(env: Env, tenant: string, name: string, kind: WatchKind): Promise<boolean> {
-  return Boolean(await githubTokenFor(env, tenant, name, kind === "pr" ? "pulls" : "issues").catch(() => undefined));
+/** How a kind stands for a repository the App's installation covers: it reaches; something is missing, and whose it is to turn on; or not known. */
+export type KindState = { state: "reaches" } | { state: "missing"; who: "operator" | "installation_owner"; gap: string[] } | { state: "unknown" };
+
+/**
+ * How one kind of what is opened in a repository stands, the one rule for setting a watch and for starting a waiting
+ * one, from what is actually missing: it reaches where its events arrive (to the installation, which the App is sent
+ * them through only where it may read them, or through the repository's own webhook) and, of a repository that is not
+ * public, what they are of can be read (the installation granted it, and a token for that kind is issued). What is
+ * missing is whose to turn on by what the App itself declares: the event or the permission not declared by the App,
+ * whoever runs the service; declared but not granted by this installation, its owner. Whatever could not be found out
+ * (the installation, the App, a token GitHub did not issue just now) is not known: never a missing thing.
+ */
+export async function kindState(env: Env, tenant: string, name: string, kind: WatchKind, hidden: boolean, installation: Awaited<ReturnType<typeof installationState>>, app: () => Promise<{ events: string[]; permissions: Record<string, string> } | undefined>): Promise<KindState> {
+  if (installation.state !== "ok") return { state: "unknown" };
+  const event = installation.events.includes(EVENT[kind].event);
+  const granted = grants(installation.permissions, kind);
+  const hook = await hookFor(env, tenant, name);
+  const arrives = (event && granted) || hookTakes(hook, kind);
+  if (arrives && (!hidden || granted)) {
+    if (!hidden) return { state: "reaches" };
+    // (Of one that is not public: a token for that kind is issued; refused or not answered, though granted, not known.)
+    const token = await githubTokenFor(env, tenant, name, kind === "pr" ? "pulls" : "issues").then((made) => made, () => undefined);
+    return token ? { state: "reaches" } : { state: "unknown" };
+  }
+  // Missing: the event (where nothing brings it), and the permission (to be sent it through the App, or to read it).
+  const needs = { event: !arrives && !event, permission: !granted };
+  const declared = await app();
+  if (!declared) return { state: "unknown" };
+  const appLacks = (needs.event && !declared.events.includes(EVENT[kind].event)) || (needs.permission && !grants(declared.permissions, kind));
+  return { state: "missing", who: appLacks ? "operator" : "installation_owner", gap: [EVENT[kind].event] };
 }
 
 async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[], hidden: boolean): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string } | { missing: string }> {
   // Through the App: the installation that covers it, proven with a token allowed nothing (see standing).
   const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? await githubTokenFor(env, tenant, name, "cover").catch(() => undefined) : undefined;
-  const state = covered?.installation ? await installationState(env, covered.installation) : undefined;
-  const allows = state?.state === "ok" ? state : undefined;
-  // Through a webhook of the repository's own: by what its last ping said, as of then (never pinged is not a no).
-  const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
-  const ping = linked ? await registry(env).repoPing(name) : null;
-  const viaHook = (kind: WatchKind) => linked && (!ping || (ping.active && (ping.events.includes(EVENT[kind].event) || ping.events.includes("*"))));
-  // Kind by kind: a kind reaches where its events arrive, through either, and (of a repository that is not public) what
-  // they are of can be read. The same rule a waiting kind is started by (see waitingStill).
-  const viaApp = (kind: WatchKind) => allows !== undefined && gapOf(allows, [kind]).length === 0;
-  const readable = new Map<WatchKind, boolean>();
-  for (const kind of kinds) readable.set(kind, !hidden || (await kindReadable(env, tenant, name, kind)));
-  const lacking = kinds.filter((kind) => (!viaApp(kind) && !viaHook(kind)) || !readable.get(kind));
-  const hookOnly = kinds.filter((kind) => !viaApp(kind) && viaHook(kind) && readable.get(kind)).map((kind) => EVENT[kind].event);
-  const note = hookOnly.length === 0 ? undefined : ping ? `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent them. If nothing arrives, whoever administers the repository should look at that webhook.` : `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick ${ticks(hookOnly)} on it and have GitHub ping it again.`;
-  const by: Partial<Record<WatchKind, WatchReach>> = Object.fromEntries(kinds.filter((kind) => !lacking.includes(kind)).map((kind) => [kind, { ok: true }]));
-  if (lacking.length === 0) return { by, ...(note ? { note } : {}) };
-  const missing = lacking.map((kind) => EVENT[kind].event);
-  if (covered?.installation && !allows) return { missing: "it could not be found out from GitHub just now which events the App's installation takes; nothing was set. Asking again in a little while may do" };
-  if (covered?.installation && allows) {
-    // What reaches through neither waits, kind by kind, for what is missing: the App itself lacking it is for whoever
-    // runs the service to turn on; the App having it and the installation not, for the installation's owner to accept.
-    // (Asked afresh: what is kept elsewhere may be from before it changed. Not known: nothing is set, and it is said so.)
-    const app = await appSetup(env, true);
-    if (!app) return { missing: "it could not be found out from GitHub just now what the App itself is sent; nothing was set. Asking again in a little while may do" };
-    for (const kind of lacking) {
-      const who: ("operator" | "installation_owner")[] = gapOf(app, [kind]).length > 0 ? ["operator"] : ["installation_owner"];
-      by[kind] = { waiting: { installation: covered.installation, gap: gapOf(allows, [kind]).length > 0 ? gapOf(allows, [kind]) : [EVENT[kind].event], who, ...(allows.html_url ? { page: allows.html_url } : {}), ...(allows.account ? { account: allows.account } : {}), settings: app.settings } };
+  const hook = await hookFor(env, tenant, name);
+  const unknown = "it could not be found out from GitHub just now how GitHub's word of that repository reaches here; nothing was set. Asking again in a little while may do";
+  const by: Partial<Record<WatchKind, WatchReach>> = {};
+  const hookOnly: string[] = [];
+  if (covered?.installation) {
+    const state = await installationState(env, covered.installation);
+    // (Asked afresh, once, where something is missing: what is kept elsewhere may be from before it changed.)
+    let fresh: Awaited<ReturnType<typeof appSetup>> | null = null;
+    const app = async () => (fresh === null ? (fresh = await appSetup(env, true)) : fresh);
+    for (const kind of kinds) {
+      const now = await kindState(env, tenant, name, kind, hidden, state, app);
+      if (now.state === "unknown") return { missing: unknown };
+      if (now.state === "reaches") {
+        by[kind] = { ok: true };
+        if (state.state === "ok" && !(state.events.includes(EVENT[kind].event) && grants(state.permissions, kind))) hookOnly.push(EVENT[kind].event);
+        continue;
+      }
+      const page = state.state === "ok" ? state.html_url : undefined;
+      const account = state.state === "ok" ? state.account : undefined;
+      by[kind] = { waiting: { installation: covered.installation, gap: now.gap, who: [now.who], ...(page ? { page } : {}), ...(account ? { account } : {}), settings: (await app())?.settings ?? "https://github.com/settings/apps" } };
     }
-    return { by, ...(note ? { note } : {}) };
+  } else {
+    // Not through the App: only through the repository's own webhook, kind by kind; none waits (there is nothing to wait on).
+    const missing = kinds.filter((kind) => !hookTakes(hook, kind)).map((kind) => EVENT[kind].event);
+    if (missing.length > 0 && hook.linked && hook.ping) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${hook.ping.active ? `not sent GitHub's "${missing.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${hook.ping.active ? `tick ${ticks(missing)} on it` : "turn it on"}, and can then have GitHub ping it again` };
+    if (missing.length > 0) {
+      const install = await installAddress(env).catch(() => undefined);
+      return { missing: `GitHub's word of that repository does not reach here (the App is not installed over it for this organisation); nothing was set.${install ? ` Whoever administers it can install the App at ${install}; an organisation's first installation is then connected here by whoever runs this service.` : ""}` };
+    }
+    for (const kind of kinds) {
+      by[kind] = { ok: true };
+      hookOnly.push(EVENT[kind].event);
+    }
   }
-  if (linked && ping) return { missing: `the webhook set on that repository said, when it was last pinged, that it is ${ping.active ? `not sent GitHub's "${missing.join('", "')}" events` : "turned off"}; nothing was set. Whoever administers the repository has to ${ping.active ? `tick ${ticks(missing)} on it` : "turn it on"}, and can then have GitHub ping it again` };
-  const install = await installAddress(env).catch(() => undefined);
-  return { missing: `GitHub's word of that repository does not reach here (the App is not installed over it for this organisation); nothing was set.${install ? ` Whoever administers it can install the App at ${install}; an organisation's first installation is then connected here by whoever runs this service.` : ""}` };
+  const note = hookOnly.length === 0 ? undefined : hook.ping ? `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(hook.ping.at).toISOString().slice(0, 10)}) that it is sent them. If nothing arrives, whoever administers the repository should look at that webhook.` : `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick ${ticks(hookOnly)} on it and have GitHub ping it again.`;
+  return { by, ...(note ? { note } : {}) };
 }
 
 /**
- * Whether a kind of a repository a chat waits for may be watched now, its installation taking it: the chat may still
- * see the repository (the installation still covers it, and the chat's link stands), and, of one that is not public,
- * that kind can be read. Not known: held.
+ * How a kind of a repository a chat waits for stands now, by the same rule it was set by (kindState), where the chat may
+ * still see the repository and the very installation it waited on still covers it: else ended, or held (not known).
  */
-export async function waitingStill(env: Env, tenant: string, dest: Dest, repoId: number, name: string, kind: WatchKind, installation: string, tenantKey: string | null): Promise<"open" | "held" | "ended"> {
+export async function waitingNow(env: Env, tenant: string, dest: Dest, repoId: number, name: string, kind: WatchKind, installation: string, tenantKey: string | null, state: Awaited<ReturnType<typeof installationState>>, app: () => Promise<{ events: string[]; permissions: Record<string, string> } | undefined>): Promise<KindState | "held" | "ended"> {
   const stand = await standing(env, tenant, dest, repoId, name, tenantKey);
   if (stand.state !== "open") return stand.state;
   // (The very installation it waited on still covers this very repository, whatever kind it is: else GitHub's word of
   // it would not reach here through it. Not so, or not known: it waits on, and is looked at again.)
   if ((await installationCovers(env, installation, stand.repo.full_name, repoId)) !== true) return "held";
-  if (!stand.repo.private) return "open";
-  return (await githubTokenFor(env, tenant, stand.repo.full_name, kind === "pr" ? "pulls" : "issues").catch(() => undefined)) ? "open" : "held";
+  return kindState(env, tenant, stand.repo.full_name, kind, stand.repo.private, state, app);
 }
 
 const kindWords = (kinds: unknown) => (Array.isArray(kinds) ? kinds : []).map((each) => (each === "pr" ? "PR" : "issue")).join(" 和 ");

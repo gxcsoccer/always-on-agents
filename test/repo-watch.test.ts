@@ -53,8 +53,9 @@ const world = {
   /** Cards written over, by message id, with what they say now; and whether writing one over fails. */
   patched: new Map<string, string>(),
   patchDown: false,
-  /** GitHub does not answer for the App itself. */
+  /** GitHub does not answer for the App itself; or does not issue tokens of one kind just now. */
   appDown: false,
+  mintDown: "" as "" | "issues" | "pulls",
   /** Every request made of GitHub, as method and path. */
   asked: [] as string[],
   /** How often the chat service was asked about a chat. */
@@ -94,6 +95,7 @@ function installWorld() {
   world.patched.clear();
   world.patchDown = false;
   world.appDown = false;
+  world.mintDown = "";
   forgetAppSetup();
   world.items.clear();
   world.repos.clear();
@@ -155,6 +157,7 @@ function installWorld() {
       const name = String(wanted.repositories?.[0] ?? "").toLowerCase();
       const covered = [...world.repos.values()].filter((each) => each.installation === minted[1] && each.full_name.split("/")[1].toLowerCase() === name);
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
+      if (world.mintDown === "pulls" && wanted.permissions?.pull_requests && !wanted.permissions?.issues) return Response.json({ message: "unavailable" }, { status: 503 });
       // (A permission the installation was not given is refused as GitHub refuses it: 422.)
       const granted = minted[1] === INSTALLATION ? world.installPermissions : { issues: "write", pull_requests: "write", metadata: "read", contents: "write" };
       if (Object.keys(wanted.permissions ?? {}).some((each) => !granted[each])) return Response.json({ message: "permissions not granted" }, { status: 422 });
@@ -1840,6 +1843,70 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     await settleAll(chat);
     const said = textsTo(chat).find((each) => /最多等 7 天/.test(each))!;
     expect(said).not.toMatch(/issue 已在关注/);
+  });
+
+  it("tells the installation's owner, not whoever runs the service, where only the installation has yet to accept a read right the App asks for (Codex's review of 21d0334, 1)", async () => {
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    // The repository's own webhook is sent pull requests; the App asks to read them and is not sent them itself;
+    // this installation has not accepted reading them.
+    world.appEvents = ["issues", "issue_comment"];
+    world.appLevel = { events: ["issues", "issue_comment"], permissions: { issues: "read", pull_requests: "read", metadata: "read" } };
+    world.installPermissions = { issues: "read", metadata: "read" };
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    const { webhook_secret } = await registry().linkGithubRepo("acme/core", TENANT);
+    await signed("ping", { zen: "z", hook: { id: 1, active: true, events: ["pull_request"] }, repository: { id: 502, full_name: "acme/core" } }, webhook_secret);
+    await watch(chat, "acme/core");
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:waiting"]);
+    await settleAll(chat);
+    expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(0);
+    const said = textsTo(chat).at(-1)!;
+    expect(said).toMatch(/所有者/);
+    expect(said).toContain(`https://github.com/organizations/acme/settings/installations/${INSTALLATION}`);
+    expect(said).not.toMatch(/已通知部署方|请转告/);
+    // Accepted: it starts by itself, and the next pull request comes through the repository's own webhook.
+    world.installPermissions = { issues: "read", pull_requests: "read", metadata: "read" };
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:active"]);
+  });
+
+  it("takes a token GitHub could not issue just now for not known, and asks nobody to change anything (Codex's review of 21d0334, 2)", async () => {
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    world.mintDown = "pulls";
+    const answer = await watch(chat, "acme/core");
+    expect(answer.error).toMatch(/could not be found out/);
+    await settleAll(chat);
+    expect(textsTo(chat).join("\n")).not.toMatch(/所有者|部署/);
+    // Waiting already, it waits on through it, saying nothing new, and starts once tokens are issued again.
+    world.mintDown = "";
+    world.installPermissions = { issues: "read", metadata: "read" };
+    await watch(chat, "acme/core");
+    await settleAll(chat);
+    const before = textsTo(chat).length;
+    world.installPermissions = { issues: "read", pull_requests: "read", metadata: "read" };
+    world.mintDown = "pulls";
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect(textsTo(chat)).toHaveLength(before);
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:waiting"]);
+    world.mintDown = "";
+    await dueNow();
+    await settleAll(chat);
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:active"]);
+  });
+
+  it("takes up the cards with something to do first, however many have nothing (Codex's review of 21d0334, 3)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    await runInDurableObject(registry(), async (_o, state) => {
+      for (let i = 0; i < 60; i++) state.storage.sql.exec("INSERT INTO setup_cards (gap, contact, state, message_id, shown, next_at) VALUES (?, ?, 'sent', ?, '', 0)", JSON.stringify([`idle${i}`]), `${APP}:${OPS}`, `om_idle${i}`);
+    });
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await registryNow(1);
+    expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(1);
   });
 
   it("takes whom to put the card before from whoever runs the service, and may be told nobody", async () => {

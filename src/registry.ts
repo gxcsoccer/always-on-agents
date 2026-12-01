@@ -1211,9 +1211,9 @@ export class Registry extends DurableObject<Env> {
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(until) AS at FROM chat_repo_watches WHERE status = 'waiting'").one().at,
-      sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM setup_cards WHERE state IN ('pending', 'retired') OR (state = 'sent' AND tries > 0)").one().at,
-      // (A card something changed for, maybe while this ran: seen to at once, whatever wake-up was asked for meanwhile.)
-      sql.exec("SELECT 1 FROM setup_cards WHERE dirty = 1 LIMIT 1").toArray().length > 0 ? Date.now() : null,
+      // (A card with something to do: when, by the same condition its batch is taken by; one something changed for,
+      // maybe while this ran, at once, whatever wake-up was asked for meanwhile.)
+      sql.exec<{ at: number | null }>("SELECT MIN(CASE WHEN dirty = 1 THEN 0 ELSE next_at END) AS at FROM setup_cards WHERE dirty = 1 OR state IN ('pending', 'retired') OR (state = 'sent' AND tries > 0)").one().at,
     ].filter((each): each is number => each !== null);
     const soonest = [next, ...waits].filter((each): each is number => each !== null);
     const nextAt = soonest.length > 0 ? Math.min(...soonest) : null;
@@ -1330,27 +1330,34 @@ export class Registry extends DurableObject<Env> {
    */
   #tookEffect(card: string | null): void {
     if (card) this.ctx.storage.sql.exec("UPDATE setup_cards SET started = 1 WHERE gap = ?", card);
+    this.#cardsChanged([card]);
   }
 
   /**
    * Which operator's card a chat's waiting rows of a repository are counted on, made out anew from the rows as they are,
    * within the caller's step, after any change to them: what the App itself lacks, of everything they wait on for
-   * whoever runs the service (none for the rest); a card for that put before each contact; and every sent card marked
-   * to be looked at again (how many wait on it may have changed). One rule, whatever changed.
+   * whoever runs the service (none for the rest); a card for that put before each contact; and the cards they were and
+   * are counted on marked to be looked at again (how many wait on them may have changed). One rule, whatever changed.
    */
   #recard(tenant: string, chat: string, repoId: number): void {
     const sql = this.ctx.storage.sql;
+    const were = sql.exec<{ card: string | null }>("SELECT DISTINCT card FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND card IS NOT NULL", tenant, chat, repoId).toArray().map((each) => each.card);
     const rows = sql.exec<{ who: string | null; gap: string | null }>("SELECT who, gap FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'waiting'", tenant, chat, repoId).toArray();
     const operator = rows.filter((each) => String(each.who ?? "").includes("operator"));
     const key = operator.length === 0 ? null : JSON.stringify([...new Set(operator.flatMap((each) => (each.gap ? (JSON.parse(each.gap) as string[]) : [])))].sort());
     sql.exec("UPDATE chat_repo_watches SET card = CASE WHEN status = 'waiting' AND who LIKE '%operator%' THEN ? ELSE NULL END WHERE tenant = ? AND chat = ? AND repo_id = ?", key, tenant, chat, repoId);
     if (key) for (const contact of this.#contacts()) sql.exec("INSERT OR IGNORE INTO setup_cards (gap, contact, state, next_at, made) VALUES (?, ?, 'pending', ?, ?)", key, contact, Date.now(), Date.now());
-    this.#cardsChanged();
+    this.#cardsChanged([...were, key]);
   }
 
-  /** What any operator's card says may have changed: each sent one is looked at again, at once (see the alarm). */
-  #cardsChanged(): void {
-    this.ctx.storage.sql.exec("UPDATE setup_cards SET dirty = 1 WHERE state = 'sent'");
+  /** What these operator's cards say may have changed: each sent one of them is looked at again, at once (see the alarm). */
+  #cardsChanged(gaps: (string | null)[]): void {
+    for (const gap of new Set(gaps.filter((each): each is string => each !== null))) this.ctx.storage.sql.exec("UPDATE setup_cards SET dirty = 1 WHERE state = 'sent' AND gap = ?", gap);
+  }
+
+  /** The cards a chat's watches (of one repository, or all) are counted on now. */
+  #cardsOf(tenant: string, chat: string, repoId?: number): string[] {
+    return this.ctx.storage.sql.exec<{ card: string }>(`SELECT DISTINCT card FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND card IS NOT NULL${repoId === undefined ? "" : " AND repo_id = ?"}`, tenant, chat, ...(repoId === undefined ? [] : [repoId])).toArray().map((each) => each.card);
   }
 
   /** Keeps something to be said in a chat of its watches, within the caller's step: handed on by the alarm (see #waitingWatches). */
@@ -1365,7 +1372,9 @@ export class Registry extends DurableObject<Env> {
    */
   #endWaiting(where: string, args: unknown[], what: "over" | "notset", detail: Record<string, unknown>): void {
     const sql = this.ctx.storage.sql;
-    const ended = sql.exec<{ tenant: string; chat: string; connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: string; watch_id: string; gap: string | null; installation: string | null }>(`DELETE FROM chat_repo_watches WHERE status = 'waiting' AND ${where} RETURNING tenant, chat, connector, app_id, tenant_key, repo_id, repo, kind, watch_id, gap, installation`, ...args).toArray();
+    const ended = sql.exec<{ tenant: string; chat: string; connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: string; watch_id: string; gap: string | null; installation: string | null; card: string | null }>(`DELETE FROM chat_repo_watches WHERE status = 'waiting' AND ${where} RETURNING tenant, chat, connector, app_id, tenant_key, repo_id, repo, kind, watch_id, gap, installation, card`, ...args).toArray();
+    // (The cards they were counted on: what they say has changed.)
+    this.#cardsChanged(ended.map((each) => each.card));
     const by = new Map<string, typeof ended>();
     for (const each of ended) by.set(`${each.tenant}\n${each.chat}\n${each.repo_id}`, [...(by.get(`${each.tenant}\n${each.chat}\n${each.repo_id}`) ?? []), each]);
     for (const group of by.values()) {
@@ -1449,7 +1458,7 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => this.#endWaiting("until <= ?", [now], "over", { plain: false }));
     const { installationState, appSetup } = await import("./connectors/github-app");
-    const { waitingStill, gapOf, kindArrives } = await import("./connectors/github-watch");
+    const { waitingNow } = await import("./connectors/github-watch");
     for (const check of sql.exec<{ installation: string; tries: number; prompted: number }>("SELECT installation, tries, prompted FROM installation_checks WHERE next_at <= ? ORDER BY next_at LIMIT 10", now).toArray()) {
       const waiting = sql.exec<WaitingRow>("SELECT tenant, chat, connector, app_id, tenant_key, repo_id, repo, kind, watch_id, who, told, gap, card FROM chat_repo_watches WHERE status = 'waiting' AND installation = ?", check.installation).toArray().map((each) => ({ ...each }));
       if (waiting.length === 0) {
@@ -1474,27 +1483,23 @@ export class Registry extends DurableObject<Env> {
         sql.exec("UPDATE installation_checks SET state = ?, checked_at = ?, next_at = ?, tries = tries + ?, prompted = 0 WHERE installation = ?", state.state, looked, later, step, check.installation);
         continue;
       }
-      const app = await appSetup(this.env);
+      // (The App itself, asked only where something is missing, once for this look.)
+      let declared: Awaited<ReturnType<typeof appSetup>> | null = null;
+      const app = async () => (declared === null ? (declared = await appSetup(this.env)) : declared);
       // Each row looked at first (what can be found out takes a while), then every change of this look, and what is
       // to be said of it, kept in one step: a watch is never active without its word kept to be said.
       const ready: WaitingRow[] = [];
       const unseen: WaitingRow[] = [];
       const moved: { row: WaitingRow; who: string[]; gap: string[] }[] = [];
       for (const row of waiting.filter((each) => each.tenant === owner)) {
-        // (Started by the same rule it was set by: its events arrive, through the App or the repository's own webhook, and
-        // what they are of can be read; see waitingStill. Still missing: who can turn it on now.)
-        if (!(await kindArrives(this.env, row.tenant, row.repo, row.kind, state))) {
-          // Still missing: who can turn it on now (the App itself lacking it, or only this installation); where the App
-          // could not be asked just now, as it was.
-          if (!app) continue;
-          const who = gapOf({ events: app.events, permissions: app.permissions }, [row.kind]).length > 0 ? ["operator"] : ["installation_owner"];
-          moved.push({ row, who, gap: gapOf(state, [row.kind]) });
-          continue;
-        }
-        // Taken now: watched from now, where the chat may still see it and the installation it waited on still covers it (not known: still waiting).
-        const still = await waitingStill(this.env, row.tenant, { connector: row.connector, app_id: row.app_id, chat: row.chat }, row.repo_id, row.repo, row.kind, check.installation, row.tenant_key);
-        if (still === "open") ready.push(row);
-        if (still === "ended") unseen.push(row);
+        // By the same rule it was set by (kindState), where the chat may still see it and the installation it waited on
+        // still covers it: started where it reaches; told anew who can turn it on where that changed; held, saying
+        // nothing new and keeping who it was, where anything could not be found out.
+        const now = await waitingNow(this.env, row.tenant, { connector: row.connector, app_id: row.app_id, chat: row.chat }, row.repo_id, row.repo, row.kind, check.installation, row.tenant_key, state, app);
+        if (now === "ended") unseen.push(row);
+        else if (now === "held" || now.state === "unknown") continue;
+        else if (now.state === "reaches") ready.push(row);
+        else moved.push({ row, who: [now.who], gap: now.gap });
       }
       this.ctx.storage.transactionSync(() => {
         for (const { row, who, gap } of moved) {
@@ -1521,6 +1526,8 @@ export class Registry extends DurableObject<Env> {
         // (Which card each chat's rows of a repository are counted on, anew, for every one this look changed.)
         for (const row of new Map([...moved.map((each) => each.row), ...ready].map((each) => [`${each.tenant}\n${each.chat}\n${each.repo_id}`, each])).values()) this.#recard(row.tenant, row.chat, row.repo_id);
         sql.exec("UPDATE installation_checks SET state = 'ok', checked_at = ?, next_at = ?, tries = tries + ?, prompted = 0 WHERE installation = ?", looked, later, step, check.installation);
+        // (When it is looked at next is on the operator's cards of what waits on it too.)
+        this.#cardsChanged(sql.exec<{ card: string }>("SELECT DISTINCT card FROM chat_repo_watches WHERE status = 'waiting' AND installation = ? AND card IS NOT NULL", check.installation).toArray().map((each) => each.card));
       });
     }
     // The operator's cards first: what a chat is told of them (that whoever runs the service was told) is as they went.
@@ -1549,7 +1556,8 @@ export class Registry extends DurableObject<Env> {
     const waitingOn = (gap: string) => sql.exec<{ n: number }>("SELECT COUNT(DISTINCT tenant || ' ' || chat) AS n FROM chat_repo_watches WHERE status = 'waiting' AND card = ?", gap).one().n;
     const nextLook = (gap: string) => sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks WHERE installation IN (SELECT installation FROM chat_repo_watches WHERE status = 'waiting' AND card = ?)", gap).one().at;
     const settings = async () => (await appSetup(this.env))?.settings ?? "https://github.com/settings/apps";
-    for (const card of sql.exec<{ gap: string; contact: string; state: string; message_id: string | null; shown: string; started: number; tries: number; next_at: number; made: number }>("SELECT * FROM setup_cards ORDER BY next_at LIMIT 50").toArray()) {
+    // (Only cards with something to do, by the same condition the alarm wakes for them: then at most so many.)
+    for (const card of sql.exec<{ gap: string; contact: string; state: string; message_id: string | null; shown: string; started: number; tries: number; next_at: number; made: number }>(`SELECT * FROM setup_cards WHERE ${CARD_DUE} ORDER BY next_at LIMIT 50`, now).toArray()) {
       const [appId, openId] = card.contact.split(":");
       const gap = JSON.parse(card.gap) as string[];
       // (Looked at now: anything changed for it from here on marks it again.)
@@ -1616,8 +1624,9 @@ export class Registry extends DurableObject<Env> {
    */
   async unwatchRepo(tenant: string, chat: string, repoId: number): Promise<number> {
     const gone = this.ctx.storage.transactionSync(() => {
+      const were = this.#cardsOf(tenant, chat, repoId);
       const n = this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length;
-      this.#cardsChanged();
+      this.#cardsChanged(were);
       return n;
     });
     // (What the operator's cards say may have changed with it: seen to at once.)
@@ -1647,9 +1656,10 @@ export class Registry extends DurableObject<Env> {
   async endChatWatches(tenant: string, chat: string, reason: string): Promise<void> {
     // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
     this.ctx.storage.transactionSync(() => {
+      const were = this.#cardsOf(tenant, chat);
       this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", reason.slice(0, 200), Date.now(), tenant, chat);
       this.ctx.storage.sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
-      this.#cardsChanged();
+      this.#cardsChanged(were);
     });
     await this.#seeTo(Date.now());
   }
@@ -2006,6 +2016,8 @@ type WaitingRow = { tenant: string; chat: string; connector: string; app_id: str
 export const WATCH_WAIT_MS = 7 * 24 * 60 * 60_000;
 /** When an installation a watch waits on is looked at again: 2, 4, 8, 16, 32 minutes, then every hour. */
 const WAIT_LOOKS_MS = [2, 4, 8, 16, 32, 60].map((minutes) => minutes * 60_000);
+/** Which operator's cards have something to do by now (`?`): the batch they are taken in, and what the alarm wakes for. */
+const CARD_DUE = "(dirty = 1 OR (next_at <= ? AND (state IN ('pending', 'retired') OR (state = 'sent' AND tries > 0))))";
 /** At least this long between two looks at one installation, however often GitHub says it changed. */
 const WAIT_LOOK_GAP_MS = 10_000;
 
