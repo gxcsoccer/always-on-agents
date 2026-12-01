@@ -92,6 +92,8 @@ function installWorld() {
       const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
       if (chat && world.chatsDown) throw new Error("the chat service is down");
       if (chat) world.chatAsks++;
+      // (As Feishu does: of a chat the bot is not in, only whether it is in it is answered; its information is refused.)
+      if (chat && method === "GET" && !chat[2] && world.left.has(chat[1])) return Response.json({ code: 232025, msg: "bot is not in the chat" }, { status: 400 });
       if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: world.foreign.has(chat[1]) ? "elsewhere" : ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       if (url.pathname.endsWith("/im/v1/messages")) {
         if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
@@ -387,6 +389,16 @@ describe("whether a chat may still be told, looked at afresh as each thing is sa
       expect(textsTo(chat)).toEqual([]);
       expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["active", "active"]);
     }
+  });
+
+  it("says nothing in a chat with outsiders that the bot has left", async () => {
+    const chat = newChat();
+    expect((await watch(chat, "acme/site")).ok).toBe(true);
+    world.external.add(chat);
+    world.left.add(chat);
+    await runInDurableObject(brainOf(chat), async (agent: any) => agent.listRepoWatches("call_list_left", { connector: "feishu", app_id: APP, chat }));
+    await settle(chat);
+    expect(textsTo(chat)).toEqual([]);
   });
 
   it("says a chat that never watched anything watches nothing", async () => {
