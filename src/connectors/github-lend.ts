@@ -142,7 +142,7 @@ function earlierOf(earlier: Handed | undefined): { on: On[]; lent: boolean } | "
   return valid ? { on: on as On[], lent: person !== undefined } : "unknown";
 }
 
-export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call?: string }): Promise<Prepared> {
+export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call?: string; look?: true }): Promise<Prepared> {
   const { scope } = about;
   const repos = reposOf(about.options);
   if (!repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each))) return ORDINARY;
@@ -195,7 +195,7 @@ const FRESH_PUBLIC =
   "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
 
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], inherited?: On[]): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string; look?: true }, repos: string[], inherited?: On[]): Promise<Prepared> {
   // (Going on from earlier work: `inherited`, which repositories were lent the asker's on a message of theirs, by its reference.)
   const namedOnlyWhereLent = inherited !== undefined;
   const { scope, actor } = about;
@@ -268,6 +268,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // repositories they named, and the work waits for it. Once they have given it, it is looked at again from the start.
   const redirect = redirectUri(env);
   if (authorised === false && redirect && about.call) {
+    // (Only looking: what it would wait on, with nothing asked for or kept.)
+    if (about.look) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } };
     const what = actor.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repos.join(", ");
     let invitation: Awaited<ReturnType<typeof grant.invite>> | undefined;
     try {
@@ -362,7 +364,7 @@ export const chatLendCondition = (lend: ChatLend) => `github|under|${lend.repo}|
  * address tells nobody anything until GitHub has said they administer it. Only in a chat that is
  * the organisation's own right now; anywhere else nothing is offered.
  */
-async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string; repo: string; actor?: Actor; call?: string }): Promise<Prepared> {
+async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string; repo: string; actor?: Actor; call?: string; look?: true }): Promise<Prepared> {
   const { scope, actor, repo } = about;
   const name = scopeName(scope);
   const bound = (under: string): Prepared => ({ kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo, under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true });
@@ -398,6 +400,8 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   // Which repository the name means now, by GitHub's number, where it is already one of the tenant's: kept with the
   // invitation, so that what is confirmed later is that one and not another that has come to bear the name.
   // (Asked as it is asked again when someone confirms: see `judged`.)
+  // (Only looking: what it would wait on, with nothing asked for or kept.)
+  if (about.look) return { kind: "waiting", waiting: { on: "link", subject: linkSubject(repo), condition: "", generation: 0, until: 0 } };
   const fixed = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
   const invited = await registry(env)
     .inviteChatLink(linkName(), "link", scope.tenant, scope.id, repo, { app_id: app.app_id, tenant_key: actor.origin.tenant_key, chat_name: named.name, session_key: about.sessionKey, ...(typeof fixed === "object" ? { repo_id: fixed.id } : {}) })

@@ -152,7 +152,7 @@ export interface Worker {
    * they wrote, each with a reference to the message): for the worker to check, never to store whole.
    * `call`: which hand-over this is, the same however often it is made again (also after a wait).
    */
-  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call: string }): Promise<Prepared>;
+  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call: string; look?: true }): Promise<Prepared>;
   /**
    * Whether what a piece of work was allowed under still stands: by the record kept with it where
    * the worker bound it (see `prepareStart`), and otherwise by whatever the worker itself keeps of

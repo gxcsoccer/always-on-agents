@@ -261,7 +261,7 @@ export class Tasks implements Wakes {
     try {
       const mine = own(offered, call.args);
       offered.accepts?.(mine, this.#s.scope());
-      return await offered.prepareStart(this.#b.env, { scope: this.#s.scope(), sessionKey, by: actor.person, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), actor, call: call.key });
+      return await offered.prepareStart(this.#b.env, { scope: this.#s.scope(), sessionKey, by: actor.person, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), actor, call: call.key, look: true });
     } catch (err) {
       return err instanceof Error ? err : new Error(String(err));
     }

@@ -5736,18 +5736,6 @@ describe("a request that waits, asked again as things are now", () => {
     expect(await tasksOf(hers.stub)).toHaveLength(1);
   });
 
-  it("goes ahead once when the asker asks for the same thing again: their asking is that request, asked again", async () => {
-    const ann = someone();
-    await authorised(ann);
-    const { hers, request } = await keptOnLink(ann);
-    model.replies([call("hand_over", { worker: "sandbox", title: "再看构建", brief: "再看看构建。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")], ...done("开始看了"));
-    await hers.says(`怎么还没开始？再看下 ${PRIVATE} 的构建`);
-    await rest(hers.stub);
-    const tasks = await tasksOf(hers.stub);
-    expect(tasks).toEqual([{ id: expect.any(String), op_id: request }]);
-    expect(await startsOf(tasks[0].id)).toHaveLength(1);
-  });
-
   it("waits on the asker's authorisation instead, where that is what it needs now: the wait is that, and the card is theirs alone", async () => {
     const ann = someone();
     const { hers, request, subject } = await keptOnLink(ann);
@@ -5776,5 +5764,72 @@ describe("a request that waits, asked again as things are now", () => {
     expect(toolOutputs()[0].error).toContain("cannot be read from here");
     expect(hers.heard().join("\n")).toContain("这件事现在不能做了");
     expect(await tasksOf(hers.stub)).toEqual([]);
+  });
+
+  /** A hand-over in a group by someone who has not authorised: kept waiting on their authorisation, the card theirs alone. */
+  const keptOnAuthorisation = async (ann: ReturnType<typeof someone>, brief = "看看构建为什么挂了。") => {
+    const room = `oc_again_${++rooms}`;
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief, continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")]);
+    await hers.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+    const request = toolOutputs()[0].request as string;
+    const kept = (await rowsOf(hers.stub, "SELECT subject, condition FROM continuations WHERE id = ?", request))[0];
+    expect(kept.condition).toMatch(/^github\|auth\|/);
+    return { room, hers, request, subject: kept.subject as string, condition: kept.condition as string };
+  };
+  const statusOf = async (stub: unknown, request: string) => (await rowsOf(stub, "SELECT status, condition FROM continuations WHERE id = ?", request))[0];
+
+  it("ends where the person turned the authorisation down, and sends no second card (review of 2de133e, 1)", async () => {
+    const ann = someone();
+    const { hers, request, subject } = await keptOnAuthorisation(ann);
+    expect(ann.directly("interactive")).toHaveLength(1);
+    const authorize = linkOn(ann.directly("interactive")[0]);
+    const back = new URL(authorize.searchParams.get("redirect_uri")!);
+    back.searchParams.set("state", authorize.searchParams.get("state")!);
+    back.searchParams.set("error", "access_denied");
+    await (exports as any).default.fetch(new Request(back));
+    await rest(hers.stub);
+    await hers.stub.conditionReported("feishu", subject, "after-denied");
+    await rest(hers.stub);
+    expect((await statusOf(hers.stub, request)).status).not.toBe("waiting");
+    expect(ann.directly("interactive")).toHaveLength(1);
+    expect(await tasksOf(hers.stub)).toEqual([]);
+  });
+
+  it("starts nothing by its deadline alone, where the person authorised only after it was over (review of 2de133e, 2)", async () => {
+    const ann = someone();
+    const { hers, request, subject } = await keptOnAuthorisation(ann);
+    await runInDurableObject(hers.stub, (_i: unknown, state: DurableObjectState) => void state.storage.sql.exec("UPDATE continuations SET until = ? WHERE id = ?", Date.now() - 1_000, request));
+    // They authorise elsewhere, later.
+    await authorised(ann);
+    await hers.stub.conditionReported("feishu", subject, "late");
+    await rest(hers.stub);
+    expect((await statusOf(hers.stub, request)).status).toBe("expired");
+    expect(await tasksOf(hers.stub)).toEqual([]);
+  });
+
+  it("keeps another piece of work the person asks for on the same repository as its own request, with its own brief (review of 2de133e, 3)", async () => {
+    const ann = someone();
+    const { hers } = await keptOnAuthorisation(ann, "诊断构建。");
+    model.replies([call("hand_over", { worker: "sandbox", title: "发布说明", brief: "整理发布说明。", continue_from: null, repository: `https://github.com/${PRIVATE}`, link_chat: null, then: null })], [say("")]);
+    await hers.says(`另外帮我整理一下 ${PRIVATE} 的发布说明`);
+    const ids = (await rowsOf(hers.stub, "SELECT id FROM continuations WHERE status = 'waiting'")).map((each) => each.id);
+    expect(ids).toHaveLength(2);
+    // Authorised: each starts, with its own brief.
+    model.replies(...done("开始了"), ...done("开始了"));
+    expect((await consent(linkOn(ann.directly("interactive").at(-1)), ann.account)).status).toBe(200);
+    await hers.settle();
+    await rest(hers.stub);
+    expect((await rowsOf(hers.stub, "SELECT brief FROM tasks ORDER BY created_at")).map((each) => each.brief).sort()).toEqual(["整理发布说明。", "诊断构建。"]);
+  });
+
+  it("changes nothing, and sends no card, when asked again while the person has not authorised yet (review of 2de133e, 4)", async () => {
+    const ann = someone();
+    const { hers, request, subject, condition } = await keptOnAuthorisation(ann);
+    const cards = ann.directly("interactive").length;
+    await hers.stub.conditionReported("feishu", subject, "nothing-yet");
+    await rest(hers.stub);
+    expect(await statusOf(hers.stub, request)).toEqual({ status: "waiting", condition });
+    expect(ann.directly("interactive")).toHaveLength(cards);
   });
 });

@@ -18,7 +18,7 @@ import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
 import { NotKnownYet } from "./tasks";
-import { type Acting, ASKED_AGAIN_NOTE, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
+import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import type { Tasks } from "./tasks";
 import { MAX_MESSAGE_TEXT, type ToolHost } from "./tools";
@@ -56,7 +56,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting" | "askAgain">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice">;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
@@ -612,14 +612,6 @@ export class RunTools {
           return { waiting: true, request: kept.id, note: WAITING_NOTE };
         }
         if (kept) return host.connectorTool(callId, kept.tool, { brief, continue_from: continueFrom, replaces });
-        // The person asking again for work of theirs that waits (the same worker, on the same repositories, going on from
-        // the same): that is that request, asked again, as things are now (see Requests.askAgain). Nothing new is made.
-        const asking = carried ? undefined : this.#b.actingFor(run.id);
-        const same = asking ? this.#b.requests.askAgain(session.id, asking.person, HAND_OVER, (args) => sameWork(args, { worker: name, continue_from: continueFrom, ...options }), callId) : undefined;
-        if (same) {
-          this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
-          return { waiting: true, request: same.id, note: ASKED_AGAIN_NOTE };
-        }
         const worker = workersIn(this.#b.actingFor(run.id), this.#b.toolsOf, this.#b.workers()).find((each) => each.name === name);
         if (!worker) throw new Error(`there is no worker "${name}" to hand this to here`);
         // Messages of the conversation go only to a worker the Brain starts that takes them, and only from a
@@ -835,9 +827,3 @@ export function eligibleSource(reads: Read[], acting: Acting | undefined, toolsO
   return eligible.length === 1 ? eligible[0] : undefined;
 }
 
-/** Whether two hand-overs ask for the same work: the same worker, on the same repositories, going on from the same. */
-function sameWork(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  const names = (value: unknown) => (Array.isArray(value) ? value : [value]).filter((each) => typeof each === "string" && each !== "").map((each) => String(each).replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase());
-  const where = (args: Record<string, unknown>) => JSON.stringify([args.worker ?? null, args.continue_from ?? null, names(args.repository), names(args.repositories)]);
-  return where(a) === where(b);
-}
