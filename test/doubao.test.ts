@@ -996,6 +996,20 @@ describe("handing work to Doubao Work", () => {
     expect(await doubaoConnector.holds!(env as any, scope, `doubao|auth|${name}|${second.nonce}`, 1)).toMatchObject({ state: "holds" });
   });
 
+  it("says the work went out and may have stopped, and not to ask again, when a new authorisation runs out for work already handed over", async () => {
+    await pair();
+    const dee = someone();
+    await handsOver(dee);
+    for (const token of world.tokens.values()) token.good = false;
+    await dee.later();
+    // Its word that the work was under way is no longer kept; that it was handed over is.
+    await rowsOf(dee.stub, "DELETE FROM outbox WHERE idem LIKE 'underway:%'");
+    await rowsOf(dee.stub, "UPDATE continuations SET until = ?, check_at = ? WHERE status = 'waiting'", Date.now() - 1, Date.now() - 1);
+    await dee.quiet();
+    expect(dee.heard().at(-1)).toBe("之前交出去处理的那件事需要你重新授权，但授权已经超时，我不再等了。那件事可能已经停下，你可以直接去那边看看。");
+    expect(world.writes).toHaveLength(1);
+  });
+
   it("says that waiting has stopped, and not to ask again, when a new authorisation fails for work already handed over", async () => {
     await pair();
     const dee = someone();
@@ -1248,7 +1262,7 @@ describe("handing work to Doubao Work", () => {
     }
     await rae.quiet();
     expect((await rae.requests()).map((each) => each.status)).toEqual(["expired"]);
-    expect(rae.heard()).toEqual([UNDER_WAY, expect.stringContaining("没有在时限内完成")]);
+    expect(rae.heard()).toEqual([UNDER_WAY, "之前交出去处理的那件事需要你重新授权，但授权已经超时，我不再等了。那件事可能已经停下，你可以直接去那边看看。"]);
   });
 
   it("still gives what Doubao brought back after the person's token has run out by itself, and not after it was taken away", async () => {

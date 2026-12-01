@@ -693,11 +693,13 @@ export class Requests implements Wakes {
       const going = changed && Date.now() < now.until;
       if (!going && (answer.state !== "holds" || !(answer.since < now.until))) {
         if (Date.now() >= now.until) {
-          this.endRequest(id, "expired", "it was not done in time");
-          // Out of time, either way it is said, once, where it was asked: of what was under way, that it is no longer
-          // waited for; of what was never begun (it waited on the person, or on something to be set up), that it was not done.
+          // Out of time, either way it is said, once, where it was asked: of what was handed over (as the index of work
+          // keeps it, whatever is still kept of what was said), that it is no longer waited for, and not to ask again;
+          // of what was never begun (it waited on the person, or on something to be set up), that it was not done.
           const on = this.#on(now);
-          say(promised() ? "underWayOver" : on === "authorisation" ? "waitOver" : on === "confirmation" ? "confirmOver" : "setupOver");
+          const handed = promised() || this.#s.rows("SELECT 1 FROM work WHERE id = ? AND handed = 1", id).length > 0;
+          this.endRequest(id, "expired", "it was not done in time");
+          say(handed ? (on === "authorisation" ? "underWayAuthOver" : "underWayOver") : on === "authorisation" ? "waitOver" : on === "confirmation" ? "confirmOver" : "setupOver");
         }
         // Nobody will come and say when this holds: asked again when its owner says it is worth it, within bounds.
         else if (answer.state === "not_yet" && typeof answer.again_in_ms === "number" && Number.isFinite(answer.again_in_ms)) {
