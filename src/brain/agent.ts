@@ -269,17 +269,18 @@ export class BrainAgent extends DurableObject<Env> {
     if (event.data && "offered" in event.data) event = { ...event, data: Object.fromEntries(Object.entries(event.data).filter(([key]) => key !== "offered")) };
     const offered = event.kind === "message" ? await offeredFor(this.env, event) : [];
     if (offered.length > 0) event = { ...event, data: { ...event.data, offered } };
-    // Words to stop recording are taken up as those words alone, before anything makes them an answer to a
-    // question: consumed, they answer nothing, and nothing that reads answers sees them as one.
-    const stopWords = this.#stopWords(event);
+    // Words to stop recording are taken up as those words alone: kept as consumed with the message itself, so
+    // that whatever reads what people said around a question, in either order, leaves them out (see
+    // Revisions.reconcile).
+    if (this.#stopWords(event)) event = { ...event, data: { ...event.data, consumed: "listening" } };
     // In a chat with threads, a reply that names an open question's code belongs with that
     // question, wherever in the chat it was typed. The connector says when this applies.
     // A message written in reply to one of the agent's questions answers that question.
-    if (!stopWords && event.kind === "message" && typeof event.data?.replies_to === "string" && event.data.question === undefined) {
+    if (event.kind === "message" && typeof event.data?.replies_to === "string" && event.data.question === undefined) {
       const asked = this.#store.rows<{ idem: string }>("SELECT idem FROM outbox WHERE ask IS NOT NULL AND json_extract(receipt, '$.subject') = ?", event.data.replies_to)[0];
       if (asked) event = { ...event, data: { ...event.data, question: asked.idem } };
     }
-    if (!stopWords && event.kind === "message" && event.data?.route_by_code === true && event.text) {
+    if (event.kind === "message" && event.data?.route_by_code === true && event.text) {
       const pressed = typeof event.data.question === "string" ? event.data.question : undefined;
       const sessions = new Set(
         this.#store.rows<{ session_key: string; code: string | null; ask: string | null }>(

@@ -1338,6 +1338,19 @@ describe("tasks and approvals", () => {
     expect(toolOutputs().at(-1)).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
   });
 
+  it("does not take words to stop recording, said after approving, as saying more: the approval stands (#192, the other order)", async () => {
+    const { stub, id, code } = await taskAwaitingApproval();
+    const idem = `ask:${id}:1`;
+    await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE idem = ?", JSON.stringify({ subject: "feishu:message:om_card", holder: "" }), idem);
+    });
+    await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
+    await stub.ingest(message("stop recording", { user: "bob", session_key: "chat", data: { group: true, route_by_code: true, replies_to: "feishu:message:om_card", listening_words: "off" } }));
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
+    await wake(stub);
+    expect(toolOutputs().at(-1)).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
+  });
+
   it("still takes an ordinary \"stop\" in reply to the question, not the fixed words, as refusing it", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
     const idem = `ask:${id}:1`;
