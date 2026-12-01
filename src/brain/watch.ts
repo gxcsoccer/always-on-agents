@@ -10,9 +10,9 @@
  * the end of the hour it was set aside in. So an hour has at most WATCH_SINGLES words of one thing each and one
  * summary for each repository, however much arrives at once and however late.
  */
-import { type Dest, type Opened, WATCH_SINGLES, noticeOf, stillDue, summaryOf, watchListOf } from "../connectors/github-watch";
+import { type Dest, type Opened, WATCH_SINGLES, noticeOf, stateNoticeOf, stillDue, summaryOf, watchListOf } from "../connectors/github-watch";
 import type { Env } from "../env";
-import { registry } from "../registry";
+import { type WatchNotice, registry } from "../registry";
 import type { BrainStore, Row, Wakes } from "./store";
 
 const HOUR = 3_600_000;
@@ -20,7 +20,7 @@ const HOUR = 3_600_000;
 const SESSION = "system:repo-watch";
 
 /** Whether an outbox row is one of these. */
-export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-list|-summary)?:/.test(idem);
+export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-list|-summary|-state)?:/.test(idem);
 
 export interface WatchHost {
   readonly env: Env;
@@ -66,6 +66,20 @@ export class Watch implements Wakes {
     this.#s.transaction(() => {
       if (this.#s.rows("SELECT 1 FROM watch_out WHERE idem = ?", idem).length > 0) return;
       this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'list', '{}', ?)", idem, JSON.stringify(dest));
+      this.#b.enqueue(idem, this.#session(), "…", targetOf(dest));
+    });
+  }
+
+  /**
+   * What is to be said of the chat's watches' state (#223), handed on by the registry: kept to be said here once, by
+   * its own id, and looked at as it is sent (see gate): of the very watches it names, and where the chat may see the repository.
+   */
+  state(dest: Dest, notice: WatchNotice): void {
+    if (this.#s.scope().kind !== "chat" || dest.chat !== this.#s.scope().id) throw new Error("a watch's state is said only in the chat it is of");
+    const idem = `watch-state:${dest.chat}:${notice.id}`;
+    this.#s.transaction(() => {
+      if (this.#s.rows("SELECT 1 FROM watch_out WHERE idem = ?", idem).length > 0 || this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return;
+      this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'state', ?, ?)", idem, JSON.stringify(notice), JSON.stringify(dest));
       this.#b.enqueue(idem, this.#session(), "…", targetOf(dest));
     });
   }
@@ -171,6 +185,18 @@ export class Watch implements Wakes {
         const hour = Math.floor(now / HOUR);
         if (sent("summary", kept.repo_id, hour) > 0) return { hold: (hour + 1) * HOUR };
         this.#letGo(row, words, { hour, repo_id: kept.repo_id, kind: "summary" });
+        return "send" as const;
+      });
+    }
+    if (out.kind === "state") {
+      const said = await stateNoticeOf(this.#b.env, tenant, dest, JSON.parse(out.item) as WatchNotice);
+      if ("hold" in said) return { hold: null };
+      if ("end" in said) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, (JSON.parse(out.item) as WatchNotice).repo_id, said.end);
+      if (!("say" in said)) return drop();
+      const words = said.say;
+      return this.#s.transaction(() => {
+        if (late(Date.now())) return drop();
+        this.#letGo(row, words);
         return "send" as const;
       });
     }

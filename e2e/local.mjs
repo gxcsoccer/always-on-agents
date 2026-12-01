@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ORG, PERSON_API, standins } from "./standins.mjs";
+import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 /** The local secrets, read only when something is to be run. */
@@ -63,7 +63,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => (
  * for Feishu and GitHub): the same Worker through e2e/entry.ts, which sends those services' calls to
  * them, with what the person-facing GitHub parts need set for this run, and no sandbox container.
  */
-async function start(stood, tries = 3, { app = false } = {}) {
+async function start(stood, tries = 3, { app = false, sandbox = app } = {}) {
   if (process.env.E2E_BASE && !stood) {
     const given = new URL(process.env.E2E_BASE);
     if (!["127.0.0.1", "localhost", "[::1]"].includes(given.hostname)) throw new Error("E2E_BASE has to be this machine (127.0.0.1, localhost or [::1])");
@@ -72,7 +72,7 @@ async function start(stood, tries = 3, { app = false } = {}) {
   const port = await freePort();
   const state = mkdtempSync(join(tmpdir(), "aoa-e2e-"));
   const through = stood
-    ? ["e2e/entry.ts", ...(app ? [] : ["--enable-containers=false"]), ...Object.entries({ ...stood.vars, ...(app ? stood.appVars() : {}), E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
+    ? ["e2e/entry.ts", ...(sandbox ? [] : ["--enable-containers=false"]), ...Object.entries({ ...stood.vars, ...(app ? stood.appVars() : {}), E2E_STANDINS: stood.origin, PUBLIC_ORIGIN: PUBLIC, GRANTS_KEY: randomBytes(24).toString("hex") }).flatMap(([key, value]) => ["--var", `${key}:${value}`])]
     : [];
   // (A port of its own for the inspector too: two runs at once otherwise both take the default one.)
   const child = spawn("pnpm", ["exec", "wrangler", "dev", ...through, "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()), "--persist-to", state], { cwd: root, stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -95,7 +95,7 @@ async function start(stood, tries = 3, { app = false } = {}) {
       // again on other ports, a few times, and said so; anything else stops here.
       if (/Address already in use/.test(log) && tries > 1) {
         console.error(`(the Worker could not start: a port was taken; trying again on others)`);
-        return start(stood, tries - 1, { app });
+        return start(stood, tries - 1, { app, sandbox });
       }
       throw new Error(`the Worker stopped while starting:\n${log.slice(-2000)}`);
     }
@@ -662,6 +662,57 @@ const scenarios = {
       return { ok: Boolean(watches) && Boolean(told) && pinged === 202 && delivered === 202, pinged, watched: watches?.map((each) => `${each.repo}:${each.kind}:${each.status}`), delivered, told: told?.text };
     },
   },
+  // #223: a group chat asks to watch a repository whose GitHub word reaches here only through the App, while the App is
+  // not yet sent its issues and pull_request events. The watch waits; the chat is told what is missing and who can turn
+  // it on; whoever runs the service is sent a card; once the events are ticked (and GitHub says the installation
+  // changed), the chat is told the watch started, and an issue opened then is said there.
+  "repo-watch-missing-events": {
+    needs: [],
+    stood: true,
+    app: true,
+    sandbox: false,
+    async run(base, stood) {
+      const f = await feishu(base, stood);
+      const t = f.tenant.slice(4);
+      const admin = { authorization: `Bearer ${vars.ADMIN_KEY}`, "content-type": "application/json" };
+      const installation = String(800000 + Math.floor(Math.random() * 99999));
+      await f.installed(installation);
+      const chat = `oc_waitwatch_${t}`;
+      const repo = stood.watchedRepo(`e2e/waits-${t}`, { installation });
+      // The App, as the user's deployment has it: Issues and Pull requests not ticked.
+      stood.state.app = { events: ["issue_comment"], permissions: { issues: "write", pull_requests: "write", contents: "write", metadata: "read" } };
+      stood.accept(installation, ["issue_comment"]);
+      const ops = f.someone("ops");
+      await local(`${base}/v1/admin/operator-contacts`, { method: "PUT", headers: admin, body: JSON.stringify({ contacts: [{ connector: "feishu", app_id: f.app, open_id: ops.openId }] }) });
+      const hook = async (event, payload) => {
+        const raw = JSON.stringify(payload);
+        const signature = `sha256=${createHmac("sha256", APP_WEBHOOK_SECRET).update(raw).digest("hex")}`;
+        return (await local(`${base}/v1/github/webhook`, { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, "x-github-delivery": randomBytes(8).toString("hex"), "x-hub-signature-256": signature }, body: raw })).status;
+      };
+      const watches = async () => (await local(`${base}/v1/admin/feishu-apps/${f.app}/chats/${chat}/watches`, { headers: admin }).then((r) => r.json())).watches ?? [];
+      const amy = f.someone("amy");
+      await amy.says(`${repo.full_name} 有新的 issue 或 PR 就在这里提醒一下`, { chat });
+      let waiting;
+      for (const end = Date.now() + 180_000; !waiting && Date.now() < end; await sleep(1_000)) {
+        const now = await watches();
+        if (now.some((each) => each.status === "waiting")) waiting = now;
+      }
+      const told = await f.sent((each) => each.to === chat && /Issues/.test(each.text) && /最多等 7 天/.test(each.text), 120_000);
+      const card = await f.sent((each) => each.to === ops.openId && each.type === "interactive", 120_000);
+      // The events are ticked on the App and accepted on the installation; GitHub says so.
+      stood.state.app = { events: ["issues", "pull_request", "issue_comment"], permissions: stood.state.app.permissions };
+      stood.accept(installation, ["issues", "pull_request", "issue_comment"]);
+      const changed = await hook("installation", { action: "new_permissions_accepted", installation: { id: Number(installation) }, sender: { id: 1, login: "e2e-owner" } });
+      const started = await f.sent((each) => each.to === chat && /已开始关注/.test(each.text), 120_000);
+      const active = await watches();
+      const m = mark();
+      const delivered = await hook("issues", { ...stood.openIssue(repo, `新问题 ${m}`), installation: { id: Number(installation) } });
+      const said = await f.sent((each) => each.to === chat && each.text.includes(m), 120_000);
+      const leaked = JSON.stringify(card?.content ?? {}).includes(repo.full_name) || JSON.stringify(card?.content ?? {}).includes(chat);
+      const ok = Boolean(waiting) && Boolean(told) && Boolean(card) && !leaked && changed === 202 && Boolean(started) && active.every((each) => each.status === "active") && delivered === 202 && Boolean(said);
+      return { ok, waiting: waiting?.map((each) => `${each.kind}:${each.status}`), told: told?.text, card: Boolean(card), card_names_nothing: !leaked, changed, started: started?.text, active: active.map((each) => `${each.kind}:${each.status}`), delivered, said: said?.text };
+    },
+  },
   // Waiting on outside test applications (see docs/local-runtime-e2e.zh-CN.md): reported as such until they are set up.
   "two-issues": { needs: ["feishu", "github"] },
   "group-context": { needs: ["feishu"] },
@@ -686,7 +737,9 @@ if (stood) started.push(() => stood.stop());
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };
 const throughStandins = stood && runnable.some((name) => scenarios[name].stood && !scenarios[name].app) ? await start(stood) : { base: "" };
 // (Lent through the App's installations, with the sandbox container: a Worker of its own.)
-const throughApp = stood && runnable.some((name) => scenarios[name].app) ? await start(stood, 3, { app: true }) : { base: "" };
+const throughApp = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox !== false) ? await start(stood, 3, { app: true }) : { base: "" };
+// (Through the App, but with no sandbox to start: for scenarios that do no work in one.)
+const throughAppAlone = stood && runnable.some((name) => scenarios[name].app && scenarios[name].sandbox === false) ? await start(stood, 3, { app: true, sandbox: false }) : { base: "" };
 for (const name of chosen) {
   const scenario = scenarios[name];
   const missing = scenario.needs.filter((each) => !have.has(each));
@@ -696,7 +749,7 @@ for (const name of chosen) {
   }
   const began = Date.now();
   try {
-    const { ok, ...seen } = scenario.stood ? await scenario.run(scenario.app ? throughApp.base : throughStandins.base, stood) : await scenario.run(base);
+    const { ok, ...seen } = scenario.stood ? await scenario.run(scenario.app ? (scenario.sandbox === false ? throughAppAlone.base : throughApp.base) : throughStandins.base, stood) : await scenario.run(base);
     if (!ok) failed++;
     console.log(`${ok ? "PASS" : "FAIL"}    ${name}  ${Math.round((Date.now() - began) / 1000)}s  ${JSON.stringify(seen)}`);
   } catch (err) {
