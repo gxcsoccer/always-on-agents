@@ -396,9 +396,12 @@ export async function kindState(env: Env, tenant: string, name: string, kind: Wa
 
 async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[], hidden: boolean): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string } | { missing: string }> {
   // Through the App: the installation that covers it, proven with a token allowed nothing (see standing).
-  const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? await githubTokenFor(env, tenant, name, "cover").catch(() => undefined) : undefined;
-  const hook = await hookFor(env, tenant, name);
+  // (GitHub not answering just now whether it does is not a no: nothing is said of the App not being there.)
   const unknown = "it could not be found out from GitHub just now how GitHub's word of that repository reaches here; nothing was set. Asking again in a little while may do";
+  let notKnown = false;
+  const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? await githubTokenFor(env, tenant, name, "cover").catch(() => void (notKnown = true)) : undefined;
+  if (notKnown) return { missing: unknown };
+  const hook = await hookFor(env, tenant, name);
   const by: Partial<Record<WatchKind, WatchReach>> = {};
   const hookOnly: string[] = [];
   if (covered?.installation) {

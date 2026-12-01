@@ -1255,6 +1255,8 @@ export class Registry extends DurableObject<Env> {
       if (others >= MAX_WATCHED_REPOS) return "full" as const;
       // (Only a call that set something is kept as made.)
       if (call !== undefined) sql.exec("INSERT OR IGNORE INTO watch_calls (tenant, chat, call, at) VALUES (?, ?, ?, ?)", tenant, chat, call, now);
+      // (Every change of the rows, then what the cards they were and are counted on say: see #rowsChange.)
+      return this.#rowsChange(tenant, chat, repo.id, () => {
       sql.exec(`DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind NOT IN (${kinds.map(() => "?").join(", ")})`, tenant, chat, repo.id, ...kinds);
       const out: Partial<Record<WatchKind, "active" | "started" | "waiting">> = {};
       // (Kinds that waited and are watched from this request on: said to have started, by the system, as the alarm's are.)
@@ -1306,7 +1308,6 @@ export class Registry extends DurableObject<Env> {
         sql.exec("INSERT OR IGNORE INTO installation_checks (installation, state, checked_at, next_at) VALUES (?, 'ok', 0, ?)", waiting.installation, now + WAIT_LOOKS_MS[0]);
         out[kind] = "waiting";
       }
-      this.#recard(tenant, chat, repo.id);
       if (startedNow.length > 0) this.#notice({ tenant, chat, connector: dest.connector, app_id: dest.app_id, tenant_key: dest.tenant_key, repo_id: repo.id, repo: repo.name.toLowerCase() }, "started", { kinds: startedNow.map((each) => each.kind) }, startedNow.map((each) => each.id));
       // What is missing, said in the chat by the system, as it may be when it is said: one notice for what began to wait now.
       // (Each layer of what is missing said apart: what the App lacks, for whoever runs the service; what only this installation lacks, for its owner.)
@@ -1319,6 +1320,7 @@ export class Registry extends DurableObject<Env> {
         this.#notice({ tenant, chat, connector: dest.connector, app_id: dest.app_id, tenant_key: dest.tenant_key, repo_id: repo.id, repo: repo.name.toLowerCase() }, "waiting", { kinds: newlyWaiting.map((each) => each.kind), operator: layer("operator"), owner: layer("installation_owner"), page: first.page, account: first.account, settings: first.settings, watching_ids: sql.exec<{ watch_id: string }>("SELECT watch_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", tenant, chat, repo.id).toArray().map((each) => each.watch_id) }, newlyWaiting.map((each) => each.id));
       }
       return out;
+      });
     });
     await this.#seeTo(Date.now());
     return result;
@@ -1353,6 +1355,24 @@ export class Registry extends DurableObject<Env> {
   /** What these operator's cards say may have changed: each sent one of them is looked at again, at once (see the alarm). */
   #cardsChanged(gaps: (string | null)[]): void {
     for (const gap of new Set(gaps.filter((each): each is string => each !== null))) this.ctx.storage.sql.exec("UPDATE setup_cards SET dirty = 1 WHERE state = 'sent' AND gap = ?", gap);
+  }
+
+  /**
+   * Changes a chat's watches (of one repository, or all of them), within the caller's step, and then what the operator's
+   * cards say: the cards they were counted on before and those they are counted on after (see #recard) are looked at
+   * again. Every change of rows goes through here, so that no card is left saying what no longer is.
+   */
+  #rowsChange<T>(tenant: string, chat: string, repoId: number | undefined, change: () => T): T {
+    const were = this.#cardsOf(tenant, chat, repoId);
+    const done = change();
+    if (repoId !== undefined) this.#recard(tenant, chat, repoId);
+    this.#cardsChanged(were);
+    return done;
+  }
+
+  /** When an installation is looked at next changed: the cards of what waits on it say when, and are looked at again. */
+  #nextLookMoved(installation: string): void {
+    this.#cardsChanged(this.ctx.storage.sql.exec<{ card: string }>("SELECT DISTINCT card FROM chat_repo_watches WHERE status = 'waiting' AND installation = ? AND card IS NOT NULL", installation).toArray().map((each) => each.card));
   }
 
   /** The cards a chat's watches (of one repository, or all) are counted on now. */
@@ -1442,6 +1462,7 @@ export class Registry extends DurableObject<Env> {
       // (What was kept of the App itself is no longer taken for how it is: it may be what changed.)
       forgetAppSetup();
       sql.exec("UPDATE installation_checks SET next_at = MAX(?, checked_at + ?), prompted = 1 WHERE installation = ?", now, WAIT_LOOK_GAP_MS, installation);
+      this.#nextLookMoved(installation);
       return "noted" as const;
     });
     await this.#seeTo(now);
@@ -1481,6 +1502,7 @@ export class Registry extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => this.#endWaiting("installation = ? AND tenant != ?", [check.installation, owner], "notset", { why: "gone" }));
       if (state.state !== "ok") {
         sql.exec("UPDATE installation_checks SET state = ?, checked_at = ?, next_at = ?, tries = tries + ?, prompted = 0 WHERE installation = ?", state.state, looked, later, step, check.installation);
+        this.#nextLookMoved(check.installation);
         continue;
       }
       // (The App itself, asked only where something is missing, once for this look.)
@@ -1526,8 +1548,7 @@ export class Registry extends DurableObject<Env> {
         // (Which card each chat's rows of a repository are counted on, anew, for every one this look changed.)
         for (const row of new Map([...moved.map((each) => each.row), ...ready].map((each) => [`${each.tenant}\n${each.chat}\n${each.repo_id}`, each])).values()) this.#recard(row.tenant, row.chat, row.repo_id);
         sql.exec("UPDATE installation_checks SET state = 'ok', checked_at = ?, next_at = ?, tries = tries + ?, prompted = 0 WHERE installation = ?", looked, later, step, check.installation);
-        // (When it is looked at next is on the operator's cards of what waits on it too.)
-        this.#cardsChanged(sql.exec<{ card: string }>("SELECT DISTINCT card FROM chat_repo_watches WHERE status = 'waiting' AND installation = ? AND card IS NOT NULL", check.installation).toArray().map((each) => each.card));
+        this.#nextLookMoved(check.installation);
       });
     }
     // The operator's cards first: what a chat is told of them (that whoever runs the service was told) is as they went.
@@ -1623,12 +1644,7 @@ export class Registry extends DurableObject<Env> {
    * may be one it no longer goes by, and another repository may go by it now. Says how many kinds there were.
    */
   async unwatchRepo(tenant: string, chat: string, repoId: number): Promise<number> {
-    const gone = this.ctx.storage.transactionSync(() => {
-      const were = this.#cardsOf(tenant, chat, repoId);
-      const n = this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length;
-      this.#cardsChanged(were);
-      return n;
-    });
+    const gone = this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, repoId, () => this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length));
     // (What the operator's cards say may have changed with it: seen to at once.)
     await this.#seeTo(Date.now());
     return gone;
@@ -1655,12 +1671,10 @@ export class Registry extends DurableObject<Env> {
   /** Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository). */
   async endChatWatches(tenant: string, chat: string, reason: string): Promise<void> {
     // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
-    this.ctx.storage.transactionSync(() => {
-      const were = this.#cardsOf(tenant, chat);
+    this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, undefined, () => {
       this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", reason.slice(0, 200), Date.now(), tenant, chat);
       this.ctx.storage.sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
-      this.#cardsChanged(were);
-    });
+    }));
     await this.#seeTo(Date.now());
   }
 

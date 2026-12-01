@@ -55,7 +55,7 @@ const world = {
   patchDown: false,
   /** GitHub does not answer for the App itself; or does not issue tokens of one kind just now. */
   appDown: false,
-  mintDown: "" as "" | "issues" | "pulls",
+  mintDown: "" as "" | "issues" | "pulls" | "cover",
   /** Every request made of GitHub, as method and path. */
   asked: [] as string[],
   /** How often the chat service was asked about a chat. */
@@ -158,6 +158,7 @@ function installWorld() {
       const covered = [...world.repos.values()].filter((each) => each.installation === minted[1] && each.full_name.split("/")[1].toLowerCase() === name);
       if (covered.length !== 1) return Response.json({ message: "not there" }, { status: 422 });
       if (world.mintDown === "pulls" && wanted.permissions?.pull_requests && !wanted.permissions?.issues) return Response.json({ message: "unavailable" }, { status: 503 });
+      if (world.mintDown === "cover" && Object.keys(wanted.permissions ?? {}).join() === "metadata") return Response.json({ message: "unavailable" }, { status: 503 });
       // (A permission the installation was not given is refused as GitHub refuses it: 422.)
       const granted = minted[1] === INSTALLATION ? world.installPermissions : { issues: "write", pull_requests: "write", metadata: "read", contents: "write" };
       if (Object.keys(wanted.permissions ?? {}).some((each) => !granted[each])) return Response.json({ message: "permissions not granted" }, { status: 422 });
@@ -1907,6 +1908,51 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     await watch(chat, "acme/board");
     await registryNow(1);
     expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(1);
+  });
+
+  it("takes the proof that the installation covers a repository, not answered just now, for not known: never for the App not being there (Codex's review of b7e9057, 1)", async () => {
+    lacking();
+    const chat = newChat();
+    world.mintDown = "cover";
+    const answer = await watch(chat, "acme/board");
+    expect(answer.error).toMatch(/could not be found out/);
+    expect(answer.error).not.toMatch(/install|installations\/new/i);
+    expect(await rows(chat)).toEqual([]);
+  });
+
+  it("writes over the card a chat's earlier kinds were counted on, when it asks for other kinds instead (Codex's review of b7e9057, 2)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board", ["issue"]);
+    await settleAll(chat);
+    const first = world.sent.filter((each) => each.to === OPS);
+    expect(first).toHaveLength(1);
+    expect(first[0].text).toMatch(/缺少 Issues 事件/);
+    await watch(chat, "acme/board", ["pr"]);
+    await settleAll(chat);
+    const cards = world.sent.filter((each) => each.to === OPS);
+    expect(cards).toHaveLength(2);
+    expect(cards[1].text).toMatch(/缺少 Pull requests 事件/);
+    // (The Issues card, the first sent: written over, no longer saying a chat waits on it.)
+    const old = [...world.patched.entries()].find(([id]) => id === "om_" + (world.sent.indexOf(first[0]) + 1))?.[1] ?? "";
+    expect(old).not.toMatch(/1 个群在等/);
+    expect(old).toMatch(/已有新的通知|已无群在等/);
+  });
+
+  it("writes the next look's time on the card anew when it moves, a suspension too (Codex's review of b7e9057, 3)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    const sent = world.sent.find((each) => each.to === OPS)!.text;
+    world.suspended = true;
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE installation_checks SET next_at = 0, tries = 5"));
+    await registryNow();
+    const now = [...world.patched.values()].at(-1) ?? "";
+    expect(now).toMatch(/下次自动检查/);
+    expect(/下次自动检查约在 (\d\d:\d\d)/.exec(now)?.[1]).not.toBe(/下次自动检查约在 (\d\d:\d\d)/.exec(sent)?.[1]);
   });
 
   it("takes whom to put the card before from whoever runs the service, and may be told nobody", async () => {
