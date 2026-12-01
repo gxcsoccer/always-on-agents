@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
-import { MAX_CARD_BYTES, normalize, receiveFeishu } from "../src/connectors/feishu";
+import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -4063,6 +4063,21 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(prepared.kind).toBe("refused");
     });
 
+    it("lends a token that writes only where GitHub says, now, that she may write; and lends hers for a public repository she asked to have changed (docs/design/draft-prs.zh-CN.md)", async () => {
+      const ann = someone();
+      await authorised(ann);
+      // She may push to PRIVATE; she may read OTHER (it is the organisation's, and hers to see) but not push to it.
+      world.repos.get(PRIVATE)!.members.push(ann.account);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE, write: true })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER, write: true })).toBeUndefined();
+      // A public repository she asked to have changed is lent hers (pushed with her token), not read as anyone would.
+      const published = await lendForStart(env as any, { ...inGroup(ann, [PUBLIC]), options: { repository: `https://github.com/${PUBLIC}`, publish: [`https://github.com/${PUBLIC}`] } });
+      expect(published).toMatchObject({ kind: "bound", record: { repo: PUBLIC } });
+    });
+
     it("hands each repository its own token, only in that chat while it is the organisation's own with her in it, and says what the work came to only while all of that stands", async () => {
       const ann = someone();
       await authorised(ann);
@@ -4677,6 +4692,54 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       const start = (await startsOf(next.work_id))[0].args;
       expect(start).toMatchObject({ repository: expect.stringContaining(PRIVATE), lend: expect.objectContaining({ kind: "github-person" }) });
       expect(start.seed).toBeUndefined();
+    });
+
+    it("goes on through the hand-over naming what to change without listing the repositories again: pushed to only where the earlier work could be (review of d14f3f7, 3)", async () => {
+      // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+      await registry().setLimits(TENANT, { tenant_sandboxes: 50 });
+      const ann = someone();
+      const alone = await authorised(ann);
+      world.repos.get(PRIVATE)!.members.push(ann.account);
+      const url = `https://github.com/${PRIVATE}`;
+      // First, asked to change it.
+      model.replies([call("hand_over", { worker: "sandbox", title: "修", brief: "修好它。", continue_from: null, repository: url, publish: [url], then: null })], [say("")]);
+      await alone.says(`把 ${PRIVATE} 的测试修好`);
+      const first = toolOutputs().at(-1).work_id as string;
+      expect((await startsOf(first))[0].args.plan.repos[PRIVATE]).toEqual({ by: "person", publish: true });
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "修好了。" });
+      await rest(alone.stub);
+      // Going on, naming what to change and nothing else: taken, anew, and still pushed to.
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着修。", continue_from: first, repository: null, publish: [url], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running" });
+      expect((await startsOf(next.work_id))[0].args.plan.repos[PRIVATE]).toEqual({ by: "person", publish: true });
+      // Naming one the work is not on: refused, and said.
+      model.replies([say("")]);
+      await alone.stub.taskEvent(next.work_id, 1, "result", { text: "好了。" });
+      await rest(alone.stub);
+      model.replies([call("hand_over", { worker: "sandbox", title: "别的", brief: "别的。", continue_from: next.work_id, repository: null, publish: ["https://github.com/acme/elsewhere"], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      expect(toolOutputs().at(-1).error).toMatch(/publish/);
+    });
+
+    it("pushes to nothing, going on, that the earlier work could only read, however it is asked (review of d14f3f7, 3)", async () => {
+      // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
+      await registry().setLimits(TENANT, { tenant_sandboxes: 50 });
+      const ann = someone();
+      const alone = await authorised(ann);
+      model.replies([handed()], [say("")]);
+      await alone.says(`看下 ${PRIVATE} 的测试为什么挂了`);
+      const first = toolOutputs()[0].work_id as string;
+      model.replies([say("")]);
+      await alone.stub.taskEvent(first, 1, "result", { text: "看完了。" });
+      await rest(alone.stub);
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着修", brief: "接着修。", continue_from: first, repository: null, publish: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await alone.says(`接着修 ${PRIVATE}`);
+      const next = toolOutputs().at(-1);
+      expect(next).toMatchObject({ status: "running" });
+      expect((await startsOf(next.work_id))[0].args.plan.repos[PRIVATE].publish).toBeUndefined();
     });
   });
 });
@@ -5885,5 +5948,51 @@ describe("a request that waits, asked again as things are now", () => {
     expect(onlyTo(room, ann)).toHaveLength(1);
     expect(ann.directly("interactive")).toEqual([]);
     expect(hers.cards()).toEqual([]);
+  });
+
+  it("takes the asker's press on a push's card, wherever it was shown to them, as their answer to it in the chat it was asked in (review of fc786bc, 2)", async () => {
+    const ann = someone();
+    const room = `oc_again_${++rooms}`;
+    const hers = ann.at(room);
+    model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+    await hers.says(`看下 ${PUBLIC}`);
+    const id = toolOutputs()[0].work_id as string;
+    // Its push, put to her alone.
+    model.replies([say("")]);
+    await hers.stub.taskEvent(id, 1, "needs_input", { id: "q1", source: "proxy", summary: "push to acme/site", resource: PUBLIC, action: "push", refs: [{ ref: "refs/heads/agent/x", old: "a".repeat(40), new: "b".repeat(40) }] });
+    await rest(hers.stub);
+    const card = world.sent.find((each) => each.to === `only:${room}:${ann.openId}` && each.type === "interactive")!.content;
+    const value = card.elements.find((e: any) => e.tag === "action").actions[0].value;
+    expect(value.home).toEqual({ chat: room, session: "chat" });
+    // Pressed in her own chat with the app (as where a topic's card goes): the press goes to the chat it was asked in.
+    const pressed = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `press-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
+    expect(pressed.scope).toMatchObject({ kind: "chat", id: room });
+    // She says something else in the chat meanwhile: the conversation's place moves there, as ever.
+    model.replies([say("")]);
+    await hers.says("顺便说一句");
+    const before = await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key");
+    // A press that is not of the card that was sent here (another question's id, or a code that is not this one's): it
+    // changes nothing, and wakes nothing (review of 3af64e8, 1).
+    const inbox = async () => (await rowsOf(hers.stub, "SELECT COUNT(*) AS n FROM inbox"))[0].n;
+    const was = await inbox();
+    for (const [n, other] of [{ ...value, q: "ask:99999999-2222-3333-4444-555555555555:1" }, { ...value, code: "ZZZZ" }].entries()) {
+      const stray = normalizeCardAction(APP as never, { schema: "2.0", header: { event_id: `stray-${n}-${room}`, event_type: "card.action.trigger", tenant_key: ORG, app_id: APP.app_id }, event: { operator: { open_id: ann.openId, tenant_key: ORG }, action: { value: other }, context: { open_chat_id: `oc_${ann.openId}` } } })!;
+      await hers.stub.ingest(stray.event);
+    }
+    await rest(hers.stub);
+    expect(await inbox()).toBe(was);
+    expect(await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key")).toEqual(before);
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "ok" })], [say("")]);
+    await hers.stub.ingest(pressed.event);
+    await rest(hers.stub);
+    const answered = ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "answer");
+    expect(answered).toEqual([expect.objectContaining({ args: expect.objectContaining({ decision: "allow" }) })]);
+    // Where the conversation lives, and where the run that took the press up says things, is the chat's still: not her own chat (review of 3af64e8, 1).
+    expect(await rowsOf(hers.stub, "SELECT session_key, target FROM sessions ORDER BY session_key")).toEqual(before);
+    // And the run that took the press up says things where the question was asked, by the task's own record of that
+    // (not where the conversation has moved to since, nor her own chat) (review of e2db1fa, 2).
+    const asked = (await rowsOf(hers.stub, "SELECT target FROM task_where WHERE task_id = ?", id))[0].target;
+    const pressRun = (await rowsOf(hers.stub, "SELECT run_id FROM inbox WHERE source_id = ?", pressed.event.source_id))[0].run_id;
+    expect((await rowsOf(hers.stub, "SELECT target FROM run_place WHERE run_id = ?", pressRun))[0]?.target).toBe(asked);
   });
 });

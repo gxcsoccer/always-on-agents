@@ -81,6 +81,8 @@ export interface OutboxHost {
   actedFor(runId: string): string | undefined;
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
+  /** Questions' cards may have left the queue undelivered: what is owed of them is made out from what is kept (see Tasks.questionsEnded). */
+  questionsEnded(): void;
   /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
 }
@@ -346,6 +348,9 @@ export class Outbox implements Wakes {
       // read is of no further use and does not stay on its row.
       // (But for a question's: that is asked about once more should the question be sent again to find where it is, or shown as closed.)
       this.#s.sql.exec("UPDATE outbox SET source = NULL, guard = CASE WHEN ask IS NOT NULL THEN guard ELSE NULL END, reads = NULL WHERE status NOT IN ('pending', 'draft') AND (source IS NOT NULL OR (guard IS NOT NULL AND ask IS NULL) OR reads IS NOT NULL)");
+      // However a question's card left the queue, what is owed of it is made out from what is kept (and again by settle,
+      // should the Brain stop before this).
+      this.#b.questionsEnded();
       await this.#reconcileClosed();
     }
   }

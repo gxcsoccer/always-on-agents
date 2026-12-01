@@ -51,7 +51,7 @@ export class FakeTask extends DurableObject {
     if ((this.#policy() as { running?: boolean }).running) return null;
     // As the real task that was lent a person's authorisation: it says so, and hands nothing out.
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
-    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean) };
+    if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean), ...(first.plan ? { plan: first.plan } : {}) };
     // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
     return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
@@ -99,7 +99,7 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {
@@ -123,6 +123,26 @@ export class FakeTask extends DurableObject {
     const limit = (this.#policy() as { tokenWithdrawnAfter?: number }).tokenWithdrawnAfter;
     if (limit !== undefined && asked > limit) return undefined;
     return (this.#policy().repository ?? "") ? "test-github-token" : undefined;
+  }
+  /** As the real task: what a push to one of its repositories goes out under (see TaskSandbox.pushToken). Its first repository's as githubToken; another's as the test says; `false` where the test says it was withdrawn. */
+  async pushToken(repo: string) {
+    const policy = this.#policy() as { repository?: string; pushTokens?: Record<string, string>; pushWithdrawn?: boolean };
+    if (policy.pushWithdrawn) return false;
+    if (repo !== policy.repository) return policy.pushTokens?.[repo];
+    return this.githubToken();
+  }
+  /** As the real task: whether a repository may be pushed to, and its one branch there. Its first, and any the test gives a push token for; "main" unless the test names another. */
+  async publishing(repo: string) {
+    const policy = this.#policy() as { repository?: string; pushTokens?: Record<string, string>; branch?: string };
+    return repo === policy.repository || policy.pushTokens?.[repo] !== undefined ? { branch: policy.branch ?? "main" } : undefined;
+  }
+  /** As the real task: a push to its branch about to be sent, and what became of it as GitHub's report said, kept to be looked at. */
+  async pushing(repo: string, sha: string) {
+    this.#record("pushing", { repo, sha });
+    return `try-${sha.slice(0, 4)}`;
+  }
+  async pushed(repo: string, attempt: string, said: "ok" | "ng" | "unknown") {
+    this.#record("pushed", { repo, attempt, said });
   }
   async tokenAsks() {
     return (this.ctx.storage.kv.get("token_asks") as number | undefined) ?? 0;

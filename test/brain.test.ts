@@ -336,7 +336,7 @@ describe("timers and memory", () => {
     // The console has no worker that acts as a person: one worker, its own option, no way to replace a request.
     const tool = modelCalls[0].tools.find((t: any) => t.name === "hand_over");
     expect(tool.parameters.properties.worker.enum).toEqual(["sandbox"]);
-    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "link_chat"]);
+    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "publish", "link_chat"]);
     // Beside each worker's own description in the tool: the deployment's guidance on choosing between them, as it is written.
     expect(modelCalls[0].instructions).toContain("Where to hand work (this deployment's guidance)\nWhich worker for what");
     expect(modelCalls[0].instructions.indexOf("Where to hand work")).toBeLessThan(modelCalls[0].instructions.indexOf("Standing instructions from the people here"));
@@ -1384,9 +1384,9 @@ describe("tasks and approvals", () => {
     expect((await answersSent(id)).map((a: any) => a.decision)).toEqual(["allow"]);
   });
 
-  it("passes on an approval for the rest of the task only when the approver said so, and only for a push", async () => {
+  it("passes on no approval for the rest of the task, whatever was said, and takes the asker's approval of a push where several people talk (docs/design/draft-prs.zh-CN.md)", async () => {
     const pushAsk = { source: "proxy", id: "q-1", action: "push", resource: "acme/demo", refs: [{ ref: "refs/heads/feature", old: "a".repeat(40), new: "b".repeat(40) }], summary: "push to acme/demo: move branch feature" };
-    const waitingOnPush = async (where: "chat" | "user" = "user") => {
+    const waitingOnPush = async (where: "user" = "user") => {
       const scope = brain(where);
       model.replies([call("dispatch_task", { title: "ship", brief: "push the fix", repository: null })], [say("")]);
       await scope.stub.ingest(message("@agent ship it", { user: "bob", session_key: "chat" }));
@@ -1402,15 +1402,23 @@ describe("tasks and approvals", () => {
     expect(await reply(once.stub, once.id, "bob", `approve ${once.code}`)).not.toHaveProperty("standing");
     expect((await answersSent(once.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
-    // Where several people talk, a push is approved only by someone who can be shown to be allowed to write to the
-    // repository; here nothing can say who is, so it can only be refused.
-    const shared = await waitingOnPush("chat");
-    expect((await reply(shared.stub, shared.id, "bob", `approve all ${shared.code}`)).error).toMatch(/can only be refused/);
-    expect(await answersSent(shared.id)).toEqual([]);
+    // Where several people talk, a push is put before the one who asked for the work alone; where this conversation's
+    // connector can show nothing to one person alone (nor reach them directly), it is not put before anyone at all.
+    const group = brain("chat");
+    model.replies([call("dispatch_task", { title: "ship", brief: "push the fix", repository: null })], [say("")]);
+    await group.stub.ingest(message("@agent ship it", { user: "bob", session_key: "chat" }));
+    await wake(group.stub);
+    const sharedId: string = (await group.stub.inspect()).tasks[0].id;
+    await group.stub.taskEvent(sharedId, 1, "needs_input", pushAsk);
+    // (The run its question wakes, let finish here: left going, it would take later model replies.)
+    model.replies([say("")]);
+    await wake(group.stub);
+    expect((await group.stub.inspect()).outbox.filter((m: any) => m.text.includes("needs approval"))).toEqual([]);
 
+    // Alone with the agent, "approve all" approves this push alone too.
     const always = await waitingOnPush();
-    expect(await reply(always.stub, always.id, "bob", `approve all ${always.code}`)).toHaveProperty("standing");
-    expect((await answersSent(always.id)).at(-1)).toMatchObject({ decision: "allow", standing: true });
+    expect(await reply(always.stub, always.id, "bob", `approve all ${always.code}`)).not.toHaveProperty("standing");
+    expect((await answersSent(always.id)).at(-1)).toMatchObject({ decision: "allow", standing: false });
 
     // How far an approval reaches is what the worker recorded, not what the latest message asked
     // for: here the approval for the whole task took effect unheard, and a refusal came too late.
@@ -1418,8 +1426,8 @@ describe("tasks and approvals", () => {
     await task(unheard.id).configure({ answerUnheard: true });
     expect((await reply(unheard.stub, unheard.id, "bob", `approve all ${unheard.code}`)).error).toMatch(/connection lost/);
     await task(unheard.id).configure({});
-    expect(await reply(unheard.stub, unheard.id, "carol", `deny ${unheard.code}`, "deny")).toMatchObject({ decision: "allow", standing: expect.stringMatching(/will not ask again/), note: expect.stringMatching(/too late/) });
-    expect(await closures(unheard.stub)).toEqual([{ state: "approved", standing: true }]);
+    expect(await reply(unheard.stub, unheard.id, "carol", `deny ${unheard.code}`, "deny")).toMatchObject({ decision: "allow", note: expect.stringMatching(/too late/) });
+    expect(await closures(unheard.stub)).toEqual([{ state: "approved", standing: false }]);
 
     // A command question has no "rest of the task": the words approve it, once.
     const command = await taskAwaitingApproval();
@@ -2161,6 +2169,32 @@ describe("records and limits", () => {
       expect(sql.exec("SELECT 1 FROM outbox WHERE idem = 'msg:k'").toArray()).toEqual([]);
       expect(sql.exec("SELECT run_id FROM said ORDER BY outbox_id").toArray()).toEqual([{ run_id: "kept" }]);
     });
+  });
+
+  it("keeps what the branches a tenant's sandbox work pushes to begin with: read, set, back to the default by null, and nothing that is not a prefix", async () => {
+    const { name } = brain();
+    const tenant = name.split(":")[0];
+    await (env as any).REGISTRY.getByName("global").createTenant(tenant, tenant);
+    const admin = async (method: string, body?: unknown) => {
+      const response = await (workerExports as any).default.fetch(new Request(`https://agent.test/v1/admin/tenants/${tenant}/branch-prefix`, { method, headers: { authorization: "Bearer test-admin", "content-type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
+      return { status: response.status, ...((await response.json()) as Record<string, unknown>) };
+    };
+    expect(await admin("GET")).toEqual({ status: 200, prefix: null });
+    expect(await admin("POST", { prefix: "team/agent/" })).toEqual({ status: 200, prefix: "team/agent/" });
+    expect(await admin("GET")).toEqual({ status: 200, prefix: "team/agent/" });
+    for (const bad of ["agent", "/agent/", "a/../b/", "a b/", 7]) expect((await admin("POST", { prefix: bad })).status).toBe(400);
+    expect(await admin("GET")).toEqual({ status: 200, prefix: "team/agent/" });
+    expect(await admin("POST", { prefix: null })).toEqual({ status: 200, prefix: null });
+    expect(await admin("GET")).toEqual({ status: 200, prefix: null });
+  });
+
+  it("takes as to be changed only repositories named by their address", async () => {
+    const { sandboxWorker } = await import("../src/workers/sandbox/worker");
+    const scope = { tenant: "t", kind: "user" as const, id: "ou_1" };
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"], publish: ["https://github.com/acme/infra"] }, scope)).not.toThrow();
+    // (Whether a name is among what the work is on, the earlier work's too, is looked at as it is prepared and started.)
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: ["https://example.com/acme/other"] }, scope)).toThrow(/publish/);
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: "https://github.com/acme/core" }, scope)).toThrow(/publish/);
   });
 
   it("goes by the limits the operator set for the tenant: read and set by figure, back to the default by null, and nothing that is not a limit", async () => {

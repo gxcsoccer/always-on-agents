@@ -32,6 +32,8 @@ function bench(state: DurableObjectState) {
   const stamped: string[] = [];
   const ended: { id: string; status: string; why: string }[] = [];
   const closed: string[] = [];
+  /** Questions whose cards were given up on, and how certainly not delivered. */
+  const undelivered: [string, string][] = [];
   const outside = new Set<string>();
   /** What the channel does with a message, by its key: the default is to take it. */
   const channel: Record<string, (message: OutboundMessage) => Receipt | void> = {};
@@ -46,6 +48,12 @@ function bench(state: DurableObjectState) {
     sawOutside: (runId) => outside.has(runId),
     showClosed: (ask) => void closed.push(ask),
     actedFor: (runId) => (settings.acted.includes(runId) ? "ou_1" : undefined),
+    // How each question's card that has left the queue undelivered is kept, as the hook finds it (once each).
+    questionsEnded: () => {
+      for (const each of store.rows<{ idem: string; uncertain: number }>("SELECT idem, uncertain FROM outbox WHERE ask IS NOT NULL AND status IN ('void', 'dead', 'unverified') ORDER BY id")) {
+        if (!undelivered.some(([idem]) => idem === each.idem)) undelivered.push([each.idem, each.uncertain ? "perhaps" : "certainly"]);
+      }
+    },
     requests: {
       stampGuards: (runId) => void stamped.push(runId),
       gate: async (row) => gates[row.idem as string] ?? "send",
@@ -69,7 +77,7 @@ function bench(state: DurableObjectState) {
   const said = (text: string) => void store.sql.exec("INSERT INTO inbox (source, source_id, kind, session_key, principal, text, status, received_at) VALUES ('feishu', ?, 'message', 'dm', '{}', ?, 'done', 1)", `om_${text}`, text);
   /** What was recorded as said to the person, in order. */
   const kept = () => store.rows<Record<string, any>>("SELECT outbox_id, run_id, session_id, text, sent_at, receipt_subject, reads, person FROM said ORDER BY outbox_id").map(({ sent_at, ...rest }) => ({ ...rest, reads: JSON.parse(rest.reads) }));
-  return { store, host, outbox, delivered, shown, stamped, ended, closed, outside, channel, gates, settings, run, row, set, sent, said, kept };
+  return { store, host, outbox, delivered, shown, stamped, ended, closed, undelivered, outside, channel, gates, settings, run, row, set, sent, said, kept };
 }
 
 const fails = (err: Error) => () => {
@@ -214,6 +222,60 @@ describe("the outbox, by itself", () => {
         // Nothing is left to do: a second pass sends nothing again.
         await outbox.flush();
         expect(sent()).toEqual(["m1", "m2"]);
+      });
+    });
+
+    it("says of a question's card given up on whether it was certainly not delivered or perhaps was (review of e2db1fa, 1)", async () => {
+      await within(async ({ outbox, channel, undelivered }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        channel.q1 = fails(new DeliveryGone("the chat is gone"));
+        await outbox.flush();
+        expect(undelivered).toEqual([["q1", "certainly"]]);
+      });
+    });
+
+    it("says the same of a question's card that ends before it is sent: its right lapsed (a), or its owner could not be asked in the end (b) (review of 297277e)", async () => {
+      // (a) The right it was tied to (a group's link, say) is gone before it is sent: it is certainly not delivered.
+      await within(async ({ outbox, gates, undelivered, row, sent }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        gates.q1 = "void";
+        await outbox.flush();
+        expect(row("q1")).toMatchObject({ status: "void", started: 0, uncertain: 0 });
+        expect(sent()).toEqual([]);
+        expect(undelivered).toEqual([["q1", "certainly"]]);
+      });
+      // (b) Whether it may go out could never be found out (a check that keeps timing out): the same, once the re-checks run out.
+      await within(async ({ outbox, gates, undelivered, row, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        gates.q1 = "unasked";
+        await outbox.flush();
+        expect(undelivered).toEqual([]);
+        set("q1", { unasked: 8, next_at: 0 });
+        await outbox.flush();
+        expect(row("q1")).toMatchObject({ status: "void", started: 0 });
+        expect(undelivered).toEqual([["q1", "certainly"]]);
+      });
+    });
+
+    it("says of a question's card that ends after an attempt that may have reached the person only that it perhaps was not delivered (review of 297277e)", async () => {
+      await within(async ({ outbox, gates, undelivered, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        // An attempt was begun and never heard of (the process stopped in between, say); then its right lapses.
+        set("q1", { started: 1, uncertain: 1 });
+        gates.q1 = "void";
+        await outbox.flush();
+        expect(undelivered).toEqual([["q1", "perhaps"]]);
+      });
+      await within(async ({ outbox, channel, undelivered, row, set }) => {
+        outbox.enqueue("q1", SESSION, null, "may I?", { code: "A1" } as never);
+        // Sent, and nothing heard back, till it is given up: perhaps it arrived.
+        channel.q1 = fails(new Error("socket hang up"));
+        for (let i = 0; i < 20 && row("q1").status === "pending"; i++) {
+          set("q1", { next_at: 0 });
+          await outbox.flush();
+        }
+        expect(row("q1").status).not.toBe("pending");
+        expect(undelivered).toEqual([["q1", "perhaps"]]);
       });
     });
 

@@ -775,7 +775,7 @@ export class GithubGrant extends DurableObject<Env> {
    * meant (by GitHub's number for it). Where they can: under which authorisation, for a record of
    * something lent on the strength of it. The token stays here.
    */
-  async sees(repo: string, repoId: number): Promise<{ account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async sees(repo: string, repoId: number): Promise<{ account: number; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     let seen: Response;
@@ -787,9 +787,11 @@ export class GithubGrant extends DurableObject<Env> {
     if (seen.status === 401) return await this.#refused(held.version), "unauthorised";
     // Held off by GitHub's rate limit: not a no, only not known just now.
     if (await limited(seen)) return "unreachable";
-    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
+    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; permissions?: { push?: unknown } } | null) : null;
     if (!found) return seen.status === 404 || seen.status === 403 || (seen.status >= 300 && seen.status < 400) ? "no_access" : "unreachable";
     if (found.id !== repoId) return "no_access";
+    // (Whether they may write there too, as GitHub says now: what is pushed with their token asks it each time.)
+    const push = found.permissions?.push === true;
     // As it stands now: taken away, or replaced, while GitHub was asked, it is not this one any more.
     const stored = await this.#load();
     if (!stored?.grant || stored.grant.version !== held.version) return "later";
@@ -798,7 +800,7 @@ export class GithubGrant extends DurableObject<Env> {
       stored.grant.mark = random(16);
       await this.ctx.storage.put("grant", stored);
     }
-    return { account: stored.grant.account, generation: stored.generation, mark: stored.grant.mark };
+    return { account: stored.grant.account, generation: stored.generation, mark: stored.grant.mark, push };
   }
 
   /**

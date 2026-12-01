@@ -1,7 +1,9 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
+import { registry } from "../../registry";
 import { chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
-import { handedOver, merge, planFor, readPlan } from "./plan";
+import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
+import type { Published } from "./task";
 import type { Started, Worker } from "../types";
 
 /** The repositories given beside the first, each once by its name (whatever case or ending), and not the first again: one list, for starting and for going on. */
@@ -18,6 +20,7 @@ export const sandboxWorker: Worker = {
   options: {
     repository: { type: ["string", "null"], description: "An https://github.com/... URL to clone first (it is where the work runs), or null." },
     repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/job/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
+    publish: { type: ["array", "null"], items: { type: "string" }, description: "Of repository and repositories, the ones the person asked to have changed (pushed to, on a branch of the work's own, for a draft pull request): each push is put to them to approve. Null where nothing is to be changed." },
     link_chat: { type: ["boolean", "null"], description: "Only where the person asked for this group chat to be set up lastingly for the repository (so that anyone here may have work done on it): true. Otherwise null: the person's own authorisation is used for what they named." },
   },
   accepts(options, scope) {
@@ -37,6 +40,9 @@ export const sandboxWorker: Worker = {
       if (others.length > 0 && scope.kind === "repo") throw new Error(`in this repository's conversation a task can only work on ${scope.id}`);
     }
     if (options.link_chat != null && typeof options.link_chat !== "boolean") throw new Error("link_chat must be true or null");
+    // (What is to be changed, by its address. Whether it is among what the work is on, the earlier work's repositories
+    // too where it goes on from some, is looked at as the work is prepared and started: see lendForStart, start.)
+    if (options.publish != null && (!Array.isArray(options.publish) || options.publish.length > 6 || !options.publish.every((each) => typeof each === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(each)))) throw new Error("publish must be a list of https://github.com/owner/name URLs, of repositories the work is on, or null");
     if (repository === null) return;
     if (typeof repository !== "string" || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(repository)) throw new Error("repository must be an https://github.com/owner/name URL");
     // Credentials for a repository are lent only inside that repository's own scope, so that is the
@@ -78,9 +84,15 @@ export const sandboxWorker: Worker = {
     const person = readLend(work.lend);
     // What it is on (the first first) and how each is read (see plan.ts): decided here, once.
     let repos = asked;
-    let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain });
+    const publish = Array.isArray(work.options.publish) ? (work.options.publish as string[]) : [];
+    // (Only what the work is on, the earlier's repositories too where it goes on: anything else is a mistake, and nothing is started.)
+    const outside = (on: string[]) => publish.filter((each) => !on.map(repositoryNamed).includes(repositoryNamed(each)));
+    let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain, publish });
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string> } | undefined;
+    /** What earlier work this goes on from anew had pushed, and the branch it was given in each repository: this one's too. */
+    let published: Record<string, Published> | undefined;
+    let branches: Record<string, string> | undefined;
     let added: string[] = [];
     if (work.continue_from !== undefined) {
       // A start made again: one that was already taken answers for itself. What the earlier task
@@ -102,12 +114,15 @@ export const sandboxWorker: Worker = {
       const earlier = "lent" in left ? left.repositories : [left.repository, ...(left.others ?? [])].filter((each): each is string => typeof each === "string");
       const union = [...earlier, ...asked.filter((each) => !earlier.some((one) => repositoryNamed(one) === repositoryNamed(each)))];
       if ("lent" in left || person) {
+        published = left.published;
+        branches = left.branches;
         // Read with the asker's own authorisation (the earlier work was, or something newly asked for needs it): started
         // anew over all of them, with nothing of what was left (work so read keeps no files, and a person's lend never
         // goes with files of other work). Its preparation said so to the model. Lent nothing now (every one is one anyone
         // may read, as its preparation found): the same, read as anyone would.
         repos = union;
-        plan = planFor(union, person ? lentRepos(person).map((each) => each.repo) : []);
+        // (Pushed to no more than the earlier work could be, as the earlier work's plan has it.)
+        plan = narrow(planFor(union, person ? lentRepos(person).map((each) => each.repo) : [], undefined, publish), readPlan(left.plan, earlier));
       } else {
         // What the earlier one left is of a repository it was lent a credential for: gone on from only
         // where that repository may still be worked on from here (a chat's link to it may have been
@@ -131,14 +146,21 @@ export const sandboxWorker: Worker = {
         // How each is read: as the earlier work's was, and those newly asked for as anyone would; never less strict.
         added = union.slice(earlier.length);
         repos = union;
-        plan = merge(readPlan(left.plan, earlier), planFor(added, []));
+        plan = merge(readPlan(left.plan, earlier), planFor(added, [], undefined, publish));
         // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
         // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
-        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
+        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}) };
       }
     }
+    if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };
     const others = seed ? added : repos.slice(1);
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    // (The branches it pushes to begin with what its tenant says, if anything; and work going on anew from earlier work
+    // pushes to the branches that pushed to.)
+    const prefix = await (async () => registry(env).branchPrefix(work.brain.split(":")[0]))().catch(() => undefined);
+    // (Its commits by the person who asked, as GitHub knows them, where their authorisation is lent to it.)
+    const who = person ? await (async () => env.GITHUB_GRANTS.getByName(person.grant).status())().catch(() => undefined) : undefined;
+    const author = who?.account !== undefined && who.login && who.account === person?.account ? { name: who.login, email: `${who.account}+${who.login}@users.noreply.github.com` } : undefined;
+    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

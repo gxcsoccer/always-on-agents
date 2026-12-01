@@ -469,6 +469,24 @@ describe("asking Feishu what kind of chat this is", () => {
   });
 });
 
+describe("a press on a push's card shown somewhere else than where it was asked", () => {
+  it("answers the question where it was asked: the chat and conversation the card carries, for the one who pressed (review of fc786bc, 2)", async () => {
+    const { approvalCard, normalizeCardAction } = await import("../src/connectors/feishu");
+    const ask = { id: "ask:11111111-2222-3333-4444-555555555555:1", code: "K7PW", title: "fix", kind: "push" as const, detail: "push", can_approve: true, resource: "acme/app", refs: [], standing_offered: false, home: { chat: "oc_group", session: "thread:om_root" } };
+    const card = approvalCard(ask, "chat") as any;
+    const value = card.elements.find((e: any) => e.tag === "action").actions[0].value;
+    // Pressed in the asker's own chat with the app (where a topic's card went to them).
+    const pressed = normalizeCardAction({ app_id: "cli_test", tenant: "t" } as never, { schema: "2.0", header: { event_id: "e1", event_type: "card.action.trigger", tenant_key: "tk", app_id: "cli_test" }, event: { operator: { open_id: "ou_frank", tenant_key: "tk" }, action: { value }, context: { open_chat_id: "oc_dm_frank" } } });
+    expect(pressed?.scope).toEqual({ tenant: "t", kind: "chat", id: "oc_group" });
+    expect(pressed?.event).toMatchObject({ session_key: "thread:om_root", principal: { id: "ou_frank" }, text: "approve K7PW", data: { question: ask.id } });
+    // A card of one asked where it is shown: as ever.
+    const here = approvalCard({ ...ask, home: undefined }, "chat") as any;
+    const plain = normalizeCardAction({ app_id: "cli_test", tenant: "t" } as never, { schema: "2.0", header: { event_id: "e2", event_type: "card.action.trigger", tenant_key: "tk", app_id: "cli_test" }, event: { operator: { open_id: "ou_frank", tenant_key: "tk" }, action: { value: here.elements.find((e: any) => e.tag === "action").actions[0].value }, context: { open_chat_id: "oc_group" } } });
+    expect(plain?.scope).toEqual({ tenant: "t", kind: "chat", id: "oc_group" });
+    expect(plain?.event.session_key).toBe("chat");
+  });
+});
+
 describe("showing something to one member of a chat", () => {
   it("is done in the chat itself, and not inside a topic: there it has to go to them directly", async () => {
     const { asideFeishu } = await import("../src/connectors/feishu");

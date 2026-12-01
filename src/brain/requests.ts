@@ -24,6 +24,18 @@ export const WAITING_NOTE =
 export const UNDER_WAY_NOTE =
   "This has been handed over and is being worked on elsewhere; it takes a while and nobody has to do anything meanwhile. The system itself has told the person so; do not repeat or paraphrase that. The request is kept under the id given here and is carried on by itself when the work is done: its result is sent to them then. There is nothing more for you to do about this one request in this run, and nothing to say about it. This ends only this request, not your turn: if the person asked for anything else as well (another request, say), do that now, each with its own call, with the tools you are given. And whatever you have found or decided about the rest of what they asked (something already there, so skipped; something that cannot be done), say it now, with send_message (what you write as your last words here is not sent while a request waits): the run that carries this request on later is told only what this one call did, not what you read here.";
 
+/**
+ * The one placement of something for one person's eyes only, the same for every connector and for everything so shown
+ * (a way in to authorise, a push to approve): where they asked, shown to them alone where the channel says it can show
+ * it so there (`aside`), and directly to them otherwise (`direct`). Never where the others would see it: `aside` is
+ * undefined where it can be had neither way. In their own conversation the caller shows it where they asked instead.
+ */
+export function forAskerAlone(host: Pick<RequestsHost, "aside" | "direct">, connector: string, origin: Record<string, string>, person: string, from: string | undefined): { here?: Target; directly?: Target; aside?: Target } {
+  const here = from ? host.aside(connector, origin, person, JSON.parse(from) as Target) : undefined;
+  const directly = host.direct(connector, origin, person);
+  return { ...(here ? { here } : {}), ...(directly ? { directly } : {}), ...((here ?? directly) ? { aside: here ?? directly } : {}) };
+}
+
 /** A request that waits, or is being carried on: see the `continuations` table. */
 export interface Continuation {
   id: string;
@@ -258,11 +270,9 @@ export class Requests implements Wakes {
       const scope = this.#s.scope();
       const alone = waiting.privately === true && !(scope.kind === "user" && scope.id === acting.person);
       const from = existing?.target ?? this.#anchor(made ?? this.basis(run.id), acting.events.bound ?? []).target;
-      const here = alone && from ? this.#b.aside(acting.connector, acting.origin, acting.person, JSON.parse(from) as Target) : undefined;
       // Where they are reached directly: used at once where it cannot be shown where they asked,
       // and kept beside the request for the one case that it could, and then certainly was not.
-      const directly = alone ? this.#b.direct(acting.connector, acting.origin, acting.person) : undefined;
-      const aside = alone ? (here ?? directly) : undefined;
+      const { here, directly, aside } = alone ? forAskerAlone(this.#b, acting.connector, acting.origin, acting.person, from) : {};
       if (alone && !aside) throw new Error("the person cannot be reached directly through this connector, so the way in was not sent and nothing waits");
       // 1: put before them somewhere else than they asked. 2: where they asked, for them alone.
       const where = here ? 2 : aside ? 1 : 0;

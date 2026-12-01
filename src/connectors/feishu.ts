@@ -259,7 +259,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
     // error unless it is answered within three seconds. So filing gets most of that time; if it
     // has not finished, it carries on in the background and the person is told plainly that it is
     // not confirmed yet, and if it fails they are told to press again.
-    const said = pressed.event.text?.startsWith("deny") ? "拒绝" : pressed.event.text?.startsWith("approve all") ? "批准（这个任务不再问）" : "批准";
+    const said = pressed.event.text?.startsWith("deny") ? "拒绝" : pressed.event.text?.startsWith("approve all") ? "批准（只这一次：每次推送都会再问）" : "批准";
     const filing: Promise<"filed" | "failed"> = env.BRAIN.getByName(scopeName(pressed.scope))
       .ingest(pressed.event)
       .then(
@@ -306,18 +306,23 @@ export function normalizeCardAction(app: FeishuApp, body: any): { scope: Scope; 
   const chatId: unknown = context?.open_chat_id;
   if (typeof chatId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(chatId) || typeof body.header?.event_id !== "string") return undefined;
   const group = value.to === "chat";
+  // A card shown somewhere else than it was asked (in the asker's own chat, where a topic cannot show it to them alone)
+  // carries the chat and conversation it was asked in: the press answers it there. The Brain there takes it only as the
+  // answer of the one the question is for, to that very question (by its id and code).
+  const home = group && typeof value.home?.chat === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value.home.chat) && typeof value.home?.session === "string" && /^(chat|thread:[A-Za-z0-9_-]{1,100})$/.test(value.home.session) ? (value.home as { chat: string; session: string }) : undefined;
   return {
-    scope: { tenant: app.tenant, kind: group ? "chat" : "user", id: group ? chatId : openId },
+    scope: { tenant: app.tenant, kind: group ? "chat" : "user", id: home ? home.chat : group ? chatId : openId },
     event: {
       source: "feishu",
       source_id: `card:${body.header.event_id}`,
       kind: "message",
       // In a direct chat, the same conversation as that person's own messages there.
-      session_key: group ? "chat" : privateSessionKey("feishu", { app_id: app.app_id, tenant_key: String(operator.tenant_key) }),
+      session_key: home ? home.session : group ? "chat" : privateSessionKey("feishu", { app_id: app.app_id, tenant_key: String(operator.tenant_key) }),
       principal: { kind: "human", id: openId, explicit: true },
       text: `${value.decision === "approve_all" ? "approve all" : value.decision} ${value.code}`,
       // Which question's card was pressed. The press answers that question and no other.
-      data: { chat_id: chatId, card: true, route_by_code: true, question: value.q, origin: { app_id: app.app_id, tenant_key: String(operator.tenant_key) } },
+      // (Pressed where it was sent, away from where it was asked: said so, for the Brain there to bind it to that card.)
+      data: { chat_id: chatId, card: true, route_by_code: true, question: value.q, origin: { app_id: app.app_id, tenant_key: String(operator.tenant_key) }, ...(home ? { away: true } : {}) },
       reply_to: { connector: "feishu", address: { app_id: app.app_id, chat_id: chatId } },
     },
   };
@@ -900,8 +905,8 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
   // Or a chat and the one member of it who is to see this (`visible_to`).
   const { app_id: appId, chat_id: chatId, open_id: openId, message_id: messageId, thread, visible_to: only } = target.address;
   if (!appId || (!chatId && !openId) || (openId && (chatId || messageId)) || (only && (!chatId || openId))) throw new Error("bad Feishu address");
-  // Feishu shows one member of a chat a card, and nothing else: no words.
-  if (only && !message.interaction) throw new DeliveryRejected("only a card can be shown to one person in a chat");
+  // Feishu shows one member of a chat a card, and nothing else: no words. Any card (a way in, a question to approve).
+  if (only && !message.interaction && !message.ask) throw new DeliveryRejected("only a card can be shown to one person in a chat");
   const to = chatId ? { type: "chat_id", id: chatId } : { type: "open_id", id: openId };
   const token = await tenantAccessToken(env, appId);
   // Feishu drops a repeat of the same uuid within an hour, which makes a retry safe.
@@ -1222,7 +1227,9 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
     type,
     // The question's own id goes with the press: a card left over from an earlier question that
     // happened to get the same code cannot answer a later one.
-    value: { aoa: "answer", decision, code: ask.code, q: ask.id, to },
+    // (Shown somewhere else than it was asked, its own chat and conversation go with it: a press is the asker's answer
+    // there, whoever's chat it is pressed in.)
+    value: { aoa: "answer", decision, code: ask.code, q: ask.id, to, ...(ask.home ? { home: ask.home } : {}) },
   });
   // First what would happen, in a sentence. Then the exact thing, in full, for anyone who wants
   // to check it: that is what the approval is for.

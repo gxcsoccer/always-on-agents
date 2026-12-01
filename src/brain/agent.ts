@@ -111,6 +111,8 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      aside,
+      direct,
       workerNamed,
       workers,
       firstWorker,
@@ -203,6 +205,7 @@ export class BrainAgent extends DurableObject<Env> {
     this.#outbox = new Outbox(this.#store, {
       deliver: (target, message) => deliver(this.env, this.#store.scope(), target, message),
       sawOutside: (runId) => this.#runner.sawOutside(runId),
+      questionsEnded: () => this.#tasks.questionsEnded(),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
@@ -303,6 +306,17 @@ export class BrainAgent extends DurableObject<Env> {
     if (event.kind === "message" && typeof event.data?.replies_to === "string" && event.data.question === undefined) {
       const asked = this.#store.rows<{ idem: string }>("SELECT idem FROM outbox WHERE ask IS NOT NULL AND json_extract(receipt, '$.subject') = ?", event.data.replies_to)[0];
       if (asked) event = { ...event, data: { ...event.data, question: asked.idem } };
+    }
+    // A press on a card shown somewhere else than it was asked (the asker's own chat): taken only as a press on the very
+    // card that was sent from here, for a question still open, by its id and its code, in the conversation it was asked
+    // in. Anything else is nothing: not kept, and nothing wakes for it. And it is no word about where this conversation
+    // is: it does not move where answers here go, nor where the run that takes it up says things.
+    if (event.kind === "message" && event.data?.card === true && event.data.away === true) {
+      const question = typeof event.data.question === "string" ? event.data.question : "";
+      const open = this.#store.rows<{ session_key: string; code: string | null }>("SELECT t.session_key, json_extract(t.pending, '$.code') AS code FROM tasks t JOIN outbox o ON o.idem = json_extract(t.pending, '$.ask') WHERE t.status = 'needs_input' AND json_extract(t.pending, '$.ask') = ? AND o.status = 'sent' AND o.ask IS NOT NULL", question)[0];
+      const code = /([A-Z0-9]{4})$/.exec(event.text ?? "")?.[1];
+      if (!open || open.session_key !== event.session_key || !code || open.code !== code) return { accepted: true, duplicate: false };
+      event = { ...event, reply_to: undefined };
     }
     if (event.kind === "message" && event.data?.route_by_code === true && event.text) {
       const pressed = typeof event.data.question === "string" ? event.data.question : undefined;
@@ -660,6 +674,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_bounds WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_follows WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_handed WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_refusals WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_queued WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_releases WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
