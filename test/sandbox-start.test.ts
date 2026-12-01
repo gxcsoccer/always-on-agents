@@ -948,6 +948,11 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     const options = { repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/core", "https://github.com/acme/open"] };
     expect(await sandboxWorker.start!(envOf(left), { id: "same-args", brief: "go on", options, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
     expect(await sandboxWorker.start!(envOf(left), { id: "other-args", brief: "go on", options: { ...options, repositories: ["https://github.com/acme/else"] }, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
+    // Narrowed (only the first again, after the first and the other): refused, not taken as the whole earlier list.
+    expect(await sandboxWorker.start!(envOf(left), { id: "narrowed-args", brief: "go on", options: { ...options, repositories: ["https://github.com/acme/core"] }, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toMatchObject({ state: "refused" });
+    // Left out: the earlier list, whole.
+    expect(await sandboxWorker.start!(envOf(left), { id: "omitted-args", brief: "go on", options: {}, brain: "t:chat:oc_1", continue_from: "earlier" } as never)).toEqual({ state: "started" });
+    expect(starts.at(-1).seed.others).toEqual(["https://github.com/acme/open"]);
   });
 
   it("reads work handed over as no one in particular, in a chat, as that for as long as it runs: a link made meanwhile is not taken up", async () => {

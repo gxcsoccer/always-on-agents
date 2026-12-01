@@ -134,7 +134,10 @@ export const sandboxWorker: Worker = {
       const others = (left as { others?: string[] }).others ?? [];
       const asked = beside(left.repository, work.options.repositories);
       const names = (list: string[]) => list.map((each) => repositoryNamed(each)).sort().join(",");
-      if (asked.length > 0 && names(asked) !== names(beside(left.repository, others))) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
+      // (Compared wherever a list was given at all, by what it names: one that comes to fewer, the first given again among
+      // them, is another list. Left out, the earlier list is taken whole.)
+      const given = Array.isArray(work.options.repositories) && work.options.repositories.length > 0;
+      if (given && names(asked) !== names(beside(left.repository, others))) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
       const source = (left as { source?: "anyone" | "repo" | "link" }).source;
       seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(others.length > 0 ? { others } : {}), ...(source ? { source } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
