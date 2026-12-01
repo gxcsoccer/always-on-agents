@@ -132,3 +132,16 @@ describe("after Codex's review of #196: what is derived changes only where what 
     expect((await registry().ambientConfig(app, chat)).version).toBe(once.version);
   });
 });
+
+describe("after Codex's second review of #196", () => {
+  it("changes nothing derived where recording is off, whatever the chat's own setting is changed to", async () => {
+    const { app, chat } = await recorded();
+    await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: false });
+    await registry().disableChatAmbient(app, chat);
+    const off = await registry().ambientConfig(app, chat);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: true });
+    const still = await registry().ambientConfig(app, chat);
+    expect(still).toMatchObject({ speak: false, version: off.version, since: off.since });
+  });
+});

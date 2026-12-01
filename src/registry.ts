@@ -455,7 +455,7 @@ export class Registry extends DurableObject<Env> {
       const before = this.#inForce(appId, chat);
       if (before.size === 0) return null;
       this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak = ? WHERE app_id = ? AND chat = ?", speak === null ? null : speak ? 1 : 0, appId, chat);
-      this.#settleSpeak(appId, before);
+      this.#settleSpeak(appId, before, chat);
       return this.#ambientConfig(appId, chat);
     });
   }
@@ -465,15 +465,11 @@ export class Registry extends DurableObject<Env> {
    * What everything derived from it (`speak_since`, `speak_conf`) follows: see #settleSpeak.
    */
   #inForce(appId: string, chat?: string): Map<string, { speak: boolean; goal: string | null }> {
-    const rows = this.ctx.storage.sql
-      .exec<{ chat: string; speak: number | null; goal: string | null; ambient_speak: number; ambient_goal: string | null }>(
-        "SELECT c.chat, c.speak, c.goal, a.ambient_speak, a.ambient_goal FROM chat_ambient c JOIN feishu_apps a ON a.app_id = c.app_id WHERE c.app_id = ? AND (? IS NULL OR c.chat = ?)",
-        appId,
-        chat ?? null,
-        chat ?? null,
-      )
-      .toArray();
-    return new Map(rows.map((row) => [row.chat, { speak: (row.speak ?? row.ambient_speak) === 1, goal: row.goal ?? row.ambient_goal ?? null }]));
+    // (One chat by its key alone: only a change for the whole app reads the whole app's chats.)
+    const select = "SELECT c.chat, c.on_, c.speak, c.goal, a.ambient_speak, a.ambient_goal FROM chat_ambient c JOIN feishu_apps a ON a.app_id = c.app_id WHERE c.app_id = ?";
+    const rows = (chat === undefined ? this.ctx.storage.sql.exec(select, appId) : this.ctx.storage.sql.exec(`${select} AND c.chat = ?`, appId, chat)).toArray() as { chat: string; on_: number; speak: number | null; goal: string | null; ambient_speak: number; ambient_goal: string | null }[];
+    // (On only where recording is: a chat's own setting changed while it is off changes nothing in force.)
+    return new Map(rows.map((row) => [row.chat, { speak: row.on_ === 1 && (row.speak ?? row.ambient_speak) === 1, goal: row.goal ?? row.ambient_goal ?? null }]));
   }
 
   /**
@@ -481,8 +477,8 @@ export class Registry extends DurableObject<Env> {
    * and, where they are on now and were not, on from now. Nowhere else does anything derived change: setting the
    * same again, or the same reached another way (its own setting, or the app's), is no change.
    */
-  #settleSpeak(appId: string, before: Map<string, { speak: boolean; goal: string | null }>): void {
-    const after = this.#inForce(appId);
+  #settleSpeak(appId: string, before: Map<string, { speak: boolean; goal: string | null }>, chat?: string): void {
+    const after = this.#inForce(appId, chat);
     for (const [chat, was] of before) {
       const now = after.get(chat);
       if (!now || (now.speak === was.speak && now.goal === was.goal)) continue;
@@ -501,7 +497,7 @@ export class Registry extends DurableObject<Env> {
     const set = this.#inForce(appId, chat).get(chat)!;
     const on = row.on_ === 1;
     // From the later of this generation's turning on and proactive replies' last turning on (see #settleSpeak).
-    return { on, gen: Number(row.gen), speak: on && set.speak, since: Math.max(Number(row.at ?? 0), Number(row.speak_since ?? 0)), goal: set.goal, version: String(row.speak_conf) };
+    return { on, gen: Number(row.gen), speak: set.speak, since: Math.max(Number(row.at ?? 0), Number(row.speak_since ?? 0)), goal: set.goal, version: String(row.speak_conf) };
   }
 
   /** Whether turning recording on in this app's chats posts a card there. Null for an app that is not known. */
