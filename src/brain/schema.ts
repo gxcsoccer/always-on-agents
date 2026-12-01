@@ -506,8 +506,20 @@ export const MIGRATIONS: string[] = [
   // on, each with the asker's message it was lent their authorisation on), kept for as long as the work is: given to
   // work that goes on from it, whether or not it has started yet.
   `CREATE TABLE IF NOT EXISTS task_handed (task_id TEXT PRIMARY KEY, handed TEXT NOT NULL);`,
-  // 55: a push that could be put before nobody alone, refused to its work: owed until the work has it, and tried
-  // again in its time (see Tasks.#refuseOwed).
+  // 55: a chat's watching of repositories (RFC #201, see watch.ts): what is to be said of what was opened, by the
+  // outbox row that says it; what was let go in each hour (one by one, and summaries); and what waits for the hour's summary.
+  `CREATE TABLE IF NOT EXISTS watch_out (idem TEXT PRIMARY KEY, kind TEXT NOT NULL, item TEXT NOT NULL, dest TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_sent (idem TEXT PRIMARY KEY, hour INTEGER NOT NULL, repo_id INTEGER NOT NULL, kind TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, opened_at INTEGER NOT NULL, received_at INTEGER NOT NULL, dest TEXT NOT NULL, at INTEGER NOT NULL);
+   -- A connector's words of something set up outside (a chat's link to a repository, by its name) are private from now
+   -- on as they are kept: those kept before are made so too, and what was said of a failed attempt at any of them is
+   -- withheld, whatever it still waits for. Only one that went, or never will, loses its words: one still to go keeps
+   -- them, and how often and when it is tried again, as private words do until they have gone.
+   UPDATE outbox SET private = 1, error = CASE WHEN error IS NULL THEN NULL ELSE 'delivery failed; the details are not kept' END WHERE idem LIKE 'announce:%';
+   UPDATE outbox SET text = '', review = NULL WHERE idem LIKE 'announce:%' AND status IN ('sent', 'dead', 'unverified', 'void', 'withdrawn');`,
+  // 56: a push that could be put before nobody alone, refused to its work: owed until the work has it, and tried
+  // again in its time (see Tasks.#refuseOwed). (55 is #204's, the same here as there, so that either order of
+  // merging leaves the one chain 54 -> 55 -> 56.)
   `CREATE TABLE IF NOT EXISTS task_refusals (task_id TEXT NOT NULL, question_id TEXT NOT NULL, reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (task_id, question_id));`,
 ];
 
