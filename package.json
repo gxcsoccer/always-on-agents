@@ -16,7 +16,8 @@
     "test": "vitest run",
     "check": "tsc --noEmit && vitest run",
     "eval": "node eval/run.mjs",
-    "e2e": "node e2e/local.mjs"
+    "e2e": "node e2e/local.mjs",
+    "tokens": "node design/build-tokens.mjs"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3"
