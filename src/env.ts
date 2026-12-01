@@ -48,6 +48,12 @@ export interface Env {
   PUBLIC_ORIGIN?: string;
   /** Seals the tokens people's authorisations produce. At least 32 characters; keep it out of storage. */
   GRANTS_KEY?: string;
+  /**
+   * Connectors this deployment has turned off, by name, separated by commas or spaces (e.g. "doubao"). One turned off
+   * is offered to nobody (its tools, and any worker that works through them), and answers nothing under /v1/<name>/,
+   * nor does its own upkeep. Unset: every connector is on. What was already under way is left to end as it ends.
+   */
+  CONNECTORS_OFF?: string;
   /** A single deployment-wide token, used only when no App is configured. For local development. */
   GITHUB_TOKEN?: string;
 }

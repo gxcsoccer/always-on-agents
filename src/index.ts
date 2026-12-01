@@ -3,7 +3,7 @@
  * request belongs to, and hands it to that scope's Brain. It holds no state and does no work itself,
  * so it can answer webhooks quickly.
  */
-import { connector, connectors } from "./connectors";
+import { connector, connectors, isOn } from "./connectors";
 import type { Env } from "./env";
 import { registry } from "./registry";
 import { DEFAULT_LIMITS, LEAST, MODEL_CALL_RESERVE, MOST } from "./limits";
@@ -32,7 +32,7 @@ export default {
       }
       // Everything else under /v1/<name>/ belongs to the connector of that name.
       const owner = connector(path[1] ?? "");
-      if (owner?.http) return await owner.http(request, env, path.slice(2), { defer: (work) => ctx.waitUntil(work) });
+      if (owner?.http && isOn(env, owner.name)) return await owner.http(request, env, path.slice(2), { defer: (work) => ctx.waitUntil(work) });
       return json({ error: "not found" }, 404);
     } catch (err) {
       console.log(JSON.stringify({ request_failed: String(err), path: url.pathname }));
@@ -42,7 +42,7 @@ export default {
   /** Every minute: each connector's own upkeep. One failing does not stop the others. */
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     for (const each of connectors) {
-      if (each.scheduled) ctx.waitUntil(each.scheduled(env).catch((err) => console.log(JSON.stringify({ scheduled_failed: String(err).slice(0, 300), connector: each.name }))));
+      if (each.scheduled && isOn(env, each.name)) ctx.waitUntil(each.scheduled(env).catch((err) => console.log(JSON.stringify({ scheduled_failed: String(err).slice(0, 300), connector: each.name }))));
     }
   },
 } satisfies ExportedHandler<Env>;

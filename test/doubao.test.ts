@@ -485,6 +485,28 @@ describe("handing work to Doubao Work", () => {
     expect((await work()).map((each) => each.state)).toEqual(["done", "open"]);
   });
 
+  it("is offered to nobody, and answers nothing of its own, while the deployment has it turned off", async () => {
+    await pair();
+    const eve = someone();
+    (env as any).CONNECTORS_OFF = "github, doubao";
+    try {
+      model.replies([say("")]);
+      await eve.says("让豆包调研 A");
+      expect(workersOffered(modelCalls[0])).not.toContain("doubao");
+      expect((await (exports as any).default.fetch(new Request("https://agent.test/v1/doubao/oauth/callback?state=x&code=y"))).status).toBe(404);
+      // What a connector turned off brought in is not taken up.
+      const { wanted } = await import("../src/connectors");
+      expect(wanted(env as any, "github", "message")).toBe(false);
+      expect(wanted(env as any, "feishu", "message")).toBe(true);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+    // Turned on again: offered as before.
+    model.replies([say("")]);
+    await eve.says("让豆包调研 B");
+    expect(workersOffered(modelCalls.at(-1))).toContain("doubao");
+  });
+
   it("is handed work through the one tool for all workers: something new, a follow-up by the id of the piece it follows, its standing and its end", async () => {
     await pair();
     const cy = someone();

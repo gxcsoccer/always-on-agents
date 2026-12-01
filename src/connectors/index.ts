@@ -47,9 +47,15 @@ export function trusts(source: string): boolean {
   return trusted.has(source);
 }
 
+/** Whether the deployment has this connector turned on (see Env.CONNECTORS_OFF). */
+export function isOn(env: Env, name: string): boolean {
+  return !(env.CONNECTORS_OFF ?? "").split(/[\s,]+/).includes(name);
+}
+
 /** Whether an event that waits is still to be taken up, as its connector says now (see Connector.wanted). */
 export function wanted(env: Env, source: string, kind: string): boolean {
-  return byName.get(source)?.wanted?.(env, { kind }) ?? true;
+  // (Nothing a connector turned off brought in is taken up.)
+  return isOn(env, source) && (byName.get(source)?.wanted?.(env, { kind }) ?? true);
 }
 
 /**
@@ -88,7 +94,7 @@ export async function offeredFor(env: Env, event: InboundEvent): Promise<string[
   const names: string[] = [];
   for (const each of serving(event.source)) {
     const own = new Set((each.tools ?? []).filter((tool) => tool.optional).map((tool) => tool.name));
-    if (own.size === 0 || !each.offers) continue;
+    if (own.size === 0 || !each.offers || !isOn(env, each.name)) continue;
     try {
       names.push(...(await each.offers(env, event)).filter((name) => own.has(name)));
     } catch {
