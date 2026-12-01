@@ -145,27 +145,11 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   if (named.some((each) => each === undefined)) return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;
-  // Each: whether it is one of this tenant's, and whether anyone may read it, by the tenant's own credential (one that only
-  // reads): that the person can reach a repository does not make it this tenant's. Then what a stranger could find out,
-  // asked of every name alike (see below).
-  const looked = await Promise.all(
-    repos.map(async (repo) => {
-      const repository = await repositoryOf(env, scope.tenant, repo, "read");
-      if (repository === "unknown") return "later" as const;
-      if (repository !== "not_connected" && !repository.private) return "open" as const;
-      const open = await anyoneReads(repo);
-      if (open === true) return "open" as const;
-      // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
-      // read it is not held up by that.)
-      return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open === "unknown" } : open === "unknown" ? ("unsure" as const) : ("unreadable" as const);
-    }),
-  );
-  if (looked.includes("later")) return refused(LATER);
-  const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
-  // Everything anyone may read: as ever, wherever it is asked.
-  if (looked.every((each) => each === "open")) return ORDINARY;
+  // First, for every one alike, what a stranger could find out: one anyone may read needs nothing, wherever it is asked.
+  const open = await Promise.all(repos.map((repo) => anyoneReads(repo)));
+  if (open.every((each) => each === true)) return ORDINARY;
   // Then, where a person's own authorisation would be needed: in a group, only one of the organisation's own, as the chat
-  // service has it now.
+  // service has it now; asked before anything of the organisation's own repositories is.
   if (group) {
     let internal = false;
     try {
@@ -175,6 +159,23 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     }
     if (!internal) return refused(NOT_HERE_PERSON);
   }
+  // Each one a stranger could not read: whether it is one of this tenant's, by the tenant's own credential (one that only
+  // reads): that the person can reach a repository does not make it this tenant's.
+  const looked = await Promise.all(
+    repos.map(async (repo, at) => {
+      if (open[at] === true) return "open" as const;
+      const repository = await repositoryOf(env, scope.tenant, repo, "read");
+      if (repository === "unknown") return "later" as const;
+      if (repository !== "not_connected" && !repository.private) return "open" as const;
+      // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
+      // read it is not held up by that.)
+      return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open[at] === "unknown" } : open[at] === "unknown" ? ("unsure" as const) : ("unreadable" as const);
+    }),
+  );
+  if (looked.includes("later")) return refused(LATER);
+  const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
+  // (Every one anyone may read after all: as ever.)
+  if (looked.every((each) => each === "open")) return ORDINARY;
   // Then how the person's own authorisation stands, which has nothing to do with which repositories they named.
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: actor.origin.tenant_key, open_id: actor.person });
   const grant = env.GITHUB_GRANTS.getByName(name);
@@ -424,7 +425,9 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   if (!one) return undefined;
   // In a group: still the organisation's own, and the person still in it, asked now.
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
-  if ((await reposStand(env, lend, [one])) !== "yes") return undefined;
+  // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
+  // what the work comes to is said).
+  if ((await reposStand(env, lend, lentRepos(lend))) !== "yes") return undefined;
   return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
 }
 
@@ -490,7 +493,7 @@ export async function lentHolds(env: Env, scope: Scope, condition: string): Prom
   if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
   if (!there) return { state: "gone" };
   const stand = await reposStand(env, { tenant: scope.tenant, grant: name, account: Number(account), generation: Number(generation), mark }, repos.map((each) => ({ repo: each![1], repo_id: Number(each![2]), installation: each![3] })));
-  if (stand === "unknown") throw new Error("whether those repositories are still the organisation's, and hers to see, could not be found out just now");
+  if (stand === "unknown") throw new Error("whether those repositories are still the organisation's, and the asker's to see, could not be found out just now");
   if (stand === "no") return { state: "gone" };
   return { state: "holds", since: 0 };
 }
@@ -510,6 +513,6 @@ export async function lendHolds(env: Env, record: unknown): Promise<"holds" | "g
   if (there === "no") return "gone";
   // And every repository it was lent for still stands as it did.
   const stand = await reposStand(env, lend, lentRepos(lend));
-  if (stand === "unknown") throw new Error("whether the repositories this was lent for are still the organisation's, and the person's to see, could not be found out just now");
+  if (stand === "unknown") throw new Error("whether the repositories this was lent for are still the organisation's, and the asker's to see, could not be found out just now");
   return stand === "yes" ? "holds" : "gone";
 }

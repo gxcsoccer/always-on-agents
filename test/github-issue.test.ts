@@ -54,6 +54,8 @@ const world = {
   gitDown: false,
   appDown: false,
   issues: [] as { repo: string; number: number; html_url: string; title: string; body: string; user: { id: number }; state?: string; state_reason?: string }[],
+  /** Repositories one account in particular cannot see (whatever the others can), as "owner/name:account". */
+  hiddenFrom: new Set<string>(),
   /** Comments deleted on GitHub, by id. */
   deleted: new Set<number>(),
   /** Issues and comments GitHub answers 404 for although they are there (it does that at times), by "repo#number" or comment id. */
@@ -122,6 +124,7 @@ function installWorld() {
   world.searchLeaks = false;
   world.deleted.clear();
   world.hidden.clear();
+  world.hiddenFrom.clear();
   world.refuseWrite = false;
   world.noInline = false;
   world.searchRefused = "";
@@ -363,7 +366,7 @@ function installWorld() {
     }
     const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
-    if (!at || !repo || (!tenant && repo.private && world.strangers.has(user!.account))) return Response.json({ message: "Not Found" }, { status: 404 });
+    if (!at || !repo || (!tenant && repo.private && (world.strangers.has(user!.account) || world.hiddenFrom.has(`${at[1].toLowerCase()}:${user!.account}`)))) return Response.json({ message: "Not Found" }, { status: 404 });
     if (!at[2] && world.reposDown) return Response.json({ message: "unavailable" }, { status: 503 });
     // (A person's look at a repository held off by the rate limit, where a test says.)
     const limit = !at[2] && !tenant ? world.throttled.get(`repo:${at[1].toLowerCase()}`) : undefined;
@@ -3876,6 +3879,27 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/.." }, group)).toThrow();
       expect(() => sandboxWorker.accepts!({ repository: repo, repositories: ["https://github.com/./core"] }, group)).toThrow();
       expect(() => sandboxWorker.accepts!({ repository: repo, link_chat: true }, group)).not.toThrow();
+    });
+
+    it("hands no token for any of the repositories once the asker can no longer see one of them", async () => {
+      const ann = someone();
+      await authorised(ann);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toMatch(/^ghu_/);
+      world.hiddenFrom.add(`${OTHER}:${ann.account}`);
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE })).toBeUndefined();
+    });
+
+    it("turns away a chat with people from outside before asking anything of the organisation's repositories", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside_first");
+      world.reposDown = true;
+      const prepared = await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_first"));
+      world.reposDown = false;
+      expect(prepared.kind).toBe("refused");
+      expect((prepared as { reason: string }).reason).toContain("group chat of the organisation's own");
     });
 
     it("hands no token for a repository she can no longer see, however her authorisation stands", async () => {

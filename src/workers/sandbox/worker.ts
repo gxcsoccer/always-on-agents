@@ -62,7 +62,7 @@ export const sandboxWorker: Worker = {
   async start(env, work) {
     const repository = typeof work.options.repository === "string" ? work.options.repository : undefined;
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; under?: string; material?: true } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true } | undefined;
     const child = env.TASKS.getByName(work.id);
     const told = (state: { phase: string; error?: string }): Started => (state.phase === "failed" || state.phase === "lost" ? { state: "refused", error: state.error ?? "unknown error" } : { state: "started" });
     if (work.continue_from !== undefined) {
@@ -124,7 +124,12 @@ export const sandboxWorker: Worker = {
       if (repository !== undefined && (left.repository === undefined || same(repository) !== same(left.repository))) return { state: "refused", error: `that earlier piece of work was ${left.repository ? `on ${left.repository}` : "not on a repository"}: to go on with it leave repository null; for another repository hand this over as something new` };
       // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
       // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
-      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
+      // And on the others it was given, all of them: asked to go on with another list, it is other work.
+      const others = (left as { others?: string[] }).others ?? [];
+      const asked = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]) : [];
+      const names = (list: string[]) => [...new Set(list.map((each) => repositoryNamed(each)))].sort().join(",");
+      if (asked.length > 0 && names(asked) !== names(others)) return { state: "refused", error: `that earlier piece of work was on ${[left.repository, ...others].filter(Boolean).map((each) => repositoryNamed(each)).join(" and ") || "no repository"}: to go on with it leave repositories null; for other repositories hand this over as something new` };
+      seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(others.length > 0 ? { others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
     // (Each once, by its name, and not the first again.)
     const seen = new Set([repositoryNamed(repository)]);

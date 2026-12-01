@@ -275,6 +275,14 @@ describe("git over the proxy", () => {
     expect(new URL(forwarded.at(-1)!.url).searchParams.get("q")).toContain("repo:acme/infra");
   });
 
+  it("counts a read turned away for the person's credential among those refused", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" }, personal: ["acme/infra"] } as never);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send("https://api.github.com/search/issues?q=repo:acme/infra+loop");
+    expect((await send("https://api.github.com/repos/acme/infra/contents/README.md")).status).toBe(403);
+    expect((await recorded("noteGithubRead")).filter((each: any) => each.status === 403)).toHaveLength(1);
+  });
+
   it("offers nothing on github.com except git", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     expect((await send("https://github.com/acme/demo/settings")).status).toBe(403);

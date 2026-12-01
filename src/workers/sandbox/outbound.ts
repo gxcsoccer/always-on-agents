@@ -243,10 +243,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
       // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
       // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
-      if (!open && (await this.#task.lentToPerson(own))) return this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com");
+      if (!open && (await this.#task.lentToPerson(own))) return (await this.#task.noteGithubRead(kind, 403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
       const lent = await this.#task.githubReadToken(own);
       // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
-      if (lent === false) return this.#refuse(request, url, "what this task read this repository with is no longer lent to it");
+      if (lent === false) return (await this.#task.noteGithubRead(kind, 403, {}), this.#refuse(request, url, "what this task read this repository with is no longer lent to it"));
       token = lent;
       if (token === undefined && open && own === started) {
         token = await this.#task.githubPublicToken();
