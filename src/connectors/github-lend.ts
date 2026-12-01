@@ -112,20 +112,34 @@ function reposOf(options: Record<string, unknown>): string[] {
  * work it goes on from): for the Brain to keep with it, for work that goes on from it in turn (see `continuing`).
  */
 export function handedOf(about: Parameters<typeof lendForStart>[1], prepared: Prepared): { on: { repo: string; ref?: number }[] } {
-  const earlier = onOf(about.earlier?.handed);
+  const earlier = earlierOf(about.earlier);
+  const kept = earlier === "unknown" ? [] : earlier.on;
   const person = prepared.kind === "bound" ? readLend(prepared.record) : undefined;
-  const refs = new Map<string, number>(person ? [[person.repo, person.ref], ...(person.v === 2 ? (person.others ?? []).map((each) => [each.repo, each.ref] as [string, number]) : [])] : []);
-  const on = [...new Set([...earlier.map((each) => each.repo), ...reposOf(about.options)])].map((repo) => {
-    const ref = refs.get(repo) ?? earlier.find((each) => each.repo === repo)?.ref;
-    return ref === undefined ? { repo } : { repo, ref };
-  });
+  const lent = person ? lentOn(person) : [];
+  const on = [...new Set([...kept.map((each) => each.repo), ...reposOf(about.options)])].map((repo) => lent.find((each) => each.repo === repo) ?? kept.find((each) => each.repo === repo && each.ref !== undefined) ?? { repo });
   return { on };
 }
 
-/** What work was on, as kept with it (see lendForStart); nothing for what is not that. */
-function onOf(handed: unknown): { repo: string; ref?: number }[] {
-  const on = (handed as { on?: unknown } | null)?.on;
-  return Array.isArray(on) ? on.filter((each): each is { repo: string; ref?: number } => typeof each?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(each.repo) && (each.ref === undefined || Number.isSafeInteger(each.ref))) : [];
+type On = { repo: string; ref?: number; id?: number };
+/** What a person's lend was lent for: each repository, with the message it was lent on and GitHub's number for it. */
+const lentOn = (lend: PersonLend): On[] => [{ repo: lend.repo, ref: lend.ref, id: lend.repo_id }, ...(lend.v === 2 ? (lend.others ?? []).map((each) => ({ repo: each.repo, ref: each.ref, id: each.repo_id })) : [])];
+
+/**
+ * What the work something goes on from is on (each repository, with the asker's message it was lent their authorisation
+ * on and GitHub's number for it, where it was), and whether it read with the asker's: the one place that is read. As
+ * kept with it as it was handed over; for work handed over before that was kept, by what it was bound to (a person's
+ * lend: lent, on what that was lent for; a chat's link: on its repository; nothing: on nothing, and read as anyone would).
+ * Bound to something that cannot be read as either: "unknown", and nothing is started.
+ */
+function earlierOf(earlier: Handed | undefined): { on: On[]; lent: boolean } | "unknown" {
+  const lend = earlier?.lend;
+  const person = readLend(lend);
+  const chat = readChatLend(lend);
+  if (lend !== undefined && !person && !chat) return "unknown";
+  const on = (earlier?.handed as { on?: unknown } | null)?.on;
+  if (on === undefined) return { on: person ? lentOn(person) : chat ? [{ repo: chat.repo }] : [], lent: person !== undefined };
+  const valid = Array.isArray(on) && on.every((each) => typeof each?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(each.repo) && (each.ref === undefined || Number.isSafeInteger(each.ref)) && (each.id === undefined || Number.isSafeInteger(each.id)));
+  return valid ? { on: on as On[], lent: person !== undefined } : "unknown";
 }
 
 export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call?: string }): Promise<Prepared> {
@@ -158,9 +172,10 @@ async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], a
   // What the earlier work is on, as the Brain kept it with that work as it was handed over (with what that inherited in
   // turn): the same whether it has ended, is under way or waits its turn (work from before that was kept counts as on
   // nothing, and its own repositories are then read as anyone would). Whether it read with the asker's: by what it was bound to.
-  const kept = onOf(about.earlier?.handed);
+  const found = earlierOf(about.earlier);
+  if (found === "unknown") return refused("what that earlier piece of work was given cannot be told here (it was handed over before that was kept, under something not known now); nothing was started. Hand it over anew as something new, with its repositories, and put what it needs to know in the brief");
+  const { on: kept, lent } = found;
   const earlier = kept.map((each) => each.repo);
-  const lent = about.earlier?.lend !== undefined && (about.earlier.lend as { kind?: unknown } | null)?.kind !== "github-chat";
   const union = [...new Set([...earlier, ...asked])];
   const added = union.filter((each) => !earlier.includes(each));
   if (!lent && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
@@ -168,7 +183,7 @@ async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], a
   // message they replied to, their words of the last day), or that were lent theirs on such a message of theirs before
   // (kept with the earlier work). That earlier work of theirs was on one does not by itself say they meant it to be read
   // so: it may have been read under a chat's link, or as anyone would. (Those anyone may read need no naming.)
-  const prepared = await personForStart(env, about, union, new Map(kept.flatMap((each) => (each.ref === undefined ? [] : [[each.repo, each.ref] as [string, number]]))));
+  const prepared = await personForStart(env, about, union, kept.filter((each) => each.ref !== undefined));
   if (prepared.kind === "bound") return { ...prepared, note: FRESH };
   // Every one anyone may read after all, of work that read with the asker's: started anew as anyone would read them.
   return prepared.kind === "ordinary" && lent ? { kind: "ordinary", note: FRESH_PUBLIC } : prepared;
@@ -180,7 +195,7 @@ const FRESH_PUBLIC =
   "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
 
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], inherited?: Map<string, number>): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string }, repos: string[], inherited?: On[]): Promise<Prepared> {
   // (Going on from earlier work: `inherited`, which repositories were lent the asker's on a message of theirs, by its reference.)
   const namedOnlyWhereLent = inherited !== undefined;
   const { scope, actor } = about;
@@ -196,7 +211,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repositories are the person's to say: each named whole in their own words.
   const said = [...actor.said, ...actor.recent];
-  const named = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (inherited?.has(repo) ? { ref: inherited.get(repo)!, text: "" } : undefined));
+  const named: ({ ref: number } | undefined)[] = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
@@ -234,6 +249,12 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (looked.every((each) => each === "open")) return ORDINARY;
   // Every one that would be lent the person's authorisation is one their own words name: a message of theirs, by its
   // reference, is what it is lent on (going on from earlier work, said which, so that they can be asked for just those).
+  // (A message of theirs that named it before, for earlier work: only of that very repository, by GitHub's number for it.
+  // One of that name that has taken its place has to be named anew.)
+  for (const [at, each] of looked.entries()) {
+    const before = typeof each === "object" ? inherited?.find((one) => one.repo === each.repo && one.id === each.id) : undefined;
+    if (named[at] === undefined && before?.ref !== undefined) named[at] = { ref: before.ref };
+  }
   const unnamed = repos.filter((_repo, at) => typeof looked[at] === "object" && named[at] === undefined);
   if (unnamed.length > 0) return refused(`to go on from that earlier piece of work it has to read ${unnamed.join(", ")} with the asker's own GitHub authorisation, and they have not named ${unnamed.length > 1 ? "these" : "it"} themselves here; nothing was started. Ask them to say ${unnamed.length > 1 ? "each one" : "it"} (as owner/name or by its address), then hand it over again`);
   // Then how the person's own authorisation stands, which has nothing to do with which repositories they named.

@@ -3843,7 +3843,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     // Earlier work that read with theirs: prepared anew over what it was on, whatever list is given (none, here).
     const lentEarlier = `task-${Math.random().toString(36).slice(2)}`;
     await (env as any).TASKS.getByName(lentEarlier).start({ id: lentEarlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
-    const handedLent = { handed: { on: [{ repo: PRIVATE }] }, lend: { v: 1, kind: "github-person" } };
+    const handedLent = { handed: { on: [{ repo: PRIVATE }] }, lend: await lent(ann) };
     const again = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: lentEarlier, earlier: handedLent, options: {} }));
     expect(again).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
     expect((again as { record: PersonLend }).record.repo).toBe(PRIVATE);
@@ -3868,7 +3868,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     const url = (repo: string) => `https://github.com/${repo}`;
     const earlier = `task-${Math.random().toString(36).slice(2)}`;
     await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PRIVATE), lend: { v: 1, kind: "github-person" } });
-    const handedEarlier = { handed: { on: [{ repo: PRIVATE }] }, lend: { v: 1, kind: "github-person" } };
+    const handedEarlier = { handed: { on: [{ repo: PRIVATE }] }, lend: await lent(ann) };
     // Going on with nothing of theirs naming it: refused, and the refusal says which to have them name.
     const unnamed = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
     expect(unnamed).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
@@ -3877,8 +3877,26 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect(named).toMatchObject({ kind: "bound" });
     // Lent theirs before on a message of theirs naming it (kept with the earlier work, by its reference): that message
     // names it still, and it is lent on that one (review of 9ac9218, 2).
-    const inherited = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    const inherited = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 102 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
     expect(inherited).toMatchObject({ kind: "bound", record: { repo: PRIVATE, ref: 3 } });
+    // A repository of that name that is another now (by GitHub's number for it): that message named the one before, and
+    // it has to be named again (review of b3738f3, 1).
+    const replaced = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 999 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(replaced).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
+    // (Nor one kept without its number.)
+    expect(await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }))).toMatchObject({ kind: "refused" });
+  });
+
+  it("prepares going on from work handed over before what it is on was kept by what it was lent: as lent; and refuses where that cannot be told (review of b3738f3, 2)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const record = await lent(ann);
+    // Lent theirs, kept as it was then (no record of what it is on): lent again, anew, on the message it was lent on.
+    const before = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: "old-work", earlier: { lend: record }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(before).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work"), record: { repo: PRIVATE, ref: record.ref } });
+    // Bound to something that cannot be read as either: not taken for work anyone may read; refused, to be handed over anew.
+    const unreadable = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: "old-work", earlier: { lend: { v: 1, kind: "github-person" } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    expect(unreadable).toMatchObject({ kind: "refused", reason: expect.stringMatching(/hand it over anew/i) });
   });
 
   it("gives every repository lent the asker's authorisation, in going on from earlier work, a message of theirs that names it (review of 174ed29, 2)", async () => {
@@ -3907,7 +3925,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     const url = (repo: string) => `https://github.com/${repo}`;
     const earlier = `task-${Math.random().toString(36).slice(2)}`;
     await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC), lend: { v: 1, kind: "github-person" } });
-    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] }, lend: { v: 1, kind: "github-person" } };
+    const handedEarlier = { handed: { on: [{ repo: PUBLIC }] }, lend: await lent(ann) };
     const prepared = await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, earlier: handedEarlier, options: {} }));
     expect(prepared).toMatchObject({ kind: "ordinary", note: expect.stringContaining("started as new work") });
   });
