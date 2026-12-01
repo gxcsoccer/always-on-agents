@@ -885,6 +885,14 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     return made;
   };
 
+  it("clones each repository once, whatever case or ending it was given with", async () => {
+    const { task, container } = fixture();
+    const commands = ended(container, { code: "0", events: DONE });
+    await task.start({ id: "once", prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/Acme/Core.git", "https://github.com/acme/infra", "https://github.com/ACME/infra.git"] });
+    expect(commands.map((each) => each.join(" ")).filter((each) => each.startsWith("git clone"))).toHaveLength(2);
+    expect(await task.repositories()).toEqual(["acme/core", "acme/infra"]);
+  });
+
   it("is given several repositories: clones each beside the first, tells the agent where, and reads each with its own credential", async () => {
     const { task, container } = fixture();
     const commands = ended(container, { code: "0", events: DONE });
@@ -924,6 +932,21 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
       expect(await task.githubReadToken("acme/open")).toBeUndefined();
       expect(lending.asked.every((each) => each.task.repo === "acme/core")).toBe(true);
     }
+  });
+
+  it("lends work lent a person's in a group, on one repository or several, nothing to push with and nothing of the chat's link, also once the chat is linked after it began", async () => {
+    linkAsks.length = 0;
+    for (const repositories of [undefined, ["https://github.com/acme/infra"]]) {
+      const { task } = fixture();
+      lending.answer = async () => "ghu_person";
+      const lend = { ...LEND, v: 2, brain: "t:chat:oc_linked", chat: "oc_linked" };
+      await task.start({ id: `group-lent-${repositories ? 2 : 1}`, prompt: "look", brain: "t:chat:oc_linked", requested_by: "ou_1", repository: "https://github.com/acme/core", ...(repositories ? { repositories } : {}), lend });
+      expect(await task.githubToken()).toBeUndefined();
+      expect(await task.githubToken()).toBeUndefined();
+      await task.githubFetchToken();
+      await task.githubReadToken();
+    }
+    expect(linkAsks).toEqual([]);
   });
 
   it("never lends work on several repositories a chat's link credential, nor work lent a person's, whatever the chat is set up for", async () => {

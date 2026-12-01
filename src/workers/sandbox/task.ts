@@ -267,6 +267,11 @@ interface CommandResult {
 const WORKSPACE_DIRECTORY = "/workspace/job";
 const REPOSITORY_DIRECTORY = `${WORKSPACE_DIRECTORY}/repo`;
 const SCRATCH_DIRECTORY = `${WORKSPACE_DIRECTORY}/scratch`;
+/** The other repositories given beside the first, each once, by its name (whatever case or ending it was written with), and none that is the first. */
+const onceEach = (first: string, others: string[]): string[] => {
+  const seen = new Set([repositoryNamed(first)]);
+  return others.filter((each) => !seen.has(repositoryNamed(each)) && (seen.add(repositoryNamed(each)), true));
+};
 /** Where another repository given to a task is cloned: beside the first, by its owner and name. */
 const besideDirectory = (repository: string) => `${WORKSPACE_DIRECTORY}/${repositoryNamed(repository).replace("/", "__")}`;
 const TASK_DIRECTORY = `${WORKSPACE_DIRECTORY}/task`;
@@ -498,7 +503,7 @@ export class TaskSandbox extends DurableObject<Env> {
       prompt: input.prompt,
       // One that goes on from an earlier task works where that one worked, on what it worked on.
       repository: input.seed ? input.seed.repository : input.repository,
-      ...(!input.seed && input.repository && input.repositories && input.repositories.length > 0 ? { others: input.repositories.filter((each) => repositoryNamed(each) !== repositoryNamed(input.repository)) } : {}),
+      ...(!input.seed && input.repository && input.repositories && input.repositories.length > 0 ? { others: onceEach(input.repository, input.repositories) } : {}),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -1111,8 +1116,9 @@ export class TaskSandbox extends DurableObject<Env> {
    * public, now or a minute ago. Where such a one cannot be had, none: the read is anonymous, as
    * it would have been.
    */
-  async githubReadToken(repo?: string): Promise<string | undefined> {
-    return (await this.#readWith(repo ?? (await this.repository()), "api")) || undefined;
+  async githubReadToken(repo?: string): Promise<string | false | undefined> {
+    // (`false`: lent a person's for it, no longer to be had: not to be read at all, which is not "as anyone would".)
+    return this.#readWith(repo ?? (await this.repository()), "api");
   }
 
   /** The one that is allowed nothing (see above), for a task that is lent none by right. */

@@ -10,12 +10,20 @@ export const sandboxWorker: Worker = {
   acts_as: "agent",
   options: {
     repository: { type: ["string", "null"], description: "An https://github.com/... URL to clone first (it is where the work runs), or null." },
-    repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
+    repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/job/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
     link_chat: { type: ["boolean", "null"], description: "Only where the person asked for this group chat to be set up lastingly for the repository (so that anyone here may have work done on it): true. Otherwise null: the person's own authorisation is used for what they named." },
   },
   accepts(options, scope) {
     const repository = options.repository ?? null;
     const others = options.repositories ?? null;
+    // (No "." or ".." for an owner or a name: those are not repositories, and would name places in the sandbox.)
+    const dotted = (each: unknown) => typeof each === "string" && /^https:\/\/github\.com\/(?:\.{1,2}\/|[^/]+\/\.{1,2}(?:\.git)?$)/.test(each);
+    if (dotted(repository) || (Array.isArray(others) && others.some(dotted))) throw new Error("repository must be an https://github.com/owner/name URL");
+    if (options.link_chat === true) {
+      if (scope.kind !== "chat") throw new Error("link_chat is for a group chat only");
+      if (repository === null) throw new Error("link_chat needs the repository the chat is to be set up for");
+      if (Array.isArray(others) && others.length > 0) throw new Error("link_chat is for one repository: leave repositories null");
+    }
     if (others !== null) {
       if (!Array.isArray(others) || others.length > 5 || !others.every((each) => typeof each === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+?(\.git)?$/.test(each))) throw new Error("repositories must be at most 5 https://github.com/owner/name URLs");
       if (others.length > 0 && repository === null) throw new Error("give the first repository as repository, and only the others as repositories");
@@ -118,7 +126,9 @@ export const sandboxWorker: Worker = {
       // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
       seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}) };
     }
-    const others = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]).filter((each) => repositoryNamed(each) !== repositoryNamed(repository)) : [];
+    // (Each once, by its name, and not the first again.)
+    const seen = new Set([repositoryNamed(repository)]);
+    const others = Array.isArray(work.options.repositories) ? (work.options.repositories as string[]).filter((each) => !seen.has(repositoryNamed(each)) && (seen.add(repositoryNamed(each)), true)) : [];
     const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repository, ...(!seed && others.length > 0 ? { repositories: others } : {}), brain: work.brain, ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },

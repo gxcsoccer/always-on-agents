@@ -32,10 +32,14 @@ import type { RefUpdate } from "../questions";
 
 export { type RefUpdate, standingEligible } from "../questions";
 
-/** Whether a search names a repository with repo:, as a term of its own (not inside quotes). */
+/**
+ * Whether a search names a repository with repo:, as the search itself takes it (see searchOf): outside what is in double
+ * quotes, a repo: qualifier not negated.
+ */
 function namedIn(query: string, repo: string): boolean {
-  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
-  return terms.some((term) => term.toLowerCase() === `repo:${repo}`);
+  return query
+    .split(/("[^"]*")/)
+    .some((part, at) => at % 2 === 0 && [...part.matchAll(/(-?)\brepo:([^\s()]*)/gi)].some((found) => found[1] === "" && found[2].toLowerCase() === repo));
 }
 
 export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
@@ -240,7 +244,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
       // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
       if (!open && (await this.#task.lentToPerson(own))) return this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com");
-      token = await this.#task.githubReadToken(own);
+      const lent = await this.#task.githubReadToken(own);
+      // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
+      if (lent === false) return this.#refuse(request, url, "what this task read this repository with is no longer lent to it");
+      token = lent;
       if (token === undefined && open && own === started) {
         token = await this.#task.githubPublicToken();
         optional = token !== undefined;

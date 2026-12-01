@@ -13,7 +13,7 @@ import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
-import { lendForStart, lentHolds, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { lendForStart, lendHolds, lentHolds, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -3844,6 +3844,38 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await registry().linkChatRepo(TENANT, "oc_lend_linked", PRIVATE);
       expect(await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_linked"))).toMatchObject({ kind: "bound", shared: true, record: { kind: "github-chat" } });
       expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "bound", record: { kind: "github-person", others: [{ repo: OTHER }] } });
+    });
+
+    it("holds what was lent only while each repository is still the organisation's and still hers to see", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, members: [ann.account] });
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      expect(await lendHolds(env as any, record)).toBe("holds");
+      // She loses one of them.
+      world.strangers.add(ann.account);
+      expect(await lendHolds(env as any, record)).toBe("gone");
+      world.strangers.delete(ann.account);
+      // One leaves the tenant's installation.
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, installation: "99" });
+      expect(await lendHolds(env as any, record)).toBe("gone");
+      const guard = await sandboxWorker.guard!(env as any, record, { id: "w" });
+      expect(await lentHolds(env as any, { tenant: TENANT, kind: "chat", id: CHAT }, guard!.condition)).toEqual({ state: "gone" });
+      // And a condition answered for another tenant's chat is gone.
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, installation: INSTALLED });
+      expect(await lentHolds(env as any, { tenant: "another", kind: "chat", id: CHAT }, guard!.condition)).toEqual({ state: "gone" });
+    });
+
+    it("takes each repository once whatever case or ending it is written with, and takes link_chat only for one repository in a group", () => {
+      const group = { tenant: TENANT, kind: "chat" as const, id: CHAT };
+      const alone = { tenant: TENANT, kind: "user" as const, id: "ou_x" };
+      const repo = `https://github.com/${PRIVATE}`;
+      expect(() => sandboxWorker.accepts!({ repository: repo, repositories: [`https://github.com/${OTHER}`], link_chat: true }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, link_chat: true }, alone)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: null, link_chat: true }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/.." }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, repositories: ["https://github.com/./core"] }, group)).toThrow();
+      expect(() => sandboxWorker.accepts!({ repository: repo, link_chat: true }, group)).not.toThrow();
     });
 
     it("hands no token for a repository she can no longer see, however her authorisation stands", async () => {

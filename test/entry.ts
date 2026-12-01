@@ -146,7 +146,9 @@ export class FakeTask extends DurableObject {
   }
   /** As the real task: a credential that can only read, lent where the other is; none where the test says the task is not lent one. A test can have the lending fail, or the task end while it is asked. */
   async githubReadToken(repo?: string) {
-    const policy = this.#policy() as { repository?: string; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; otherTokens?: Record<string, string> };
+    const policy = this.#policy() as { repository?: string; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; otherTokens?: Record<string, string>; readWithdrawn?: boolean };
+    // (As the real task lent a person's authorisation that is no longer to be had: not "none", but "not to be read".)
+    if (policy.readWithdrawn) return false;
     // (Another of its repositories: what the test lends for that one, as the real task asks for each apart.)
     if (repo !== undefined && repo !== policy.repository) return policy.otherTokens?.[repo];
     if (policy.lendingFails) throw new Error("GitHub refused to issue a token: 500");

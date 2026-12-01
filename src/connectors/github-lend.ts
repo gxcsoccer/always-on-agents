@@ -424,16 +424,28 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   if (!one) return undefined;
   // In a group: still the organisation's own, and the person still in it, asked now.
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
-  // An installation can be given to another tenant, a repository taken out of it, and a name can
-  // come to mean another repository: what was so when the work began is asked about again.
-  if ((await registry(env).tenantForGithubInstallation(one.installation)) !== lend.tenant) return undefined;
-  if ((await covers(env, one.installation, one.repo, one.repo_id)) !== true) return undefined;
-  // And that they can still see it themselves, as the same account under the same giving of their authorisation: as it is
-  // asked before what the work comes to is said.
+  if ((await reposStand(env, lend, [one])) !== "yes") return undefined;
+  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+}
+
+/**
+ * Whether each of the repositories something was lent for still stands as it did: its installation still the tenant's
+ * and still covering it, the name still meaning that repository (by GitHub's number), and the person still able to see
+ * it themselves, as the same account under the same giving of their authorisation. Asked of every one, each time: for a
+ * token, and before what the work comes to is said. "unknown" where that cannot be found out just now.
+ */
+async function reposStand(env: Env, lend: { tenant: string; grant: string; account: number; generation: number; mark: string }, repos: Lent[]): Promise<"yes" | "no" | "unknown"> {
   const grant = env.GITHUB_GRANTS.getByName(lend.grant);
-  const sees = await grant.sees(one.repo, one.repo_id).catch(() => "unreachable" as const);
-  if (typeof sees !== "object" || sees.account !== lend.account || sees.generation !== lend.generation || sees.mark !== lend.mark) return undefined;
-  return grant.lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  for (const one of repos) {
+    if ((await registry(env).tenantForGithubInstallation(one.installation)) !== lend.tenant) return "no";
+    const covered = await covers(env, one.installation, one.repo, one.repo_id);
+    if (covered === "unknown") return "unknown";
+    if (covered !== true) return "no";
+    const sees = await grant.sees(one.repo, one.repo_id).catch(() => "unreachable" as const);
+    if (sees === "later" || sees === "unreachable") return "unknown";
+    if (typeof sees !== "object" || sees.account !== lend.account || sees.generation !== lend.generation || sees.mark !== lend.mark) return "no";
+  }
+  return "yes";
 }
 
 /** Whether the group chat something was lent in is still the organisation's own with the person in it, as far as can be told now. */
@@ -469,23 +481,17 @@ export async function lentHolds(env: Env, scope: Scope, condition: string): Prom
   const grant = env.GITHUB_GRANTS.getByName(name);
   if (!(await grant.holds({ generation: Number(generation), mark, account: Number(account) }))) return { state: "gone" };
   const who = await grant.whose();
-  if (!who) return { state: "gone" };
+  // (Answered for the chat it was set in, of that very tenant.)
+  if (!who || who.tenant !== scope.tenant) return { state: "gone" };
   const is = chatIs(await chatFactsFor(env, who.chat_app_id, scope.id), who.tenant_key);
   if (is === "unknown") throw new Error("whether this chat is still the organisation's own could not be found out just now");
   if (is !== "internal") return { state: "gone" };
   const there = await personInChat(env, who.chat_app_id, scope.id, who.open_id);
   if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
   if (!there) return { state: "gone" };
-  for (const each of repos) {
-    const [, repo, id, installation] = each!;
-    if ((await registry(env).tenantForGithubInstallation(installation)) !== scope.tenant) return { state: "gone" };
-    const covered = await covers(env, installation, repo, Number(id));
-    if (covered === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
-    if (covered !== true) return { state: "gone" };
-    const sees = await grant.sees(repo, Number(id));
-    if (sees === "later" || sees === "unreachable") throw new Error("whether the person can still read that repository could not be found out just now");
-    if (typeof sees !== "object" || sees.account !== Number(account) || sees.mark !== mark) return { state: "gone" };
-  }
+  const stand = await reposStand(env, { tenant: scope.tenant, grant: name, account: Number(account), generation: Number(generation), mark }, repos.map((each) => ({ repo: each![1], repo_id: Number(each![2]), installation: each![3] })));
+  if (stand === "unknown") throw new Error("whether those repositories are still the organisation's, and hers to see, could not be found out just now");
+  if (stand === "no") return { state: "gone" };
   return { state: "holds", since: 0 };
 }
 
@@ -501,5 +507,9 @@ export async function lendHolds(env: Env, record: unknown): Promise<"holds" | "g
   // Lent in a group: and that chat is still the organisation's own with the person in it (throws where that cannot be told now).
   const there = await stillThere(env, lend);
   if (there === "unknown") throw new Error("whether the chat this was lent in is still the organisation's own, with the person in it, could not be found out just now");
-  return there === "yes" ? "holds" : "gone";
+  if (there === "no") return "gone";
+  // And every repository it was lent for still stands as it did.
+  const stand = await reposStand(env, lend, lentRepos(lend));
+  if (stand === "unknown") throw new Error("whether the repositories this was lent for are still the organisation's, and the person's to see, could not be found out just now");
+  return stand === "yes" ? "holds" : "gone";
 }

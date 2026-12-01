@@ -260,6 +260,21 @@ describe("git over the proxy", () => {
     expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:token-for-infra")}`);
   });
 
+  it("reads nothing on the API with a person's credential that is no longer to be had: not as anyone, nor with the one that is allowed nothing", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", readWithdrawn: true } as never);
+    const refused = await send("https://api.github.com/repos/acme/demo/issues/7");
+    expect(refused.status).toBe(403);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("holds a search to the repository its query names as the search itself takes it, also after quoted words", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" } } as never);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    await send(`https://api.github.com/search/issues?q=${encodeURIComponent('"loop"repo:acme/infra')}`);
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer token-for-infra");
+    expect(new URL(forwarded.at(-1)!.url).searchParams.get("q")).toContain("repo:acme/infra");
+  });
+
   it("offers nothing on github.com except git", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     expect((await send("https://github.com/acme/demo/settings")).status).toBe(403);
