@@ -357,7 +357,23 @@ const ticks = (events: string[]) => events.map((each) => (each === "issues" ? "I
  * Through the App, a kind it does not reach yet waits (#223), with what is missing and who can turn it on. What is
  * missing otherwise, where nothing does or could.
  */
-async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[]): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string } | { missing: string }> {
+/**
+ * Whether GitHub's events of a kind arrive here for a repository: the App's installation is sent them (and allowed to
+ * read them), or the repository's own webhook is (by what its last ping said; never pinged is not a no).
+ */
+export async function kindArrives(env: Env, tenant: string, name: string, kind: WatchKind, allows: { events: string[]; permissions: Record<string, string> } | undefined): Promise<boolean> {
+  if (allows && gapOf(allows, [kind]).length === 0) return true;
+  if ((await registry(env).githubRepo(name))?.tenant !== tenant) return false;
+  const ping = await registry(env).repoPing(name);
+  return !ping || (ping.active && (ping.events.includes(EVENT[kind].event) || ping.events.includes("*")));
+}
+
+/** Whether what is opened of a kind in a repository that is not public can be read, as it is to be said: a token for that kind alone. */
+async function kindReadable(env: Env, tenant: string, name: string, kind: WatchKind): Promise<boolean> {
+  return Boolean(await githubTokenFor(env, tenant, name, kind === "pr" ? "pulls" : "issues").catch(() => undefined));
+}
+
+async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[], hidden: boolean): Promise<{ by: Partial<Record<WatchKind, WatchReach>>; note?: string } | { missing: string }> {
   // Through the App: the installation that covers it, proven with a token allowed nothing (see standing).
   const covered = env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY ? await githubTokenFor(env, tenant, name, "cover").catch(() => undefined) : undefined;
   const state = covered?.installation ? await installationState(env, covered.installation) : undefined;
@@ -366,10 +382,13 @@ async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[
   const linked = (await registry(env).githubRepo(name))?.tenant === tenant;
   const ping = linked ? await registry(env).repoPing(name) : null;
   const viaHook = (kind: WatchKind) => linked && (!ping || (ping.active && (ping.events.includes(EVENT[kind].event) || ping.events.includes("*"))));
-  // Kind by kind, through whichever of the two reaches here: a kind either reaches is watched.
+  // Kind by kind: a kind reaches where its events arrive, through either, and (of a repository that is not public) what
+  // they are of can be read. The same rule a waiting kind is started by (see waitingStill).
   const viaApp = (kind: WatchKind) => allows !== undefined && gapOf(allows, [kind]).length === 0;
-  const lacking = kinds.filter((kind) => !viaApp(kind) && !viaHook(kind));
-  const hookOnly = kinds.filter((kind) => !viaApp(kind) && viaHook(kind)).map((kind) => EVENT[kind].event);
+  const readable = new Map<WatchKind, boolean>();
+  for (const kind of kinds) readable.set(kind, !hidden || (await kindReadable(env, tenant, name, kind)));
+  const lacking = kinds.filter((kind) => (!viaApp(kind) && !viaHook(kind)) || !readable.get(kind));
+  const hookOnly = kinds.filter((kind) => !viaApp(kind) && viaHook(kind) && readable.get(kind)).map((kind) => EVENT[kind].event);
   const note = hookOnly.length === 0 ? undefined : ping ? `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which said when it was last pinged (${new Date(ping.at).toISOString().slice(0, 10)}) that it is sent them. If nothing arrives, whoever administers the repository should look at that webhook.` : `GitHub's word of ${ticks(hookOnly)} reaches here through a webhook set on the repository itself, which has not been pinged here, so which events it is sent is not yet known. If nothing arrives, whoever administers the repository should tick ${ticks(hookOnly)} on it and have GitHub ping it again.`;
   const by: Partial<Record<WatchKind, WatchReach>> = Object.fromEntries(kinds.filter((kind) => !lacking.includes(kind)).map((kind) => [kind, { ok: true }]));
   if (lacking.length === 0) return { by, ...(note ? { note } : {}) };
@@ -383,7 +402,7 @@ async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[
     if (!app) return { missing: "it could not be found out from GitHub just now what the App itself is sent; nothing was set. Asking again in a little while may do" };
     for (const kind of lacking) {
       const who: ("operator" | "installation_owner")[] = gapOf(app, [kind]).length > 0 ? ["operator"] : ["installation_owner"];
-      by[kind] = { waiting: { installation: covered.installation, gap: gapOf(allows, [kind]), who, ...(allows.html_url ? { page: allows.html_url } : {}), ...(allows.account ? { account: allows.account } : {}), settings: app.settings } };
+      by[kind] = { waiting: { installation: covered.installation, gap: gapOf(allows, [kind]).length > 0 ? gapOf(allows, [kind]) : [EVENT[kind].event], who, ...(allows.html_url ? { page: allows.html_url } : {}), ...(allows.account ? { account: allows.account } : {}), settings: app.settings } };
     }
     return { by, ...(note ? { note } : {}) };
   }
@@ -441,7 +460,9 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
     if (notice.what === "over" || notice.what === "notset") return { say: "这个群的一项关注没有设成：现在无法从这个群确认那个仓库。" };
     return { end: stand.reason };
   }
-  const gap = Array.isArray(d.gap) ? d.gap : [];
+  // (What the kinds it is still said of lacked, each by itself.)
+  const gaps = (d as { gaps?: Record<string, string[]> }).gaps;
+  const gap = gaps ? [...new Set(kinds.flatMap((each) => gaps[each] ?? []))].sort() : Array.isArray(d.gap) ? d.gap : [];
   const link = (url: unknown) => (typeof url === "string" && /^https:\/\/github\.com\/[\w./-]+$/.test(url) ? url : undefined);
   const which = kindWords(kinds);
   if (notice.what === "started") return { say: `已开始关注 ${named} 的 ${which}。` };
@@ -461,7 +482,10 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   const operator = layer("operator");
   const owner = layer("installation_owner");
   const lines: string[] = [];
-  const watching = Array.isArray(d.watching) && d.watching.length > 0 ? `${kindWords(d.watching)} 已在关注；` : "";
+  // (What else of it is watched, only of the very watches that were, and still are.)
+  const still = new Set((Array.isArray((d as { watching_ids?: string[] }).watching_ids) ? (d as { watching_ids: string[] }).watching_ids : []));
+  const on = rows.filter((each) => still.has(each.watch_id) && each.status === "active").map((each) => each.kind);
+  const watching = on.length > 0 ? `${kindWords(on)} 已在关注；` : "";
   lines.push(`${watching}已记下关注 ${named} 的 ${which}，但现在还收不到：GitHub App 缺少 ${ticks([...new Set([...(operator?.gap ?? []), ...(owner?.gap ?? [])])].sort())} 事件。`);
   if (operator) {
     const told = operator.cards.length > 0 && (await Promise.all(operator.cards.map((card) => registry(env).setupToldFor(JSON.parse(card) as string[])))).every(Boolean);
@@ -534,7 +558,7 @@ export const githubWatchRepo: ConnectorTool = {
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
     const kinds: WatchKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is WatchKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
     if (kinds.length === 0) return { error: "kinds are issue and pr; nothing was set" };
-    const reach = await reaches(env, scope.tenant, name, kinds);
+    const reach = await reaches(env, scope.tenant, name, kinds, stand.repo.private);
     if ("missing" in reach) return { error: reach.missing };
     const set = await registry(env).watchRepo(scope.tenant, scope.id, { connector: "feishu", app_id: app.app_id, tenant_key: origin.tenant_key ?? null }, { id, name: stand.repo.full_name }, reach.by, context.person, context.callId);
     if (set === "full") return { error: `this chat already watches ${MAX_WATCHED_REPOS} repositories, as many as it may; nothing was set. One has to be stopped first` };

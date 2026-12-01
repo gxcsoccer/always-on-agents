@@ -1723,6 +1723,125 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect([...world.patched.values()].at(-1)).toMatch(/已生效/);
   });
 
+  it("keeps a card for a contact taken away and given back before anything was done of it (second outside review, 1)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: "ou_ops2" }]);
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    await registryNow();
+    expect([...world.patched.values()].join("\n")).not.toMatch(/已改由其他联系人/);
+    ticked();
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect([...world.patched.values()].at(-1)).toMatch(/已生效/);
+  });
+
+  it("says, of a wait run out, only what the kinds it is still said of lacked (second outside review, 2)", async () => {
+    world.appEvents = ["issue_comment"];
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    // Both run out; what is to be said of it waits, and meanwhile the issues are asked for again.
+    world.chatsDown = true;
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("UPDATE chat_repo_watches SET until = 1 WHERE status = 'waiting'"));
+    await settleAll(chat);
+    world.chatsDown = false;
+    await watch(chat, "acme/board", ["issue"]);
+    // (What was held is tried again in its time: that time now.)
+    await runInDurableObject(brainOf(chat), async (_o, state) => void state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'"));
+    await settleAll(chat);
+    const over = textsTo(chat).find((each) => /不再等/.test(each))!;
+    expect(over).toMatch(/的 PR/);
+    expect(over).toMatch(/Pull requests/);
+    expect(over).not.toMatch(/Issues/);
+  });
+
+  it("puts before the operator only what the App itself still lacks, once part of it was turned on (second outside review, 3)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    expect(world.sent.filter((each) => each.to === OPS).at(-1)!.text).toMatch(/Issues、Pull requests/);
+    // The App now asks for issues (this installation has yet to take them up); it is still not sent pull requests.
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    const cards = world.sent.filter((each) => each.to === OPS);
+    expect(cards).toHaveLength(2);
+    expect(cards[1].text).toMatch(/缺少 Pull requests 事件/);
+    expect(cards[1].text).not.toMatch(/Issues/);
+    expect([...world.patched.values()].join("\n")).toMatch(/已有新的通知/);
+  });
+
+  it("does not lose a card's update to a wake-up an alarm running at the same time set later (second outside review, 4)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await settleAll(chat);
+    const repoId = 505;
+    await runInDurableObject(registry(), async (instance: any, state) => {
+      await Promise.all([instance.alarm(), instance.unwatchRepo(TENANT, chat, repoId)]);
+      // (Either it was seen to in that very run, or a wake-up to see to it is due now: never left for a later look.)
+      const at = await state.storage.getAlarm();
+      const seenTo = /已无群在等/.test([...world.patched.values()].at(-1) ?? "");
+      expect(seenTo || (at !== null && at <= Date.now() + 1_000)).toBe(true);
+    });
+    await registryNow();
+    expect([...world.patched.values()].at(-1)).toMatch(/已无群在等/);
+  });
+
+  it("watches a kind only where its events reach here and, of a private repository, it can be read; and starts it once the read right comes (Codex's review of 9f30830, 1)", async () => {
+    world.installPermissions = { issues: "read", metadata: "read" };
+    const chat = newChat();
+    await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    // The repository's own webhook is sent its pull requests; the installation may not read them.
+    const { webhook_secret } = await registry().linkGithubRepo("acme/core", TENANT);
+    await signed("ping", { zen: "z", hook: { id: 1, active: true, events: ["pull_request"] }, repository: { id: 502, full_name: "acme/core" } }, webhook_secret);
+    await watch(chat, "acme/core");
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:waiting"]);
+    world.installPermissions = { issues: "read", pull_requests: "read", metadata: "read" };
+    await installationEvent("new_permissions_accepted");
+    await settleAll(chat);
+    expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:active"]);
+    const pr = opened("acme/core", "pr");
+    delete (pr.payload as any).installation;
+    await signed(pr.event, pr.payload, webhook_secret);
+    await settle(chat);
+    expect(textsTo(chat).join("\n")).toContain(`/pull/${pr.item.number}`);
+  });
+
+  it("puts before the operator only what the rows still waiting lack, though narrowed before the first card went (Codex's review of 9f30830, 2)", async () => {
+    lacking();
+    await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
+    const chat = newChat();
+    await watch(chat, "acme/board");
+    await watch(chat, "acme/board", ["pr"]);
+    await settleAll(chat);
+    const cards = world.sent.filter((each) => each.to === OPS);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].text).toMatch(/缺少 Pull requests 事件/);
+    expect(cards[0].text).not.toMatch(/Issues/);
+  });
+
+  it("says nothing late of a kind no longer watched as it was (Codex's review of 9f30830, 3)", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/board", ["issue"]);
+    world.appEvents = ["issues", "issue_comment"];
+    world.appLevel = { ...world.appLevel, events: ["issues", "issue_comment"] };
+    await watch(chat, "acme/board", ["issue", "pr"]);
+    // The issues taken away before what is missing was said.
+    await watch(chat, "acme/board", ["pr"]);
+    await settleAll(chat);
+    const said = textsTo(chat).find((each) => /最多等 7 天/.test(each))!;
+    expect(said).not.toMatch(/issue 已在关注/);
+  });
+
   it("takes whom to put the card before from whoever runs the service, and may be told nobody", async () => {
     const admin = (method: string, body?: unknown) => (exports as any).default.fetch(new Request("https://agent.test/v1/admin/operator-contacts", { method, headers: { authorization: "Bearer test-admin", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })).then((r: Response) => r.json());
     expect(await admin("PUT", { contacts: [{ connector: "feishu", app_id: APP, open_id: OPS }] })).toEqual({ contacts: [{ connector: "feishu", app_id: APP, open_id: OPS }] });
