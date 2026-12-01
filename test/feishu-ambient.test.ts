@@ -1489,3 +1489,34 @@ describe("after Codex's review of #189", () => {
     expect(words([[at, { tag: "text", text: "stop ", style: [] }, { tag: "text", text: "recording" }]])).toBe("off");
   });
 });
+
+describe("after Codex's second review of #189: words settled with nothing changed are still settled", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  let n = 0;
+  const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
+  const stop = (app: FeishuApp, chat: string, over: Record<string, unknown> = {}) =>
+    envelope({ chat_id: chat, message_id: `om_r189b_${++n}`, content: JSON.stringify({ text: "@_user_1 关闭群聊记录" }), mentions: [bot], create_time: String(Date.now()), ...over }, undefined, app.app_id);
+  const sql = (brain: any, query: string, ...args: unknown[]) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());
+
+  it("answers words to a chat recording was never turned on in, as the first turning on is still being checked, with how it stands, once", async () => {
+    const { app } = await listenedChat();
+    const brain = (env as any).BRAIN.getByName("acme:chat:oc_r189b_never");
+    feishuFake();
+    const words = stop(app, "oc_r189b_never");
+    await receiveFeishu(env as any, app, words);
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = ?", words.event.message.message_id)).toEqual([{ status: "done" }]);
+    expect((await sql(brain, "SELECT text FROM outbox")).map((each: any) => each.text)).toEqual([expect.stringMatching(/没有开启群聊记录/)]);
+  });
+
+  it("takes stale words in reply to a task's question as settled: recording stays on, they are answered, and nothing is left pending", async () => {
+    const { app, chat, brain } = await listenedChat();
+    const was = await registry().chatAmbient(app.app_id, chat);
+    await sql(brain, "INSERT INTO outbox (idem, target, text, status, next_at, created_at, sent_at, receipt, ask) VALUES ('ask:q2', ?, 'which repo?', 'sent', 0, 0, 1, ?, ?)", JSON.stringify({ connector: "feishu", address: { app_id: app.app_id, chat_id: chat } }), JSON.stringify({ subject: "feishu:message:om_q2", holder: "" }), JSON.stringify({ code: "QQQR" }));
+    feishuFake();
+    const words = stop(app, chat, { parent_id: "om_q2", root_id: "om_q2", create_time: String(was.at - 60_000) });
+    await receiveFeishu(env as any, app, words);
+    expect(await registry().chatAmbient(app.app_id, chat)).toMatchObject({ on: true, gen: was.gen });
+    expect(await sql(brain, "SELECT status FROM inbox WHERE source_id = ?", words.event.message.message_id)).toEqual([{ status: "done" }]);
+    expect((await sql(brain, "SELECT text FROM outbox")).some((each: any) => /群聊记录开着/.test(each.text))).toBe(true);
+  });
+});

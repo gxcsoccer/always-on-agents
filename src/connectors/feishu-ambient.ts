@@ -280,14 +280,13 @@ const FEISHU_CLOCK_LAG_MS = 5_000;
  * which owns the generation, before the chat's Brain hears of them (#179), and once per message (see
  * Registry.stopChatAmbientBy). Off under the very generation on when they arrived, whether or not its Brain
  * was told of it yet; a turning on still under way then ends as overtaken. Then its Brain is told of an
- * ending it has not confirmed. What came of them, for the Brain to answer with: the generation it is off
- * under, and whether these words ended it; undefined where it stays on, or was never turned on. Where the
+ * ending it has not confirmed. What came of them, for the Brain to answer with, always: the generation it is
+ * off under (null where it stays on, or was never turned on), and whether these words ended it. Where the
  * registry or the Brain cannot be reached, that is thrown, and Feishu delivers the words again: settled
  * already, they then change nothing, and only what was not done is done.
  */
-export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<{ gen: number; ended: boolean } | undefined> {
+export async function wordsOff(env: Env, appId: string, chat: string, messageId: string, writtenAt?: number): Promise<{ gen: number | null; ended: boolean }> {
   const settled = await registry(env).stopChatAmbientBy(appId, chat, messageId, writtenAt, FEISHU_CLOCK_LAG_MS);
-  if (settled.gen === null) return undefined;
   if (settled.ended) await forgetEverywhere(env, appId);
   const state = settled.state;
   if (state && !state.on && state.gen === settled.gen && state.cleared_gen < state.gen) await retellOff(env, state);

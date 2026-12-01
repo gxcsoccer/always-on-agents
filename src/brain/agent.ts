@@ -21,7 +21,7 @@ import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRev
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
-import { registry } from "../registry";
+import { AMBIENT_RETENTION_MS, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
 import { BrainStore, type Row, type Wakes } from "./store";
@@ -446,11 +446,13 @@ export class BrainAgent extends DurableObject<Env> {
    * of listening.
    */
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
-    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source) || this.#side.state() === undefined) return undefined;
+    if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
     const data = event.data ?? {};
-    // Words to stop that the connector settled already (recording ended or found off by them) are that, whatever
-    // else they were taken for since, a reply to a question say: so that they are taken up once, as what was done.
+    // Words to stop that the connector settled already are that, whatever came of them (recording ended, found off,
+    // left on, never turned on), and whatever else they were taken for since, a reply to a question say: so that
+    // they are taken up once, and answered.
     if (data.listening_words === "off" && typeof data.listening_off === "object" && data.listening_off !== null) return "off";
+    if (this.#side.state() === undefined) return undefined;
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
@@ -463,7 +465,8 @@ export class BrainAgent extends DurableObject<Env> {
    * Words it ended nothing by are answered with how it stands.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
-    const state = this.#side.state()!;
+    // (Never told of recording here: never on, as far as this chat goes.)
+    const state: Listening = this.#side.state() ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS };
     const zh = this.#speaksChinese();
     const answerAt = event.reply_to ?? state.place;
     const off = event.data?.listening_off as { gen?: unknown; ended?: unknown } | undefined;
