@@ -829,3 +829,103 @@ describe("taking a link away in a browser, after its number was worked out", () 
     expect(await judged(env as any, (await registry().chatLinkInvitation(asked))!, "ghu_admin")).toMatchObject({ repo_id: 502 });
   });
 });
+describe("independent review of notification delivery timing", () => {
+  let edge: number;
+  beforeEach(() => {
+    edge = (Math.floor(Date.now() / HOUR) + 2) * HOUR;
+    vi.useFakeTimers({ now: edge - 30_000, toFake: ["Date"] });
+  });
+  afterEach(() => vi.useRealTimers());
+  const nudge = async (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'"));
+  function advanceDuringObjectLookup(to: number) {
+    const current = globalThis.fetch;
+    let advanced = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (!advanced && /\/repositories\/\d+\/issues\/\d+$/.test(url.pathname)) {
+        advanced = true;
+        vi.setSystemTime(to);
+      }
+      return current(input, init);
+    });
+  }
+  it("counts a notice that crossed the hour during the object lookup in its sending hour", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge - 500);
+    const first = opened("acme/site","issue");
+    await signed(first.event, first.payload);
+    advanceDuringObjectLookup(edge + 500);
+    await settle(chat);
+    expect(Date.now()).toBe(edge + 500);
+    expect(textsTo(chat)).toHaveLength(1);
+    for (let i = 0; i < 9; i++) {
+      const next = opened("acme/site","issue");
+      await signed(next.event,next.payload);
+    }
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(9);
+  });
+  it("does not repeat a notice when its retry crosses the channel dedupe deadline during lookup", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge);
+    const first = opened("acme/site","issue");
+    await signed(first.event,first.payload);
+    world.loseAnswers = true;
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    world.loseAnswers = false;
+    vi.setSystemTime(edge + HOUR - 500);
+    advanceDuringObjectLookup(edge + HOUR + 500);
+    await nudge(chat);
+    await settle(chat);
+    expect(Date.now()).toBe(edge + HOUR + 500);
+    expect(textsTo(chat)).toHaveLength(1);
+  });
+  it("does not repeat a summary when its retry crosses the channel dedupe deadline while the repository is read", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge + 60_000);
+    for (const each of Array.from({ length: WATCH_SINGLES + 2 }, () => opened("acme/site", "issue"))) await signed(each.event, each.payload);
+    await settle(chat);
+    vi.setSystemTime(edge + HOUR + 60_000);
+    world.loseAnswers = true;
+    await settle(chat);
+    world.loseAnswers = false;
+    expect(textsTo(chat).filter((text) => /另有 2 个/.test(text))).toHaveLength(1);
+    vi.setSystemTime(edge + 2 * HOUR + 60_000 - 500);
+    const current = globalThis.fetch;
+    let advanced = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!advanced && /\/repositories\/\d+$/.test(new URL(input instanceof Request ? input.url : input.toString()).pathname)) {
+        advanced = true;
+        vi.setSystemTime(edge + 2 * HOUR + 60_000 + 500);
+      }
+      return current(input, init);
+    });
+    await nudge(chat);
+    await settle(chat);
+    expect(textsTo(chat).filter((text) => /另有 2 个/.test(text))).toHaveLength(1);
+  });
+
+  it("marks an expired summary terminal even if the upstream is still down on day two", async () => {
+    const chat = newChat();
+    await watch(chat, "acme/site");
+    vi.setSystemTime(edge);
+    const first = opened("acme/site","issue");
+    await signed(first.event,first.payload);
+    world.githubDown = true;
+    await settle(chat);
+    vi.setSystemTime(edge + 2 * HOUR);
+    await nudge(chat);
+    await settle(chat);
+    vi.setSystemTime(edge + 3 * HOUR);
+    await settle(chat);
+    vi.setSystemTime(edge + 25 * HOUR);
+    await nudge(chat);
+    await settle(chat);
+    const pending = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT status FROM outbox WHERE idem LIKE 'watch-summary:%'").toArray().map(row => row.status));
+    expect(pending).not.toContain("pending");
+  });
+});

@@ -10,7 +10,7 @@
  * the end of the hour it was set aside in. So an hour has at most WATCH_SINGLES words of one thing each and one
  * summary for each repository, however much arrives at once and however late.
  */
-import { type Dest, type Notice, type Opened, WATCH_SINGLES, noticeOf, summaryOf, watchListOf } from "../connectors/github-watch";
+import { type Dest, type Opened, WATCH_SINGLES, noticeOf, stillDue, summaryOf, watchListOf } from "../connectors/github-watch";
 import type { Env } from "../env";
 import { registry } from "../registry";
 import type { BrainStore, Row, Wakes } from "./store";
@@ -103,59 +103,92 @@ export class Watch implements Wakes {
 
   /**
    * Just before an attempt to send one of these: looked at afresh, and the words written now, or nothing sent; or
-   * not yet, until when (null: a little while). Each is counted in the hour it is sent in, as it is let go, in the
-   * same step as it is let go: one by one, at most WATCH_SINGLES a repository; summaries, one. One whose earlier
-   * attempt may have reached the chat is never set aside for the summary (it would be said twice), and is said
-   * again only within the hour's share, as the outbox lets it be said again at all.
+   * not yet, until when (null: a little while). What turns on the time (a day from being taken in, an hour from being
+   * opened, the hour's share, whether the chat service would still drop a repeat) is judged with the clock read after
+   * everything was asked of GitHub and the chat service, in the same step as it is counted and its words written: an
+   * answer that took long is not let through on the clock from before it. What is past its day is let go before
+   * anything is asked, and for good. `window`: how long the channel drops a repeat of these words.
    */
-  async gate(row: Row): Promise<"send" | "void" | { hold: number | null }> {
+  async gate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }> {
     const out = this.#s.rows<{ kind: string; item: string; dest: string }>("SELECT kind, item, dest FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return "void";
     const tenant = this.#s.scope().tenant;
     const dest = JSON.parse(out.dest) as Dest;
-    const now = Date.now();
-    const hour = Math.floor(now / HOUR);
-    const sent = (kind: "one" | "summary", repoId: number) => this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM watch_sent WHERE hour = ? AND repo_id = ? AND kind = ? AND idem != ?", hour, repoId, kind, row.idem)[0].n;
     const mayHaveArrived = Number(row.uncertain) === 1;
-    let notice: Notice;
-    let repoId: number;
+    const sent = (kind: "one" | "summary", repoId: number, hour: number) => this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM watch_sent WHERE hour = ? AND repo_id = ? AND kind = ? AND idem != ?", hour, repoId, kind, row.idem)[0].n;
+    const drop = () => (this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem), "void" as const);
+    // (One that may have reached the chat, once the chat service would no longer drop a repeat of it: not sent again.)
+    const late = (now: number) => mayHaveArrived && window !== undefined && row.first_attempt_at != null && now - Number(row.first_attempt_at) >= window;
     if (out.kind === "one") {
       const item = JSON.parse(out.item) as Opened;
-      repoId = item.repo_id;
-      const share = () => now - item.opened_at < HOUR && sent("one", repoId) < WATCH_SINGLES;
-      if (!share()) {
-        if (mayHaveArrived) return "void";
-        this.#s.transaction(() => {
-          this.#s.sql.exec("INSERT OR IGNORE INTO watch_pending (key, repo_id, kind, opened_at, received_at, dest, at) VALUES (?, ?, ?, ?, ?, ?, ?)", row.idem, item.repo_id, item.kind, item.opened_at, item.received_at ?? now, out.dest, now);
-          this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
-        });
-        return "void";
-      }
-      notice = await noticeOf(this.#b.env, tenant, dest, item);
-    } else if (out.kind === "summary") {
-      const kept = JSON.parse(out.item) as { repo_id: number; items: Parameters<typeof summaryOf>[4] };
-      repoId = kept.repo_id;
-      // (One summary an hour for a repository: another is said at the end of this one, with whatever has joined it by then.)
-      if (sent("summary", repoId) > 0) return { hold: (hour + 1) * HOUR };
-      notice = await summaryOf(this.#b.env, tenant, dest, kept.repo_id, kept.items);
-    } else {
-      repoId = 0;
-      notice = await watchListOf(this.#b.env, tenant, dest);
-    }
-    if ("hold" in notice) return { hold: null };
-    if ("say" in notice) {
+      // Said by itself only while under an hour old, within its day, and within the hour's share; otherwise it waits for
+      // the summary (one that may have reached the chat already is never counted again there: it is let go).
+      const verdict = (now: number): "go" | "aside" | "void" => {
+        // (One that may have reached the chat is over an hour old by the time the chat service would take a repeat of it:
+        // the hour's rule lets it go then, as the outbox would.)
+        if (!stillDue(item, now)) return "void";
+        const share = now - item.opened_at < HOUR && sent("one", item.repo_id, Math.floor(now / HOUR)) < WATCH_SINGLES;
+        return share ? "go" : mayHaveArrived ? "void" : "aside";
+      };
+      // (Within the caller's step.)
+      const aside = (now: number) => {
+        this.#s.sql.exec("INSERT OR IGNORE INTO watch_pending (key, repo_id, kind, opened_at, received_at, dest, at) VALUES (?, ?, ?, ?, ?, ?, ?)", row.idem, item.repo_id, item.kind, item.opened_at, item.received_at ?? now, out.dest, now);
+        this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
+        return "void" as const;
+      };
+      const before = verdict(Date.now());
+      if (before === "void") return drop();
+      if (before === "aside") return this.#s.transaction(() => aside(Date.now()));
+      const notice = await noticeOf(this.#b.env, tenant, dest, item);
+      if ("hold" in notice) return { hold: null };
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, item.repo_id, notice.end);
+      if (!("say" in notice)) return drop();
       const words = notice.say;
-      const kind = out.kind;
-      // (Counted in the hour it is let go in, in the same step as its words are written. The outbox is flushed by one
-      // wake-up at a time, one row at a time: nothing else is counted between the share looked at above and this.)
-      this.#s.transaction(() => {
-        if (kind !== "list") this.#s.sql.exec("INSERT OR REPLACE INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, ?, ?)", row.idem, hour, repoId, kind);
-        this.#s.sql.exec("UPDATE outbox SET text = ? WHERE idem = ? AND status = 'pending'", words, row.idem);
+      const now = Date.now();
+      return this.#s.transaction(() => {
+        const after = verdict(now);
+        if (after === "void") return drop();
+        if (after === "aside") return aside(now);
+        this.#letGo(row, words, { hour: Math.floor(now / HOUR), repo_id: item.repo_id, kind: "one" });
+        return "send" as const;
       });
-      return "send";
     }
-    if ("end" in notice && out.kind !== "list") await registry(this.#b.env).endRepoWatch(tenant, dest.chat, repoId, notice.end);
-    this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
-    return "void";
+    if (out.kind === "summary") {
+      const kept = JSON.parse(out.item) as { repo_id: number; items: Parameters<typeof summaryOf>[4] };
+      // (What is past its day is let go before anything is asked: a summary of nothing but that ends here.)
+      const due = kept.items.filter((each) => stillDue(each));
+      if (due.length === 0 || late(Date.now())) return drop();
+      if (due.length < kept.items.length) this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ repo_id: kept.repo_id, items: due }), row.idem);
+      // (One summary an hour for a repository: another is said at the end of this one, with whatever has joined it by then.)
+      if (sent("summary", kept.repo_id, Math.floor(Date.now() / HOUR)) > 0) return { hold: (Math.floor(Date.now() / HOUR) + 1) * HOUR };
+      const notice = await summaryOf(this.#b.env, tenant, dest, kept.repo_id, due);
+      if ("hold" in notice) return { hold: null };
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
+      if (!("say" in notice)) return drop();
+      const words = notice.say;
+      const now = Date.now();
+      return this.#s.transaction(() => {
+        if (late(now)) return drop();
+        const hour = Math.floor(now / HOUR);
+        if (sent("summary", kept.repo_id, hour) > 0) return { hold: (hour + 1) * HOUR };
+        this.#letGo(row, words, { hour, repo_id: kept.repo_id, kind: "summary" });
+        return "send" as const;
+      });
+    }
+    const notice = await watchListOf(this.#b.env, tenant, dest);
+    if ("hold" in notice) return { hold: null };
+    if (!("say" in notice)) return drop();
+    const words = notice.say;
+    return this.#s.transaction(() => {
+      if (late(Date.now())) return drop();
+      this.#letGo(row, words);
+      return "send" as const;
+    });
+  }
+
+  /** Counted in the hour it is let go in (a list is not), with the words it is let go with: one step, within the caller's. */
+  #letGo(row: Row, words: string, counted?: { hour: number; repo_id: number; kind: "one" | "summary" }): void {
+    if (counted) this.#s.sql.exec("INSERT OR REPLACE INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, ?, ?)", row.idem, counted.hour, counted.repo_id, counted.kind);
+    this.#s.sql.exec("UPDATE outbox SET text = ? WHERE idem = ? AND status = 'pending'", words, row.idem);
   }
 }

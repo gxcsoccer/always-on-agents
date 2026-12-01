@@ -205,7 +205,7 @@ export class BrainAgent extends DurableObject<Env> {
       sawOutside: (runId) => this.#runner.sawOutside(runId),
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
-      watchGate: (row) => this.#watch.gate(row),
+      watchGate: (row, window) => this.#watch.gate(row, window),
       // Built after this part: read when it is used.
       get requests() {
         return brain.#requests;

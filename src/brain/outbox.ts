@@ -82,7 +82,7 @@ export interface OutboxHost {
   /** Requests that wait: whether a message may go out, and how the request it answers ended. */
   readonly requests: Pick<Requests, "stampGuards" | "gate" | "endRequest" | "sessionKeyOf" | "readsOf" | "shown">;
   /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
-  watchGate(row: Row): Promise<"send" | "void" | { hold: number | null }>;
+  watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
 }
 
 /**
@@ -265,10 +265,9 @@ export class Outbox implements Wakes {
             aside.add(Number(row.id));
             continue;
           }
-          // (As any other words: one whose attempt may have arrived, past the time the channel drops a repeat, is not sent again.)
-          const window = dedupeWindow(JSON.parse(row.target) as Target);
-          const stale = Boolean(row.uncertain) && window !== undefined && row.first_attempt_at != null && Date.now() - row.first_attempt_at >= window;
-          const how = stale ? "void" : await this.#b.watchGate(row);
+          // (As any other words: one whose attempt may have arrived, past the time the channel drops a repeat, is not sent
+          // again. Judged there, by the clock as it is let go: see Watch.gate.)
+          const how = await this.#b.watchGate(row, dedupeWindow(JSON.parse(row.target) as Target));
           if (how === "void") this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", row.uncertain ? "unverified" : "void", row.id);
           else if (how !== "send") {
             this.#s.sql.exec("UPDATE outbox SET next_at = ? WHERE id = ? AND status = 'pending'", how.hold ?? Date.now() + HELD_LONG_MS, row.id);
