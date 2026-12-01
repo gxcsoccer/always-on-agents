@@ -256,7 +256,7 @@ export function isSettled(result: unknown): result is Settled {
 
 export function isWaiting(result: unknown): result is Waiting {
   const w = (result as Waiting | null)?.waiting;
-  return typeof w === "object" && w !== null && [w.on, w.subject, w.condition].every((each) => typeof each === "string" && each !== "") && (w.interaction === undefined || (typeof w.interaction === "string" && w.interaction !== "")) && Number.isFinite(w.generation) && Number.isFinite(w.until) && typeof w.request === "object" && w.request !== null && (w.privately === undefined || typeof w.privately === "boolean" || w.privately === "here");
+  return typeof w === "object" && w !== null && [w.on, w.subject, w.condition].every((each) => typeof each === "string" && each !== "") && (w.interaction === undefined || (typeof w.interaction === "string" && w.interaction !== "")) && Number.isFinite(w.generation) && Number.isFinite(w.until) && typeof w.request === "object" && w.request !== null && (w.privately === undefined || typeof w.privately === "boolean");
 }
 
 /**

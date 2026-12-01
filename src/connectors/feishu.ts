@@ -835,9 +835,9 @@ export function asideFeishu(origin: Record<string, string>, person: string, from
   const { app_id: appId, chat_id: chatId } = from.address;
   if (from.connector !== "feishu" || !chatId || !appId || appId !== origin.app_id || !person) return undefined;
   // Feishu shows a card to one member of a chat only in the chat itself, not inside a topic: there it goes to them directly.
-  if (from.address.thread === "1") return undefined;
-  // (Their own chat with the agent, where nothing they are sent is seen by anyone else: that chat itself.)
-  if (!from.address.message_id) return from;
+  // Only where the address says it is a plain message in a chat (the message it was, and no topic): where it does not
+  // say, it is not known to be such a place, and it goes to them directly.
+  if (from.address.thread === "1" || !from.address.message_id) return undefined;
   return { connector: "feishu", address: { app_id: appId, chat_id: chatId, visible_to: person } };
 }
 

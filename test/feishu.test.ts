@@ -475,6 +475,10 @@ describe("showing something to one member of a chat", () => {
     const origin = { app_id: "cli_test", tenant_key: "t" };
     expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1" } })).toEqual({ connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", visible_to: "ou_alice" } });
     expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1", message_id: "om_1", thread: "1" } })).toBeUndefined();
+    // Where the address does not say it is a plain message in a chat (no message it was written as, which a group's
+    // has; a topic would say so): not known to be a place that can show it to one member, so it goes to them directly
+    // (review of 7f6c5e7, 2). Never the address itself: an address of that shape may be a group's.
+    expect(asideFeishu(origin, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1" } })).toBeUndefined();
     // Not for another app's chat, nor without knowing whom.
     expect(asideFeishu({ app_id: "cli_other", tenant_key: "t" }, "ou_alice", { connector: "feishu", address: { app_id: "cli_test", chat_id: "oc_1" } })).toBeUndefined();
   });
