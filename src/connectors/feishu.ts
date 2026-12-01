@@ -24,7 +24,7 @@ import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } fr
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
-import { allowListening, chatEvent, listenedChats, offPressed, turnOff, turnOn, wordsOff } from "./feishu-ambient";
+import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
 import { listeningCommand } from "../brain/side-chat";
 import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
@@ -207,16 +207,9 @@ export async function handleFeishuWebhook(request: Request, env: Env, appId: str
 export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?: (work: Promise<unknown>) => void): Promise<unknown> {
   // A button pressed on one of the agent's cards. Feishu shows what we return as a toast.
   if (body.header?.event_type === "card.action.trigger") {
-    // The off button on a card that announced recording: anyone in that chat may press it.
-    // (Telling that whoever pressed is in the group can take a while in a large one; Feishu wants an
-    // answer within three seconds: past two, they are told it is under way, and it goes on.)
-    if (body.event?.action?.value?.aoa === "record_off") {
-      const deciding = offPressed(env, app, body).catch(() => ({ type: "error" as const, content: "没能关闭群聊记录，请再点一次" }));
-      const toast = defer ? await Promise.race([deciding, new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await deciding;
-      if (toast !== "slow") return { toast };
-      defer?.(deciding);
-      return { toast: { type: "warning", content: "正在关闭群聊记录，关好后群里会有一条消息" } };
-    }
+    // The off button on a card that announced recording, from before it was stopped only by an admin:
+    // it changes nothing, and says so.
+    if (body.event?.action?.value?.aoa === "record_off") return { toast: { type: "info", content: "群聊记录现在只能由管理员在后台关闭。" } };
     // A choice on a card another connector had shown: a signed action of its own, handed to that
     // connector with who pressed. It is not a message, starts no run and reaches no model; and it
     // is never taken for an answer to an approval question (told apart before anything else, by
@@ -267,12 +260,6 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   if (happened !== undefined) return happened;
   const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
-  // A member's fixed words to stop recording, to the agent: off in the registry first, under the generation
-  // they arrived under (see wordsOff); the chat's Brain is told what came of it, and answers.
-  if (!normalized.hear && normalized.scope.kind === "chat" && normalized.event.data?.listening_words === "off") {
-    const writtenAt = normalized.event.data.written_at;
-    normalized.event.data = { ...normalized.event.data, listening_stop: await wordsOff(env, app.app_id, normalized.scope.id, normalized.event.source_id, typeof writtenAt === "number" ? writtenAt : undefined) };
-  }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
   // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.
   if (normalized.hear) return { ...(await brain.hear(normalized.event)), scope: scopeName(normalized.scope) };

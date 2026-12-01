@@ -11,10 +11,11 @@
 //   4. Ann mentions the agent and asks what was just said: the model reads it back and answers
 //   4b. Bob replies to that answer without mentioning the agent: taken as addressed, and answered
 //   5. Bob takes his message back: its words are gone
-//   6. Ann says "关闭群聊记录": off in the registry and in the chat, answered in fixed words, no model called
+//   6. Ann says "关闭群聊记录": answered in fixed words that only an admin can, no model called, still on;
+//      the operator turns it off: off in the registry and in the chat
 //   7. what Bob says after that is not kept
 //   8. the operator makes it the default; the bot is added to another group: on there by itself, on a card
-//   9. Bob presses the card's off button: off there
+//   9. that card has no off button
 import { spawn } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -142,8 +143,8 @@ try {
   step("turns listening on in the chat, having listed its members", on.status === 200 && on.body.gen === 1 && on.body.members === 2, on);
 
   // 2. The chat is told, in fixed words.
-  const told = await until("the chat to be told", async () => feishu.sent.find((each) => /stop recording|关闭群聊记录/.test(each.text ?? "")));
-  step("tells the chat that listening is on, for how long, and how to turn it off", /24/.test(told.text), told);
+  const told = await until("the chat to be told", async () => feishu.sent.find((each) => /群聊记录已开启|Recording is on/.test(each.text ?? "")));
+  step("tells the chat that listening is on, for how long, and to ask an admin to turn it off", /24/.test(told.text) && /管理员|admin/.test(told.text), told);
 
   // 3. Bob says something without mentioning the agent: kept apart, nothing waits, no model is called.
   const heard = await deliver("im.message.receive_v1", groupMessage("ou_bob", "评审改到周四下午三点", { id: "om_bob_1" }));
@@ -173,12 +174,14 @@ try {
   // (Ann's "好" stays: only Bob's own message was taken back.)
   step("empties a message that was taken back, and only that one", (await scope()).heard?.with_words === 1, (await scope()).heard);
 
-  // 6. Ann turns it off with the fixed words: no model.
+  // 6. Ann asks for it off with the fixed words: only an admin can, so nothing changes; then the operator does.
   const callsBefore = model.calls;
   await deliver("im.message.receive_v1", groupMessage("ou_ann", "关闭群聊记录", { mention: true }));
-  const off = await until("the off answer", async () => feishu.sent.find((each) => /群聊记录已关闭/.test(each.text ?? "")));
-  step("answers the fixed words in fixed words", Boolean(off));
+  const adminOnly = await until("the fixed answer", async () => feishu.sent.find((each) => /只能由管理员在后台关闭/.test(each.text ?? "")));
+  step("answers the fixed words in fixed words: only an admin can", Boolean(adminOnly));
   step("calls no model for them", model.calls === callsBefore, { calls: model.calls, before: callsBefore });
+  step("is still on", (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body.on === true);
+  step("the operator turns it off", (await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: false })).status === 200);
   const registered = await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`);
   step("is off in the registry, under a new generation", registered.body.on === false && registered.body.gen === 2, registered.body);
 
@@ -195,13 +198,10 @@ try {
   const other = await admin("GET", `feishu-apps/${APP}/chats/${OTHER}/ambient`);
   step("turns it on by itself in a group the bot is added to", other.body.on === true && other.body.by === "(default)", other.body);
   const card = feishu.sent.find((each) => each.chat === OTHER && each.type === "interactive");
-  step("tells that group on a card with an off button", Boolean(card) && /record_off/.test(card.text), card);
+  step("tells that group on a card", Boolean(card), card);
 
-  // 9. Bob presses the card's off button.
-  const word = JSON.parse(card.text).elements.flatMap((each) => each.actions ?? []).find((each) => each.value?.aoa === "record_off").value;
-  const pressed = await deliver("card.action.trigger", { operator: { open_id: "ou_bob", tenant_key: "tk" }, action: { value: word }, context: { open_chat_id: OTHER } });
-  step("the button turns it off for a member, and says so", /已关闭/.test(pressed.body.toast?.content ?? ""), pressed.body);
-  step("off in the registry", (await admin("GET", `feishu-apps/${APP}/chats/${OTHER}/ambient`)).body.on === false);
+  // 9. The card has no off button: recording is turned off only by an admin.
+  step("the card has no off button", !/record_off/.test(card.text), card);
 } catch (err) {
   failures += 1;
   console.log(`✗ ${err.message}\n--- wrangler dev said (last 3000 characters) ---\n${devLog.slice(-3000)}`);

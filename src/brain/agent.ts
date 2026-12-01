@@ -269,6 +269,10 @@ export class BrainAgent extends DurableObject<Env> {
     if (event.data && "offered" in event.data) event = { ...event, data: Object.fromEntries(Object.entries(event.data).filter(([key]) => key !== "offered")) };
     const offered = event.kind === "message" ? await offeredFor(this.env, event) : [];
     if (offered.length > 0) event = { ...event, data: { ...event.data, offered } };
+    // Words to stop recording are taken up as those words alone: kept as consumed with the message itself, so
+    // that whatever reads what people said around a question, in either order, leaves them out (see
+    // Revisions.reconcile).
+    if (this.#stopWords(event)) event = { ...event, data: { ...event.data, consumed: "listening" } };
     // In a chat with threads, a reply that names an open question's code belongs with that
     // question, wherever in the chat it was typed. The connector says when this applies.
     // A message written in reply to one of the agent's questions answers that question.
@@ -448,10 +452,7 @@ export class BrainAgent extends DurableObject<Env> {
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
     if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
     const data = event.data ?? {};
-    // Words to stop that the connector settled already are that, whatever came of them (recording ended, found off,
-    // left on, never turned on), and whatever else they were taken for since, a reply to a question say: so that
-    // they are taken up once, and answered.
-    if (data.listening_words === "off" && settledStop(data.listening_stop)) return "off";
+    if (this.#stopWords(event)) return "off";
     if (this.#side.state() === undefined) return undefined;
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
@@ -459,22 +460,23 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /**
-   * Answers a member's fixed words about listening, in the system's own words, with how it stands: as this
-   * Brain was told, or as the connector found it as it settled the words (`listening_stop`, see wordsOff),
-   * whichever is of the later generation. Turning off is never done here: said to have been done only where
-   * the words ended the very generation it stands under.
+   * Whether a message is a member's words to stop recording, mentioning the agent, as its connector found them
+   * in their own ordinary words: answered wherever they are said (a chat never recorded in, a reply to a
+   * question), that they change nothing and only an admin can. Not where they did not mention it.
+   */
+  #stopWords(event: InboundEvent): boolean {
+    return this.#store.scope().kind === "chat" && event.kind === "message" && this.#isDecider(event.principal, event.source) && event.data?.listening_words === "off" && event.data.replied_to_agent === undefined;
+  }
+
+  /**
+   * Answers a member's fixed words about listening, in the system's own words: how it stands, or, to words
+   * to stop it, that only an admin can. Nothing is changed by them.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
-    const local = this.#side.state();
-    const settled = settledStop(event.data?.listening_stop);
-    const stands = settled && (!local || settled.gen > local.gen) ? settled : (local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS });
-    const ended = command === "off" && settled?.ended === true && settled.gen === stands.gen;
-    const zh = this.#speaksChinese();
-    const answerAt = event.reply_to ?? local?.place;
-    if (ended) this.#store.audit(event.principal.id, "listening.off", { gen: stands.gen });
-    // (Said to be off in the chat itself with the same line as the chat is told, where it was told of recording; in a topic, there.)
-    const idem = !ended ? `listening:said:${event.source}:${event.source_id}` : event.session_key === "chat" ? `listening:${stands.gen}:off` : `listening:${stands.gen}:off:${event.source}:${event.source_id}`;
-    if (answerAt) this.#sayFixed(idem, answerAt, listeningLine(ended ? "off" : stands.on ? "isOn" : "isOff", zh, stands.retention_ms));
+    // (Never told of recording here: not on, as far as this chat goes.)
+    const state: Listening = this.#side.state() ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS };
+    const answerAt = event.reply_to ?? state.place;
+    if (answerAt) this.#sayFixed(`listening:said:${event.source}:${event.source_id}`, answerAt, listeningLine(command === "off" ? "adminOnly" : state.on ? "isOn" : "isOff", this.#speaksChinese(), state.retention_ms));
     await this.#wakeBy(Date.now());
   }
 
@@ -965,9 +967,3 @@ export class BrainAgent extends DurableObject<Env> {
 
 export { messageText };
 export { readDecision, readTiedDecision, wantsStanding } from "./approval";
-
-/** How recording stood as a member's stop words were settled by the chat's connector (see wordsOff), where the event says so. */
-function settledStop(value: unknown): { on: boolean; gen: number; retention_ms: number; ended: boolean } | undefined {
-  const each = value as Record<string, unknown> | null | undefined;
-  return typeof each?.on === "boolean" && Number.isInteger(each.gen) && Number.isInteger(each.retention_ms) && typeof each.ended === "boolean" ? (each as { on: boolean; gen: number; retention_ms: number; ended: boolean }) : undefined;
-}

@@ -32,7 +32,7 @@ const NONCE = process.env.LAB_MARK ?? randomBytes(3).toString("hex");
 // restricted), LAB_MANUAL=1: the person writes each message in the group by hand, as told, and this waits.
 const MANUAL = process.env.LAB_MANUAL === "1";
 // LAB_SCENARIO=default: recording on by default for the app, checked by the person taking the bot out of the
-// test group and adding it back, then pressing the card's off button. Always with backfill off: the app's bot
+// test group and adding it back, then the operator turning it off (the card has no off button). Always with backfill off: the app's bot
 // may be in other, real groups, and none of them is to be touched.
 const SCENARIO = process.env.LAB_SCENARIO ?? "main";
 
@@ -123,11 +123,10 @@ try {
     console.log("  → 请把机器人移出测试群，再把它拉回来（群设置 → 群机器人）");
     const on = await until("recording to be turned on as the bot is added back", async () => { const got = (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body; return got.on === true && got; }, 15 * 60_000);
     step("turns it on by itself as the bot is added to the group", on.by === "(default)", on);
-    const card = await until("the card in the group", async () => messages().find((each) => each.fromBot && /群聊记录已开启|Recording is on|record_off|关闭群聊记录/.test(each.text)));
-    step("tells the group on a card", Boolean(card), card);
-    console.log("  → 请在测试群里点卡片上的「关闭群聊记录 · Stop recording」按钮");
-    const off = await until("the button to turn it off", async () => (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body.on === false, 15 * 60_000);
-    step("the button turns it off", off);
+    const card = await until("the card in the group", async () => messages().find((each) => each.fromBot && /群聊记录已开启|Recording is on/.test(each.text)));
+    step("tells the group on a card, with no off button", Boolean(card) && !/record_off/.test(card.text), card);
+    const off = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: false });
+    step("the operator turns it off", off.status === 200, off.body);
     const said = await until("the group to be told it is off", async () => messages().find((each) => each.fromBot && /群聊记录已关闭|Recording is off/.test(each.text)));
     step("and the group is told so", Boolean(said));
     throw Object.assign(new Error("done"), { done: true });
@@ -136,7 +135,7 @@ try {
   const on = await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: true, retention_hours: 1 });
   step("turns listening on: Feishu says the group is the organisation's own, the bot is in it, and lists its members", on.status === 200 && on.body.members > 0, on.body);
   if (on.status !== 200) throw new Error("listening could not be turned on; nothing further can be checked");
-  const announced = await until("the announcement in the group", async () => messages().find((each) => /关闭群聊记录|stop recording/.test(each.text)));
+  const announced = await until("the announcement in the group", async () => messages().find((each) => /群聊记录已开启|Recording is on/.test(each.text)));
   step("the group is told, in fixed words", Boolean(announced));
 
   const before = (await scope()).heard?.with_words ?? 0;
@@ -159,8 +158,9 @@ try {
 
   const calls = model.calls;
   await mention("关闭群聊记录");
-  const off = await until("the off answer", async () => messages().find((each) => each.fromBot && each.text.includes("群聊记录已关闭")));
-  step("the fixed words turn it off and are answered, with no model called", Boolean(off) && model.calls === calls, { calls: model.calls, before: calls });
+  const adminOnly = await until("the fixed answer", async () => messages().find((each) => each.fromBot && each.text.includes("只能由管理员在后台关闭")));
+  step("the fixed words are answered that only an admin can, with no model called, and it stays on", Boolean(adminOnly) && model.calls === calls && (await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`)).body.on === true, { calls: model.calls, before: calls });
+  step("the operator turns it off", (await admin("POST", `feishu-apps/${APP}/chats/${CHAT}/ambient`, { on: false })).status === 200);
   const registeredOff = await admin("GET", `feishu-apps/${APP}/chats/${CHAT}/ambient`);
   step("off in the registry", registeredOff.body.on === false, registeredOff.body);
 

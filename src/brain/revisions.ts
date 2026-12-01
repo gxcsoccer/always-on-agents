@@ -90,11 +90,14 @@ export class Revisions {
   /**
    * Brings a set of messages up to date with what their sources say now. A message whose comment
    * was edited is dropped when the edit has arrived as a message of its own; if the edit is known
-   * of but has not arrived, the set is unresolved and nothing should be approved on it.
+   * of but has not arrived, the set is unresolved and nothing should be approved on it. A message
+   * taken up by the system's own fixed words is dropped: it said nothing else.
    */
   reconcile(events: InboxRow[]): { events: InboxRow[]; unresolved: boolean } {
     let unresolved = false;
     const current = events.filter((event) => {
+      // Taken up by the system's own fixed words (see BrainAgent.ingest): it says nothing about anything else.
+      if ((JSON.parse(event.data ?? "{}") as { consumed?: unknown }).consumed !== undefined) return false;
       const standing = this.standing(event);
       // A deleted comment says nothing any more, for or against. Nor does one edited into
       // something that is not for the agent: no new message will come to replace it.
