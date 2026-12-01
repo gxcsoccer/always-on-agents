@@ -461,13 +461,14 @@ export class BrainAgent extends DurableObject<Env> {
   /**
    * Answers a member's fixed words about listening, in the system's own words, with how it stands: as this
    * Brain was told, or as the connector found it as it settled the words (`listening_stop`, see wordsOff),
-   * whichever is of the later generation. Turning off is never done here: said to have been done only where
+   * whichever is of the later generation; of the same, the connector's, read from the registry then (a
+   * retention changed since this Brain was told, say). Turning off is never done here: said to have been done only where
    * the words ended the very generation it stands under.
    */
   async #listeningSaid(command: "off" | "status", event: InboundEvent): Promise<void> {
     const local = this.#side.state();
     const settled = settledStop(event.data?.listening_stop);
-    const stands = settled && (!local || settled.gen > local.gen) ? settled : (local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS });
+    const stands = settled && (!local || settled.gen >= local.gen) ? settled : (local ?? { on: false, gen: 0, retention_ms: AMBIENT_RETENTION_MS });
     const ended = command === "off" && settled?.ended === true && settled.gen === stands.gen;
     const zh = this.#speaksChinese();
     const answerAt = event.reply_to ?? local?.place;

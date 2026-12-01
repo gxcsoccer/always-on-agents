@@ -146,6 +146,14 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(await rows(stub, "SELECT idem FROM outbox WHERE idem LIKE 'listening:%:off%'")).toEqual([]);
   });
 
+  it("answers stop words with the retention they were settled under, where that is the generation it was told of: changed since it was told", async () => {
+    const { stub, app, gen } = await listening();
+    await stub.ingest(message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off", listening_stop: { on: true, gen, retention_ms: 72 * 3_600_000, ended: false } } }));
+    await wake(stub);
+    const said = await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'listening:said:%'");
+    expect(said.map((each: any) => String(each.text))).toEqual([expect.stringMatching(/保留 72 小时/)]);
+  });
+
   it("does not turn itself off on the words alone: the connector, going by the registry, decides that (#179)", async () => {
     const { stub, app, chat, gen } = await listening();
     await stub.ingest(message("关闭群聊记录", { session_key: "chat", user: "ou_bob", data: { group: true, origin: { app_id: app, tenant_key: "t" }, listening_words: "off" } }));
