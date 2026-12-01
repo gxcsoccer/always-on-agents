@@ -3877,14 +3877,16 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect(named).toMatchObject({ kind: "bound" });
     // Lent theirs before on a message of theirs naming it (kept with the earlier work, by its reference): that message
     // names it still, and it is lent on that one (review of 9ac9218, 2).
-    const inherited = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 102 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
+    const inherited = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
     expect(inherited).toMatchObject({ kind: "bound", record: { repo: PRIVATE, ref: 3 } });
-    // A repository of that name that is another now (by GitHub's number for it): that message named the one before, and
-    // it has to be named again (review of b3738f3, 1).
-    const replaced = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3, id: 999 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
-    expect(replaced).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
-    // (Nor one kept without its number.)
-    expect(await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: { ...handedEarlier, handed: { on: [{ repo: PRIVATE, ref: 3 }] } }, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }))).toMatchObject({ kind: "refused" });
+    // Whether it may be read with theirs is asked of GitHub as them at every use: once they can no longer see it (whatever
+    // the name now means), nothing is lent for it.
+    const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), repo: PRIVATE };
+    const record = (inherited as { record: PersonLend }).record;
+    expect(await lentToken(env as any, record, work)).toMatch(/^ghu_/);
+    world.hiddenFrom.add(`${PRIVATE}:${ann.account}`);
+    expect(await lentToken(env as any, record, work)).toBeUndefined();
+    world.hiddenFrom.clear();
   });
 
   it("prepares going on from work handed over before what it is on was kept by what it was lent: as lent; and refuses where that cannot be told (review of b3738f3, 2)", async () => {

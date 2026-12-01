@@ -120,13 +120,13 @@ export function handedOf(about: Parameters<typeof lendForStart>[1], prepared: Pr
   return { on };
 }
 
-type On = { repo: string; ref?: number; id?: number };
-/** What a person's lend was lent for: each repository, with the message it was lent on and GitHub's number for it. */
-const lentOn = (lend: PersonLend): On[] => [{ repo: lend.repo, ref: lend.ref, id: lend.repo_id }, ...(lend.v === 2 ? (lend.others ?? []).map((each) => ({ repo: each.repo, ref: each.ref, id: each.repo_id })) : [])];
+type On = { repo: string; ref?: number };
+/** What a person's lend was lent for: each repository, with the message it was lent on. */
+const lentOn = (lend: PersonLend): On[] => [{ repo: lend.repo, ref: lend.ref }, ...(lend.v === 2 ? (lend.others ?? []).map((each) => ({ repo: each.repo, ref: each.ref })) : [])];
 
 /**
  * What the work something goes on from is on (each repository, with the asker's message it was lent their authorisation
- * on and GitHub's number for it, where it was), and whether it read with the asker's: the one place that is read. As
+ * on, where it was), and whether it read with the asker's: the one place that is read. As
  * kept with it as it was handed over; for work handed over before that was kept, by what it was bound to (a person's
  * lend: lent, on what that was lent for; a chat's link: on its repository; nothing: on nothing, and read as anyone would).
  * Bound to something that cannot be read as either: "unknown", and nothing is started.
@@ -138,7 +138,7 @@ function earlierOf(earlier: Handed | undefined): { on: On[]; lent: boolean } | "
   if (lend !== undefined && !person && !chat) return "unknown";
   const on = (earlier?.handed as { on?: unknown } | null)?.on;
   if (on === undefined) return { on: person ? lentOn(person) : chat ? [{ repo: chat.repo }] : [], lent: person !== undefined };
-  const valid = Array.isArray(on) && on.every((each) => typeof each?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(each.repo) && (each.ref === undefined || Number.isSafeInteger(each.ref)) && (each.id === undefined || Number.isSafeInteger(each.id)));
+  const valid = Array.isArray(on) && on.every((each) => typeof each?.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(each.repo) && (each.ref === undefined || Number.isSafeInteger(each.ref)));
   return valid ? { on: on as On[], lent: person !== undefined } : "unknown";
 }
 
@@ -211,7 +211,9 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repositories are the person's to say: each named whole in their own words.
   const said = [...actor.said, ...actor.recent];
-  const named: ({ ref: number } | undefined)[] = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)));
+  // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
+  // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
+  const named: ({ ref: number } | undefined)[] = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
@@ -249,12 +251,6 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   if (looked.every((each) => each === "open")) return ORDINARY;
   // Every one that would be lent the person's authorisation is one their own words name: a message of theirs, by its
   // reference, is what it is lent on (going on from earlier work, said which, so that they can be asked for just those).
-  // (A message of theirs that named it before, for earlier work: only of that very repository, by GitHub's number for it.
-  // One of that name that has taken its place has to be named anew.)
-  for (const [at, each] of looked.entries()) {
-    const before = typeof each === "object" ? inherited?.find((one) => one.repo === each.repo && one.id === each.id) : undefined;
-    if (named[at] === undefined && before?.ref !== undefined) named[at] = { ref: before.ref };
-  }
   const unnamed = repos.filter((_repo, at) => typeof looked[at] === "object" && named[at] === undefined);
   if (unnamed.length > 0) return refused(`to go on from that earlier piece of work it has to read ${unnamed.join(", ")} with the asker's own GitHub authorisation, and they have not named ${unnamed.length > 1 ? "these" : "it"} themselves here; nothing was started. Ask them to say ${unnamed.length > 1 ? "each one" : "it"} (as owner/name or by its address), then hand it over again`);
   // Then how the person's own authorisation stands, which has nothing to do with which repositories they named.
