@@ -17,7 +17,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -149,6 +149,7 @@ export class BrainAgent extends DurableObject<Env> {
       stillStands: (event) => this.#revisions.stillStands(event),
       reminders: this.#reminders,
       toolsOf,
+      toolsOn: (connector: string) => toolsOn(this.env, connector),
       wanted: (source, kind) => wanted(this.env, source, kind),
       guidance,
       shows: (target) => shows(this.#store.scope(), target),
@@ -188,6 +189,7 @@ export class BrainAgent extends DurableObject<Env> {
       charged: (call) => this.#runner.charged(call),
       sideChat: this.#side,
       toolsOf,
+      toolsOn: (connector: string) => toolsOn(this.env, connector),
       direct,
       workers,
       workStands: (work) => this.#workStands(work),

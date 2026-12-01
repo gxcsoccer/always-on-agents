@@ -486,6 +486,61 @@ describe("handing work to Doubao Work", () => {
     expect((await work()).map((each) => each.state)).toEqual(["done", "open"]);
   });
 
+  it("is offered to nobody, and answers nothing of its own, while the deployment has it turned off", async () => {
+    await pair();
+    const eve = someone();
+    (env as any).CONNECTORS_OFF = "github, doubao";
+    try {
+      model.replies([say("")]);
+      await eve.says("让豆包调研 A");
+      expect(workersOffered(modelCalls[0])).not.toContain("doubao");
+      expect((await (exports as any).default.fetch(new Request("https://agent.test/v1/doubao/oauth/callback?state=x&code=y"))).status).toBe(404);
+      // What a connector turned off brought in is not taken up.
+      const { wanted } = await import("../src/connectors");
+      expect(wanted(env as any, "github", "message")).toBe(false);
+      expect(wanted(env as any, "feishu", "message")).toBe(true);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+    // Turned on again: offered as before.
+    model.replies([say("")]);
+    await eve.says("让豆包调研 B");
+    expect(workersOffered(modelCalls.at(-1))).toContain("doubao");
+  });
+
+  it("still brings back what was handed over before it was turned off, and gives it to the person", async () => {
+    await pair();
+    const gus = someone();
+    const session = await handsOver(gus, "调研 C");
+    (env as any).CONNECTORS_OFF = "doubao";
+    try {
+      doubaoReplies(session, "C 的结论。");
+      model.replies([call("send_message", { text: "C 的结论。" })], [say("")]);
+      await gus.later();
+      expect(gus.heard().at(-1)).toBe("C 的结论。");
+      expect(await rowsOf(gus.stub, "SELECT state FROM work")).toEqual([{ state: "done" }]);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+  });
+
+  it("is not offered, nor taken, for a message that came in while it was on and is taken up after it was turned off", async () => {
+    await pair();
+    const fay = someone();
+    await fay.stub.ingest(fay.event("让豆包调研 A"));
+    (env as any).CONNECTORS_OFF = "doubao";
+    try {
+      model.replies([call("hand_over", { worker: "doubao", title: "调研", brief: "调研 A", continue_from: null, repository: null, replaces: null })], [say("")]);
+      await fay.quiet();
+      expect(workersOffered(modelCalls[0])).not.toContain("doubao");
+      expect(JSON.stringify(toolOutputs(modelCalls[1]))).toContain("no worker");
+      expect(fay.cards()).toEqual([]);
+      expect(await fay.requests()).toEqual([]);
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+  });
+
   it("is handed work through the one tool for all workers: something new, a follow-up by the id of the piece it follows, its standing and its end", async () => {
     await pair();
     const cy = someone();

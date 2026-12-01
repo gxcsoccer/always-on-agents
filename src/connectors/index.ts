@@ -10,7 +10,10 @@ import { TOOLS } from "../brain/tools";
 import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
 import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
+import { isOn } from "./off";
 import { DeliveryVoid } from "./types";
+
+export { isOn };
 
 export type * from "./types";
 export { DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, isSettled, isWaiting, markOf } from "./types";
@@ -47,9 +50,16 @@ export function trusts(source: string): boolean {
   return trusted.has(source);
 }
 
+
+/** The tools of a connector (and of those plugged into it) whose own connector is on now. */
+export function toolsOn(env: Env, name: string): ConnectorTool[] {
+  return [...(isOn(env, name) ? (byName.get(name)?.tools ?? []) : []), ...serving(name).filter((each) => isOn(env, each.name)).flatMap((each) => each.tools ?? [])];
+}
+
 /** Whether an event that waits is still to be taken up, as its connector says now (see Connector.wanted). */
 export function wanted(env: Env, source: string, kind: string): boolean {
-  return byName.get(source)?.wanted?.(env, { kind }) ?? true;
+  // (Nothing a connector turned off brought in is taken up.)
+  return isOn(env, source) && (byName.get(source)?.wanted?.(env, { kind }) ?? true);
 }
 
 /**
@@ -88,7 +98,7 @@ export async function offeredFor(env: Env, event: InboundEvent): Promise<string[
   const names: string[] = [];
   for (const each of serving(event.source)) {
     const own = new Set((each.tools ?? []).filter((tool) => tool.optional).map((tool) => tool.name));
-    if (own.size === 0 || !each.offers) continue;
+    if (own.size === 0 || !each.offers || !isOn(env, each.name)) continue;
     try {
       names.push(...(await each.offers(env, event)).filter((name) => own.has(name)));
     } catch {

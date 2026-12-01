@@ -80,6 +80,26 @@ describe("the Feishu long connection", () => {
     expect(await link.status()).toMatchObject({ events: 1 });
   });
 
+  it("does nothing on its watch while the deployment has the connector turned off, and connects again once it is on", async () => {
+    const feishu = fakeFeishu();
+    const { appId, link } = await linkedApp();
+    await link.ensure(appId, true);
+    (env as any).CONNECTORS_OFF = "feishu";
+    try {
+      await runDurableObjectAlarm(link);
+      expect(feishu.state.discoveries).toBe(0);
+      expect(await link.status()).toMatchObject({ connected: false });
+      // Still watching, so that turning it on again needs nothing more.
+      expect(await runInDurableObject(link, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm())).not.toBeNull();
+    } finally {
+      delete (env as any).CONNECTORS_OFF;
+    }
+    await runDurableObjectAlarm(link);
+    await feishu.waitFor(1);
+    expect(feishu.state.discoveries).toBe(1);
+    expect(await link.status()).toMatchObject({ connected: true });
+  });
+
   it("lets a group message that is for nobody here go before it is handled, and acknowledges it (#165)", async () => {
     const feishu = fakeFeishu();
     const { tenant, appId, link } = await linkedApp();
