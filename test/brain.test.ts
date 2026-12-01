@@ -1325,6 +1325,33 @@ describe("tasks and approvals", () => {
     expect(toolOutputs().at(-1)).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
   });
 
+  it("takes words to stop recording, written in reply to the question, as those words alone: consumed, never an answer, so a later approval goes through (#192)", async () => {
+    const { stub, id, code } = await taskAwaitingApproval();
+    const idem = `ask:${id}:1`;
+    await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE idem = ?", JSON.stringify({ subject: "feishu:message:om_card", holder: "" }), idem);
+    });
+    await stub.ingest(message("stop recording", { user: "bob", session_key: "chat", data: { group: true, route_by_code: true, replies_to: "feishu:message:om_card", listening_words: "off" } }));
+    await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")]);
+    await wake(stub);
+    expect(toolOutputs().at(-1)).toMatchObject({ ok: true, decision: "allow", decided_by: "bob" });
+  });
+
+  it("still takes an ordinary \"stop\" in reply to the question, not the fixed words, as refusing it", async () => {
+    const { stub, id, code } = await taskAwaitingApproval();
+    const idem = `ask:${id}:1`;
+    await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE outbox SET receipt = ? WHERE idem = ?", JSON.stringify({ subject: "feishu:message:om_card", holder: "" }), idem);
+    });
+    await stub.ingest(message("stop", { user: "bob", session_key: "chat", data: { group: true, route_by_code: true, replies_to: "feishu:message:om_card" } }));
+    await stub.ingest(message(`approve ${code}`, { user: "bob", session_key: "chat" }));
+    model.replies([call("answer_task", { task_id: id, decision: "allow", reason: "" })], [say("")], [say("")], [say("")]);
+    await wake(stub);
+    expect(toolOutputs().at(-1).error).toBeDefined();
+    expect(await answersSent(id)).toHaveLength(0);
+  });
+
   it("does not re-send an approval on record after another member refuses on the question itself", async () => {
     const { stub, id, code } = await taskAwaitingApproval();
     const idem = `ask:${id}:1`;

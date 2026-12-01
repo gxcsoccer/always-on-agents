@@ -269,14 +269,17 @@ export class BrainAgent extends DurableObject<Env> {
     if (event.data && "offered" in event.data) event = { ...event, data: Object.fromEntries(Object.entries(event.data).filter(([key]) => key !== "offered")) };
     const offered = event.kind === "message" ? await offeredFor(this.env, event) : [];
     if (offered.length > 0) event = { ...event, data: { ...event.data, offered } };
+    // Words to stop recording are taken up as those words alone, before anything makes them an answer to a
+    // question: consumed, they answer nothing, and nothing that reads answers sees them as one.
+    const stopWords = this.#stopWords(event);
     // In a chat with threads, a reply that names an open question's code belongs with that
     // question, wherever in the chat it was typed. The connector says when this applies.
     // A message written in reply to one of the agent's questions answers that question.
-    if (event.kind === "message" && typeof event.data?.replies_to === "string" && event.data.question === undefined) {
+    if (!stopWords && event.kind === "message" && typeof event.data?.replies_to === "string" && event.data.question === undefined) {
       const asked = this.#store.rows<{ idem: string }>("SELECT idem FROM outbox WHERE ask IS NOT NULL AND json_extract(receipt, '$.subject') = ?", event.data.replies_to)[0];
       if (asked) event = { ...event, data: { ...event.data, question: asked.idem } };
     }
-    if (event.kind === "message" && event.data?.route_by_code === true && event.text) {
+    if (!stopWords && event.kind === "message" && event.data?.route_by_code === true && event.text) {
       const pressed = typeof event.data.question === "string" ? event.data.question : undefined;
       const sessions = new Set(
         this.#store.rows<{ session_key: string; code: string | null; ask: string | null }>(
@@ -448,13 +451,20 @@ export class BrainAgent extends DurableObject<Env> {
   #listeningCommandIn(event: InboundEvent): "off" | "status" | undefined {
     if (this.#store.scope().kind !== "chat" || event.kind !== "message" || !this.#isDecider(event.principal, event.source)) return undefined;
     const data = event.data ?? {};
-    // Words to stop it, mentioning the agent, are answered wherever they are said (a chat never recorded in, a reply
-    // to a question): they change nothing, and only an admin can. Not where they did not mention it.
-    if (data.listening_words === "off" && data.replied_to_agent === undefined) return "off";
+    if (this.#stopWords(event)) return "off";
     if (this.#side.state() === undefined) return undefined;
     // (Nor a reply to one of the agent's answers that does not mention it: that is said to the answer, not the fixed words.)
     if (["card", "question", "reply_only", "routed_from", "about_question", "replied_to_agent"].some((key) => data[key] !== undefined)) return undefined;
     return data.listening_words === "off" || data.listening_words === "status" ? data.listening_words : undefined;
+  }
+
+  /**
+   * Whether a message is a member's words to stop recording, mentioning the agent, as its connector found them
+   * in their own ordinary words: answered wherever they are said (a chat never recorded in, a reply to a
+   * question), that they change nothing and only an admin can. Not where they did not mention it.
+   */
+  #stopWords(event: InboundEvent): boolean {
+    return this.#store.scope().kind === "chat" && event.kind === "message" && this.#isDecider(event.principal, event.source) && event.data?.listening_words === "off" && event.data.replied_to_agent === undefined;
   }
 
   /**
