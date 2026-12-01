@@ -62,13 +62,10 @@ export interface FeishuApp {
   ambient_default?: number;
   /** 1 if turning recording on in a chat posts a card there saying so. Off unless an operator turns it on. */
   ambient_announce?: number;
-  /** 1 if proactive replies are on in this app's recorded chats that were not set apart (the default), and since when, by the clock here. */
+  /** 1 if proactive replies are on in this app's recorded chats that were not set apart (the default). */
   ambient_speak?: number;
-  ambient_speak_since?: number | null;
   /** The app's scope for proactive replies; null for the built-in one. */
   ambient_goal?: string | null;
-  /** Goes up with every change of how proactive replies are set for the app. */
-  ambient_conf?: number;
 }
 
 /**
@@ -269,14 +266,12 @@ export class Registry extends DurableObject<Env> {
     this.#addColumn("chat_ambient", "conf INTEGER NOT NULL DEFAULT 0");
     // (1 for every generation from before the setting, all of which were announced on a card; each made since names it.)
     this.#addColumn("chat_ambient", "announce INTEGER NOT NULL DEFAULT 1");
-    this.#addColumn("feishu_apps", "ambient_speak_since INTEGER");
     // Proactive replies (#165 step 2): on by default for every app; set apart per chat (null: as the app has it).
-    // For apps there before this, from now: nothing heard before it is weighed.
-    if (this.#addColumn("feishu_apps", "ambient_speak INTEGER NOT NULL DEFAULT 1")) this.ctx.storage.sql.exec("UPDATE feishu_apps SET ambient_speak_since = ?", Date.now());
+    this.#addColumn("feishu_apps", "ambient_speak INTEGER NOT NULL DEFAULT 1");
     this.#addColumn("feishu_apps", "ambient_goal TEXT");
-    this.#addColumn("feishu_apps", "ambient_conf INTEGER NOT NULL DEFAULT 0");
     this.#addColumn("chat_ambient", "speak INTEGER");
-    this.#addColumn("chat_ambient", "speak_since INTEGER");
+    // (For chats there before this, from now: nothing heard before it is weighed.)
+    if (this.#addColumn("chat_ambient", "speak_since INTEGER")) this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak_since = ?", Date.now());
     this.#addColumn("chat_ambient", "goal TEXT");
     this.#addColumn("chat_ambient", "speak_conf INTEGER NOT NULL DEFAULT 0");
   }
@@ -434,21 +429,18 @@ export class Registry extends DurableObject<Env> {
     if (change.speakDefault !== undefined && typeof change.speakDefault !== "boolean") throw new Error("speak_default must be true or false");
     if (change.goal !== undefined && change.goal !== null && (typeof change.goal !== "string" || change.goal.length > AMBIENT_GOAL_MAX)) throw new Error(`goal must be text of at most ${AMBIENT_GOAL_MAX} characters, or null`);
     return this.ctx.storage.transactionSync(() => {
-      const was = this.ctx.storage.sql.exec<{ ambient_speak: number }>("SELECT ambient_speak FROM feishu_apps WHERE app_id = ?", appId).toArray()[0];
-      if (!was) return null;
-      const speak = change.speakDefault === undefined ? was.ambient_speak : change.speakDefault ? 1 : 0;
-      // (Turned on now: from now, for every chat that goes by it.)
-      const since = speak === 1 && was.ambient_speak !== 1 ? Date.now() : null;
+      const before = this.#inForce(appId);
       const row = this.ctx.storage.sql
         .exec<{ ambient_speak: number; ambient_goal: string | null }>(
-          "UPDATE feishu_apps SET ambient_speak = ?, ambient_speak_since = COALESCE(?, ambient_speak_since), ambient_goal = CASE WHEN ? THEN ? ELSE ambient_goal END, ambient_conf = ambient_conf + 1 WHERE app_id = ? RETURNING ambient_speak, ambient_goal",
-          speak,
-          since,
+          "UPDATE feishu_apps SET ambient_speak = COALESCE(?, ambient_speak), ambient_goal = CASE WHEN ? THEN ? ELSE ambient_goal END WHERE app_id = ? RETURNING ambient_speak, ambient_goal",
+          change.speakDefault === undefined ? null : change.speakDefault ? 1 : 0,
           change.goal !== undefined ? 1 : 0,
           change.goal ?? null,
           appId,
         )
         .toArray()[0];
+      if (!row) return null;
+      this.#settleSpeak(appId, before);
       return { speak_default: row.ambient_speak === 1, goal: row.ambient_goal };
     });
   }
@@ -459,15 +451,43 @@ export class Registry extends DurableObject<Env> {
    */
   async setChatSpeak(appId: string, chat: string, speak: boolean | null): Promise<AmbientConfig | null> {
     if (speak !== null && typeof speak !== "boolean") throw new Error("speak must be true, false or null");
-    const changed = this.ctx.storage.transactionSync(() => {
-      const before = this.#ambientConfig(appId, chat);
-      if (!before) return false;
-      this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak = ?, speak_conf = speak_conf + 1 WHERE app_id = ? AND chat = ?", speak === null ? null : speak ? 1 : 0, appId, chat);
-      // (Turned on now, by this: from now.)
-      if (!before.speak && this.#ambientConfig(appId, chat)?.speak) this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak_since = ? WHERE app_id = ? AND chat = ?", Date.now(), appId, chat);
-      return true;
+    return this.ctx.storage.transactionSync(() => {
+      const before = this.#inForce(appId, chat);
+      if (before.size === 0) return null;
+      this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak = ? WHERE app_id = ? AND chat = ?", speak === null ? null : speak ? 1 : 0, appId, chat);
+      this.#settleSpeak(appId, before);
+      return this.#ambientConfig(appId, chat);
     });
-    return changed ? this.#ambientConfig(appId, chat) : null;
+  }
+
+  /**
+   * How proactive replies are set in force, by chat (one, or every one of the app): on or off, and the scope.
+   * What everything derived from it (`speak_since`, `speak_conf`) follows: see #settleSpeak.
+   */
+  #inForce(appId: string, chat?: string): Map<string, { speak: boolean; goal: string | null }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ chat: string; speak: number | null; goal: string | null; ambient_speak: number; ambient_goal: string | null }>(
+        "SELECT c.chat, c.speak, c.goal, a.ambient_speak, a.ambient_goal FROM chat_ambient c JOIN feishu_apps a ON a.app_id = c.app_id WHERE c.app_id = ? AND (? IS NULL OR c.chat = ?)",
+        appId,
+        chat ?? null,
+        chat ?? null,
+      )
+      .toArray();
+    return new Map(rows.map((row) => [row.chat, { speak: (row.speak ?? row.ambient_speak) === 1, goal: row.goal ?? row.ambient_goal ?? null }]));
+  }
+
+  /**
+   * After a change of how proactive replies are set: in each chat where what is in force changed, a new version,
+   * and, where they are on now and were not, on from now. Nowhere else does anything derived change: setting the
+   * same again, or the same reached another way (its own setting, or the app's), is no change.
+   */
+  #settleSpeak(appId: string, before: Map<string, { speak: boolean; goal: string | null }>): void {
+    const after = this.#inForce(appId);
+    for (const [chat, was] of before) {
+      const now = after.get(chat);
+      if (!now || (now.speak === was.speak && now.goal === was.goal)) continue;
+      this.ctx.storage.sql.exec("UPDATE chat_ambient SET speak_conf = speak_conf + 1, speak_since = CASE WHEN ? THEN ? ELSE speak_since END WHERE app_id = ? AND chat = ?", now.speak && !was.speak ? 1 : 0, Date.now(), appId, chat);
+    }
   }
 
   /** How proactive replies stand in one chat, as in force now; null where recording was never turned on in it. */
@@ -476,26 +496,12 @@ export class Registry extends DurableObject<Env> {
   }
 
   #ambientConfig(appId: string, chat: string): AmbientConfig | null {
-    const row = this.ctx.storage.sql
-      .exec<Record<string, number | string | null>>(
-        "SELECT c.on_, c.gen, c.at, c.speak, c.speak_since, c.goal, c.speak_conf, a.ambient_speak, a.ambient_speak_since, a.ambient_goal, a.ambient_conf FROM chat_ambient c JOIN feishu_apps a ON a.app_id = c.app_id WHERE c.app_id = ? AND c.chat = ?",
-        appId,
-        chat,
-      )
-      .toArray()[0];
+    const row = this.ctx.storage.sql.exec<Record<string, number | string | null>>("SELECT on_, gen, at, speak_since, speak_conf FROM chat_ambient WHERE app_id = ? AND chat = ?", appId, chat).toArray()[0];
     if (!row) return null;
+    const set = this.#inForce(appId, chat).get(chat)!;
     const on = row.on_ === 1;
-    const own = row.speak === null ? null : row.speak === 1;
-    // From the latest of: this generation's turning on, this chat's turning proactive replies on, and the app's, where it goes by the app.
-    const since = Math.max(Number(row.at ?? 0), Number(row.speak_since ?? 0), own === null ? Number(row.ambient_speak_since ?? 0) : 0);
-    return {
-      on,
-      gen: Number(row.gen),
-      speak: on && (own ?? row.ambient_speak === 1),
-      since,
-      goal: (row.goal as string | null) ?? (row.ambient_goal as string | null) ?? null,
-      version: `${row.speak_conf}.${row.ambient_conf}`,
-    };
+    // From the later of this generation's turning on and proactive replies' last turning on (see #settleSpeak).
+    return { on, gen: Number(row.gen), speak: on && set.speak, since: Math.max(Number(row.at ?? 0), Number(row.speak_since ?? 0)), goal: set.goal, version: String(row.speak_conf) };
   }
 
   /** Whether turning recording on in this app's chats posts a card there. Null for an app that is not known. */

@@ -92,7 +92,8 @@ export const feishuConnector: Connector = {
       if (method !== "POST") return json({ error: "GET or POST" }, 405);
       const { on, retention_hours: hours, speak } = await body();
       // Proactive replies in this chat, apart from the app's default (null: as the app has it), on their own.
-      if (speak !== undefined && on === undefined && hours === undefined) {
+      if (speak !== undefined && (on !== undefined || hours !== undefined)) return json({ error: "speak goes on its own, not with on or retention_hours" }, 400);
+      if (speak !== undefined) {
         if (speak !== null && typeof speak !== "boolean") return json({ error: "speak must be true, false or null" }, 400);
         const now = await registry(env).setChatSpeak(path[1], path[3], speak);
         return now === null ? json({ error: "recording was never turned on in this chat" }, 404) : json({ speak: now.speak, speak_since: now.since, goal: now.goal });

@@ -73,6 +73,7 @@ describe("proactive replies, as set from the admin side", () => {
   it("take the app's scope where a chat has none of its own, and a new version as it changes", async () => {
     const { app, chat } = await recorded();
     const was = await registry().ambientConfig(app, chat);
+    await new Promise((resolve) => setTimeout(resolve, 5));
     expect((await admin("POST", ["feishu-apps", app, "ambient"], { goal: "只回答部署相关的问题" })).status).toBe(200);
     const now = await registry().ambientConfig(app, chat);
     expect(now).toMatchObject({ goal: "只回答部署相关的问题" });
@@ -93,5 +94,41 @@ describe("proactive replies, as set from the admin side", () => {
     expect((await admin("POST", ["feishu-apps", app, "ambient"], { goal: 3 })).status).toBe(400);
     expect((await admin("POST", ["feishu-apps", "cli_nobody", "ambient"], { speak_default: false })).status).toBe(404);
     expect((await admin("POST", ["feishu-apps", app, "chats", "oc_never_on", "ambient"], { speak: false })).status).toBe(404);
+  });
+});
+
+describe("after Codex's review of #196: what is derived changes only where what is in force does", () => {
+  it("refuses a body that would both set proactive replies and turn recording on or off, before anything is written", async () => {
+    const { app, chat, on } = await recorded();
+    const was = await registry().ambientConfig(app, chat);
+    expect((await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: true, on: false })).status).toBe(400);
+    expect((await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: false, retention_hours: 2 })).status).toBe(400);
+    expect(await registry().chatAmbient(app, chat)).toMatchObject({ on: true, gen: on.gen });
+    expect(await registry().ambientConfig(app, chat)).toEqual(was);
+  });
+
+  it("keeps since where proactive replies stay on, whichever setting they go by", async () => {
+    const { app, chat } = await recorded();
+    // (Turned on by the app's default after recording was: from then.)
+    await admin("POST", ["feishu-apps", app, "ambient"], { speak_default: false });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await admin("POST", ["feishu-apps", app, "ambient"], { speak_default: true });
+    const first = await registry().ambientConfig(app, chat);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: true });
+    expect((await registry().ambientConfig(app, chat)).since).toBe(first.since);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: null });
+    expect((await registry().ambientConfig(app, chat)).since).toBe(first.since);
+  });
+
+  it("keeps the version where the same is set again, for the app and for a chat", async () => {
+    const { app, chat } = await recorded();
+    await admin("POST", ["feishu-apps", app, "ambient"], { goal: "同一个范围" });
+    const once = await registry().ambientConfig(app, chat);
+    await admin("POST", ["feishu-apps", app, "ambient"], { goal: "同一个范围" });
+    await admin("POST", ["feishu-apps", app, "ambient"], { speak_default: true });
+    await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: true });
+    expect((await registry().ambientConfig(app, chat)).version).toBe(once.version);
   });
 });
