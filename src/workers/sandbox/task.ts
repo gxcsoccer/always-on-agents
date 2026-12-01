@@ -1049,26 +1049,34 @@ export class TaskSandbox extends DurableObject<Env> {
    * same rule today.
    */
   async githubFetchToken(repo?: string): Promise<string | false | undefined> {
+    return this.#readWith(repo ?? (await this.repository()), "git");
+  }
+
+  /**
+   * What one of this task's repositories is read with, by one rule for the first and for the others, fixed by what the
+   * work was handed over with. Lent a person's authorisation: theirs, for each repository it was lent for (asked each
+   * time; `false` once it is no longer to be had, which is not "none, read as anyone would"); a repository it was not
+   * lent anything for, read as anyone would. Lent nothing: a credential of the tenant's only for work on one repository
+   * (under that repository's own conversation, or the one link of a chat's it was handed over under); work on several
+   * is read as anyone would, whatever a chat is set up for.
+   */
+  async #readWith(repo: string, by: "git" | "api"): Promise<string | false | undefined> {
     const state = this.#state();
-    // Another of its repositories: lent the person's for it where it was lent that; otherwise read as anyone would.
-    const first = await this.repository();
-    if (repo !== undefined && repo !== first) {
-      if (!(await this.repositories()).includes(repo)) return undefined;
-      return state?.lend && lentRepos(state.lend).some((each) => each.repo === repo) ? this.#lentFor(repo) : undefined;
-    }
+    const given = await this.repositories();
+    if (!state || !given.includes(repo)) return undefined;
+    if (state.lend) return lentRepos(state.lend).some((each) => each.repo === repo) ? this.#lentFor(repo) : undefined;
+    if (repo !== given[0] || given.length > 1) return undefined;
     // What git reads with can only read: one that can write is lent for a push, and for nothing
     // else. (Without an App there is no credential that only reads: local development reads with
     // the one it has.)
-    if (!state?.lend) return (await this.#lend("read")) ?? (this.env.GITHUB_APP_ID || this.env.GITHUB_APP_PRIVATE_KEY ? undefined : this.#lend("write"));
-    // Lent a person's own authorisation: theirs is what it reads with, asked of the connector that
-    // holds it each time and kept nowhere here. Only for this: a push and the API are lent as ever.
-    const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");
-    // Where it is not to be had (any more), the read is not made at all: `false`, which is not
-    // "none, read as a stranger would".
-    if (!state.brain || !working(state)) return false;
-    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo: await this.repository() }).catch(() => undefined);
-    // That took a moment; the task may have ended meanwhile.
-    return (working(this.#state()) && token) || false;
+    if (by === "api") return this.#lend("read");
+    return (await this.#lend("read")) ?? (this.env.GITHUB_APP_ID || this.env.GITHUB_APP_PRIVATE_KEY ? undefined : this.#lend("write"));
+  }
+
+  /** Whether a repository of this task's is read with a person's own authorisation (so only what that is lent for, on the API). */
+  async lentToPerson(repo: string): Promise<boolean> {
+    const lend = this.#state()?.lend;
+    return lend !== undefined && lentRepos(lend).some((each) => each.repo === repo);
   }
 
   /**
@@ -1104,13 +1112,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * it would have been.
    */
   async githubReadToken(repo?: string): Promise<string | undefined> {
-    // One it was lent the person's authorisation for (RFC #170): theirs, for reading only, asked each time.
-    const state = this.#state();
-    const target = repo ?? (await this.repository());
-    if (state?.lend && lentRepos(state.lend).some((each) => each.repo === target)) return (await this.#lentFor(target)) || undefined;
-    // Another of its repositories, not lent anything: read as anyone would.
-    if (target !== (await this.repository())) return undefined;
-    return this.#lend("read");
+    return (await this.#readWith(repo ?? (await this.repository()), "api")) || undefined;
   }
 
   /** The one that is allowed nothing (see above), for a task that is lent none by right. */
@@ -1179,6 +1181,9 @@ export class TaskSandbox extends DurableObject<Env> {
     // A finished task keeps its container for a while, for inspection. Whatever is still running in
     // it gets no credentials: lending stops when the task does.
     if (!ACTIVE.has(state.phase) && state.phase !== "starting") return undefined;
+    // Work lent a person's authorisation, or on several repositories, is lent nothing of the tenant's that reads or writes
+    // code: what it reads with was fixed as it was handed over (see #readWith).
+    if ((state.lend || (state.others?.length ?? 0) > 0) && to !== "public") return undefined;
     // A task with no Brain is a development probe; it gets the development token or nothing.
     if (!state.brain) return this.env.GITHUB_APP_ID || this.env.GITHUB_APP_PRIVATE_KEY || to !== "write" ? undefined : this.env.GITHUB_TOKEN || undefined;
     const [tenant] = state.brain.split(":");

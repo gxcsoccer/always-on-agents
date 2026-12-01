@@ -170,6 +170,10 @@ export class FakeTask extends DurableObject {
   async repository() {
     return this.#policy().repository ?? "";
   }
+  /** As the real task: whether what it reads a repository with is a person's own (lent for issues, pull requests, comments and their search only). */
+  async lentToPerson(repo: string) {
+    return ((this.#policy() as { personal?: string[] }).personal ?? []).includes(repo);
+  }
   /** As the real task: the one it was started on, then the others it was given. */
   async repositories() {
     const policy = this.#policy() as { repository?: string; others?: string[] };

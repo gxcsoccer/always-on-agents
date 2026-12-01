@@ -237,6 +237,9 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // is not something that can be gone through here, and is read as a stranger would.)
       const described = (request.headers.get("accept") ?? "").split(",").map((each) => each.split(";")[0].trim().toLowerCase()).filter(Boolean).every((type) => /^(?:\*\/\*|application\/json|application\/vnd\.github(?:\.[\w.-]+)?\+json)$/.test(type));
       const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
+      // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
+      // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
+      if (!open && (await this.#task.lentToPerson(own))) return this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com");
       token = await this.#task.githubReadToken(own);
       if (token === undefined && open && own === started) {
         token = await this.#task.githubPublicToken();

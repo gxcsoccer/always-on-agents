@@ -3846,6 +3846,34 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "bound", record: { kind: "github-person", others: [{ repo: OTHER }] } });
     });
 
+    it("hands no token for a repository she can no longer see, however her authorisation stands", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.repos.set(OTHER, { ...world.repos.get(OTHER)!, members: [ann.account] });
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      // She loses that one alone (the organisation still has it): nothing for it; the other still.
+      world.strangers.add(ann.account);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toBeUndefined();
+    });
+
+    it("reads a public repository as anyone would in a chat with people from outside, and lends nothing of a person's there", async () => {
+      const ann = someone();
+      await authorised(ann);
+      world.external.add("oc_lend_outside_public");
+      expect(await lendForStart(env as any, inGroup(ann, [PUBLIC], "oc_lend_outside_public"))).toEqual({ kind: "ordinary" });
+      expect((await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_public"))).kind).toBe("refused");
+    });
+
+    it("starts nothing on several repositories under a chat's link where she did not name them all: the link is for its one repository", async () => {
+      const ann = someone();
+      await authorised(ann);
+      await registry().linkChatRepo(TENANT, "oc_lend_half", PRIVATE);
+      const prepared = await lendForStart(env as any, about(ann, PRIVATE, { scope: { tenant: TENANT, kind: "chat", id: "oc_lend_half" }, sessionKey: "chat:oc_lend_half", options: { repository: `https://github.com/${PRIVATE}`, repositories: [`https://github.com/${OTHER}`] } }, { shared: true, said: [{ ref: 7, text: `看下 ${PRIVATE}` }] }));
+      expect(prepared.kind).toBe("refused");
+    });
+
     it("hands each repository its own token, only in that chat while it is the organisation's own with her in it, and says what the work came to only while all of that stands", async () => {
       const ann = someone();
       await authorised(ann);

@@ -243,6 +243,23 @@ describe("git over the proxy", () => {
     expect((await send("https://github.com/acme/infra.git/info/refs?service=git-receive-pack")).status).toBe(403);
   });
 
+  it("reads with a person's lent credential only what it is lent for on the API: issues, pull requests, their comments and the search of them", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "token-for-infra" }, personal: ["acme/infra"] } as never);
+    for (const path of ["issues?state=all", "issues/7", "issues/7/comments", "pulls/3", "pulls/3/comments"]) {
+      await send(`https://api.github.com/repos/acme/infra/${path}`);
+      expect(forwarded.at(-1)!.headers.get("authorization"), path).toBe("Bearer token-for-infra");
+    }
+    const before = forwarded.length;
+    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/files", "actions/secrets"]) {
+      const answered = await send(`https://api.github.com/repos/acme/infra${path ? `/${path}` : ""}`);
+      expect(answered.status, path).toBe(403);
+    }
+    expect(forwarded).toHaveLength(before);
+    // (Git, what cloning needs, is as ever.)
+    await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:token-for-infra")}`);
+  });
+
   it("offers nothing on github.com except git", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     expect((await send("https://github.com/acme/demo/settings")).status).toBe(403);

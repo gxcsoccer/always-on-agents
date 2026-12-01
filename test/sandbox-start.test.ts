@@ -25,10 +25,13 @@ vi.mock("../src/connectors/github-lend", async (original) => ({
 }));
 /** What the connector says, check by check, of whether the right a task's files came under stands: "unknown" where it cannot be asked. */
 const standing = { answers: [] as ("holds" | "gone" | "unknown" | Promise<"holds" | "gone" | "unknown">)[], asked: 0 };
+/** Every time a chat's link was asked about, to lend a task an installation's credential under it. */
+const linkAsks: unknown[] = [];
 vi.mock("../src/connectors/github-app", async (original) => {
   const real = await original<typeof import("../src/connectors/github-app")>();
   return {
   ...real,
+  lentUnder: async (...args: Parameters<typeof real.lentUnder>) => (linkAsks.push(args[2]), real.lentUnder(...args)),
   // (As the real one where a test says nothing.)
   standsUnder: async (...args: Parameters<typeof real.standsUnder>) => {
     if (standing.answers.length === 0) return real.standsUnder(...args);
@@ -904,6 +907,36 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
     expect(await task.githubFetchToken("acme/open")).toBeUndefined();
     expect(await task.githubReadToken("acme/open")).toBeUndefined();
     expect(await task.githubFetchToken("acme/secret")).toBeUndefined();
+  });
+
+  it("picks for each repository, first or not, what it was lent for that one: a public one is read as anyone would, whichever comes first", async () => {
+    for (const order of [["open", "core"], ["core", "open"]]) {
+      const { task } = fixture();
+      lending.asked.length = 0;
+      lending.answer = async () => "ghu_person";
+      // Lent the person's for acme/core alone; acme/open is public and needs nothing.
+      const lend = { ...LEND, v: 2, brain: "t:chat:oc_1", chat: "oc_1" };
+      const [first, ...rest] = order.map((name) => `https://github.com/acme/${name}`);
+      await task.start({ id: `fixture-${order[0]}`, prompt: "look", brain: "t:chat:oc_1", requested_by: "ou_1", repository: first, repositories: rest, lend });
+      expect(await task.githubFetchToken(order[0] === "open" ? undefined : "acme/open"), order.join(",")).toBeUndefined();
+      expect(await task.githubFetchToken("acme/open"), order.join(",")).toBeUndefined();
+      expect(await task.githubFetchToken(order[0] === "core" ? undefined : "acme/core"), order.join(",")).toBe("ghu_person");
+      expect(await task.githubReadToken("acme/open")).toBeUndefined();
+      expect(lending.asked.every((each) => each.task.repo === "acme/core")).toBe(true);
+    }
+  });
+
+  it("never lends work on several repositories a chat's link credential, nor work lent a person's, whatever the chat is set up for", async () => {
+    linkAsks.length = 0;
+    const plain = fixture();
+    await plain.task.start({ id: "several", brain: "t:chat:oc_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"] });
+    await plain.task.githubFetchToken();
+    await plain.task.githubReadToken();
+    await plain.task.githubToken();
+    const { task } = await lentTask();
+    await task.githubToken();
+    await task.githubReadToken("acme/other");
+    expect(linkAsks).toEqual([]);
   });
 
   it("reads with what the connector hands it for each request, keeps none of it, and is lent nothing else by that", async () => {
