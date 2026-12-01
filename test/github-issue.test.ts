@@ -4063,6 +4063,21 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(prepared.kind).toBe("refused");
     });
 
+    it("lends a token that writes only where GitHub says, now, that she may write; and lends hers for a public repository she asked to have changed (docs/design/draft-prs.zh-CN.md)", async () => {
+      const ann = someone();
+      await authorised(ann);
+      // She may push to PRIVATE; she may read OTHER (it is the organisation's, and hers to see) but not push to it.
+      world.repos.get(PRIVATE)!.members.push(ann.account);
+      const record = (await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER])) as { record: PersonLend }).record;
+      const work = { id: `task-${Math.random().toString(36).slice(2)}`, brain: scopeName({ tenant: TENANT, kind: "chat", id: CHAT }) };
+      expect(await lentToken(env as any, record, { ...work, repo: PRIVATE, write: true })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER })).toMatch(/^ghu_/);
+      expect(await lentToken(env as any, record, { ...work, repo: OTHER, write: true })).toBeUndefined();
+      // A public repository she asked to have changed is lent hers (pushed with her token), not read as anyone would.
+      const published = await lendForStart(env as any, { ...inGroup(ann, [PUBLIC]), options: { repository: `https://github.com/${PUBLIC}`, publish: [`https://github.com/${PUBLIC}`] } });
+      expect(published).toMatchObject({ kind: "bound", record: { repo: PUBLIC } });
+    });
+
     it("hands each repository its own token, only in that chat while it is the organisation's own with her in it, and says what the work came to only while all of that stands", async () => {
       const ann = someone();
       await authorised(ann);

@@ -23,7 +23,21 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
-import { type Plan, readPlan } from "./plan";
+import { type Plan, publishes, readPlan } from "./plan";
+
+/** The branches work pushes to begin with this, unless its tenant says another (`agent/<task>-<title>`). */
+export const DEFAULT_BRANCH_PREFIX = "agent/";
+
+/** What the agent is told of pushing, where it may: to which repositories, and the branch for each. */
+function publishNote(state: TaskState): string {
+  const plan = state.plan;
+  if (!plan) return "";
+  const repos = Object.keys(plan.repos).filter((repo) => publishes(plan, repo) !== undefined);
+  if (repos.length === 0) return "";
+  const prefix = state.branch_prefix ?? DEFAULT_BRANCH_PREFIX;
+  const branch = (repo: string) => state.published?.[repo]?.branch ?? `${prefix}${state.id.slice(0, 8)}-<a few words of what it does, lower case, joined by ->`;
+  return `\n\nYou may push to ${repos.map((repo) => `${repo} (to the branch ${branch(repo)})`).join("; ")}: only to branches beginning with ${prefix}, never deleting one. Each push is put to the person who asked, to approve; wait for it. Push your work there when it is ready to be looked at.`;
+}
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
 import { standingEligible, BRAIN_HOST, type Outbound, type RefUpdate, describePush } from "./outbound";
@@ -85,6 +99,12 @@ export interface TaskState {
   others?: string[];
   /** How each repository is read: decided as it was handed over, and the one thing its credentials are chosen by (see plan.ts). */
   plan?: Plan;
+  /** What the branches it pushes to begin with, as its tenant has it (see DEFAULT_BRANCH_PREFIX). */
+  branch_prefix?: string;
+  /** Who its commits are by: the person who asked, on GitHub, where that is known. */
+  author?: { name: string; email: string };
+  /** What GitHub took of its pushes, by repository: the branch, and the commit it points at. Goes with what it left. */
+  published?: Record<string, { branch: string; sha: string }>;
   cwd: string;
   created_at: number;
   agent_version?: string;
@@ -240,6 +260,12 @@ export interface StartInput {
   repositories?: string[];
   /** How each repository is read, as the worker decided as it was handed over (see plan.ts). */
   plan?: unknown;
+  /** What the branches it pushes to begin with, as its tenant has it (default DEFAULT_BRANCH_PREFIX). */
+  branch_prefix?: string;
+  /** Who its commits are by: the person who asked, as GitHub knows them. */
+  author?: { name: string; email: string };
+  /** What earlier work it goes on from had pushed, by repository: its branches, pushed to again. */
+  published?: Record<string, { branch: string; sha: string }>;
   ref?: string;
   /**
    * The latest moment this task may first be taken, as whoever hands it over fixed it when the
@@ -253,7 +279,7 @@ export interface StartInput {
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
   /** (`material`: what the earlier task left may hold messages that were attached to it, or to one before it.) */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, { branch: string; sha: string }> };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
   /**
@@ -517,6 +543,9 @@ export class TaskSandbox extends DurableObject<Env> {
       repository: input.seed ? input.seed.repository : input.repository,
       ...(others.length > 0 ? { others } : {}),
       plan: readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others]),
+      ...(input.author && /^[A-Za-z0-9-]{1,39}$/.test(input.author.name) && /^\d+\+[A-Za-z0-9-]{1,39}@users\.noreply\.github\.com$/.test(input.author.email) ? { author: { name: input.author.name, email: input.author.email } } : {}),
+      ...(typeof input.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(input.branch_prefix) ? { branch_prefix: input.branch_prefix } : {}),
+      ...((input.seed?.published ?? input.published) ? { published: input.seed?.published ?? input.published } : {}),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -733,10 +762,11 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true } | { lent: true; repositories: string[] } | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, { branch: string; sha: string }> } | { lent: true; repositories: string[]; published?: Record<string, { branch: string; sha: string }> } | null> {
     const state = this.#state();
-    // What it worked on was lent for that work alone: it is said so, with what it was on, and not that it is no longer kept.
-    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string") };
+    // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
+    // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
+    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}) };
     if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
@@ -748,7 +778,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const under = cameUnder(state);
     // (And whether it may hold messages of the conversation that were attached to it, or to work it went on from:
     // said with what it left, so that it is gone on from only as work that answers for them.)
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), ...(state.published ? { published: state.published } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
   }
 
   /**
@@ -1043,11 +1073,11 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** What a person's authorisation was lent for this task reads one of its repositories with: asked each time; `false` where it is no longer to be had. */
-  async #lentFor(repo: string): Promise<string | false> {
+  async #lentFor(repo: string, write = false): Promise<string | false> {
     const state = this.#state();
     const working = (now: TaskState | undefined) => now !== undefined && (ACTIVE.has(now.phase) || now.phase === "starting");
     if (!state?.lend || !state.brain || !working(state)) return false;
-    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo }).catch(() => undefined);
+    const token = await lentToken(this.env, state.lend, { id: state.id, brain: state.brain, repo, ...(write ? { write: true as const } : {}) }).catch(() => undefined);
     // That took a moment; the task may have ended meanwhile.
     return (working(this.#state()) && token) || false;
   }
@@ -1066,6 +1096,36 @@ export class TaskSandbox extends DurableObject<Env> {
     const first = plan.repos[await this.repository()];
     if (!this.#state()?.brain) return this.#tenant("write");
     return plan.push && first?.by === "tenant" ? this.#tenant("write", first.right) : undefined;
+  }
+
+  /**
+   * What a push to one of its repositories goes out under: the tenant's credential for the one repository of work
+   * under its right, or the asker's own token for one they asked to have changed (asked each time, also whether
+   * GitHub lets them write there now; `false` once that is not to be had: nothing goes out, under nothing else). None
+   * for any other.
+   */
+  async pushToken(repo: string): Promise<string | false | undefined> {
+    const state = this.#state();
+    if (!state?.brain) return repo === (await this.repository()) ? this.githubToken() : undefined;
+    const by = publishes(this.#plan(), repo);
+    if (by === "tenant") return repo === (await this.repository()) ? this.githubToken() : undefined;
+    return by === "person" ? this.#lentFor(repo, true) : undefined;
+  }
+
+  /** Whether one of its repositories may be pushed to at all (see pushToken), and under which branches: the work's own. */
+  async publishing(repo: string): Promise<{ prefix: string } | undefined> {
+    const state = this.#state();
+    const may = !state?.brain ? repo === (await this.repository()) : publishes(this.#plan(), repo) !== undefined;
+    return may && state ? { prefix: state.branch_prefix ?? DEFAULT_BRANCH_PREFIX } : undefined;
+  }
+
+  /** What GitHub took of a push: each branch and the commit it now points at, as GitHub said it took it. */
+  async pushed(repo: string, accepted: { ref: string; sha: string }[]): Promise<void> {
+    const state = this.#state();
+    if (!state || accepted.length === 0) return;
+    const last = accepted.at(-1)!;
+    state.published = { ...state.published, [repo]: { branch: last.ref.replace(/^refs\/heads\//, ""), sha: last.sha } };
+    this.#save(state);
   }
 
   /** The plan as it was kept; a task from before plans read everything as anyone would, and pushed nothing. */
@@ -1322,18 +1382,8 @@ export class TaskSandbox extends DurableObject<Env> {
     if (state.phase !== "running") {
       return ACTIVE.has(state.phase) ? { state: "pending", reason: "" } : { state: "deny", reason: `task is ${state.phase}` };
     }
-    // The same test when it is used as when it was given: branches only, nothing deleted.
-    // (Only for one person alone with the agent: where several people talk every push is asked about, also one approved for the rest of the task before that was so.)
-    const covered = (state.brain ?? "").split(":")[1] === "user" && standingEligible(refs) && (state.standing ?? []).some((grant) => grant.resource === resource && refs.every((r) => grant.refs.includes(r.ref)));
-    if (covered) {
-      // Said once for this task. Still on record, and the Brain is told each time.
-      const message = `under the standing approval for this task: ${describePush(resource, refs)}`;
-      state.inbox.push({ at: Date.now(), kind: "standing", body: { action, resource, refs } });
-      this.#emit(state, "progress", { message: message.slice(0, 1_000) });
-      this.#save(state);
-      this.ctx.waitUntil(this.#flush());
-      return { state: "allow", reason: "standing approval" };
-    }
+    // Every push is put to the asker, each time, in a private chat too: an approval is for that one push alone (the
+    // branch, and the exact commit before and after), never for the rest of the task (docs/design/draft-prs.zh-CN.md).
     state.asks += 1;
     state.pending = { id: `q-${state.asks}`, source: "proxy", action, resource, refs, key: requestId, asked_at: Date.now(), polled_at: Date.now() };
     state.phase = "needs_input";
@@ -1818,9 +1868,10 @@ export class TaskSandbox extends DurableObject<Env> {
 
   #agentEnv(state: TaskState): Record<string, string> {
     const handle = this.env.GITHUB_BOT_HANDLE?.replace(/[^\w-]/g, "");
-    const commitName = handle ? `${handle}[bot]` : "always-on-agent";
+    // (As the person who asked, where who they are on GitHub is known: what is pushed is theirs, as the pull request will be.)
+    const commitName = state.author?.name ?? (handle ? `${handle}[bot]` : "always-on-agent");
     // Without an address of its own, one under a domain that can never belong to anybody.
-    const commitEmail = this.env.GITHUB_BOT_EMAIL || "agent@always-on-agent.invalid";
+    const commitEmail = state.author?.email ?? (this.env.GITHUB_BOT_EMAIL || "agent@always-on-agent.invalid");
     return {
       ...TRUST_ENV,
       HOME: "/root",
@@ -1873,7 +1924,7 @@ export class TaskSandbox extends DurableObject<Env> {
       "--session-dir",
       SESSIONS_DIRECTORY,
       "--append-system-prompt",
-      besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT,
+      `${besides.length > 0 ? `${SYSTEM_PROMPT}\n\nYou were given more than one repository. The first is where you are; the others are cloned beside it: ${besides.map((each) => `${repositoryNamed(each)} at ${besideDirectory(each)}`).join("; ")}. Each of them can be read the same way (git, and GitHub's REST API for that repository; a search is kept to the repository its query names with repo:, or to the first). Answer for each repository on its own.` : SYSTEM_PROMPT}${publishNote(state)}`,
       // Continue the session that was restored with the workspace.
       ...(kind === "resume" || kind === "follow_up" ? ["--continue"] : []),
       "--",

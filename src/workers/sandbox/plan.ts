@@ -7,12 +7,14 @@
  * tenant: with a credential of the tenant's, under one right: the repository's own conversation ("repo"), or one
  *   link of a chat's ("link:<version>"). Only for work on that one repository.
  * anyone: as anyone would read it, with nothing.
- * push: whether anything may be pushed: only work on one repository under a tenant's right.
+ * push: whether the one repository of work under a tenant's right may be pushed to (with the asker's approval each time).
+ * publish (on a repository read with the asker's authorisation): that it may be pushed to, with their own token, each
+ *   push approved by them: only one they asked to have changed (see docs/design/draft-prs.zh-CN.md).
  */
 import { repositoryNamed } from "../../connectors/github-app";
 import { lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 
-export type Source = { by: "person" } | { by: "tenant"; right: string } | { by: "anyone" };
+export type Source = { by: "person"; publish?: true } | { by: "tenant"; right: string } | { by: "anyone" };
 export interface Plan {
   repos: Record<string, Source>;
   push: boolean;
@@ -26,10 +28,22 @@ export function strict(plan: Plan): Plan {
   return { repos, push: plan.push && alone && repos[names[0]]?.by === "tenant" };
 }
 
-/** The plan of work handed over anew: its repositories (the first first), those lent the asker's, and the tenant's right for one alone. */
-export function planFor(repositories: string[], lent: string[], right?: string): Plan {
-  const repos = Object.fromEntries(repositories.map((each) => repositoryNamed(each)).filter(Boolean).map((repo) => [repo, lent.includes(repo) ? { by: "person" as const } : right ? { by: "tenant" as const, right } : { by: "anyone" as const }]));
+/**
+ * The plan of work handed over anew: its repositories (the first first), those lent the asker's (and of those, the ones
+ * they asked to have changed: published to), and the tenant's right for one alone.
+ */
+export function planFor(repositories: string[], lent: string[], right?: string, publish: string[] = []): Plan {
+  // (Each by its address, or already as owner/name.)
+  const changed = publish.map((each) => repositoryNamed(each) || (/^[\w.-]+\/[\w.-]+$/.test(each) ? each.toLowerCase() : ""));
+  const repos = Object.fromEntries(repositories.map((each) => repositoryNamed(each)).filter(Boolean).map((repo) => [repo, lent.includes(repo) ? { by: "person" as const, ...(changed.includes(repo) ? { publish: true as const } : {}) } : right ? { by: "tenant" as const, right } : { by: "anyone" as const }]));
   return strict({ repos, push: right !== undefined });
+}
+
+/** Whether a repository of the plan may be pushed to: the one of work under a tenant's right, or one read with the asker's they asked to have changed. */
+export function publishes(plan: Plan, repo: string): "tenant" | "person" | undefined {
+  const source = plan.repos[repo];
+  if (source?.by === "tenant" && plan.push) return "tenant";
+  return source?.by === "person" && source.publish ? "person" : undefined;
 }
 
 /** Work going on from earlier work: every repository it had, as it had it, and those newly asked for, as prepared; never less strict. */
@@ -43,7 +57,7 @@ export function readPlan(value: unknown, repositories: (string | undefined)[]): 
   const plan = value as Partial<Plan> | null;
   const valid = (source: unknown) => {
     const each = source as Partial<Source & { right: unknown }> | null;
-    return each?.by === "person" || each?.by === "anyone" || (each?.by === "tenant" && typeof each.right === "string" && /^(repo|link:[\w-]+)$/.test(each.right));
+    return (each?.by === "person" && (each.publish === undefined || each.publish === true)) || each?.by === "anyone" || (each?.by === "tenant" && typeof each.right === "string" && /^(repo|link:[\w-]+)$/.test(each.right));
   };
   if (plan && typeof plan === "object" && plan.repos && typeof plan.repos === "object" && Object.values(plan.repos).every(valid)) return strict({ repos: plan.repos as Record<string, Source>, push: plan.push === true });
   return planFor(repositories.filter((each): each is string => typeof each === "string"), []);
@@ -54,10 +68,10 @@ export function readPlan(value: unknown, repositories: (string | undefined)[]): 
  * the one link of a chat's it was handed over under; the repository's own conversation for that one repository; and
  * otherwise as anyone would.
  */
-export function handedOver(work: { repositories: string[]; lend?: unknown; brain: string }): Plan {
+export function handedOver(work: { repositories: string[]; lend?: unknown; brain: string; publish?: string[] }): Plan {
   const person = readLend(work.lend);
   const chat = readChatLend(work.lend);
   const [, kind, ...rest] = work.brain.split(":");
   const own = kind === "repo" && work.repositories.length === 1 && repositoryNamed(work.repositories[0]) === rest.join(":").toLowerCase();
-  return planFor(work.repositories, person ? lentRepos(person).map((each) => each.repo) : [], chat ? chat.under : own ? "repo" : undefined);
+  return planFor(work.repositories, person ? lentRepos(person).map((each) => each.repo) : [], chat ? chat.under : own ? "repo" : undefined, work.publish ?? []);
 }

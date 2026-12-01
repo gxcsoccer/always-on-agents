@@ -71,6 +71,16 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       return "error" in made ? json({ error: made.error }, made.missing ? 404 : 400) : told(made);
     }
   }
+  // What the branches the tenant's sandbox work pushes to begin with (null: back to the default, agent/).
+  if (path[0] === "tenants" && path[2] === "branch-prefix" && path.length === 3) {
+    if (method === "GET") return json({ prefix: (await registry(env).branchPrefix(path[1])) ?? null });
+    if (method === "POST" || method === "PUT") {
+      const { prefix } = await body();
+      if (prefix !== null && typeof prefix !== "string") return json({ error: "prefix is a string, or null for the default" }, 400);
+      const made = await registry(env).setBranchPrefix(path[1], prefix);
+      return "error" in made ? json(made, made.error === "no such tenant" ? 404 : 400) : json(made);
+    }
+  }
   if (path[0] === "tenants" && path[2] === "chat-repos" && method === "POST") {
     const { chat, repo, unlink } = await body();
     // A repository: one more the chat may work on (or, with `unlink`, one fewer). None: none at all any more.

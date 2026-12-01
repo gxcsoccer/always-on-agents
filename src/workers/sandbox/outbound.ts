@@ -154,9 +154,12 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // (which repository, which of git's endpoints, for reading), not to the address as the guest wrote it.
     const reading = `https://github.com/${git.repo}.git/${git.endpoint}${git.endpoint === "info/refs" ? "?service=git-upload-pack" : ""}`;
     if (!git.push) return (await credited(() => this.#task.githubFetchToken(repo))) ?? fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
-    if (!own) return this.#refuse(request, url, "this task may only push to the repository it was started on");
+    // Pushed only where its plan says (the one repository of work under a tenant's right, or one the person asked to
+    // have changed), each under what that is pushed with (see TaskSandbox.pushToken).
+    const publishing = given ? await this.#task.publishing(repo) : undefined;
+    if (!publishing) return this.#refuse(request, url, `this task may not push to ${git.repo}`);
     // Asking what the remote has is harmless; the push itself is the request that carries commits.
-    if (git.endpoint === "info/refs") return (await credited(() => this.#task.githubToken())) ?? fetch(new Request(`https://github.com/${git.repo}.git/info/refs?service=git-receive-pack`, new Request(request, { headers, redirect: "manual" })));
+    if (git.endpoint === "info/refs") return (await credited(() => this.#task.pushToken(repo))) ?? fetch(new Request(`https://github.com/${git.repo}.git/info/refs?service=git-receive-pack`, new Request(request, { headers, redirect: "manual" })));
 
     // A push is decided here, by what the request is, not by what the command looked like. The body
     // says exactly which refs would move to which commits, and that is what a person approves.
@@ -164,17 +167,27 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!body) return this.#refuse(request, url, "push is too large");
     const refs = parseReceivePack(body);
     if (!refs) return this.#refuse(request, url, "could not read what this push would change");
+    // Only to the work's own branches, and nothing deleted: never to a branch anyone else works on.
+    const stray = refs.filter((each) => !each.ref.startsWith(`refs/heads/${publishing.prefix}`) || /^0+$/.test(each.new));
+    if (stray.length > 0) return this.#refuse(request, url, `this task pushes only to branches beginning with ${publishing.prefix}, and deletes none (not ${stray.map((each) => each.ref).join(", ")})`);
     // Reading the body took time; the task may have ended since the check at the door.
     if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
     // Whatever is sent from here on goes out under a credential asked for at that moment: reading
     // the body and waiting for a person both take time, and access may have been withdrawn since.
     const send = async (): Promise<Response> => {
-      const current = await this.#task.githubToken();
+      const current = await this.#task.pushToken(repo);
       if (!current) return new Response(`this task is no longer allowed a credential for ${git.repo}\n`, { status: 403 });
       // (Asking took a moment, and a credential held from before may be handed to a task that has ended since: such a one sends nothing, approved or not.)
       if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
       headers.set("authorization", `Basic ${btoa(`x-access-token:${current}`)}`);
-      return fetch(url, { method: "POST", headers, body, redirect: "manual" });
+      const answer = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
+      // What GitHub took, as it says it took it (each ref it says "ok" of): kept with the task, and nothing it refused.
+      if (answer.ok) {
+        const said = await answer.clone().text().catch(() => "");
+        const taken = refs.filter((each) => new RegExp(`(?:^|[^A-Za-z])ok ${each.ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s\\x00]|$)`, "m").test(said));
+        await this.#task.pushed(repo, taken.map((each) => ({ ref: each.ref, sha: each.new })));
+      }
+      return answer;
     };
     // A push that moves no refs needs nobody's approval.
     if (refs.length === 0) return send();

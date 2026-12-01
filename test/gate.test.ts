@@ -100,20 +100,26 @@ describe("pushes a task holds for approval", () => {
     }
   });
 
-  it("lets later pushes of the same branches through once approved for the task, for one person alone with the agent, and nothing else", async () => {
+  it("asks about every push, one person alone with the agent too: an approval for the rest of the task covers no later push (docs/design/draft-prs.zh-CN.md)", async () => {
     const { stub } = await runningTask("acme:user:ou_1");
     await stub.authorize("r1", "push", repo, move("a", "b"));
     expect(await stub.answer("allow", "", "q-1", true)).toMatchObject({ ok: true });
     expect(await stub.authorize("r1", "push", repo, move("a", "b"))).toMatchObject({ state: "allow" });
-    // Same branch, same repository: no question, but it is on record.
-    expect(await stub.authorize("r2", "push", repo, move("b", "c"))).toMatchObject({ state: "allow", reason: "standing approval" });
-    expect((await stub.status()).inbox.map((item: any) => item.kind)).toContain("standing");
+    // Same branch, same repository, the next commit: asked again, for this "before -> after" alone.
+    expect(await stub.authorize("r2", "push", repo, move("b", "c"))).toMatchObject({ state: "pending" });
+    expect((await stub.status()).inbox.map((item: any) => item.kind)).not.toContain("standing");
+    await stub.answer("allow", "", "q-2");
+    expect(await stub.authorize("r2", "push", repo, move("b", "c"))).toMatchObject({ state: "allow" });
+    // (That approval is for r2 alone: another push of the same refs is asked about anew.)
+    expect(await stub.authorize("r2b", "push", repo, move("b", "c"))).toMatchObject({ state: "pending" });
+    await stub.answer("deny", "", "q-3");
+    await stub.authorize("r2b", "push", repo, move("b", "c"));
     // Another branch, another repository, or deleting the branch: asked as before.
     expect(await stub.authorize("r3", "push", repo, move("b", "c", "refs/heads/main"))).toMatchObject({ state: "pending" });
-    await stub.answer("deny", "", "q-2");
+    await stub.answer("deny", "", "q-4");
     await stub.authorize("r3", "push", repo, move("b", "c", "refs/heads/main"));
     expect(await stub.authorize("r4", "push", "acme/other", move("b", "c"))).toMatchObject({ state: "pending" });
-    await stub.answer("deny", "", "q-3");
+    await stub.answer("deny", "", "q-5");
     await stub.authorize("r4", "push", "acme/other", move("b", "c"));
     expect(await stub.authorize("r5", "push", repo, move("c", "0"))).toMatchObject({ state: "pending" });
   });

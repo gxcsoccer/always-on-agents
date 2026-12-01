@@ -313,6 +313,34 @@ describe("git over the proxy", () => {
     expect(forwarded).toHaveLength(0);
   });
 
+  it("pushes only to the work's own branches, deletes none, and keeps what GitHub said it took (docs/design/draft-prs.zh-CN.md)", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", branchPrefix: "agent/", verdicts: [{ state: "allow", reason: "ok" }] } as never);
+    // Another branch, or deleting one: refused before anyone is asked.
+    expect((await push(send, "acme/demo", pushBody(`${A} ${B} refs/heads/main`))).status).toBe(403);
+    expect((await push(send, "acme/demo", pushBody(`${A} ${"0".repeat(40)} refs/heads/agent/x`))).status).toBe(403);
+    expect(await recorded("authorize")).toEqual([]);
+    expect(forwarded).toEqual([]);
+    // Its own branch: asked, sent, and what GitHub said "ok" of kept; what it refused is not.
+    answers.push(() => new Response(`0030\x01000eunpack ok\n0019ok refs/heads/agent/x-1\n0024ng refs/heads/agent/y rejected\n0000`));
+    expect((await push(send, "acme/demo", pushBody(`${A} ${B} refs/heads/agent/x-1`, `${A} ${B} refs/heads/agent/y`))).status).toBe(200);
+    expect(await recorded("pushed")).toEqual([{ repo: "acme/demo", accepted: [{ ref: "refs/heads/agent/x-1", sha: B }] }]);
+  });
+
+  it("pushes to another repository of the work's under that one's own credential, and to none it was not given leave for; withdrawn, it sends nothing", async () => {
+    const lent = await proxyFor({ repository: "acme/demo", others: ["acme/infra", "acme/site"], pushTokens: { "acme/infra": "ghu_person" }, verdicts: [{ state: "allow", reason: "ok" }] } as never);
+    expect((await push(lent.send, "acme/infra")).status).toBe(200);
+    expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:ghu_person")}`);
+    // Given to read, not to change: refused, and nobody is asked.
+    const before = forwarded.length;
+    expect((await push(lent.send, "acme/site")).status).toBe(403);
+    expect(forwarded).toHaveLength(before);
+    // Lent theirs and no longer to be had: not sent, under nothing else.
+    const gone = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], pushTokens: { "acme/infra": "ghu_person" }, pushWithdrawn: true, verdicts: [{ state: "allow", reason: "ok" }] } as never);
+    const at = forwarded.length;
+    expect((await push(gone.send, "acme/infra")).status).toBe(403);
+    expect(forwarded).toHaveLength(at);
+  });
+
   it("holds a push until someone approves exactly those refs, then forwards it unchanged", async () => {
     const { send, recorded } = await proxyFor({ repository: "acme/demo", verdicts: [{ state: "pending", reason: "" }, { state: "allow", reason: "ok" }] });
     const body = pushBody(`${A} ${B} refs/heads/main`);

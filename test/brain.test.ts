@@ -336,7 +336,7 @@ describe("timers and memory", () => {
     // The console has no worker that acts as a person: one worker, its own option, no way to replace a request.
     const tool = modelCalls[0].tools.find((t: any) => t.name === "hand_over");
     expect(tool.parameters.properties.worker.enum).toEqual(["sandbox"]);
-    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "link_chat"]);
+    expect(Object.keys(tool.parameters.properties)).toEqual(["worker", "title", "brief", "continue_from", "repository", "repositories", "publish", "link_chat"]);
     // Beside each worker's own description in the tool: the deployment's guidance on choosing between them, as it is written.
     expect(modelCalls[0].instructions).toContain("Where to hand work (this deployment's guidance)\nWhich worker for what");
     expect(modelCalls[0].instructions.indexOf("Where to hand work")).toBeLessThan(modelCalls[0].instructions.indexOf("Standing instructions from the people here"));
@@ -2161,6 +2161,31 @@ describe("records and limits", () => {
       expect(sql.exec("SELECT 1 FROM outbox WHERE idem = 'msg:k'").toArray()).toEqual([]);
       expect(sql.exec("SELECT run_id FROM said ORDER BY outbox_id").toArray()).toEqual([{ run_id: "kept" }]);
     });
+  });
+
+  it("keeps what the branches a tenant's sandbox work pushes to begin with: read, set, back to the default by null, and nothing that is not a prefix", async () => {
+    const { name } = brain();
+    const tenant = name.split(":")[0];
+    await (env as any).REGISTRY.getByName("global").createTenant(tenant, tenant);
+    const admin = async (method: string, body?: unknown) => {
+      const response = await (workerExports as any).default.fetch(new Request(`https://agent.test/v1/admin/tenants/${tenant}/branch-prefix`, { method, headers: { authorization: "Bearer test-admin", "content-type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
+      return { status: response.status, ...((await response.json()) as Record<string, unknown>) };
+    };
+    expect(await admin("GET")).toEqual({ status: 200, prefix: null });
+    expect(await admin("POST", { prefix: "team/agent/" })).toEqual({ status: 200, prefix: "team/agent/" });
+    expect(await admin("GET")).toEqual({ status: 200, prefix: "team/agent/" });
+    for (const bad of ["agent", "/agent/", "a/../b/", "a b/", 7]) expect((await admin("POST", { prefix: bad })).status).toBe(400);
+    expect(await admin("GET")).toEqual({ status: 200, prefix: "team/agent/" });
+    expect(await admin("POST", { prefix: null })).toEqual({ status: 200, prefix: null });
+    expect(await admin("GET")).toEqual({ status: 200, prefix: null });
+  });
+
+  it("takes as to be changed only repositories the work is on", async () => {
+    const { sandboxWorker } = await import("../src/workers/sandbox/worker");
+    const scope = { tenant: "t", kind: "user" as const, id: "ou_1" };
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra"], publish: ["https://github.com/acme/infra"] }, scope)).not.toThrow();
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: ["https://github.com/acme/other"] }, scope)).toThrow(/publish/);
+    expect(() => sandboxWorker.accepts!({ repository: "https://github.com/acme/core", publish: "https://github.com/acme/core" }, scope)).toThrow(/publish/);
   });
 
   it("goes by the limits the operator set for the tenant: read and set by figure, back to the default by null, and nothing that is not a limit", async () => {

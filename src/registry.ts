@@ -147,6 +147,8 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      -- What the branches sandbox work pushes to begin with, where a tenant says other than the default.
+      CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -1229,6 +1231,23 @@ export class Registry extends DurableObject<Env> {
    * share one provider key, so this is what stops one tenant from using up everyone's allowance.
    */
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
+  /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
+  async branchPrefix(tenant: string): Promise<string | undefined> {
+    return (this.ctx.storage.sql.exec("SELECT prefix FROM tenant_branch_prefix WHERE tenant = ?", tenant).toArray()[0] as { prefix?: string } | undefined)?.prefix;
+  }
+
+  /** Sets it (null: back to the default). One or more path segments of letters, digits, "-", "_" or ".", ending in "/". */
+  async setBranchPrefix(tenant: string, prefix: string | null): Promise<{ prefix: string | null } | { error: string }> {
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM tenants WHERE id = ?", tenant).toArray().length === 0) return { error: "no such tenant" };
+    if (prefix === null) {
+      this.ctx.storage.sql.exec("DELETE FROM tenant_branch_prefix WHERE tenant = ?", tenant);
+      return { prefix: null };
+    }
+    if (!/^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(prefix) || prefix.includes("..")) return { error: "a prefix is one to three path segments, each ending in \"/\" (agent/, say)" };
+    this.ctx.storage.sql.exec("INSERT INTO tenant_branch_prefix (tenant, prefix) VALUES (?, ?) ON CONFLICT(tenant) DO UPDATE SET prefix = excluded.prefix", tenant, prefix);
+    return { prefix };
+  }
+
   async limits(tenant: string): Promise<{ limits: Limits; overrides: Partial<Limits> } | null> {
     if (this.ctx.storage.sql.exec("SELECT 1 FROM tenants WHERE id = ?", tenant).toArray().length === 0) return null;
     return { limits: this.#limits(tenant), overrides: overridesFrom(this.#kept(tenant)) };

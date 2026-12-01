@@ -99,7 +99,7 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branchPrefix?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {
@@ -123,6 +123,22 @@ export class FakeTask extends DurableObject {
     const limit = (this.#policy() as { tokenWithdrawnAfter?: number }).tokenWithdrawnAfter;
     if (limit !== undefined && asked > limit) return undefined;
     return (this.#policy().repository ?? "") ? "test-github-token" : undefined;
+  }
+  /** As the real task: what a push to one of its repositories goes out under (see TaskSandbox.pushToken). Its first repository's as githubToken; another's as the test says; `false` where the test says it was withdrawn. */
+  async pushToken(repo: string) {
+    const policy = this.#policy() as { repository?: string; pushTokens?: Record<string, string>; pushWithdrawn?: boolean };
+    if (policy.pushWithdrawn) return false;
+    if (repo !== policy.repository) return policy.pushTokens?.[repo];
+    return this.githubToken();
+  }
+  /** As the real task: whether a repository may be pushed to, and to which branches. Its first, and any the test gives a push token for; any branch unless the test names a prefix. */
+  async publishing(repo: string) {
+    const policy = this.#policy() as { repository?: string; pushTokens?: Record<string, string>; branchPrefix?: string };
+    return repo === policy.repository || policy.pushTokens?.[repo] !== undefined ? { prefix: policy.branchPrefix ?? "" } : undefined;
+  }
+  /** As the real task: what GitHub took of a push, kept to be looked at. */
+  async pushed(repo: string, accepted: { ref: string; sha: string }[]) {
+    this.#record("pushed", { repo, accepted });
   }
   async tokenAsks() {
     return (this.ctx.storage.kv.get("token_asks") as number | undefined) ?? 0;

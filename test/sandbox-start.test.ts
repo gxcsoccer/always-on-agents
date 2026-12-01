@@ -1204,6 +1204,50 @@ describe("a sandbox task's tally of its searches", () => {
   });
 });
 
+describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () => {
+  const LEND = { v: 2, kind: "github-person", grant: "g1", tenant: "t", person: "ou_1", connector: "feishu", origin: { app_id: "cli_1", tenant_key: "org" }, session: "private:own", ref: 7, repo: "acme/core", repo_id: 102, installation: "77", account: 5, generation: 1, mark: "m1", brain: "t:user:ou_1", others: [{ repo: "acme/infra", repo_id: 103, installation: "77", ref: 7 }] };
+  const plan = { repos: { "acme/core": { by: "person", publish: true }, "acme/infra": { by: "person" }, "acme/site": { by: "anyone" } }, push: false };
+
+  it("pushes with the asker's own token, asked for as one that writes, only to what they asked to have changed; to branches under the tenant's prefix, as the agent is told", async () => {
+    const made = fixture();
+    lending.asked.length = 0;
+    lending.answer = async () => "ghu_person";
+    await made.task.start({ id: "fixture", prompt: "fix it", brain: "t:user:ou_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/infra", "https://github.com/acme/site"], lend: LEND, plan, branch_prefix: "bot-work/", author: { name: "ann", email: "5+ann@users.noreply.github.com" } } as never);
+    expect(await made.task.pushToken("acme/core")).toBe("ghu_person");
+    expect(lending.asked.at(-1)!.task).toMatchObject({ repo: "acme/core", write: true });
+    expect(await made.task.pushToken("acme/infra")).toBeUndefined();
+    expect(await made.task.pushToken("acme/site")).toBeUndefined();
+    expect(await made.task.publishing("acme/core")).toEqual({ prefix: "bot-work/" });
+    expect(await made.task.publishing("acme/infra")).toBeUndefined();
+    // Lent theirs and no longer to be had: false, nothing else in its place.
+    lending.answer = async () => undefined;
+    expect(await made.task.pushToken("acme/core")).toBe(false);
+    // What GitHub took goes with what it left, to work that goes on from it.
+    await made.task.pushed("acme/core", [{ ref: "refs/heads/bot-work/fixture-fix", sha: "b".repeat(40) }]);
+    expect(made.records.get("state").published).toEqual({ "acme/core": { branch: "bot-work/fixture-fix", sha: "b".repeat(40) } });
+    // Its commits are by the person who asked, as GitHub knows them.
+    expect(made.records.get("state").author).toEqual({ name: "ann", email: "5+ann@users.noreply.github.com" });
+  });
+
+  it("keeps pushing work that is all under a tenant's right, each push approved, whatever becomes of anyone's authorisation; and stops work lent someone's once that is taken away, whole (the rule there was)", async () => {
+    // Under the repository's own conversation: pushed with the tenant's credential, and revoking anyone's authorisation is nothing to it.
+    const own = fixture();
+    Object.assign((own.task as any).env, { GITHUB_TOKEN: "dev-token" });
+    await own.task.start({ id: "fixture", prompt: "fix it", brain: "t:repo:acme/core", repository: "https://github.com/acme/core" });
+    expect(await own.task.pushToken("acme/core")).toBe("dev-token");
+    await own.task.revoked();
+    expect(await own.task.pushToken("acme/core")).toBe("dev-token");
+    expect((await own.task.status()) as any).not.toMatchObject({ phase: "failed" });
+    // Lent theirs (with a public one beside it), and taken away: the whole of it stops, and nothing is pushed after.
+    const lent = fixture();
+    lending.answer = async () => "ghu_person";
+    await lent.task.start({ id: "fixture", prompt: "fix it", brain: "t:user:ou_1", requested_by: "ou_1", repository: "https://github.com/acme/core", repositories: ["https://github.com/acme/site"], lend: LEND, plan } as never);
+    await lent.task.revoked();
+    expect(await lent.task.status()).toMatchObject({ phase: "failed" });
+    expect(await lent.task.pushToken("acme/core")).toBe(false);
+  });
+});
+
 describe("a sandbox task and the tenant's credential for its repository", () => {
   it("reads with one that can only read; where there is no such thing (no App), with the one there is", async () => {
     const { task, records } = fixture();

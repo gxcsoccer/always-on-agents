@@ -178,7 +178,9 @@ async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], a
   const earlier = kept.map((each) => each.repo);
   const union = [...new Set([...earlier, ...asked])];
   const added = union.filter((each) => !earlier.includes(each));
-  if (!lent && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
+  // (Anything to be changed is written with the asker's own authorisation: prepared as such.)
+  const changes = Array.isArray(about.options.publish) ? about.options.publish.map(nameOf) : [];
+  if (!lent && changes.length === 0 && (added.length === 0 || (await Promise.all(added.map(anyoneReads))).every((each) => each === true))) return ORDINARY;
   // Read with the asker's own authorisation from here on: only for repositories their own words name (what they said, the
   // message they replied to, their words of the last day), or that were lent theirs on such a message of theirs before
   // (kept with the earlier work). That earlier work of theirs was on one does not by itself say they meant it to be read
@@ -195,7 +197,7 @@ const FRESH_PUBLIC =
   "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
 
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; actor?: Actor; call?: string; look?: true }, repos: string[], inherited?: On[]): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options?: Record<string, unknown>; actor?: Actor; call?: string; look?: true }, repos: string[], inherited?: On[]): Promise<Prepared> {
   // (Going on from earlier work: `inherited`, which repositories were lent the asker's on a message of theirs, by its reference.)
   const namedOnlyWhereLent = inherited !== undefined;
   const { scope, actor } = about;
@@ -219,7 +221,9 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
   if (!namedOnlyWhereLent && named.some((each) => each === undefined)) return group && repos.length > 1 ? refused(UNNAMED) : ORDINARY;
   // First, for every one alike, what a stranger could find out: one anyone may read needs nothing, wherever it is asked.
-  const open = await Promise.all(repos.map((repo) => anyoneReads(repo)));
+  // (One the person asked to have changed is written with their own authorisation, whoever may read it: never "open".)
+  const changes = Array.isArray(about.options?.publish) ? about.options.publish.map(nameOf) : [];
+  const open = await Promise.all(repos.map((repo) => (changes.includes(repo) ? (false as const) : anyoneReads(repo))));
   if (open.every((each) => each === true)) return ORDINARY;
   // Then, where a person's own authorisation would be needed: in a group, only one of the organisation's own, as the chat
   // service has it now; asked before anything of the organisation's own repositories is.
@@ -239,7 +243,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       if (open[at] === true) return "open" as const;
       const repository = await repositoryOf(env, scope.tenant, repo, "read");
       if (repository === "unknown") return "later" as const;
-      if (repository !== "not_connected" && !repository.private) return "open" as const;
+      if (repository !== "not_connected" && !repository.private && !changes.includes(repo)) return "open" as const;
       // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
       // read it is not held up by that.)
       return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open[at] === "unknown" } : open[at] === "unknown" ? ("unsure" as const) : ("unreadable" as const);
@@ -499,7 +503,7 @@ export function readLend(value: unknown): PersonLend | undefined {
  * authorisation is the one it was lent under. Asked each time; nothing where any of that fails,
  * or cannot be found out.
  */
-export async function lentToken(env: Env, lend: PersonLend, task: { id: string; brain: string; repo: string }): Promise<string | undefined> {
+export async function lentToken(env: Env, lend: PersonLend, task: { id: string; brain: string; repo: string; write?: true }): Promise<string | undefined> {
   // In the conversation it was lent in, and for one of the repositories it was lent for (each with its own token).
   if (task.brain !== (lend.brain ?? scopeName({ tenant: lend.tenant, kind: "user", id: lend.person }))) return undefined;
   const one = lentRepos(lend).find((each) => each.repo === task.repo);
@@ -508,7 +512,8 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
   // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
   // what the work comes to is said).
-  if ((await reposStand(env, lend, lentRepos(lend))) !== "yes") return undefined;
+  // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
+  if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
   return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
 }
 
@@ -518,7 +523,7 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
  * it themselves, as the same account under the same giving of their authorisation. Asked of every one, each time: for a
  * token, and before what the work comes to is said. "unknown" where that cannot be found out just now.
  */
-async function reposStand(env: Env, lend: { tenant: string; grant: string; account: number; generation: number; mark: string }, repos: Lent[]): Promise<"yes" | "no" | "unknown"> {
+async function reposStand(env: Env, lend: { tenant: string; grant: string; account: number; generation: number; mark: string }, repos: Lent[], writes?: string): Promise<"yes" | "no" | "unknown"> {
   const grant = env.GITHUB_GRANTS.getByName(lend.grant);
   for (const one of repos) {
     if ((await registry(env).tenantForGithubInstallation(one.installation)) !== lend.tenant) return "no";
@@ -528,6 +533,7 @@ async function reposStand(env: Env, lend: { tenant: string; grant: string; accou
     const sees = await grant.sees(one.repo, one.repo_id).catch(() => "unreachable" as const);
     if (sees === "later" || sees === "unreachable") return "unknown";
     if (typeof sees !== "object" || sees.account !== lend.account || sees.generation !== lend.generation || sees.mark !== lend.mark) return "no";
+    if (one.repo === writes && !sees.push) return "no";
   }
   return "yes";
 }
