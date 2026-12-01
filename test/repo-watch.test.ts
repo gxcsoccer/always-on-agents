@@ -824,16 +824,29 @@ describe("offered, and answered, by what the chat may do", () => {
     const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
     const was = await stop("acme/core");
     const never = await stop("acme/vault");
-    expect(was.note.replace("acme/core", "X")).toBe(never.note.replace("acme/vault", "X"));
-    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+    expect(JSON.stringify(was).replace("acme/core", "X")).toBe(JSON.stringify(never).replace("acme/vault", "X"));
+    expect((await registry().repoWatches(TENANT, chat)).map((each: any) => each.status)).toEqual(["ended", "ended"]);
   });
 
-  it("says the same of a private repository the chat may not see as of one that is not there at all", async () => {
+  it("answers alike, to watch and to stop, for every name this chat has not been shown it may see, and changes nothing", async () => {
     const chat = newChat();
-    const stop = (name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
-    const hidden = await stop("acme/vault");
-    const none = await stop("acme/no-such-repo");
-    expect(JSON.stringify(hidden).replaceAll("acme/vault", "X")).toBe(JSON.stringify(none).replaceAll("acme/no-such-repo", "X"));
+    const ask = (action: string, name: string) => githubWatchRepo.run(context(chat, `@bot 关注 ${name}`), { action, repository: name, kinds: null });
+    const answers: unknown[] = [];
+    for (const action of ["watch", "unwatch"]) {
+      answers.push(await ask(action, "acme/no-such-repo"));
+      answers.push(await ask(action, "acme/vault"));
+      world.githubDown = true;
+      answers.push(await ask(action, "acme/site"));
+      world.githubDown = false;
+      world.rateLimited = true;
+      answers.push(await ask(action, "acme/site"));
+      world.rateLimited = false;
+      world.chatsDown = true;
+      answers.push(await ask(action, "acme/site"));
+      world.chatsDown = false;
+    }
+    expect(new Set(answers.map((each) => JSON.stringify(each).replace(/acme\/[\w-]+/g, "X"))).size).toBe(1);
+    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
   });
 });
 
@@ -1083,7 +1096,7 @@ describe("after Codex's review of #204 at 5d82e75", () => {
     world.githubDown = true;
     const answer = await stop(chat, "acme/gone1");
     expect(answer.ok).not.toBe(true);
-    expect(answer.error).toMatch(/nothing was stopped/);
+    expect(answer.error).toMatch(/nothing was set or stopped/);
     expect(await registry().repoWatches(TENANT, chat)).toHaveLength(2);
   });
 

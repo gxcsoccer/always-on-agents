@@ -290,11 +290,12 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
 }
 
 /**
- * Said the same of every repository a chat may not watch, whatever the reason: that there is a repository of that
- * name, and that it is not public, is not for someone to learn who has not been shown to be able to see it.
+ * Said the same, to watching and to stopping alike, of every name this chat has not been shown it may see now, whatever
+ * the reason (no such repository, one that is not public and not linked here, or GitHub or the chat service not
+ * answering just now): what is answered depends only on what the chat may know, so it tells none of these from another.
  */
-const CANNOT =
-  "that repository cannot be watched from this chat; nothing was set. It is not one anyone may read, and this chat is not linked to it (or there is no repository of that name). Tell them that, without guessing which: a repository that is not public is watched only in a chat of the organisation's own that is linked to it";
+const UNSEEN =
+  "nothing can be said from this chat of that repository just now; nothing was set or stopped. There may be no repository of that name, it may be one this chat may not see (one that is not public is watched only in a chat of the organisation's own that is linked to it), or GitHub may not have answered just now, so asking again in a little while may do. Tell them that, without guessing which. A watch here of a repository this chat may not see sends nothing here, and ends by itself";
 
 /** The repository a name means, by GitHub's number for it and whether anyone may read it, as whatever can read it here finds: none, or not known. */
 async function numberOf(env: Env, tenant: string, name: string): Promise<{ id: number; public: boolean } | "none" | "unknown"> {
@@ -360,30 +361,24 @@ export const githubWatchRepo: ConnectorTool = {
     const app = await registry(env).feishuApp(origin.app_id ?? "");
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
+    // Whether this chat may see it now comes first, for watching and stopping alike, and is the same answer every way it
+    // is not shown: what is said after it (stopped or not, what reaches here, the places left) is only of one it may see.
+    const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };
+    const found = await numberOf(env, scope.tenant, name);
+    const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name) : undefined;
+    // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
+    if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason);
+    if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
+    const id = found.id;
     if (args.action === "unwatch") {
       // By GitHub's number for what the name means now, and by nothing else (the chat may have watched it under the name it
-      // had before, and another repository may go by that one now). Where that cannot be found out, nothing is stopped.
-      const id = await numberOf(env, scope.tenant, name);
-      if (id === "unknown") return { error: `GitHub did not answer just now what ${name} names, so nothing was stopped. Asking again in a little while may do` };
-      const gone = id === "none" ? 0 : await registry(env).unwatchRepo(scope.tenant, scope.id, id.id);
-      // What was done is said as it was only of a repository anyone may read: of any other, and of a name that names
-      // nothing here, the same words (true of each), so that whether it was watched here, and whether it is there, is not told.
-      if (id === "none" || !id.public) return { ok: true, note: `This chat does not watch ${name} now. One that was renamed is stopped by its new name.` };
-      return { ok: true, note: gone > 0 ? `This chat no longer watches ${name}: stopped now.` : `This chat was not watching ${name}; nothing was stopped.` };
+      // had before, and another repository may go by that one now).
+      const gone = await registry(env).unwatchRepo(scope.tenant, scope.id, id);
+      return { ok: true, note: gone > 0 ? `This chat no longer watches ${stand.repo.full_name}: stopped now.` : `This chat was not watching ${stand.repo.full_name}; nothing was stopped. One that was renamed is stopped by its new name.` };
     }
     if (args.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
     const kinds: WatchKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is WatchKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
     if (kinds.length === 0) return { error: "kinds are issue and pr; nothing was set" };
-    // Whether this chat may watch it at all comes first, in the same words for every way it may not: nothing said
-    // after it (what reaches here, say) can tell a repository that is there and not public from one that is not.
-    const found = await numberOf(env, scope.tenant, name);
-    if (found === "unknown") return { error: "it could not be found out from GitHub just now whether that repository can be watched here; nothing was set. Asking again in a little while may do" };
-    if (found === "none") return { error: CANNOT };
-    const id = found.id;
-    const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };
-    const stand = await standing(env, scope.tenant, dest, id, name);
-    if (stand.state === "held") return { error: "it could not be found out just now whether this chat may watch that repository; nothing was set. Asking again in a little while may do" };
-    if (stand.state === "ended") return { error: CANNOT };
     const reach = await reaches(env, scope.tenant, name, kinds);
     if ("missing" in reach) return { error: reach.missing };
     const set = await registry(env).setRepoWatch(scope.tenant, scope.id, { connector: "feishu", app_id: app.app_id, tenant_key: origin.tenant_key ?? null }, { id, name: stand.repo.full_name }, kinds, context.person);
