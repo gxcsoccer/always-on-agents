@@ -1234,9 +1234,12 @@ export class TaskSandbox extends DurableObject<Env> {
       ...state.published,
       [repo]: { branch, ...(said === "ok" ? { sha, sure: true } : was.sha !== undefined ? { sha: was.sha, ...(was.sure ? { sure: true } : {}) } : {}), ...(Object.keys(tries).length > 0 ? { tries } : {}), ...(unsettled.length > 0 ? { unsettled } : {}) },
     };
+    // Taken, on the branch of a pull request opened from this work: owed to be noted with its opening, written down in
+    // this same save (the design's invariants 5 and 6), and only then asked.
+    const pulled = said === "ok" ? state.pulls?.[repo] : undefined;
+    if (pulled && !pulled.unnoted?.includes(sha)) state.pulls = { ...state.pulls, [repo]: { ...pulled, unnoted: [...(pulled.unnoted ?? []), sha] } };
     this.#save(state);
-    // Taken, on the branch of a pull request opened from this work: the pull request at that commit is still the work's.
-    if (said === "ok") await this.#notePushed(repo, sha);
+    if (pulled) await this.#notePushed(repo);
   }
 
   /**
@@ -1245,20 +1248,27 @@ export class TaskSandbox extends DurableObject<Env> {
    * alarm goes off), so that the work's own commit is never taken for someone else's.
    */
   async #notePushed(repo: string, sha?: string): Promise<void> {
-    const state = this.#state();
+    let state = this.#state();
     const lend = readLend(state?.lend);
-    const pulled = state?.pulls?.[repo];
-    if (!state || !lend || !pulled) return;
-    const owed = [...new Set([...(pulled.unnoted ?? []), ...(sha ? [sha] : [])])];
-    if (owed.length === 0) return;
+    if (!state || !lend || !state.pulls?.[repo]) return;
+    // (One handed in here, not yet owed: written down as owed first, before anything is asked.)
+    if (sha && !state.pulls[repo].unnoted?.includes(sha)) {
+      state.pulls = { ...state.pulls, [repo]: { ...state.pulls[repo], unnoted: [...(state.pulls[repo].unnoted ?? []), sha] } };
+      this.#save(state);
+    }
+    const pulled = state.pulls[repo];
     const grant = this.env.GITHUB_GRANTS.getByName(lend.grant);
-    const left: string[] = [];
-    for (const each of owed) if (!(await grant.pullPushed({ generation: lend.generation, mark: lend.mark, account: lend.account }, pulled.call, each).catch(() => false))) left.push(each);
-    const now = this.#state();
-    if (!now?.pulls?.[repo]) return;
-    const { unnoted: _unnoted, ...rest } = now.pulls[repo];
-    now.pulls = { ...now.pulls, [repo]: left.length > 0 ? { ...rest, unnoted: left } : rest };
-    this.#save(now);
+    for (const each of pulled.unnoted ?? []) {
+      if (!(await grant.pullPushed({ generation: lend.generation, mark: lend.mark, account: lend.account }, pulled.call, each).catch(() => false))) continue;
+      // Each taken off once it is noted, by itself, from the record as it is now (others may have been owed meanwhile).
+      state = this.#state();
+      const now = state?.pulls?.[repo];
+      if (!state || !now) return;
+      const left = (now.unnoted ?? []).filter((one) => one !== each);
+      const { unnoted: _unnoted, ...rest } = now;
+      state.pulls = { ...state.pulls, [repo]: left.length > 0 ? { ...rest, unnoted: left } : rest };
+      this.#save(state);
+    }
   }
 
   /** Whatever pushes of the work are owed to be noted with their opening, noted now (see #notePushed). */

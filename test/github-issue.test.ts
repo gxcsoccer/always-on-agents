@@ -431,6 +431,7 @@ function installWorld() {
       }
       if (!pulled![2] && method === "POST") {
         if (tenant || !repo.members.includes(user!.account)) return Response.json({ message: "Resource not accessible" }, { status: 403 });
+        if (body.base !== "main" && !world.branches.has(`${name}:${body.base}`)) return Response.json({ message: "Validation Failed", errors: [{ message: "base is not a branch" }] }, { status: 422 });
         const pull = { repo: name, number: 500 + world.pulls.length, title: body.title, body: body.body, state: "open" as const, merged: false, draft: body.draft === true, user: user!.account, head: { ref: body.head, sha: world.branches.get(`${name}:${body.head}`) ?? "" }, base: body.base };
         world.pulls.push(pull);
         return written(Response.json(described(pull), { status: 201 }), pull);
@@ -4137,17 +4138,30 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         expect(world.pullWrites).toHaveLength(writes);
       });
 
-      it("does not say a step done where it could not be read back, nor keep it to be taken back (6)", async () => {
+      it("does not say a step done where it could not be read back; settled by reading before anything else, it is then what is taken back (6)", async () => {
         const { ann, alone, work } = await ready();
         await work.open();
         world.readsDownAfterWrite = 1;
         model.replies([call("github_ready_pr", { url: URL_ })], ...done("不确定"));
         await alone.says("可以 review 了");
         expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: expect.stringContaining("could not be read back") }]);
+        // While it cannot be read, nothing else on the line is done: no step is passed over to take back the one before.
         world.readsDownAfterWrite = 0;
-        // Taken back: not the ready (not known done as written), so it stays ready; the opening is the step taken back.
-        expect(await undoBy(ann, "call_u")).toMatchObject({ state: "undone", op: { kind: "pull" } });
-        expect(world.pulls[0].draft).toBe(false);
+        // Readable again: found done, and so it is the step taken back (a draft again), not the opening.
+        expect(await undoBy(ann, "call_u")).toMatchObject({ state: "undone", op: { kind: "pull_ready" } });
+        expect(world.pulls[0]).toMatchObject({ draft: true, state: "open" });
+      });
+
+      it("does nothing else on the line while a step not known yet cannot be read (6)", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        world.readsDownAfterWrite = 3;
+        model.replies([call("github_ready_pr", { url: URL_ })], ...done("不确定"));
+        await alone.says("可以 review 了");
+        // GitHub still cannot be read: the taking back waits, and the pull request is not closed past the step not known.
+        expect(await undoBy(ann, "call_wait")).toMatchObject({ state: "unknown" });
+        expect(world.pulls[0].state).toBe("open");
+        expect(await work.edit(500, { title: "t", body: "b" })).toMatchObject({ status: 503 });
       });
 
       it("does not count a taking back done where reading it back shows otherwise: the step stays, to be looked at again (6)", async () => {
@@ -4178,6 +4192,74 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         });
         expect(await work.edit(500, { title: "Fix (v2)", body: "More." })).toMatchObject({ status: 200 });
         expect((await work.state()).pulls[PRIVATE].unnoted).toBeUndefined();
+      });
+    });
+
+    describe("a step whose outcome is not known yet is settled, by reading only, before anything else on its line (review of 6500fdc)", () => {
+      const URL_ = "https://github.com/acme/core/pull/500";
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId);
+
+      it("an opening taken whose reading back failed is known by its number, and the work goes on with it (1)", async () => {
+        const { work } = await ready();
+        world.readsDownAfterWrite = 1;
+        expect((await work.open()).status).toBe(201);
+        world.readsDownAfterWrite = 0;
+        expect(await work.open()).toMatchObject({ status: 422, body: { message: expect.stringContaining("already opened") } });
+        expect(await work.edit(500, { title: "Recovered", body: "Updated" })).toMatchObject({ status: 200 });
+        expect(world.pulls).toHaveLength(1);
+        expect(world.pulls[0].title).toBe("Recovered");
+      });
+
+      it("a change taken whose answer was lost is found done before the same change is asked again, and is what is taken back (2)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        world.dropPullAnswers = 1;
+        const change = { title: "Updated", body: "Updated body" };
+        expect((await work.edit(500, change)).status).toBe(503);
+        expect(world.pulls[0].title).toBe("Updated");
+        expect((await work.edit(500, change)).status).toBe(200);
+        expect(await undoBy(ann, "call_lost")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        expect({ state: world.pulls[0].state, title: world.pulls[0].title }).toEqual({ state: "open", title: "Fix the flaky test" });
+      });
+
+      it("keeps what never lets a line open twice apart from the room kept for steps: old openings do not use it up (3)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+          const records = await state.storage.list<any>({ prefix: "op:" });
+          const [current, op] = [...records].find(([, each]) => each.kind === "pull")!;
+          for (const key of records.keys()) if (key !== current) await state.storage.delete(key);
+          for (let i = 0; i < 40; i++) {
+            const line = `pull:example:history${i}`;
+            await state.storage.put(`op:${line}#1`, { ...op, line, branch: `history${i}`, created_at: 1, deadline: 1, undone: { at: 2 }, pull: { number: 10 + i, url: `https://github.com/acme/core/pull/${10 + i}` } });
+          }
+        });
+        expect(await work.edit(500, { title: "Fresh", body: "Current" })).toMatchObject({ status: 200 });
+        expect(await undoBy(ann, "call_room")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        // (Still never opened twice: those openings are all kept.)
+        expect((await (await ann.grant()).status()).issues.posted).toBeGreaterThanOrEqual(40);
+      });
+
+      it("after GitHub refused an opening outright, a new one goes by what is asked now (5)", async () => {
+        const { work } = await ready();
+        expect((await work.open({ base: "missing-base" })).status).toBe(422);
+        expect(await work.open({ base: "main" })).toMatchObject({ status: 201 });
+        expect(world.pullWrites.filter((each) => each.method === "POST").map((each) => each.body.base)).toEqual(["missing-base", "main"]);
+      });
+
+      it("keeps a push taken, owed to be noted with the opening, in the very write that says it was taken (4)", async () => {
+        const { work } = await ready();
+        await work.open();
+        const seen = await runInDurableObject(work.stub, async (inst: any, state: DurableObjectState) => {
+          const before = state.storage.kv.get<any>("state");
+          before.published[PRIVATE].tries = { push1: B };
+          state.storage.kv.put("state", before);
+          let observed: any = null;
+          const substitute = new inst.constructor(state, { ...env, GITHUB_GRANTS: { getByName: () => ({ pullPushed: async () => ((observed = state.storage.kv.get<any>("state")), false) }) } });
+          await substitute.pushed(PRIVATE, "push1", "ok");
+          return { settled: observed.published[PRIVATE].sha === B, owed: observed.pulls[PRIVATE].unnoted ?? [], after: state.storage.kv.get<any>("state").pulls[PRIVATE].unnoted ?? [] };
+        });
+        expect(seen).toEqual({ settled: true, owed: [B], after: [B] });
       });
     });
 
