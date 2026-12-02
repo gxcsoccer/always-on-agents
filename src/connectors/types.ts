@@ -434,7 +434,7 @@ export interface ToolContext {
    * conditions differ or it would ask more than may be asked at once. The proposal's id, to be given to send_message.
    * Only in a run the person's own request started, never in one carried on or after work.
    */
-  propose?: (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }) => { id: string; items: number } | { error: string };
+  propose?: (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }) => { id: string; items: number; replaced?: { users: string[]; teams: string[]; condition: string } } | { error: string };
   /** The one request, or firing, this call is part of: what is asked once per pull request goes by it. */
   batch?: string;
   /** Where what a write comes to is said, frozen as it is asked (a reminder's own place, or the run's): for a late word of it. */

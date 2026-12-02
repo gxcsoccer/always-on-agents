@@ -242,13 +242,22 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "none" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "no_reviewer" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }], condition: "no_reviewer" })], ["可以，只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], condition: "no_reviewer" })]);
-    // Narrowing as before.
-    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }] })], ["#32 不用"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29] })]);
+    // Narrowing by an exclusion written beside a number ("#32 不用") is not read by rote: they are asked to say it positively.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }] })], ["#32 不用"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // Narrowing in plain words, nothing written out: as the judgement kept it.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }] })], ["只要第二个"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29] })]);
     // Narrowed to a team of the item; names said twice, once; an item twice, or two acceptances: not plain.
     const teamed: ProposalItem[] = [{ id: "p1", repo: "acme/a", repo_id: 7, number: 5, users: ["jia"], teams: ["acme/web"], condition: "none" }];
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: [], teams: ["acme/web", "acme/web"] }] })], ["只请 web 组"], reposIn, "now", { proposal: teamed })).toEqual([expect.objectContaining({ prs: [5], people: { users: [], teams: ["acme/web"] }, per_pr_max: 1, from: "p1" })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["jia"], teams: [] }, { item: 1, users: [], teams: ["acme/web"] }] })], ["好"], reposIn, "now", { proposal: teamed })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" }), j({ via: "accepted_proposal", keep: "all" })], ["好"], reposIn, "now", { proposal: teamed })).toHaveProperty("why");
+    // What their reply writes out holds by rote on this path too: an exclusion beside it is not plain; positive tokens cap.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["好，#32 不用了，其他按你说的来"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["@jia 就不用了"], reposIn, "now", { proposal, handles: ["jia"] })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只要 #29"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], people: { users: ["bing"], teams: [] } })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只请 @jia"], reposIn, "now", { proposal, handles: ["jia"] })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只要 #99"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["好"], reposIn, "now", { proposal })).toHaveLength(2);
     // Nothing kept: nothing done.
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: [], teams: [] }] })], ["都不要了"], reposIn, "now", { proposal })).toHaveProperty("why");
     // Which they kept not made out (keep missing): nothing, never the whole of it.

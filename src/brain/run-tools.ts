@@ -607,7 +607,7 @@ export class RunTools {
 
     // One item of a proposal (design §2 R3): this run's open proposal (not yet carried by a message), merged by pull
     // request under the same condition; never more than may be asked at once.
-    const proposeItem = (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }, callId: string): { id: string; items: number } | { error: string } =>
+    const proposeItem = (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }, callId: string): { id: string; items: number; replaced?: { users: string[]; teams: string[]; condition: string } } | { error: string } =>
       this.#s.transaction(() => {
         // (Named by the call that opened it: the one still open in this run, or a new one.)
         const id = this.#s.rows<{ id: string }>("SELECT id FROM proposals WHERE run_id = ? AND outbox_id IS NULL LIMIT 1", run.id)[0]?.id ?? `proposal_${callId}`;
@@ -632,7 +632,8 @@ export class RunTools {
           else this.#s.sql.exec("DELETE FROM proposals WHERE id = ? AND seq = (SELECT MAX(seq) FROM proposals WHERE id = ?)", id, id);
           return { error: "this proposal's list would be too long for one message: send it as it is, then propose the rest in another" };
         }
-        return { id, items: rows.length };
+        // (What a redrawing put aside, said, so that it can be told.)
+        return { id, items: rows.length, ...(same && same.condition !== item.condition ? { replaced: { users: JSON.parse(same.users) as string[], teams: JSON.parse(same.teams) as string[], condition: same.condition } } : {}) };
       });
 
     // What a call that writes (RFC #243) goes by: the tuples it may make, the one batch it is in, and whether what they rest

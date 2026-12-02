@@ -238,6 +238,20 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
       if (each.keep === undefined) return { why: "it is not plain which of the proposal they accept; ask them to say" };
       const keep = (each.keep === "all" ? proposal.map((item, at) => ({ item: at + 1, users: item.users, teams: item.teams })) : each.keep).map((k) => ({ item: k.item, users: [...new Set(k.users)], teams: [...new Set(k.teams)] }));
       if (new Set(keep.map((k) => k.item)).size !== keep.length) return { why: "it is not plain what of the proposal they accept; ask them to say" };
+      // What of their reply can be read by rote holds here too (design §2 R2): not plain (a marker beside something written
+      // out), and they are asked to say it positively; pull requests written out keep only those items, handles only those
+      // people. A bare 好, nothing written out, is as the judgement read it.
+      if (items.prs.length > 0 || items.people.length > 0) {
+        if (!items.plain) return { why: "what they wrote cannot be read plainly beside the proposal (something left out or not wanted, or a choice): ask them to say positively what to do, e.g. \"只要 #5\"" };
+        if (items.prs.length > 0) {
+          const matching = (n: number) => proposal.filter((item) => item.number === n);
+          if (items.prs.some((n) => matching(n).length !== 1)) return { why: "a pull request they wrote is not one item of the proposal (or is more than one); ask them to say which item" };
+        }
+      }
+      const capped = keep
+        .filter((k) => items.prs.length === 0 || items.prs.includes(proposal[k.item - 1]?.number ?? -1))
+        .map((k) => (items.people.length === 0 ? k : { item: k.item, users: k.users.filter((u) => items.people.some((p) => !p.team && p.name === u)), teams: k.teams.filter((t) => items.people.some((p) => p.team && p.name === t)) }));
+      keep.splice(0, keep.length, ...capped);
       // The one condition that can be kept, written in their reply: held to, item by item; a proposal not under it is redrawn.
       if (items.noReviewer && (each.condition !== "no_reviewer" || keep.some((k) => proposal[k.item - 1]?.condition !== "no_reviewer"))) return { why: "they accept it only for pull requests with no reviewer yet, and the proposal is not so: propose it again under that condition" };
       for (const k of keep) {

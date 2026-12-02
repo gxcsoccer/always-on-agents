@@ -8696,7 +8696,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       model.replies([proposes({ reviewers: ["bob"] }, "rv_c1"), proposes({ reviewers: ["carol"], condition: "no_reviewer" }, "rv_c2"), proposes({ reviewers: many.slice(0, 10), condition: "no_reviewer" }, "rv_c3")], [carries("proposal_rv_c1")], [say("")]);
       await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
       const [, redrawn, over] = toolOutputs(modelCalls.at(-2));
-      expect(redrawn).toMatchObject({ proposed: true, items: 1 });
+      expect(redrawn).toMatchObject({ proposed: true, items: 1, replaced: { users: ["bob"], teams: [], condition: "none" } });
       expect(String(over.error)).toContain("more than 10");
       expect(JSON.stringify(world.sent.at(-1))).toContain("请 carol review（仅当还没有 reviewer）");
       expect(JSON.stringify(world.sent.at(-1))).not.toContain("bob");

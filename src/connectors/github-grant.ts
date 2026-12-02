@@ -2657,7 +2657,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
     if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; nothing was proposed` };
     const made = context.propose({ repo: repository.name.toLowerCase(), repo_id: repository.id, number, users, teams, condition });
     if ("error" in made) return { error: `${made.error}; nothing was proposed` };
-    return { proposed: true, proposal: made.id, items: made.items, note: `Nothing was asked yet: this is a proposal of ${made.items} pull request(s). Send it in one message: send_message with proposal "${made.id}" and a sentence of your own; the system adds the numbered list to it, so do not list it yourself. They accept it by replying to that message ("确认", "好"), or narrow it ("只要第一个").` };
+    return { proposed: true, proposal: made.id, items: made.items, ...(made.replaced ? { replaced: made.replaced, replaced_note: `This replaced what the proposal had for ${repo}#${number} (under the other condition): ${[...made.replaced.users, ...made.replaced.teams].join(", ")}. Say so if it matters to them.` } : {}), note: `Nothing was asked yet: this is a proposal of ${made.items} pull request(s). Send it in one message: send_message with proposal "${made.id}" and a sentence of your own; the system adds the numbered list to it, so do not list it yourself. They accept it by replying to that message ("确认", "好"), or narrow it ("只要第一个").` };
   }
   // Within what their request bound (design §2): the repository, the pull request, who, how many, the condition.
   const tuples = await context.writeTuples?.("request_reviewers");
