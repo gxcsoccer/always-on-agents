@@ -181,7 +181,8 @@ export class RunTools {
     const acting = this.#b.actingFor(run.id);
     // (Made where it reads something in their name, or writes something (RFC #243): either alone is enough.)
     if (!acting || acting.delegated || (names.length === 0 && writes.length === 0)) return undefined;
-    const tools = toolsIn(acting, this.#b.toolsOn).filter((each) => each.delegable !== undefined);
+    // (One that reads nothing is given nothing to read with, and rests on nothing of reading: only its writes (RFC #243).)
+    const tools = names.length === 0 ? [] : toolsIn(acting, this.#b.toolsOn).filter((each) => each.delegable !== undefined);
     if (tools.length === 0 && writes.length === 0) return undefined;
     const basis = this.#b.requests.basis(run.id);
     // (The messages it was made from: the person's own, the ones they replied to, and, for a repository they did not
@@ -194,7 +195,7 @@ export class RunTools {
     });
     const made: Mark[] = [];
     // (What an anchor was taken on, at the revision it was taken on, first: a later word of the same message is checked against it.)
-    for (const mark of [...anchors.flatMap((each) => each.marks), ...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied]) {
+    for (const mark of names.length === 0 ? [] : [...anchors.flatMap((each) => each.marks), ...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied]) {
       if (made.some((each) => each.subject === mark.subject)) continue;
       const known = this.#s.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
       if (known?.deleted) return undefined;
@@ -448,11 +449,12 @@ export class RunTools {
         marks.push(mark);
       }
       // (Held as it is judged: the registry told first, so that a message seen here for the first time can be held too.)
-      this.#s.setMeta(`write_try:${run.id}`, JSON.stringify({ marks }));
+      const trying = `write_try:${run.id}${reminder ? `:${reminder.call}` : ""}`;
+      this.#s.setMeta(trying, JSON.stringify({ marks }));
       toSync(this.#s, marks.map((each) => each.subject));
       const now = await usable({ repo: "", ref: 0, marks });
       if (now !== "yes") {
-        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", trying);
         return now === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
       }
       const judged = await judgeWrites(this.#b.env, acting.said.map((each) => each.text), this.#pointed(basis)[0]?.text, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined);
@@ -460,7 +462,7 @@ export class RunTools {
       const made: Writes = Array.isArray(bound) ? { tuples: bound, marks } : { why: bound.why, marks };
       this.#s.transaction(() => {
         this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", at, JSON.stringify(made));
-        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", trying);
       });
       return JSON.parse(this.#s.meta(at)!) as Writes;
     };
@@ -516,7 +518,7 @@ export class RunTools {
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
           if (made) toSync(this.#s, [...made.made_from, ...(made.writes ?? []).flatMap((each) => each.marks)].map((each) => each.subject));
           // (What was held as it was judged is held by the timer from here: let go of as a run's.)
-          this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
+          this.#s.sql.exec("DELETE FROM meta WHERE key LIKE ?", `write_try:${run.id}:%`);
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
@@ -750,16 +752,8 @@ export class RunTools {
           if (typeof result === "object" && result !== null && "reviewers_done" in result) {
             const { reviewers_done: asked, ...rest } = result as Record<string, unknown> & { reviewers_done?: string[]; url?: string };
             result = rest;
-            if (acting.delegated && Array.isArray(asked) && asked.length > 0) {
-              // (Used well: a reason it was not done may be said once again, later.)
-              usedWell(this.#s, acting.delegated.timer, "write");
-              const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", acting.delegated.timer)[0]?.target;
-              const line = this.#b.outbox.notice("timerReviewers", run.session_id);
-              const zh = /[\u4e00-\u9fff]/.test(line);
-              const who = asked.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ");
-              this.#b.outbox.notify(`reviewers-told:${key}`, run.session_id, null, line.replace("{who}", who).replace(/\{url\}/g, String(rest.url ?? "")), undefined, place ? { target: place } : undefined);
-              result = { ...rest, note: `${String(rest.note ?? "")} The system has said this where the reminder was set, with how to take it back: do not repeat it.` };
-            }
+            // (Said by the system where the reminder was set, owed until the conversation has it: see the grant's #tellOwed.)
+            if (acting.delegated && Array.isArray(asked) && asked.length > 0) result = { ...rest, note: `${String(rest.note ?? "")} The system says this where the reminder was set, with how to take it back: do not repeat it.` };
           }
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.

@@ -8835,4 +8835,99 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(alarm! - Date.now()).toBeLessThanOrEqual(15_000);
     });
   });
+
+  describe("the outside review of #247 and Codex's round on d9b1075", () => {
+    const opAt = (grant: any, key: string) => runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get<any>(key));
+
+    it("asked before she authorised, it is done after, with everything it was asked with; taken back meanwhile, it is not done", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PRIVATE}:bob`);
+      const group = ann.at("oc_rv_resume");
+      model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], writesJudged({ prs: [5], condition: "no_reviewer" }), [say("")]);
+      await group.says(`给 ${PRIVATE}#5 没有 reviewer 的话请 bob review`);
+      expect(posts()).toHaveLength(0);
+      model.replies(writesJudged({ prs: [5], condition: "no_reviewer" }), ...done("请了 bob"));
+      const card = ann.onlyIn("oc_rv_resume").at(-1) ?? ann.directly("interactive").at(-1);
+      expect((await consent(linkOn(card), ann.account)).status).toBe(200);
+      await group.settle();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+      // Another, whose message is taken back while it waits: once she authorises, nothing is asked.
+      const bea = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account, bea.account] });
+      const there = bea.at("oc_rv_resume");
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), [say("")]);
+      const said = await there.says(`给 ${PRIVATE}#5 请 bob review`);
+      void said;
+      const subjects = await rowsOf(there.stub, "SELECT DISTINCT subject FROM revisions WHERE subject LIKE ?", `%${bea.openId}%`);
+      for (const row of subjects) await rowsOf(there.stub, "UPDATE revisions SET deleted = 1 WHERE subject = ?", row.subject);
+      const theirs = await rowsOf(there.stub, "SELECT source_id FROM inbox WHERE kind = 'message' ORDER BY id DESC LIMIT 1");
+      await rowsOf(there.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, 1, 1, '')", `feishu:message:${theirs[0].source_id}`);
+      model.replies(...done("撤回了，不做"));
+      const card2 = bea.onlyIn("oc_rv_resume").at(-1) ?? bea.directly("interactive").at(-1);
+      expect((await consent(linkOn(card2), bea.account)).status).toBe(200);
+      await there.settle();
+      expect(posts()).toHaveLength(1);
+    });
+
+    it("an unsettled taking back holds up the next one; and one that cannot see what happened since does not end the step", async () => {
+      const { ann, group } = await member("oc_rv_undo_hold");
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      const grant = await ann.grant();
+      // The events cannot be read whole: nothing is taken back, and the step is not over.
+      world.eventsHidden = true;
+      model.replies([undoes()], ...done("稍后"));
+      await group.says(`撤销 ${URL_}`);
+      expect(deletes()).toHaveLength(0);
+      world.eventsHidden = false;
+      model.replies([undoes()], ...done("撤回了"));
+      await group.says(`撤销 ${URL_}`);
+      expect(deletes()).toHaveLength(1);
+      expect(world.rpulls.get(KEY)!.users).toEqual([]);
+      void grant;
+    });
+
+    it("R1 at the taking back: its end and the step it ends are one write; one write failing leaves neither, and it is gone on with whole", async () => {
+      const { ann, group } = await member("oc_rv_r1_undo");
+      model.replies([requests({ reviewers: ["bob"] }, "rv_bob")], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      model.replies([requests({ reviewers: ["carol"] }, "rv_carol")], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`再给 ${PRIVATE}#5 请 carol review`);
+      const grant = await ann.grant();
+      // Taking back carol: the write that ends it fails once (after the DELETE was answered).
+      await runInDurableObject(grant, (instance: any) => void (instance.failWritesAfterSend = 1));
+      model.replies([undoes()], ...done("撤回"));
+      await group.says(`撤销 ${URL_}`);
+      await runDurableObjectAlarm(grant);
+      expect((await opAt(grant, "op:rv_carol")).undone).toBeDefined();
+      model.replies([undoes()], ...done("撤回"));
+      await group.says(`撤销 ${URL_}`);
+      expect(world.rpulls.get(KEY)!.users).toEqual([]);
+    });
+
+    it("a timer's word of what it asked is owed until the conversation has it, even where it was settled at once", async () => {
+      const { ann, group } = await member("oc_rv_timer_owed");
+      const sets = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: null, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+      model.replies([sets], writesJudged({ when: "when_it_fires" }), [say("")]);
+      await group.says(`1 分钟后给 ${PRIVATE} 的 PR 安排 reviewer`);
+      await runInDurableObject(group.stub, (instance: any) => {
+        instance.reviewersSettled = async () => {
+          throw new Error("not now");
+        };
+      });
+      model.replies([requests({ reviewers: ["bob"] }, "rv_timer_owed")], ...done("好"));
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+      await rest(group.stub);
+      expect(group.heard().some((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toBe(false);
+      await runInDurableObject(group.stub, (instance: any) => void delete instance.reviewersSettled);
+      const grant = await ann.grant();
+      await runDurableObjectAlarm(grant);
+      await rest(group.stub);
+      expect(group.heard().filter((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toHaveLength(1);
+      expect((await opAt(grant, "op:rv_timer_owed")).rv.told).toBe(true);
+    });
+  });
 });

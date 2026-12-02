@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { bindWrites, type WriteJudgement, within } from "../src/brain/repo-intent";
 import { reposIn } from "../src/connectors/repos-in";
-import { attribute, codeowners, getWith, matcher, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
+import { attribute, codeowners, eventsSince, getWith, matcher, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -230,5 +230,37 @@ describe("who has reviewed, when GitHub does not say who", () => {
     });
     const whole = await standingOf(getWith("t"), "acme/core", 5);
     expect(typeof whole === "object" && whole.reviewed.length).toBe(1000);
+  });
+});
+
+describe("the outside review of #247: what is read, and what is bound", () => {
+  it("an event GitHub gives without its id or time makes the reading not whole; one without who did it is no one's", async () => {
+    vi.stubGlobal("fetch", async () => Response.json([{ id: 1, event: "review_requested", created_at: new Date(5000).toISOString(), requested_reviewer: { login: "a" } }, { id: null, event: "review_requested", created_at: "x", requested_reviewer: { login: "b" } }]));
+    const read = await eventsSince(getWith("t"), "acme/core", 5, 0);
+    expect(read).toMatchObject({ complete: false });
+    expect(read !== "unreachable" && read.events.find((each) => each.user === "a")?.by).toBe(-1);
+  });
+
+  it("someone who reviewed before this request asked them again is taken back; one who reviewed since is not", async () => {
+    const ownAt = 10_000;
+    const read = { events: [{ id: 9, event: "review_requested" as const, by: 7, at: ownAt, user: "bob" }], complete: true };
+    const before = { users: ["bob"], teams: [], reviewed: ["bob"], reviewed_at: { bob: ownAt - 5_000 } };
+    expect(takeBack({ users: { bob: 9 }, teams: {} }, before as any, read).remove.users).toEqual(["bob"]);
+    const since = { users: ["bob"], teams: [], reviewed: ["bob"], reviewed_at: { bob: ownAt + 5_000 } };
+    expect(takeBack({ users: { bob: 9 }, teams: {} }, since as any, read).remove.users).toEqual([]);
+    // A team kept is said as a team.
+    expect(takeBack({ users: {}, teams: { web: 9 } }, { users: [], teams: [], reviewed: [] } as any, { events: [{ id: 9, event: "review_requested" as const, by: 7, at: ownAt, team: "web" }], complete: true }).kept).toEqual([{ target: "team:web", why: "not_requested" }]);
+  });
+
+  it("a team that is not org/slug, or a list of pull requests that is empty, binds nothing", () => {
+    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
+    expect(bindWrites([j({ prs: [] })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+    for (const team of ["acme/", "acme/a/b"]) expect(bindWrites([j({ people: { users: [], teams: [team] } })], [`给 acme/a 的 PR 请 @${team} review`], reposIn)).toHaveProperty("why");
+  });
+
+  it("a target GitHub's answer does not list is not this request's, whatever its events", () => {
+    const read = { events: [{ id: 1, event: "review_requested" as const, by: 7, at: 1000, user: "a" }], complete: true };
+    const got = attribute({ users: ["a"], teams: [] }, { users: [], teams: [] }, { users: [], teams: [] }, read, 7, { from: 1000, to: 1000 });
+    expect(got.users.a.as).not.toBe("ours");
   });
 });

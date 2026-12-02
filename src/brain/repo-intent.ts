@@ -164,7 +164,8 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (!repos.has(each.repo)) return { why: "the repository is not written out (owner/name) in their own words this time; ask them to write it" };
     if (each.people && each.people.users.length + each.people.teams.length === 0) return { why: "it is not plain whom they ask for; ask them to say" };
     if (each.per_pr_max !== null && each.per_pr_max < 1) return { why: "it is not plain how many they ask for; ask them to say" };
-    if (each.people?.teams.some((team) => team.split("/")[0] !== each.repo.split("/")[0] || !team.includes("/"))) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
+    if (each.people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
+    if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
     if (each.prs !== "all_open" && each.prs.some((n) => !new RegExp(`(?:#|/pull/|\\bPR\\s*|\\bpr\\s*)${n}\\b`, "i").test(text))) return { why: "a pull request it is to be done on is not written out in their own words this time; ask them to write its number" };
     if (each.people && [...each.people.users, ...each.people.teams].some((name) => !new RegExp(`(?:^|[^\\w-])@?${name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}(?![\\w-])`, "i").test(text))) return { why: "someone it names to ask for is not written out in their own words; ask them to write the login" };
     tuples.push({ action: "request_reviewers", repo: each.repo, prs: each.prs, condition: each.condition, people: each.people, per_pr_max: Math.min(each.per_pr_max ?? 10, 10) });

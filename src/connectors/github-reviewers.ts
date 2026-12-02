@@ -79,7 +79,16 @@ export function pullOf(body: unknown): PullOf | undefined {
 }
 
 /** Who is requested now, and who has reviewed. */
-export type Standing = { users: string[]; teams: string[]; reviewed: string[]; /** A review was given whose author GitHub did not say: someone reviewed, it is not known who. */ reviewed_unknown?: true };
+export type Standing = {
+  users: string[];
+  teams: string[];
+  reviewed: string[];
+  /** When each last reviewed (as GitHub says it submitted it): whether someone reviewed since they were asked goes by it. */
+  reviewed_at?: Record<string, number>;
+  /** A review was given whose author GitHub did not say: someone reviewed, it is not known who (and, where it says, when last). */
+  reviewed_unknown?: true;
+  reviewed_unknown_at?: number;
+};
 
 /** How many pages of a pull request's reviews are read; one with more than that is not known whole. */
 const REVIEW_PAGES = 10;
@@ -96,7 +105,9 @@ export async function standingOf(get: Get, repo: string, number: number): Promis
   const teams = (a.teams as any[]).map((each) => lower(each?.slug));
   if (users.some((each) => !each) || teams.some((each) => !each)) return "unreachable";
   const reviewed = new Set<string>();
+  const at: Record<string, number> = {};
   let unknown = false;
+  let unknownAt = -Infinity;
   // (Whether GitHub pages these with a Link at all: once it has, a page without a next is the last.)
   let linked = false;
   for (let page = 1; ; page++) {
@@ -107,8 +118,11 @@ export async function standingOf(get: Get, repo: string, number: number): Promis
     // (A review whose author GitHub does not say is a review all the same: by someone not known.)
     for (const each of reviews.body as any[]) {
       const login = lower(each?.user?.login);
-      if (login) reviewed.add(login);
-      else unknown = true;
+      // (When it was submitted, where GitHub says: one with none is taken as ever so late, so that it is never thought before.)
+      const when = Date.parse(String(each?.submitted_at ?? ""));
+      const time = Number.isFinite(when) ? when : Infinity;
+      if (login) (reviewed.add(login), (at[login] = Math.max(at[login] ?? -Infinity, time)));
+      else (unknown = true), (unknownAt = Math.max(unknownAt, time));
     }
     // Whole where GitHub says there is no next page; more than so many pages, not known whole.
     // Whole where GitHub says there is no next page (by its Link, where it gives one; by a page not full, where not).
@@ -117,7 +131,7 @@ export async function standingOf(get: Get, repo: string, number: number): Promis
     if (!more) break;
     if (page >= REVIEW_PAGES) return "unreachable";
   }
-  return { users, teams, reviewed: [...reviewed], ...(unknown ? { reviewed_unknown: true as const } : {}) };
+  return { users, teams, reviewed: [...reviewed], reviewed_at: at, ...(unknown ? { reviewed_unknown: true as const, reviewed_unknown_at: unknownAt } : {}) };
 }
 
 /** The facts a choice of reviewers is made from (§3.1): read with whatever reads this repository here. */
@@ -262,8 +276,13 @@ export async function eventsSince(get: Get, repo: string, number: number, since:
   for (const each of pages.flat() as any[]) {
     if (each?.event !== "review_requested" && each?.event !== "review_request_removed") continue;
     const at = Date.parse(String(each.created_at ?? ""));
-    const by = Number(each.review_requester?.id ?? each.actor?.id);
-    if (!Number.isFinite(at) || !Number.isSafeInteger(each.id) || !Number.isSafeInteger(by)) continue;
+    // (One without its id or its time cannot be placed: the reading is not whole. One without who did it is no one's.)
+    if (!Number.isFinite(at) || !Number.isSafeInteger(each.id)) {
+      complete = false;
+      continue;
+    }
+    const raw = Number(each.review_requester?.id ?? each.actor?.id);
+    const by = Number.isSafeInteger(raw) ? raw : -1;
     if (at < since) continue;
     events.push({ id: each.id, event: each.event, by, at, ...(each.requested_reviewer?.login ? { user: lower(each.requested_reviewer.login) } : {}), ...(each.requested_team?.slug ? { team: lower(each.requested_team.slug) } : {}) });
   }
@@ -285,10 +304,11 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     const inWindow = about.filter((each) => each.event === "review_requested" && each.at >= window.from - SKEW_MS && each.at <= window.to + SKEW_MS);
     const mine = inWindow.filter((each) => each.by === account);
     const others = inWindow.filter((each) => each.by !== account);
-    // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
-    if (kind === "team" && mine.length === 1 && about.some((each) => each.event === "review_request_removed" && each.at >= mine[0].at && each.by !== account)) return { as: "satisfied", why: "team_assigned" };
-    if (!now.includes(target) && mine.length === 0 && others.length === 0) return read.complete ? { as: "not_there" } : { as: "unknown", why: "incomplete" };
     if (!read.complete) return { as: "unknown", why: "incomplete" };
+    // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
+    if (kind === "team" && mine.length === 1 && others.length === 0 && about.some((each) => each.event === "review_request_removed" && each.at >= mine[0].at && each.by !== account)) return { as: "satisfied", why: "team_assigned" };
+    // (Not in what GitHub answered the request with: not added by it, whatever events say.)
+    if (!now.includes(target)) return mine.length === 0 && others.length === 0 ? { as: "not_there" } : { as: "unknown", why: "unclear" };
     if (mine.length === 1 && others.length === 0) return { as: "ours", event: mine[0].id, at: mine[0].at };
     if (mine.length === 0 && others.length > 0) return { as: "satisfied", why: "someone_else" };
     return mine.length === 0 ? { as: "unknown", why: "no_event" } : { as: "unknown", why: "unclear" };
@@ -313,11 +333,14 @@ export function takeBack(ours: { users: Record<string, number>; teams: Record<st
   const remove: Targets = { users: [], teams: [] };
   const kept: { target: string; why: "reviewed" | "not_requested" | "changed_since" | "incomplete" }[] = [];
   const check = (kind: "user" | "team", target: string, event: number, list: string[], into: string[]) => {
+    const name = kind === "team" ? `team:${target}` : target;
     const ownAt = read.events.find((each) => each.id === event)?.at;
-    if (!read.complete || ownAt === undefined) return kept.push({ target, why: "incomplete" });
-    if (kind === "user" && (now.reviewed.includes(target) || now.reviewed_unknown)) return kept.push({ target, why: "reviewed" });
-    if (!list.includes(target)) return kept.push({ target, why: "not_requested" });
-    if (read.events.some((each) => each[kind] === target && each.id !== event && (each.at > ownAt || (each.at === ownAt && each.id > event)))) return kept.push({ target, why: "changed_since" });
+    if (!read.complete || ownAt === undefined) return kept.push({ target: name, why: "incomplete" });
+    // (Reviewed since this request asked them: someone asked again for a review after one, may be taken back.)
+    const since = (when: number | undefined) => when !== undefined && when >= ownAt;
+    if (kind === "user" && (since(now.reviewed_at?.[target] ?? (now.reviewed.includes(target) ? Infinity : undefined)) || (now.reviewed_unknown && since(now.reviewed_unknown_at ?? Infinity)))) return kept.push({ target: name, why: "reviewed" });
+    if (!list.includes(target)) return kept.push({ target: name, why: "not_requested" });
+    if (read.events.some((each) => each[kind] === target && each.id !== event && (each.at > ownAt || (each.at === ownAt && each.id > event)))) return kept.push({ target: name, why: "changed_since" });
     into.push(target);
   };
   for (const [target, event] of Object.entries(ours.users)) check("user", target, event, now.users, remove.users);

@@ -26,6 +26,8 @@ export interface Env {
   WATCH_FILTER_MODEL?: string;
   /** The model that judges, apart, whether a person means to read a repository they did not write out this time (RFC #236); the brain's own where unset. */
   INTENT_MODEL?: string;
+  /** "1": a step of a write moved against its table is an error, not left as it was (the tests run so). */
+  STRICT_TRANSITIONS?: string;
   WORKER_MODEL: string;
 
   /** Guards the admin API: creating tenants and inspecting state. */
