@@ -8287,7 +8287,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
         expect(task).toBeDefined();
         const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
-        expect(starts.at(-1)?.args.plan).toMatchObject({ repos: { [PUBLIC]: { by: "anyone" } }, push: false });
+        // (Read as anyone, and nothing of it to be written: no repository is published to, per repository since #235.)
+        expect(starts.at(-1)?.args.plan.repos[PUBLIC]).toEqual({ by: "anyone" });
+        expect(JSON.stringify(starts.at(-1)?.args.plan)).not.toContain("publish");
       });
 
       it("keeps what work went by past the work's clearing out while a reply still goes out on it, sends that reply, and lets it go at the next clearing", async () => {
