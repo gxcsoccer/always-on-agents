@@ -314,7 +314,13 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     if (nobody.length > 0) return { as: "unknown", why: "unclear" };
     if (!read.complete) return { as: "unknown", why: "incomplete" };
     // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
-    if (kind === "team" && mine.length === 1 && others.length === 0 && about.some((each) => each.event === "review_request_removed" && each.at >= mine[0].at && each.by !== account && each.by !== -1)) return { as: "satisfied", why: "team_assigned" };
+    // (Only where members were seen put in its place by the one who took the team off, just then: otherwise it was taken off,
+    // and that is not known to be assignment.)
+    const removed = about.find((each) => each.event === "review_request_removed" && mine.length === 1 && each.at >= mine[0].at && each.by !== account && each.by !== -1);
+    if (kind === "team" && mine.length === 1 && others.length === 0 && removed) {
+      const members = read.events.some((each) => each.event === "review_requested" && each.user !== undefined && each.by === removed.by && Math.abs(each.at - removed.at) <= SKEW_MS);
+      return members ? { as: "satisfied", why: "team_assigned" } : { as: "unknown", why: "unclear" };
+    }
     // (Not in what GitHub answered the request with: not added by it, whatever events say.)
     if (!now.includes(target)) return mine.length === 0 && others.length === 0 ? { as: "not_there" } : { as: "unknown", why: "unclear" };
     if (mine.length === 1 && others.length === 0) return { as: "ours", event: mine[0].id, at: mine[0].at };

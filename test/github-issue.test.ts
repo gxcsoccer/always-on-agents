@@ -8642,7 +8642,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(stub);
     expect(offered(modelCalls[before])).toContain("github_request_reviewers");
-    expect(offered(modelCalls[before])).not.toContain("github_read");
+    // (Reading on, it may: only what needs nobody's word; nothing of hers, its reading having lapsed.)
     expect(posts()).toHaveLength(1);
     // What the run says of it goes out by what it was done by (its writing), not by the reading that lapsed.
     expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ done: true, asked: ["bob"] });
@@ -9016,5 +9016,46 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(group.stub);
     expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'delegated_reads:%'")).map((each: any) => each.value)).toEqual(["0"]);
+  });
+
+  it("a taking back asked of a pull request with nothing of hers here keeps that answer, and a later request is never taken back by it (Codex on ecc69de)", async () => {
+    const { ann, group } = await member("oc_rv_cold_undo");
+    const grant = await ann.grant();
+    const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_cold_undo" });
+    expect(await grant.undo(URL_, brain, "chat", false, "undo_cold", async () => "yes")).toMatchObject({ state: "none" });
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("好"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    expect(await grant.undo(URL_, brain, "chat", false, "undo_cold", async () => "yes")).toMatchObject({ state: "none" });
+    expect(deletes()).toHaveLength(0);
+    expect(world.rpulls.get(KEY)!.users).toEqual(["bob"]);
+  });
+
+  it("a reminder given tools to read but no repository reads nothing: its run is guarded by its writing", async () => {
+    const { group } = await member("oc_rv_legacy_wonly");
+    const set = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+    model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
+    await group.says(`每天给 ${PRIVATE}#5 请 bob review`);
+    // As this branch once kept one: no repositories, a reading tool all the same.
+    await rowsOf(group.stub, "UPDATE timers SET delegation = json_set(delegation, '$.tools', json('[\"github_read\"]')) WHERE delegation IS NOT NULL");
+    model.replies([requests({ reviewers: ["bob"] })], ...done("review 已安排"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'delegated_reads:%'")).map((each: any) => each.value)).toEqual(["0"]);
+  });
+
+  it("a reminder given only writes still reads what anyone may, to find what to write on; nothing in her name", async () => {
+    const { group } = await member("oc_rv_wonly_public");
+    world.rpulls.set(`${PUBLIC}#7`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    const set = call("set_timer", { delay_seconds: 60, note: "看看没 reviewer 的 PR 并安排", repeat_every_seconds: null, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PUBLIC }] });
+    model.replies([set], writesJudged({ when: "when_it_fires", repo: PUBLIC, condition: "no_reviewer" }), [say("")]);
+    await group.says(`明天看看 ${PUBLIC} 没 reviewer 的 PR 并安排 reviewer`);
+    const before = modelCalls.length;
+    model.replies([call("github_read", { repo: PUBLIC, what: "reviewers", number: 7 }), call("github_read", { repo: PRIVATE, what: "reviewers", number: 5 })], ...done("看了"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(offered(modelCalls[before])).toContain("github_read");
+    const [publicRead, privateRead] = toolOutputs(modelCalls[before + 1]);
+    expect(publicRead).toMatchObject({ state: "open" });
+    expect(String(privateRead.error)).toContain("only the repositories confirmed");
   });
 });

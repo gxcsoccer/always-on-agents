@@ -149,8 +149,7 @@ export interface ReviewersRecord {
   say?: { session: string; target?: string; /** Done by what this reminder was given to do: said by the system, in its words, always. */ timer?: string };
   /** Answered while not settled yet (the person was told it was not known), so what it comes to is owed them. */
   pending?: true;
-  /** What it came to is owed where it was asked (and not yet told there); told, once it is there. */
-  owed?: true;
+  /** Told where it was asked, once it is there (whether a word is owed is read from the record: see owesWord). */
   told?: true;
 }
 
@@ -841,12 +840,21 @@ export class GithubGrant extends DurableObject<Env> {
     // Requests for reviews of that pull request asked for from here (RFC #243): taken back the same way, one step at a time.
     const asked = listed.filter(([, each]) => each.kind === "reviewers" && samePull(each, url) && inReach(each, brain, session, anywhere));
     const kept0 = await this.ctx.storage.get<Op>(`op:${call}`);
-    if ((!known?.[1].line || known[1].mark === undefined || known[1].account === undefined) && asked.length === 0 && !kept0) return { state: "none" };
+    // Nothing of that pull request here for them: that is this asking's answer, kept under its call, for its own
+    // conversation (asked again, the same, whatever has been done there since).
+    if ((!known?.[1].line || known[1].mark === undefined || known[1].account === undefined) && asked.length === 0 && !kept0) return this.#noneKept(call, brain, session);
     const anchor = known?.[1] ?? asked[0]?.[1] ?? kept0!;
     // One lock for the pull request, then its line's (one order, always): steps of the line and requests for reviews of it never cross.
     const pr = `pr:${anchor.repo_id}#${anchor.pull?.number ?? 0}`;
     const line = known?.[1].line;
     return this.#onLine(pr, { state: "unknown" }, () => (line ? this.#onLine(line, { state: "unknown" } as UndoAnswer, () => this.#undoStep(url, brain, session, anywhere, call, line, known, recheck)) : this.#undoStep(url, brain, session, anywhere, call, undefined, undefined, recheck)));
+  }
+
+  /** "Nothing of it here": kept as this call's answer for good, for its own conversation, as any other receipt (§2 I4). */
+  async #noneKept(call: string, brain: string, session: string): Promise<UndoAnswer> {
+    const answer: UndoAnswer = { state: "none" };
+    await this.ctx.storage.put(`receipt:${call}`, { kind: "pull_undo", answer, brain, session });
+    return answer;
   }
 
   /**
@@ -893,13 +901,13 @@ export class GithubGrant extends DurableObject<Env> {
       // Nothing to take back: that is this asking's answer, kept (asked again, the same; never another step chosen). Kept
       // by what is known of the pull request here (a draft's opening, or a request for reviews of it), whoever's giving.
       const of = known?.[1] ?? steps.find(([, each]) => each.kind === "reviewers" && samePull(each, url) && inReach(each, brain, session, anywhere))?.[1];
-      if (!of) return { state: "none" };
+      if (!of) return this.#noneKept(call, brain, session);
       const now = Date.now();
       await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull_undo", line, repo: of.repo, repo_id: of.repo_id, private: false, title: "", body: "", pull: of.pull, log: "refused", stage: "failed", ended: "nothing_left", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain, session, v: 2 } satisfies Op);
       return { state: "nothing_left" };
     }
     const giving = target[1];
-    if (giving.mark === undefined || giving.account === undefined) return { state: "none" };
+    if (giving.mark === undefined || giving.account === undefined) return this.#noneKept(call, brain, session);
     const acting = await this.#acting({ generation: giving.generation, mark: giving.mark, account: giving.account });
     if (typeof acting === "string") return { state: acting === "later" ? "later" : "changed" };
     const [targetKey, step] = target;
@@ -1101,12 +1109,12 @@ export class GithubGrant extends DurableObject<Env> {
     for (const [key, op] of (await this.#steps()).filter(([, each]) => owesWord(each))) {
       const answer = reviewersAnswerFrom(op);
       if (answer.state !== "done" || !op.brain || !op.rv?.say) {
-        await this.#advance(key, { rv: { ...op.rv!, owed: undefined, told: true } });
+        await this.#advance(key, { rv: { ...op.rv!, told: true } });
         continue;
       }
       const heard = await this.env.BRAIN.getByName(op.brain).reviewersSettled(op.rv.say.session, key.slice("op:".length), answer.url, answer.ours, op.rv.say.target, op.rv.say.timer).then((each) => (each.ok ? "yes" : each.never ? "never" : "no"), () => "no" as const);
       // (Nowhere left to say it: let go, as told; otherwise tried again, until its time is over.)
-      if (heard !== "no") await this.#advance(key, { rv: { ...op.rv, owed: undefined, told: true } });
+      if (heard !== "no") await this.#advance(key, { rv: { ...op.rv, told: true } });
       else left = true;
     }
     return left;
