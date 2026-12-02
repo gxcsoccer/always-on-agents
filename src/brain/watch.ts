@@ -39,6 +39,8 @@ const RESERVE = { filter: 1_500, round: 8_000 };
 const ROUND_TRIES = 2;
 /** How long a batch is held as being judged before it is taken as interrupted and judged again. */
 const JUDGING_LEASE_MS = 5 * 60_000;
+/** How long reading a batch's thing, comments and people may take in all: well inside the lease, with the model's two tries after it. */
+const JUDGING_READ_MS = 2 * 60_000;
 /** The first message of a thing is replied under for this long. */
 const ROOT_MS = 7 * 24 * 3_600_000;
 
@@ -161,21 +163,22 @@ export class Watch implements Wakes {
   }
 
   /** What judging updates has spent today, and whether one more call of a kind may be made: reserved before it is, if so. */
-  #reserve(kind: "filter" | "round"): boolean {
+  #reserve(kind: "filter" | "round"): string | null {
     const day = new Date().toISOString().slice(0, 10);
     this.#s.sql.exec("DELETE FROM watch_budget WHERE day < ?", new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10));
     this.#s.sql.exec("INSERT OR IGNORE INTO watch_budget (day) VALUES (?)", day);
     const spent = this.#s.rows<{ filters: number; rounds: number; tokens: number }>("SELECT filters, rounds, tokens FROM watch_budget WHERE day = ?", day)[0];
     const calls = kind === "filter" ? spent.filters >= WATCH_DAY_BUDGET.filters : spent.rounds >= WATCH_DAY_BUDGET.rounds;
-    if (calls || spent.tokens + RESERVE[kind] > WATCH_DAY_BUDGET.tokens) return false;
+    if (calls || spent.tokens + RESERVE[kind] > WATCH_DAY_BUDGET.tokens) return null;
     this.#s.sql.exec(`UPDATE watch_budget SET ${kind === "filter" ? "filters" : "rounds"} = ${kind === "filter" ? "filters" : "rounds"} + 1, tokens = tokens + ? WHERE day = ?`, RESERVE[kind], day);
-    return true;
+    // (The day it was reserved on, to settle on: a call can end after midnight.)
+    return day;
   }
 
-  /** A call made: what it reserved settled to what it spent (a call that answered nothing counts what it reserved). */
-  #settle(kind: "filter" | "round", spent: number | undefined): void {
+  /** A call made: what it reserved settled to what it spent, on the day it was reserved on (a call that answered nothing counts what it reserved). */
+  #settle(kind: "filter" | "round", day: string, spent: number | undefined): void {
     if (spent === undefined) return;
-    this.#s.sql.exec("UPDATE watch_budget SET tokens = MAX(0, tokens + ?) WHERE day = ?", spent - RESERVE[kind], new Date().toISOString().slice(0, 10));
+    this.#s.sql.exec("UPDATE watch_budget SET tokens = MAX(0, tokens + ?) WHERE day = ?", spent - RESERVE[kind], day);
   }
 
   /** What judging spent today (for whoever looks in). */
@@ -219,23 +222,35 @@ export class Watch implements Wakes {
     if (due.length === 0) return;
     const keys = due.map((each) => each.event_key);
     const mark = (status: string, nextAt = 0) => this.#s.sql.exec(`UPDATE watch_events SET status = ?, next_at = ? WHERE event_key IN (${keys.map(() => "?").join(", ")})`, status, nextAt, ...keys);
-    mark("judging", now + JUDGING_LEASE_MS);
+    const lease = now + JUDGING_LEASE_MS;
+    mark("judging", lease);
+    // Whether these are still this judging's, after anything awaited: under this lease still (not taken over by a judging
+    // that started when it ran out), and not told meanwhile. What is no longer this judging's is left to whoever has it.
+    const held = (of: string[]) => of.length === 0 || this.#s.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM watch_events e WHERE e.event_key IN (${of.map(() => "?").join(", ")}) AND e.status = 'judging' AND e.next_at = ? AND NOT EXISTS (SELECT 1 FROM watch_told t WHERE t.event_key = e.event_key)`, ...of, lease)[0].n === of.length;
+    const ifHeld = (of: string[], then: () => void) => this.#s.transaction(() => (held(of) ? then() : undefined));
     const updates = due.map((each) => JSON.parse(each.item) as Update);
     const dest = JSON.parse(due[0].dest) as Dest;
     const kind = updates[0].kind;
     const tenant = this.#s.scope().tenant;
     let read: Awaited<ReturnType<typeof updateFacts>>;
     try {
-      read = await updateFacts(this.#b.env, tenant, dest, repoId, kind, number, updates);
+      // (Bounded in all, so that judging ends well inside its lease.)
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      read = await Promise.race([updateFacts(this.#b.env, tenant, dest, repoId, kind, number, updates), new Promise<{ hold: true }>((done) => (bound = setTimeout(() => done({ hold: true }), JUDGING_READ_MS)))]).finally(() => clearTimeout(bound));
     } catch {
       read = { hold: true };
     }
-    if ("hold" in read) return void mark("pending", Date.now() + 5 * 60_000);
+    if ("hold" in read) return void ifHeld(keys, () => mark("pending", Date.now() + 5 * 60_000));
     if ("end" in read) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, repoId, read.end);
-    if (!("facts" in read)) return void this.#s.transaction(() => keys.forEach((each) => this.#judged(each, null)));
+    if (!("facts" in read)) return void ifHeld(keys, () => keys.forEach((each) => this.#judged(each, null)));
     const { facts, still } = read;
-    for (const each of updates) if (!still.includes(each)) this.#judged(each.event_key, null);
     const stillKeys = still.map((each) => each.event_key);
+    ifHeld(keys, () => updates.forEach((each) => (still.includes(each) ? null : this.#judged(each.event_key, null))));
+    if (!held(stillKeys)) return;
+    const skip = (why: string) => ifHeld(stillKeys, () => {
+      stillKeys.forEach((each) => this.#judged(each, null));
+      this.#count(why, stillKeys.length);
+    });
     const spoke = this.#spokeOf(facts.repo, number);
     const before = this.#s.rows<{ message_ref: string }>("SELECT DISTINCT message_ref FROM watch_told WHERE message_ref IS NOT NULL AND event_key LIKE ?", `${repoId}#${number}:%`).length;
     const input = JSON.stringify({
@@ -247,36 +262,38 @@ export class Watch implements Wakes {
     const env = this.#b.env;
     // The filter, where one is set: facts only, no words; failing or full, nothing is said of these.
     if (env.WATCH_FILTER_MODEL) {
-      if (!this.#reserve("filter")) return void this.#skip(stillKeys, "budget_skipped");
+      const day = this.#reserve("filter");
+      if (!day) return void skip("budget_skipped");
       let probability: number | undefined;
       try {
         const { value, usage } = await structured({ baseUrl: env.OPENAI_BASE_URL, apiKey: env.OPENAI_API_KEY, model: env.WATCH_FILTER_MODEL, instructions: "Would people in a group chat that watches this repository want to be told of these updates? Facts only. Answer a probability from 0 to 1.", input: JSON.stringify({ updates: facts.events.map(({ aspect, action, target }) => ({ aspect, action, aimed: !!target })), candidates_in_chat: facts.candidates.filter((each) => each.person).length }), name: "filter", schema: FILTER, timeoutMs: 5_000 });
-        this.#settle("filter", usage.total_tokens);
+        this.#settle("filter", day, usage.total_tokens);
         probability = typeof (value as { probability?: unknown })?.probability === "number" ? (value as { probability: number }).probability : undefined;
       } catch {
-        this.#settle("filter", undefined);
+        this.#settle("filter", day, undefined);
       }
-      if (probability === undefined) return void this.#skip(stillKeys, "model_failed");
-      if (probability < 0.2) return void this.#skip(stillKeys, "filtered");
+      if (probability === undefined) return void skip("model_failed");
+      if (probability < 0.2) return void skip("filtered");
     }
     let decision: { send: boolean; text: string; remind: string[]; covers: string[] } | undefined;
     for (let attempt = 0; attempt < ROUND_TRIES && !decision; attempt++) {
       // (Each call that is made is counted, a retry too: one that cannot be reserved is not made.)
-      if (!this.#reserve("round")) return void this.#skip(stillKeys, "budget_skipped");
+      const day = this.#reserve("round");
+      if (!day) return void skip("budget_skipped");
       try {
         const { value, usage } = await structured({ baseUrl: env.OPENAI_BASE_URL, apiKey: env.OPENAI_API_KEY, model: env.BRAIN_MODEL, instructions: JUDGE, input, name: "decision", schema: DECISION, timeoutMs: 20_000 });
-        this.#settle("round", usage.total_tokens);
+        this.#settle("round", day, usage.total_tokens);
         const v = value as Record<string, unknown> | undefined;
         if (v && typeof v.send === "boolean" && typeof v.text === "string" && Array.isArray(v.remind) && Array.isArray(v.covers)) decision = { send: v.send, text: v.text, remind: v.remind.map(String), covers: v.covers.map(String) };
       } catch {
-        this.#settle("round", undefined);
+        this.#settle("round", day, undefined);
       }
     }
-    if (!decision) return void this.#skip(stillKeys, "model_failed");
+    if (!decision) return void skip("model_failed");
     const refs = facts.events.map((each) => each.ref);
     const covers = decision.covers.filter((each) => refs.includes(each));
     const remind = decision.remind.filter((each) => facts.candidates.some((one) => one.ref === each));
-    this.#s.transaction(() => {
+    ifHeld(stillKeys, () => {
       if (!decision.send) return void stillKeys.forEach((each) => this.#judged(each, null));
       const told = covers.length > 0 ? covers : refs;
       // (What it judged needed nothing is judged; what it tells of waits to be told until the message says it arrived.)
@@ -297,14 +314,12 @@ export class Watch implements Wakes {
    * grounds to remind anyone; their words are not read out of here.
    */
   #spokeOf(repo: string, number: number): number {
+    // (Only what listening keeps now: while it is on, of its generation now, within how long it keeps words.)
+    const listening = JSON.parse(this.#s.meta("listening") ?? "null") as { on?: boolean; gen?: number; retention_ms?: number } | null;
+    if (!listening?.on || typeof listening.gen !== "number" || typeof listening.retention_ms !== "number") return 0;
     const link = new RegExp(`github\\.com/${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/(issues|pull)/${number}(?![0-9])`, "i");
-    const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text LIKE ?", `%github.com/${repo}/%`);
+    const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text IS NOT NULL AND gen = ? AND received_at > ? AND text LIKE ?", listening.gen, Date.now() - listening.retention_ms, `%github.com/${repo}/%`);
     return new Set(rows.filter((each) => link.test(each.text)).map((each) => each.person)).size;
-  }
-
-  #skip(keys: string[], why: string): void {
-    this.#s.transaction(() => keys.forEach((each) => this.#judged(each, null)));
-    this.#count(why, keys.length);
   }
 
   /** A thing's first message here, while it is fresh: what later ones reply under. */

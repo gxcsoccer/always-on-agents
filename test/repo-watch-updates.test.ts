@@ -38,6 +38,12 @@ const world = {
   /** What the App itself declares, and what its installation is sent and was granted. */
   appEvents: [] as string[],
   installEvents: [] as string[],
+  /** Run while the model is deciding (not filtering), before it answers. */
+  onModel: undefined as undefined | (() => Promise<void> | void),
+  /** Comments being read at this moment, and the most at once; and how long each read takes. */
+  reading: 0,
+  mostReading: 0,
+  readMs: 0,
 };
 /** A thread root the chat service says was withdrawn: a reply under it is refused. */
 let missingRoot = "";
@@ -58,6 +64,10 @@ function install() {
   world.decisions.length = 0;
   world.asked.length = 0;
   world.busy = false;
+  world.onModel = undefined;
+  world.reading = 0;
+  world.mostReading = 0;
+  world.readMs = 0;
   siteName = "acme/site";
   world.appEvents = [...ALL_EVENTS];
   world.installEvents = [...ALL_EVENTS];
@@ -68,6 +78,7 @@ function install() {
     if (url.pathname.endsWith("/responses")) {
       const body = JSON.parse(String(init?.body));
       world.asked.push({ model: body.model, name: body.text?.format?.name, input: body.input?.[0]?.content ?? "" });
+      if (body.text?.format?.name !== "filter") await world.onModel?.();
       const next = body.text?.format?.name === "filter" ? { probability: 0.9 } : world.decisions.shift();
       if (next === undefined || next === "fail") return Response.json({ error: { message: "unavailable" } }, { status: 503 });
       return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(next) }] }], usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500 } });
@@ -117,6 +128,9 @@ function install() {
     }
     const comment = /^\/repositories\/70[13]\/(issues|pulls)\/comments\/(\d+)$/.exec(url.pathname);
     if (comment) {
+      world.mostReading = Math.max(world.mostReading, ++world.reading);
+      if (world.readMs > 0) await new Promise((done) => setTimeout(done, world.readMs));
+      world.reading--;
       const found = world.comments.get(Number(comment[2]));
       return !found || found.deleted ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: Number(comment[2]), body: found.body });
     }
@@ -191,6 +205,9 @@ const newChat = (members = ["ou_amy", "ou_bob", "ou_carol"]) => {
   world.members.set(chat, members);
   return chat;
 };
+
+/** Listening on in a chat (what it keeps of what people say there), generation 1, keeping words a week. */
+const listen = (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => void state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('listening', ?)", JSON.stringify({ on: true, gen: 1, retention_ms: 7 * 24 * HOUR, conf: 0 })));
 
 let accounts = 0;
 /** A GitHub account this tenant's person authorised as, through a chat app and organisation (this chat's own unless said). */
@@ -281,6 +298,7 @@ describe("updates said in a chat that watches the repository", () => {
     await settle(chat);
     expect(textsTo(chat)).toHaveLength(1);
     // Someone in the chat spoke of it, by its link: not grounds to remind them (only how many, for what not to repeat).
+    await listen(chat);
     await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm1', 'chat', 'ou_carol', ?, ?, 1)", `https://github.com/acme/site/pull/${made.number} 我来看`, Date.now()));
     // (c1 is the author, not known here as a person: named, not reminded; c2 and c9 are nobody.)
     world.decisions.push({ send: true, text: "bob 在 PR 下指出一个问题 https://evil.test <at user_id=\"all\">", remind: ["c1", "c2", "c9"], covers: ["e1"] });
@@ -1144,7 +1162,7 @@ describe("whom an update reminds, and what the chat's words count for (outside r
   });
 
   it("counts who here spoke of the thing only by its full link in this repository, never by a bare number, and never reminds them for it", async () => {
-    const note = (chat: string, id: string, person: string, text: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', ?, 'chat', ?, ?, ?, 1)", id, person, text, Date.now()));
+    const note = (chat: string, id: string, person: string, text: string) => listen(chat).then(() => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', ?, 'chat', ?, ?, ?, 1)", id, person, text, Date.now())));
     const bare = await remindAuthor(9221, async (made, chat) => {
       const n = made.number;
       // (In a chat that watches several repositories a bare number names nothing; nor does another repository's link, or a longer number's.)
@@ -1185,5 +1203,115 @@ describe("which of the two the model is to pick: watching (by event) or a timer 
     expect(timer.description).toContain("github_watch_repo");
     expect(githubWatchRepo.description).toContain("set_timer");
     expect(githubWatchRepo.description).toMatch(/summary|digest/);
+  });
+});
+
+describe("second outside review of #232 (against de3d979)", () => {
+  it("tells of a person closing or reopening an issue that was opened through the App: the issue's own mark is who made it, not who acted", () => {
+    const issue = { number: 9, updated_at: iso(Date.now()), performed_via_github_app: { id: 4343 } };
+    expect(updateOf("issues", { action: "closed", repository: REPO, sender: sender("carol", 21), issue }, "4343")?.action).toBe("closed");
+    expect(updateOf("issues", { action: "reopened", repository: REPO, sender: sender("carol", 21), issue }, "4343")?.action).toBe("reopened");
+    const pr = { number: 9, merged: true, updated_at: iso(Date.now()), performed_via_github_app: { id: 4343 } };
+    expect(updateOf("pull_request", { action: "closed", repository: REPO, sender: sender("carol", 21), pull_request: pr }, "4343")?.action).toBe("merged");
+    expect(updateOf("pull_request", { action: "review_requested", repository: REPO, sender: sender("carol", 21), requested_reviewer: { id: 22, login: "dan" }, pull_request: pr }, "4343")?.watch).toBe("pr.request");
+    // (What the App itself does, as its bot, is still left out; and what it writes, by the comment's own mark.)
+    expect(updateOf("issues", { action: "closed", repository: REPO, sender: sender("ours[bot]", 99, "Bot"), issue }, "4343")).toBeUndefined();
+    const comment = { id: 5, created_at: iso(Date.now()), performed_via_github_app: { id: 4343 } };
+    expect(updateOf("issue_comment", { action: "created", repository: REPO, sender: sender("carol", 21), issue: { number: 9 }, comment }, "4343")).toBeUndefined();
+  });
+
+  it("counts who spoke of the thing only from what listening keeps now: this generation, within retention, while on", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    const link = `https://github.com/acme/site/pull/${made.number}`;
+    await runInDurableObject(brainOf(chat), async (_o, state) => {
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('listening', ?)", JSON.stringify({ on: true, gen: 3, retention_ms: 7 * 24 * HOUR, conf: 0 }));
+      const add = (id: string, person: string, gen: number, at: number) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', ?, 'chat', ?, ?, ?, ?)", id, person, link, at, gen);
+      add("g3", "ou_amy", 3, Date.now());
+      add("g2", "ou_bob", 2, Date.now());
+      add("old", "ou_carol", 3, Date.now() - 8 * 24 * HOUR);
+    });
+    world.decisions.push({ send: false, text: "", remind: [], covers: ["e1"] });
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    expect(JSON.parse(decisions().at(-1)!.input).people_here_who_spoke_of_it).toBe(1);
+    // Listening turned off: nothing it kept counts.
+    const { made: other, opened: second } = thing("pr");
+    await signed(second.event, second.payload);
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => {
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('listening', ?)", JSON.stringify({ on: false, gen: 3, retention_ms: 7 * 24 * HOUR, conf: 0 }));
+      state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'off', 'chat', 'ou_amy', ?, ?, 3)", `https://github.com/acme/site/pull/${other.number}`, Date.now());
+    });
+    world.decisions.push({ send: false, text: "", remind: [], covers: ["e1"] });
+    await signed("issue_comment", commented(other).payload);
+    await settle(chat);
+    expect(JSON.parse(decisions().at(-1)!.input).people_here_who_spoke_of_it).toBe(0);
+  });
+
+  it("settles a model call on the day it was reserved on, though it ends after midnight UTC", async () => {
+    const midnight = Math.ceil(Date.now() / (24 * HOUR)) * 24 * HOUR;
+    vi.useFakeTimers({ now: midnight - 30_000, toFake: ["Date"] });
+    try {
+      const chat = newChat();
+      await watch(chat);
+      const { made, opened } = thing("issue");
+      await signed(opened.event, opened.payload);
+      await settle(chat);
+      world.onModel = () => void vi.setSystemTime(midnight + 30_000);
+      world.decisions.push({ send: false, text: "", remind: [], covers: ["e1"] });
+      await signed("issue_comment", commented(made).payload);
+      await settle(chat);
+      const days = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ day: string; rounds: number; tokens: number }>("SELECT day, rounds, tokens FROM watch_budget ORDER BY day").toArray());
+      const before = new Date(midnight - 30_000).toISOString().slice(0, 10);
+      expect(days.find((each) => each.day === before)).toMatchObject({ rounds: 1, tokens: 500 });
+      expect(days.filter((each) => each.day !== before).every((each) => each.tokens === 0 && each.rounds === 0)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads a batch's comments at once, not one after another", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.readMs = 30;
+    world.decisions.push({ send: false, text: "", remind: [], covers: [] });
+    for (let i = 0; i < 4; i++) await signed("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload);
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    expect(world.mostReading).toBeGreaterThan(1);
+  });
+
+  it("queues nothing from a judging whose lease was taken over meanwhile, or whose updates were told meanwhile", async () => {
+    for (const meanwhile of ["taken", "told"] as const) {
+      const chat = newChat();
+      await watch(chat);
+      const { made, opened } = thing("pr");
+      await signed(opened.event, opened.payload);
+      await settle(chat);
+      const start = world.sent.length;
+      world.onModel = async () => {
+        world.onModel = undefined;
+        await runInDurableObject(brainOf(chat), async (_o, state) => {
+          if (meanwhile === "taken") state.storage.sql.exec("UPDATE watch_events SET next_at = next_at + 1 WHERE status = 'judging'");
+          else state.storage.sql.exec("INSERT INTO watch_told (event_key, message_ref, at) SELECT event_key, 'other', ? FROM watch_events WHERE status = 'judging'", Date.now());
+        });
+      };
+      world.decisions.push({ send: true, text: "说一下", remind: [], covers: ["e1"] });
+      await signed("issue_comment", commented(made).payload);
+      await settle(chat);
+      expect(world.sent.slice(start).filter((each) => each.reply), meanwhile).toHaveLength(0);
+      const out = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT 1 FROM watch_out WHERE kind = 'update'").toArray());
+      expect(out, meanwhile).toHaveLength(0);
+      // (Not even queued and let go later: nothing was put in the outbox for it.)
+      const queued = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("SELECT 1 FROM outbox WHERE idem LIKE 'watch-update:%'").toArray());
+      expect(queued, meanwhile).toHaveLength(0);
+    }
   });
 });

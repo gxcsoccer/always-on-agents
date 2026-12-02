@@ -62,9 +62,16 @@ export type Update = {
   actor_id: number; actor_login: string; target?: { id?: number; login?: string; team?: string }; at: number; material?: string; received_at?: number;
 };
 
-/** An update said by the App itself, by a bot, or through the App as someone (what we did): never told back to a chat. */
-const ours = (payload: any, appId: string | undefined, ...objects: any[]) =>
-  payload?.sender?.type === "Bot" || /\[bot\]$/.test(String(payload?.sender?.login ?? "")) || (appId !== undefined && objects.some((each) => String(each?.performed_via_github_app?.id ?? "") === appId));
+/** Done by a bot (the App itself among them, as its bot account): never told back to a chat. */
+const byBot = (payload: any) => payload?.sender?.type === "Bot" || /\[bot\]$/.test(String(payload?.sender?.login ?? ""));
+
+/**
+ * Something the event itself brings into being (a comment, a review) that was written by a bot, or through the App as
+ * someone (what we wrote in their name): never told back to a chat. Only for what the event creates: on an issue or a
+ * pull request, `performed_via_github_app` says which App made it, not who acted on it now, so an action on one
+ * (closing, reopening, asking for a review) goes by who sent it alone (byBot).
+ */
+const ours = (payload: any, appId: string | undefined, made: any) => byBot(payload) || (appId !== undefined && String(made?.performed_via_github_app?.id ?? "") === appId);
 
 export function updateOf(type: string, payload: any, appId?: string): Update | undefined {
   const repo = payload?.repository;
@@ -81,12 +88,12 @@ export function updateOf(type: string, payload: any, appId?: string): Update | u
   const action = String(payload.action ?? "");
   if (type === "issues" && ["closed", "reopened"].includes(action)) {
     const issue = payload.issue;
-    if (!issue || issue.pull_request !== undefined || ours(payload, appId, issue)) return undefined;
+    if (!issue || issue.pull_request !== undefined || byBot(payload)) return undefined;
     return base("issue", issue.number, "state", action, `state:${action}:${issue.updated_at}`, issue.updated_at);
   }
   if (type === "pull_request") {
     const pr = payload.pull_request;
-    if (!pr || ours(payload, appId, pr)) return undefined;
+    if (!pr || byBot(payload)) return undefined;
     if (["closed", "reopened", "ready_for_review"].includes(action)) {
       const said = action === "closed" && pr.merged === true ? "merged" : action;
       return base("pr", pr.number, "state", said, `state:${said}:${pr.updated_at}`, pr.updated_at);
@@ -444,15 +451,15 @@ export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: 
   if (members === "unknown") return { hold: true };
   const events: UpdateEvent[] = [];
   const materials: string[] = [];
+  // (Each update's words read at once, not one after another: a batch is judged within its lease.)
+  const read = await Promise.all(still.map((each) => (each.material ? materialNow(env, stand, kind, number, each.material) : Promise.resolve(undefined))));
+  if (read.includes("unknown")) return { hold: true };
   for (const [i, each] of still.entries()) {
     let words: string | undefined;
-    if (each.material) {
-      const now = await materialNow(env, stand, kind, number, each.material);
-      if (now === "unknown") return { hold: true };
-      if (now !== "gone") {
-        words = plainLine(now, 400);
-        materials.push(each.material);
-      }
+    const now = read[i];
+    if (each.material && now !== undefined && now !== "gone") {
+      words = plainLine(now, 400);
+      materials.push(each.material);
     }
     events.push({ ref: `e${i + 1}`, aspect: each.aspect, action: each.action, actor: each.actor_login, ...(each.target ? { target: each.target.login || each.target.team } : {}), at: each.at, ...(words ? { words } : {}) });
   }
