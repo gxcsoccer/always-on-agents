@@ -35,6 +35,24 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 
 两个 GitHub 场景核对替身 GitHub 上实际建出的 issue（仓库、作者账号、标题），每个仓库只建一条，回执只落在提问的地方，全程没有发确认卡（2026-12-01 起以本人名义的操作不再先给本人确认，见 RFC #170）。每次启动给 Wrangler 分配空闲的 HTTP 和调试端口，两份同时跑互不冲突；仍遇到端口被占时会换端口重试，最多两次。
 
+### 用真实模型检查两条 PR 的 CI
+
+`rystic-ci-triage` 从飞书私聊入口提问。Rystic 的 `github-pulls_open_queue` 提供三条测试 PR，脚本先让 Agent 完成 GitHub 授权，在第三条 PR 上写一条指定评论，读回作者和正文。这一步单独验证写权限。随后脚本在另外两条 PR 的当前提交上分别设置成功和失败的检查。模型只收到这两条 PR 的编号，失败位置、检查名和步骤名都在运行时生成。
+
+在本机配置好上文的模型和管理密钥，并登录 Rystic 的容器仓库。另开终端，用自己的 `RYSTIC_TOKEN` 启动一个专供本次验收的实例，前台运行，结束时按 Ctrl-C。每次复跑都启动新实例。
+
+```sh
+docker run --rm -p 127.0.0.1:18880:8080 \
+  -e RYSTIC_TOKEN -e RYSTIC_SCENARIO=github-pulls_open_queue -e RYSTIC_PACE=0 \
+  registry.rystic.ai/github-pulls-twin:0.0.32
+```
+
+```sh
+RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
+```
+
+通过需要同时满足三项条件。Agent 从 Actions 读到失败 job 的步骤，以授权用户身份在失败 PR 发出恰好一条含正确检查名和步骤名的评论，成功 PR 的评论保持原样。脚本等待本轮对话、委派和发送结束，直接从模拟 GitHub 读回结果；缺少证据会以非零状态退出。此场景使用真实模型、无沙箱的聊天 Worker 和本地模拟 GitHub。PR 上的 `Rystic GitHub webhook` 检查另行验证签名、路由和重复投递，全程无需模型密钥。
+
 ### 群里交给沙箱、借用本人授权（#188）
 
 下面五个场景另起一个 Worker：替身 GitHub 换成 GitHub App 模式（`appVars()` 生成一次性的 App 私钥，安装登记到测试租户），并启用沙箱容器，所以需要 Docker（`colima start` 后设 `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock`）。替身用本机 `git http-backend` 从临时裸仓库提供 git 智能 HTTP，克隆是真的；每个仓库的 README 里有一个唯一标记，答复里出现这个标记，才说明沙箱确实读到了文件。替身记录每一次到 GitHub 的请求带的是什么凭据（无、本人令牌、安装令牌及其权限、App JWT），场景据此核对。
