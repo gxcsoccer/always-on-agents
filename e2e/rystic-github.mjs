@@ -40,6 +40,8 @@ async function delivery(path, matches, description) {
 const pulls = await github("/pulls?state=open");
 const [target] = pulls;
 assert.ok(target?.head.sha, "the scenario must contain an open PR");
+// Negative control: with a wrong expected number the acceptor must fail (CI 上线顺序, step 5).
+if (process.env.RYSTIC_EXPECT_PR) assert.equal(target.number, Number(process.env.RYSTIC_EXPECT_PR), "the expected PR is not the one the scenario opened");
 const control = pulls.find((pr) => pr.number !== target.number && pr.head.sha !== target.head.sha);
 assert.ok(control, "a second PR with a different head is required");
 
