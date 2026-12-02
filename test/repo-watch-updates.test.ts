@@ -44,6 +44,8 @@ const world = {
   reading: 0,
   mostReading: 0,
   readMs: 0,
+  /** Run as a comment is read, before it is answered: once. */
+  onRead: undefined as undefined | (() => Promise<void>),
 };
 /** A thread root the chat service says was withdrawn: a reply under it is refused. */
 let missingRoot = "";
@@ -68,6 +70,7 @@ function install() {
   world.reading = 0;
   world.mostReading = 0;
   world.readMs = 0;
+  world.onRead = undefined;
   siteName = "acme/site";
   world.appEvents = [...ALL_EVENTS];
   world.installEvents = [...ALL_EVENTS];
@@ -79,7 +82,10 @@ function install() {
       const body = JSON.parse(String(init?.body));
       world.asked.push({ model: body.model, name: body.text?.format?.name, input: body.input?.[0]?.content ?? "" });
       if (body.text?.format?.name !== "filter") await world.onModel?.();
-      const next = body.text?.format?.name === "filter" ? { probability: 0.9 } : world.decisions.shift();
+      // (What is queued is for judging updates alone: any other call, such as a repository's own conversation woken by a
+      // webhook of this or an earlier test and running whenever its alarm comes, is answered "unavailable" and takes none.)
+      const name = body.text?.format?.name;
+      const next = name === "filter" ? { probability: 0.9 } : name === "decision" ? world.decisions.shift() : undefined;
       if (next === undefined || next === "fail") return Response.json({ error: { message: "unavailable" } }, { status: 503 });
       return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(next) }] }], usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500 } });
     }
@@ -128,6 +134,9 @@ function install() {
     }
     const comment = /^\/repositories\/70[13]\/(issues|pulls)\/comments\/(\d+)$/.exec(url.pathname);
     if (comment) {
+      const hook = world.onRead;
+      world.onRead = undefined;
+      await hook?.();
       world.mostReading = Math.max(world.mostReading, ++world.reading);
       if (world.readMs > 0) await new Promise((done) => setTimeout(done, world.readMs));
       world.reading--;
@@ -1297,6 +1306,21 @@ describe("second outside review of #232 (against de3d979)", () => {
     await runDurableObjectAlarm(brainOf(chat));
     expect(decisions()).toHaveLength(1);
     expect(world.mostReading).toBeGreaterThan(1);
+  });
+
+  it("is not robbed of its decision by another conversation's model call made meanwhile (the stand-in hands decisions to judging alone)", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: false, text: "", remind: [], covers: [] });
+    // (As a repository's own conversation, woken late by an earlier test's webhook, asks the model in the middle of judging.)
+    world.onRead = () => fetch(`${(env as any).OPENAI_BASE_URL}/responses`, { method: "POST", body: JSON.stringify({ model: "test-model", input: [{ role: "user", content: "github.pull_request from alice" }] }) }).then(() => undefined);
+    await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made).payload)!, received_at: Date.now() });
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
+    await runDurableObjectAlarm(brainOf(chat));
+    expect(decisions()).toHaveLength(1);
   });
 
   it("queues nothing from a judging whose lease was taken over meanwhile, or whose updates were told meanwhile", async () => {
