@@ -623,7 +623,7 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     const mine = (each: { to: string }) => each.to === to || each.to.startsWith(`reply:om_${chatId ? `${chatId}_` : `${openId}_`}`);
     const heard = () => world.sent.filter((each) => mine(each) && each.type === "text").map((each) => String(each.content.text));
     const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive").map((each) => each.content);
-    return { stub, says, replies, settle, later, heard, cards };
+    return { stub, event, says, replies, settle, later, heard, cards };
   };
   /** What they were sent directly, outside any chat they asked in. */
   const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
@@ -8542,6 +8542,36 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(refused).toContain("GitHub itself answered");
     expect(refused).not.toContain("Not sent to GitHub");
     expect(posts()).toHaveLength(1);
+  });
+
+  it("keeps the first invitation when the original request is withdrawn before the second call", async () => {
+    const chat = "oc_rv_withdraw_between";
+    const { group } = await member(chat);
+    world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    const input = group.event(`给 ${PRIVATE} 的 #5 #6 只请 bob review`);
+    const subject = `feishu:message:${input.source_id}`;
+    const brain = scopeName({ tenant: TENANT, kind: "chat", id: chat });
+    world.duringReviewers = async () => {
+      world.duringReviewers = undefined;
+      // The first POST has reached GitHub. Resolve the stub in this hook's own I/O context.
+      await (env as any).BRAIN.getByName(brain).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+    };
+
+    model.replies(
+      [requests({ number: 5, reviewers: ["bob"] }, "rv_five"), requests({ number: 6, reviewers: ["bob"] }, "rv_six")],
+      writesJudged({ prs: [5, 6], people: { users: ["bob"], teams: [] } }),
+      ...done("已处理"),
+    );
+    await group.stub.ingest(input);
+    await rest(group.stub);
+
+    const [five, six] = toolOutputs(modelCalls.at(-2));
+    expect(five).toMatchObject({ done: true, asked: ["bob"] });
+    expect(posts().map((post) => post.path)).toEqual([`/repos/${PRIVATE}/pulls/5/requested_reviewers`]);
+    expect(six.error).toContain("taken back or changed");
+    expect(six.error).toContain("what was already done stands");
+    expect(six.error).toContain("not to be tried again");
+    expect(six.error).not.toContain("whole request");
   });
 
   it("one call out of what she asked is stopped alone: what else was done stands, and is not said as not sent", async () => {
