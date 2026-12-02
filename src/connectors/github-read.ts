@@ -351,32 +351,24 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     };
   }
   if (repository === "not_connected") return refuse("not the organisation's");
-  // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   if (delegationOver()) return refuse("delegation over");
-  if (asked.what === "reviewers" || asked.what === "ci") {
-    const got = (await grant.readPullFacts(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["readPullFacts"]>> | "unreachable";
-    if (got === "later" || got === "unreachable") return later(`grant ${got}`);
-    if (got === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) {
-      if (context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
-      return { ...refuse(got), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
-    }
-    if (got === "no_access" || got === "unauthorised") return refuse(got);
-    context.delegated?.used?.();
-    context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, got.account, got.mark), generation: got.generation });
-    return bounded(got.facts);
-  }
-  const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
+  const request = asked.what === "reviewers" || asked.what === "ci"
+    ? grant.readPullFacts(repo, repository.id, asked)
+    : grant.read(repo, repository.id, asked);
+  // The RPC stub loses the shape of the facts and answers returned by the grant.
+  const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
-  // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
-  // the lapse it is, said as one. No access to this repository, or not reached just now, is not.)
-  if (done === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+  if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) {
+    if (context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+    return { ...refuse(done), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
+  }
   if (done === "no_access" || done === "unauthorised") return refuse(done);
   // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
   context.delegated?.used?.();
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
-  return bounded(shaped(repo, asked, done.answers, "person"));
+  return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
 }
 
 export const githubRead: ConnectorTool = {

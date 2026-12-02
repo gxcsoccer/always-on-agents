@@ -6551,6 +6551,37 @@ describe("CI reads through github_read", () => {
 describe("reading a repository's issues and files (github_read)", () => {
   const reads = (args: Record<string, unknown>) => call("github_read", args);
 
+  it.each([
+    { what: "search", args: { query: "bug" }, path: "/search/issues" },
+    { what: "issue", args: { number: 7 }, path: `/repos/${PRIVATE}/issues/7/comments` },
+    { what: "file", args: { path: "README.md" }, path: `/repos/${PRIVATE}/contents/README.md` },
+  ])("explains how to reconnect after a mid-read 401 for $what", async ({ what, args, path }) => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    reported(PRIVATE, 7, "private issue");
+    const alone = await authorised(ann);
+    const firstInvitation = linkOn(alone.cards().at(-1));
+    const existing = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host === "api.github.com" && url.pathname === path) return Response.json({}, { status: 401 });
+      return existing(input, init);
+    });
+
+    const ask = () => reads({ repo: PRIVATE, what, ...args });
+    model.replies([ask()], ...done("请再问一次以重新授权"));
+    await alone.says(`读取 ${PRIVATE}`);
+    expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("Ask for this read again") });
+    expect((await (await ann.grant()).standing()).authorised).toBe(false);
+
+    model.replies([ask()], [say("")]);
+    await alone.says(`再次读取 ${PRIVATE}`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    const nextInvitation = linkOn(alone.cards().at(-1));
+    expect(nextInvitation.pathname).toBe("/login/oauth/authorize");
+    expect(nextInvitation.searchParams.get("state")).not.toBe(firstInvitation.searchParams.get("state"));
+  });
+
   it("reads one that anyone may read as anyone, asking nobody to authorise", async () => {
     const ann = someone();
     const alone = ann.at();
