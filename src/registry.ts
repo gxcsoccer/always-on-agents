@@ -156,7 +156,15 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, present INTEGER NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
       -- Messages taken back, by name, kept so that a conversation told of later as holding something made from one finds
       -- out then (see noteHolders): which comes first, the recall or the telling, ends the same.
+      -- (Kept for good: a conversation may first say it holds something made from a message at any time after; see
+      -- syncHolders. One small row for each message taken back.)
       CREATE TABLE IF NOT EXISTS message_recalled (subject TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      -- The newest settling of each conversation that said it no longer holds a message: no settling older than this is
+      -- written down (it is told again, under a newer number), so nothing need be kept of each message no longer held.
+      CREATE TABLE IF NOT EXISTS message_holders_floor (scope TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+      -- (Rows saying a conversation no longer holds a message are written by earlier versions only: found at a start by
+      -- this, and folded into floors; see the end of this block.)
+      CREATE INDEX IF NOT EXISTS message_holders_gone ON message_holders (scope) WHERE present = 0;
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -187,6 +195,15 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS scopes (name TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL, first_at INTEGER NOT NULL, noted_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
+    // Rows saying a conversation no longer holds a message (written by an earlier version, also one run again between
+    // two starts of this) become its floor: looked for at each start by the index on them alone, and folded, all or
+    // nothing, only where there are any.
+    if (ctx.storage.sql.exec("SELECT 1 FROM message_holders WHERE present = 0 LIMIT 1").toArray().length > 0) {
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec("INSERT INTO message_holders_floor (scope, seq) SELECT scope, MAX(seq) FROM message_holders WHERE present = 0 GROUP BY scope ON CONFLICT (scope) DO UPDATE SET seq = MAX(message_holders_floor.seq, excluded.seq)");
+        ctx.storage.sql.exec("DELETE FROM message_holders WHERE present = 0");
+      });
+    }
     this.#addColumn("github_repos", "secret TEXT");
     // Links kept from when a chat had one repository are links like any other from now on. The rows
     // they were kept in are left (and a link taken away here is taken from there too), so that an
@@ -1986,22 +2003,32 @@ export class Registry extends DurableObject<Env> {
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
   /**
    * Where a conversation stands on messages (by name): whether it holds anything made from each, as of its numbered
-   * settling (`seq`); an older settling never undoes a newer one. At most so many at a time: says which it wrote down
-   * (the rest are to be told again), and which of those it holds were taken back already (see noteRecalled).
+   * settling (`seq`, rising with each settling the conversation makes); an older settling never undoes a newer one. At
+   * most so many at a time: says which it wrote down (the rest are to be told again, under a newer number), and which of
+   * those it holds were taken back already (see noteRecalled).
+   *
+   * Kept, so that this holds whatever comes late: for each message a conversation holds, the newest settling that said
+   * so; for each conversation, the newest settling that said it no longer holds one (its floor). Nothing older than the
+   * floor is written down: that is only ever a settling overtaken by a newer one, which its sender tells again.
    */
   async syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> {
     const now = Date.now();
     const taken = entries.slice(0, HOLDERS_AT_ONCE);
+    const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
-      for (const each of taken) {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = excluded.present, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq",
-          each.subject, scope, each.present ? 1 : 0, each.seq, now,
-        );
+      const floor = sql.exec<{ seq: number }>("SELECT seq FROM message_holders_floor WHERE scope = ?", scope).toArray()[0]?.seq ?? Number.NEGATIVE_INFINITY;
+      const recorded = taken.filter((each) => each.seq >= floor);
+      for (const each of recorded) {
+        if (each.present) {
+          sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 1, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = 1, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq", each.subject, scope, each.seq, now);
+          continue;
+        }
+        // No longer held: the row goes (unless a newer settling said it is held), and the floor rises to this one.
+        sql.exec("DELETE FROM message_holders WHERE subject = ? AND scope = ? AND seq < ?", each.subject, scope, each.seq);
+        sql.exec("INSERT INTO message_holders_floor (scope, seq) VALUES (?, ?) ON CONFLICT (scope) DO UPDATE SET seq = MAX(message_holders_floor.seq, excluded.seq)", scope, each.seq);
       }
-      // (One no longer held, kept only as long as it is the latest said: none older can come back after it.)
-      const recalled = taken.filter((each) => each.present && this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", each.subject).toArray().length > 0).map((each) => each.subject);
-      return { recorded: taken.map((each) => each.subject), recalled };
+      const recalled = recorded.filter((each) => each.present && sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", each.subject).toArray().length > 0).map((each) => each.subject);
+      return { recorded: recorded.map((each) => each.subject), recalled };
     });
   }
 
@@ -2183,7 +2210,8 @@ export const MAX_CHAT_LINK_VISITS = 20;
 export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string; link_version: string | null; press: string | null; repo_id: number | null };
 
 /** How many messages a conversation is noted as holding something made from, at a time (see noteHolders). */
-const HOLDERS_AT_ONCE = 50;
+/** How many messages a conversation's settling writes down at once (and how many a conversation sends in one: see syncHolders). */
+export const HOLDERS_AT_ONCE = 50;
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;
 /** How many repositories a chat may watch at once (RFC #201). */
