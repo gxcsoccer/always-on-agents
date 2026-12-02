@@ -1177,3 +1177,13 @@ describe("whom an update reminds, and what the chat's words count for (outside r
     });
   });
 });
+
+describe("which of the two the model is to pick: watching (by event) or a timer (by time)", () => {
+  it("says so in each tool's own description, naming the other", async () => {
+    const { TOOLS } = await import("../src/brain/tools");
+    const timer = TOOLS.find((each: any) => each.name === "set_timer") as any;
+    expect(timer.description).toContain("github_watch_repo");
+    expect(githubWatchRepo.description).toContain("set_timer");
+    expect(githubWatchRepo.description).toMatch(/summary|digest/);
+  });
+});
