@@ -29,6 +29,10 @@ export interface Actor {
   /** What they wrote in the messages this was asked in, and shortly before: each with the message it is of. */
   said: { ref: number; text: string }[];
   recent: { ref: number; text: string }[];
+  /** The messages the ones this was asked in are a direct reply to, each by the message of theirs that replies to it. */
+  pointed?: { ref: number; text: string }[];
+  /** Repositories they did not write out, taken as theirs (RFC #236), each by the message it rests on: exactly as decided, never read again out of words. */
+  anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
   delegated?: { names: string[]; timer: string; made: number };
 }

@@ -9,6 +9,8 @@ import { HOLDERS_AT_ONCE } from "../registry";
 import type { Outbox } from "./outbox";
 import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
+import { NOT_FOR_THE_AGENT } from "../events";
+import { reposIn } from "../connectors/repos-in";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
 export type Mark = { subject: string; revision: number; holder: string };
@@ -74,6 +76,103 @@ export function markOf(event: InboxRow): Mark | undefined {
   return event.source_id ? { subject: `${event.source}:message:${event.source_id}`, revision: 0, holder: AS_HEARD } : undefined;
 }
 
+/**
+ * A message's revision as it stands here now, to go by (RFC #236): the one known here, where the message was heard as it
+ * came; that very one, where the connector gave it; none where it was taken back, or says something else now. One not
+ * known yet is noted as heard.
+ */
+export function markNow(store: BrainStore, event: InboxRow): Mark | undefined {
+  const mark = markOf(event);
+  return mark ? markNowOf(store, mark) : undefined;
+}
+
+/** The same, for a message known only by its revision's identifiers (one replied to, say). */
+export function markNowOf(store: BrainStore, mark: Mark): Mark | undefined {
+  const known = store.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
+  if (known?.deleted) return undefined;
+  if (!known) return (noteMarks(store, [mark]), mark);
+  // (One known only as not to be gone by, or by no holder, is no basis.)
+  if (known.holder === "" || known.holder === NOT_FOR_THE_AGENT) return undefined;
+  if (mark.holder === AS_HEARD) return { subject: mark.subject, revision: known.revision, holder: known.holder };
+  return known.revision === mark.revision && known.holder === mark.holder ? mark : undefined;
+}
+
+/**
+ * Of these messages, those a repository may be taken from here still (RFC #236): a person's own message that wrote one
+ * out, whose words are still kept (the inbox keeps them as long as such a message counts). Word of them being taken back
+ * is to reach this conversation as long as that is so.
+ */
+export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
+  const held = new Set<string>();
+  for (const subject of subjects) {
+    // (By the message's own name where the subject is that (the inbox's index); by the connector's subject otherwise.)
+    const at = subject.indexOf(":message:");
+    const rows = at > 0 ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND text IS NOT NULL", subject.slice(0, at), subject.slice(at + ":message:".length)) : store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND source = 'notes' AND json_extract(data, '$.subject') = ? LIMIT 5", subject);
+    if (rows.some((row) => markOf(row)?.subject === subject && reposIn(row.text ?? "").length > 0)) held.add(subject);
+  }
+  return held;
+}
+
+/** How long after work succeeded what is to follow it may still be taken up (FOLLOWS_WITHIN_MS), with room for a late wake-up. */
+const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
+
+/**
+ * Whether what something goes by, by repositories taken as someone's (RFC #236), still stands: every message each of
+ * those rests on, as it was taken. Kept under `key` (`anchors:<run>`, `task_anchors:<task>`); nothing kept: nothing to
+ * go by, and so it stands. The one test for every use of an anchor (see docs/design/repo-resolved-by-model.zh-CN.md).
+ */
+export function anchorsStand(store: BrainStore, key: string, missing: "stands" | "gone" = "stands"): boolean {
+  // (Where something says it went by what is kept under the key, and nothing is kept there any more: that is not taken
+  // as standing (a guard asks so).)
+  const raw = store.meta(key);
+  if (raw === undefined) return missing === "stands";
+  const kept = JSON.parse(raw) as { marks: Mark[] }[];
+  return kept.every((each) => each.marks.every((mark) => standingOfMark(store, mark) === "stands"));
+}
+
+/**
+ * Lets go of what is kept of what was gone by (RFC #236): a run's (`anchors:<run>`) once the run is no longer running,
+ * work's (`task_anchors:<task>`) once the work is cleared out; and either only once nothing still to go out names it
+ * (a guard). Also what was left by earlier passes. What a guard names stays, so that it is asked as it was taken.
+ */
+export function collectAnchors(store: BrainStore): void {
+  const named = new Set(
+    store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1] ?? [])),
+  );
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'anchors:%' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = substr(m.key, 9) AND r.status = 'running')")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_anchors:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 14))")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+}
+
+/** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
+export function heldNow(store: BrainStore, subject: string): boolean {
+  return store.meta(`held:${subject}`) === "1";
+}
+
+/**
+ * The messages that what is still under way here rests on, by repositories taken as someone's (RFC #236): a run's, a
+ * request that waits, what is to follow work, and work handed over that has not ended. Held while so; let go after.
+ */
+export function anchorsInUse(store: BrainStore): string[] {
+  const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
+  const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
+  const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => of(row.events));
+  // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
+  // time to be taken up is over, whichever is first. Called off: not.)
+  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => of(row.events));
+  // (Work handed over: for as long as it is kept, since its results may be read, and work gone on from it, until then.)
+  const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
+  // (And one being tried by a run, before it is gone by: see historyFor.)
+  const trying = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchor_try:' || r.id WHERE m.key LIKE 'anchor_try:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: [JSON.parse(row.value)] })));
+  // (And what is still to go out on what a run or work went by: held until it has gone, or is given up.)
+  const going = store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) =>
+    (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => {
+      const key = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1];
+      return key ? of(JSON.stringify({ anchors: JSON.parse(store.meta(key) ?? "[]") })) : [];
+    }),
+  );
+  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...going])];
+}
+
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
 export function noteMarks(store: BrainStore, marks: Mark[]): void {
   for (const mark of marks) store.sql.exec("INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 0, ?)", mark.subject, mark.revision, mark.holder);
@@ -84,13 +183,13 @@ export function noteMarks(store: BrainStore, marks: Mark[]): void {
  * (delegation_told, gone with it), within the caller's step with what says it. The name to say it under where it may;
  * nothing where it was said already and nothing was used well on the delegation since (see usedWell).
  */
-export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string | undefined {
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope", why: string): string | undefined {
   const fresh = store.rows("INSERT OR IGNORE INTO delegation_told (timer_id, kind, reason, at) VALUES (?, ?, ?, ?) RETURNING timer_id", timer, kind, why, Date.now()).length > 0;
   return fresh ? `delegation:${timer}:${kind}:${why}:${crypto.randomUUID()}` : undefined;
 }
 
 /** The delegation was used well (a run started on it; something read on it): a reason of that kind may be said once again. */
-export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse"): void {
+export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope"): void {
   store.sql.exec("DELETE FROM delegation_told WHERE timer_id = ? AND kind = ?", timer, kind);
 }
 
@@ -129,14 +228,21 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
   // (At most as many as the registry writes down at once, those owed longest first: the rest at the next wake-up.)
   const subjects = Object.keys(queue).sort((a, b) => queue[a]! - queue[b]!).slice(0, HOLDERS_AT_ONCE);
   if (subjects.length === 0) return;
-  const held = new Set(store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)));
+  // (Held: what a timer was made from; a message a repository may still be taken from here; and what anything still
+  // under way goes by that rests on a repository taken as someone's (RFC #236).)
+  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)), ...anchoring(store, subjects), ...anchorsInUse(store)]);
   const seq = Number(store.meta("holders_seq") ?? 0) + 1;
   store.setMeta("holders_seq", String(seq));
   const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));
   store.transaction(() => {
     for (const subject of noted.recalled) recalled(subject);
     const now = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
-    for (const subject of noted.recorded) if (now[subject] === queue[subject]) delete now[subject];
+    for (const subject of noted.recorded) if (now[subject] === queue[subject]) {
+      delete now[subject];
+      // (What the registry has written down, as it has it: held, or let go. Gone by only where held.)
+      if (held.has(subject)) store.setMeta(`held:${subject}`, "1");
+      else store.sql.exec("DELETE FROM meta WHERE key = ?", `held:${subject}`);
+    }
     if (Object.keys(now).length > 0) store.setMeta("holders_sync", JSON.stringify(now));
     else store.sql.exec("DELETE FROM meta WHERE key = 'holders_sync'");
   });
@@ -152,6 +258,18 @@ export function timersGone(store: BrainStore, gone: { delegation: string | null 
  * The authorisation of whoever set a timer lapsed: said where the timer was set, in fixed words, once for that timer
  * until it is used well again (see tellOnce, usedWell). In the same step as it is kept as said.
  */
+/**
+ * What a reminder could not read when it fired, and why (RFC #236): said where it was set, in fixed words, once for that
+ * timer and reason until it is used well again (see tellOnce). In the same step as it is kept as said.
+ */
+export function sayOnScope(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string, why: "timerNoScope" | "timerOutOfScope"): void {
+  const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+  store.transaction(() => {
+    const idem = tellOnce(store, timer, "scope", why);
+    if (idem) outbox.notify(idem, session, null, outbox.notice(why, session), undefined, place ? { target: place } : undefined);
+  });
+}
+
 export function sayLapsed(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string): void {
   const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
   store.transaction(() => {

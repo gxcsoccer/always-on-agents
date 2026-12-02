@@ -15,6 +15,8 @@ import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
+import { reposIn } from "../connectors/repos-in";
+import { CANDIDATE_MS } from "./repo-intent";
 import { delegationOf, delegationStands, firingOf, syncing, tellOnce, usedWell } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
@@ -67,6 +69,9 @@ export type Said = { text: string; data: Record<string, unknown> };
 /** How far back a person's earlier messages still count as part of what they are asking now. */
 /** How far back a person's own earlier messages count as part of what they ask now: a day, and at most fifty. */
 const RECENT_REQUEST_MS = 24 * 3_600_000;
+/** At most this many of a person's own messages are looked through for repositories they wrote out lately, and this many such repositories kept (RFC #236). */
+const MAX_CANDIDATE_MESSAGES = 400;
+const MAX_CANDIDATES = 20;
 const MAX_RECENT_REQUESTS = 50;
 
 /** What the run loop needs from the Brain it is part of. */
@@ -1168,7 +1173,8 @@ export class Runner {
       if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || delegationStands(this.#s, timer) !== "live") return undefined;
       return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: d.repos, tools: d.tools } };
     }
-    return this.actingOn(this.#b.requests.basis(runId), this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[] }).recent : undefined);
+    const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;
+    return this.actingOn(this.#b.requests.basis(runId), resumed?.recent, resumed?.anchors);
   }
 
   /**
@@ -1184,10 +1190,10 @@ export class Runner {
     const events = this.#b.requests.basis(runId);
     const then = events.length === 1 ? this.#thenOf(events[0]) : undefined;
     if (!then) return undefined;
-    const kept = JSON.parse(then.events) as { said: number[]; recent: number[] };
+    const kept = JSON.parse(then.events) as { said: number[]; recent: number[]; anchors?: Acting["anchors"] };
     const made = kept.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${kept.said.map(() => "?").join(",")}) ORDER BY id`, ...kept.said);
     if (made.length === 0 || made.length !== kept.said.length || made.some((each) => each.text === null)) return undefined;
-    const acting = this.actingOn(made, kept.recent);
+    const acting = this.actingOn(made, kept.recent, kept.anchors);
     if (!acting) return undefined;
     // Where what was written can be changed afterwards and that is told: every message this rests on still says what it said.
     const earlier = kept.recent.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${kept.recent.map(() => "?").join(",")})`, ...kept.recent);
@@ -1238,7 +1244,7 @@ export class Runner {
    * The same judgement over given messages: `events` as what was asked, and, if `kept` is given,
    * exactly those earlier messages as what came shortly before (instead of looking for them).
    */
-  actingOn(events: InboxRow[], kept?: number[]): { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[] } | undefined {
+  actingOn(events: InboxRow[], kept?: number[], anchors?: Acting["anchors"]): { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[]; candidates?: { repo: string; ids: number[] }[]; anchors?: Acting["anchors"] } | undefined {
     const scope = this.#s.scope();
     if (events.length === 0) return undefined;
     const source = events[0].source;
@@ -1297,7 +1303,27 @@ export class Runner {
         recent = [...older, ...recent].sort((a, b) => a.id - b.id);
       }
     }
-    return { connector: source, person, origin, ...(shared ? { shared: true as const } : {}), said: events.map(said), recent: recent.map(said), recentIds: recent.map((each) => each.id) };
+    // The repositories they wrote out here themselves lately: candidates of what they may mean where they do not write
+    // one out this time (RFC #236). Their own messages only, by the same test, in this conversation, within the time a
+    // candidate lasts; never anything a run wrote or read, nor anyone else's. Not for a request carried on (`kept`):
+    // that rests on exactly what it was found to rest on.
+    const candidates: { repo: string; ids: number[] }[] = [];
+    if (!kept) {
+      const since = first.received_at - CANDIDATE_MS;
+      for (const row of this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE session_key = ? AND source = ? AND json_extract(principal, '$.id') = ? AND id < ? AND received_at >= ? AND text IS NOT NULL AND kind = 'message' ORDER BY id DESC LIMIT ?", conversation, source, person, first.id, since, MAX_CANDIDATE_MESSAGES)) {
+        if (!own(row)) continue;
+        // (Not one taken back, or known to say something else now than it said.)
+        const subject = (JSON.parse(row.data ?? "{}") as { subject?: unknown }).subject ?? `${row.source}:message:${row.source_id}`;
+        const known = this.#s.rows<{ deleted: number }>("SELECT deleted FROM revisions WHERE subject = ?", subject)[0];
+        if (known?.deleted) continue;
+        for (const repo of reposIn(row.text ?? "")) {
+          const found = candidates.find((each) => each.repo === repo);
+          if (found) found.ids.push(row.id);
+          else if (candidates.length < MAX_CANDIDATES) candidates.push({ repo, ids: [row.id] });
+        }
+      }
+    }
+    return { connector: source, person, origin, ...(shared ? { shared: true as const } : {}), said: events.map(said), recent: recent.map(said), recentIds: recent.map((each) => each.id), ...(kept ? { anchors: anchors ?? [] } : { candidates }) };
   }
 
   /**

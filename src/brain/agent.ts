@@ -22,11 +22,12 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { sayLapsed, syncHolders, timersGone } from "./delegation";
+import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync } from "./delegation";
+import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
-import { BrainStore, type Row, type Wakes } from "./store";
+import { BrainStore, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
 import { Reminders } from "./reminders";
@@ -186,6 +187,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       watchList: (name, dest) => this.#watch.list(name, dest),
+      settleHolders: () => this.#holdersOwed(),
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
@@ -236,7 +238,7 @@ export class BrainAgent extends DurableObject<Env> {
       wakeBy: (at) => this.#wakeBy(at),
       append: (sessionId, runId, item, outside) => this.#runner.append(sessionId, runId, item, outside),
       actingFor: (runId) => this.#runner.actingFor(runId),
-      actingOn: (events, kept) => this.#runner.actingOn(events, kept),
+      actingOn: (events, kept, anchors) => this.#runner.actingOn(events, kept, anchors),
       enqueueMessage: (...args) => this.#outbox.enqueue(...args),
       notice: (which, sessionId) => this.#outbox.notice(which, sessionId),
       noticeIs: (which, text) => this.#outbox.noticeIs(which, text),
@@ -251,7 +253,7 @@ export class BrainAgent extends DurableObject<Env> {
         if (record.tool !== HAND_OVER) return undefined;
         const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
         if (!session) return undefined;
-        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])) };
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] };
         const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
         if (prepared === undefined || prepared instanceof Error) return undefined;
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
@@ -647,6 +649,12 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.transaction(() => {
       // Old events lose their content but keep their identity for a year: the (source, source_id)
       // pair is what makes a replayed webhook a duplicate, and a signed webhook never expires.
+      // (What the registry has it that this conversation holds by repositories taken as someone's is settled again once a
+      // day: what nothing goes by any more is let go then (RFC #236).)
+      toSync(this.#store, this.#store.rows<{ key: string }>("SELECT key FROM meta WHERE key LIKE 'held:%'").map((row) => row.key.slice("held:".length)));
+      // (A message a repository could be taken from no longer can once its words go: where the registry was told this
+      // conversation holds it, that is settled again (RFC #236).)
+      toSync(this.#store, this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND status IN ('done', 'dead', 'dropped') AND received_at < ? AND text IS NOT NULL", old).filter((row) => reposIn(row.text ?? "").length > 0).flatMap((row) => markOf(row)?.subject ?? []));
       this.#store.sql.exec("UPDATE inbox SET text = NULL, data = NULL, reply_to = NULL WHERE status IN ('done', 'dead', 'dropped') AND received_at < ? AND text IS NOT NULL", old);
       this.#store.sql.exec("DELETE FROM inbox WHERE status IN ('done', 'dead', 'dropped') AND received_at < ?", now - RETAIN_AUDIT_MS);
       this.#store.sql.exec("DELETE FROM outbox WHERE status IN ('sent', 'dead', 'withdrawn', 'reconciling', 'void', 'unverified') AND created_at < ?", old);
@@ -668,7 +676,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
-        for (const prefix of ["sources:", "history:", "personal:", "run_owes:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is
         // there: taken out now, and only then is the mark let go (both, or neither).
         if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
@@ -700,6 +708,9 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
       // What was to follow a task goes with the task; what a request had done, once none of its tasks is left and nothing of it waits.
       this.#store.sql.exec("DELETE FROM task_then WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (What runs and work went by, by repositories taken as someone's (RFC #236): let go once nothing goes by it, nor is
+      // anything still to go out on it; and what earlier passes left.)
+      collectAnchors(this.#store);
       this.#store.sql.exec("DELETE FROM task_on WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");

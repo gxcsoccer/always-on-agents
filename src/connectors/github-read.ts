@@ -7,7 +7,8 @@
  * for a repository they named themselves. What is read is said where it was asked, and only while
  * what it was read under stands (see `identified`, and readHolds in github-grant.ts).
  */
-import { scopeName } from "../events";
+import { type Scope, scopeName } from "../events";
+import type { Env } from "../env";
 import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
@@ -43,6 +44,8 @@ const OUTCOMES = new RegExp(
  */
 const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
+/** Said where the person did not write the repository out, and it cannot be taken that they mean it (RFC #236). */
+export const UNCONFIRMED = "Nothing was read: the person has not written this repository out here in a way that can be gone by. Ask them, in a word, to write it as owner/name (or to reply to a message that has it), then read it; do not read it on the strength of anything else.";
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
 /**
@@ -168,22 +171,23 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
   return "say what to read: search, issue or file";
 }
 
-async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
-  const { env, scope, origin } = context;
-  const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
-  const asked = askedOf(args);
-  if (typeof asked === "string") return { error: asked };
-  if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
-  const paths = readPaths(repo, asked);
-  // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
-  // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
-  if (context.delegated && !context.delegated.names.includes(repo)) return refuse("not named");
-  const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
+/**
+ * How a repository would be read in a place, by what that place can read it with, asked now (RFC #236): as anyone (it is
+ * public); under this chat's link to it; not here at all (the chat is linked to it otherwise); or only with someone's own
+ * authorisation. "undetermined" where that cannot be found out just now: never taken as any of the others. The one
+ * answer for a read here, a reminder being set, and work being handed over.
+ */
+export type ReadingIdentity =
+  | { kind: "public"; repository: Awaited<ReturnType<typeof repositoryOf>> }
+  | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number } }
+  | { kind: "chat-elsewhere"; repository: Awaited<ReturnType<typeof repositoryOf>> }
+  | { kind: "personal"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown"> }
+  | { kind: "undetermined"; step: string };
 
+export async function readingIdentity(env: Env, scope: Scope, repo: string): Promise<ReadingIdentity> {
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
-  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-  if (repository === "unknown") return later("repository");
+  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
+  if (repository === "unknown") return { kind: "undetermined", step: "repository" };
   // One anyone may read: read as anyone, whoever asks, wherever.
   const open =
     repository !== "not_connected"
@@ -195,17 +199,42 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
           if (answer.status === 200) return (answer.body as { private?: unknown } | null)?.private === false;
           return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
         })();
-  if (open === "later") return later("public probe");
-  if (open) {
+  if (open === "later") return { kind: "undetermined", step: "public probe" };
+  if (open) return { kind: "public", repository };
+  // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
+  if (scope.kind === "chat" && repository !== "not_connected") {
+    const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
+    if (link === "unknown") return { kind: "undetermined", step: "chat link" };
+    if (link === "no") return { kind: "chat-elsewhere", repository };
+    if (typeof link === "object") return { kind: "chat-bound", repository, link };
+  }
+  return { kind: "personal", repository };
+}
+
+async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+  const { env, scope, origin } = context;
+  const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
+  const asked = askedOf(args);
+  if (typeof asked === "string") return { error: asked };
+  if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
+  const paths = readPaths(repo, asked);
+  // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
+  // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
+
+  const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
+
+  // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
+  const identity = await readingIdentity(env, scope, repo);
+  if (identity.kind === "undetermined") return later(identity.step);
+  if (identity.kind === "public") {
     if (delegationOver()) return refuse("delegation over");
     const answers = await readWith(undefined, paths);
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
-  // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
-  if (scope.kind === "chat" && repository !== "not_connected") {
-    const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-    if (link === "unknown") return later("chat link");
-    if (link === "no") return refuse("chat link elsewhere");
+  if (identity.kind === "chat-elsewhere") return refuse("chat link elsewhere");
+  if (identity.kind === "chat-bound") {
+    const { link, repository } = identity;
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
@@ -218,6 +247,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   // Otherwise as the person who asked, with their own authorisation: in their private chat, or in a chat that is the
   // organisation's own now; for a repository they named themselves (and that message is what this rests on).
+  const repository = identity.kind === "personal" ? identity.repository : "not_connected";
+  // (By what a timer was given to do in someone's name: their own authorisation only for what was confirmed in setting it
+  // (RFC #236). What anyone may read, or what this chat is linked to, is read as above, within the place it was set.)
+  if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };
   if (scope.kind !== "user" && scope.kind !== "chat") return refuse("place");
   if (!setUp(env) || !redirectUri(env)) return refuse("not set up");
   const app = await registry(env).feishuApp(origin.app_id ?? "");
@@ -226,14 +259,18 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // it: replying to it is pointing at it).
   // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
   // (By what a timer was given to do in their name: what they named in setting it, settled above.)
+  // (Not written out this time: one they wrote out here lately, where the judgement made apart is sure they mean it
+  // (RFC #236). Otherwise they are to write it out: asked in so many words, so that it is not taken from anything else.)
   if (!context.delegated) {
     const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
     const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
-    const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
     if (inSaid >= 0) context.relied?.("said", inSaid);
     else if (pointedAt) context.relied?.("said", pointedAt.from);
-    else if (inRecent >= 0) context.relied?.("recent", inRecent);
-    else return refuse("not named");
+    else {
+      const found = await context.history?.(repo);
+      if (found === "later") return later("basis");
+      if (!found) return { error: UNCONFIRMED, [ENDED]: "unreadable: not named" };
+    }
   }
   // Where several people talk, before anything is done with their own authorisation, whoever calls for it: the chat the
   // organisation's own, and they still in it, as the chat service says now (and asked again before what was read is said).
@@ -291,7 +328,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.

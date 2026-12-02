@@ -10,7 +10,7 @@ import type { Item } from "../model/openai";
 import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { delegationOf, delegationStands, firingOf } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, firingOf } from "./delegation";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -103,7 +103,7 @@ export interface RequestsHost {
   wakeBy(at: number): Promise<void>;
   append(sessionId: string, runId: string, item: Item, outside?: boolean): void;
   actingFor(runId: string): Acting | undefined;
-  actingOn(events: InboxRow[], kept?: number[]): Acting | undefined;
+  actingOn(events: InboxRow[], kept?: number[], anchors?: Acting["anchors"]): Acting | undefined;
   enqueueMessage(idem: string, sessionId: string, runId: string | null, text: string, ask?: ApprovalQuestion, review?: CodeReview, bound?: { continuation?: Continuation; interaction?: string; target?: string; authored?: boolean; run?: string | null }): { ok: true };
   notice(which: NoticeKey, sessionId: string): string;
   /** Whether a text is that fixed notice, in any of the languages it is said in. */
@@ -137,6 +137,14 @@ export type Acting = {
   said: Said[];
   recent: Said[];
   recentIds: number[];
+  /**
+   * The repositories the person wrote out here themselves within the last thirty days, each with the messages that did
+   * (RFC #236): only candidates, taken as meant this time only by the judgement made apart (see repo-intent.ts). None
+   * for a request carried on from what was kept, or one acting by a timer's delegation.
+   */
+  candidates?: { repo: string; ids: number[] }[];
+  /** For a request carried on, or what follows a task: the repositories it was found to rest on, as found then (RFC #236). */
+  anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[];
   /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
   delegated?: { timer: string; made: number; names: string[]; tools: string[] };
 };
@@ -254,7 +262,7 @@ export class Requests implements Wakes {
    * of them. One step: the record, and the message that shows the way in, exist together or not
    * at all, so nothing can be acted on before there is a request to carry on.
    */
-  wait(run: RunRow, acting: { connector: string; person: string; origin: Record<string, string>; events: { said: number[]; recent: number[]; bound?: number[] } }, id: string, tool: string, asked: Waiting["waiting"], replacing?: { record: Continuation; by: string; choosing?: number }, made?: InboxRow[]): unknown {
+  wait(run: RunRow, acting: { connector: string; person: string; origin: Record<string, string>; events: { said: number[]; recent: number[]; bound?: number[]; anchors?: Acting["anchors"] } }, id: string, tool: string, asked: Waiting["waiting"], replacing?: { record: Continuation; by: string; choosing?: number }, made?: InboxRow[]): unknown {
     // Where there is nothing for the person to do (what is waited for happens by itself),
     // nothing is put before them: the request is kept, and asked about as any other.
     const shows = asked.interaction !== undefined;
@@ -685,7 +693,8 @@ export class Requests implements Wakes {
     // of time: that is its end, whatever the tool would say.
     const pending = answer.state === "not_yet" && Date.now() < before.until;
     const basis = pending ? this.#basisOf(before) : [];
-    const acting = basis.length > 0 ? this.#b.actingOn(basis, (JSON.parse(before.events) as { recent?: number[] }).recent) : undefined;
+    const kept = JSON.parse(before.events) as { recent?: number[]; anchors?: Acting["anchors"] };
+    const acting = basis.length > 0 ? this.#b.actingOn(basis, kept.recent, kept.anchors) : undefined;
     const looked = acting && (before.person == null || acting.person === before.person) ? await this.#b.prepareAgain(before, acting, basis).catch(() => undefined) : undefined;
     const changed = looked !== undefined && !("waits" in looked && looked.waits === before.subject);
     return this.#s.transaction(() => {
@@ -1091,6 +1100,8 @@ export class Requests implements Wakes {
     const timer = firingOf(this.basis(runId));
     const delegated = timer && this.#s.meta(`delegated:${runId}`) === "ok" ? delegationOf(this.#s, timer) : undefined;
     const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `delegation|${timer}|${delegated.created_at}`, generation: 0 }] : [];
+    // (A run that went by repositories taken as someone's (RFC #236): what it says goes out only while that stands.)
+    if (this.#s.meta(`anchors:${runId}`) !== undefined) by.push({ connector: BRAIN_GUARD, condition: `anchors|anchors:${runId}`, generation: 0 });
     const guards: Guard[] = [...by, ...noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []))];
     return [...new Map(guards.map((each) => [JSON.stringify(each), each])).values()];
   }
@@ -1107,6 +1118,12 @@ export class Requests implements Wakes {
     for (const each of guards) {
       // (The Brain's own: what a timer was given to do in someone's name, asked here, of what is kept.)
       if (each.connector === BRAIN_GUARD) {
+        // (What was gone by, by repositories taken as someone's (RFC #236): every message it rests on, as taken.)
+        const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);
+        if (kept) {
+          if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";
+          continue;
+        }
         const named = /^delegation\|(.+)\|(\d+)$/.exec(each.condition);
         if (!named || delegationStands(this.#s, named[1], Number(named[2])) !== "live") return "what it was done by, in the name of whoever set a reminder, no longer stands";
         continue;

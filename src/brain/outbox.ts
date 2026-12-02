@@ -74,6 +74,10 @@ const NOTICES = {
   delegationWithdrawn: { en: "This time I did not use the authorisation of whoever set this reminder: what they said in setting it was taken back or changed.", zh: "这次没有使用设置这个提醒的人的授权：设置提醒时说的话已经被撤回或修改。" },
   delegationUnknown: { en: "This time I did not use the authorisation of whoever set this reminder: it could not be confirmed just now.", zh: "这次没有使用设置这个提醒的人的授权：暂时无法确认。" },
   delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they have to authorise again themselves and then ask again.", zh: "设置这个提醒的人的 GitHub 授权已经失效，需要本人重新授权后再说一次。" },
+  // What a reminder reads, said where it was set as it is set; and what it could not read when it fired, and why (RFC #236).
+  timerReads: { en: "Reminder set: when it fires, it reads {repos} with the GitHub authorisation of whoever set it.", zh: "提醒已设：到点用设置人的 GitHub 授权读 {repos}。" },
+  timerNoScope: { en: "This reminder was set without saying which repository it reads, so it read none. To have it read one, whoever set it can set it again, writing the repository out.", zh: "这个提醒设置时没有说明要读哪个仓库，到点没有读。要读的话，请设置这个提醒的人重设一次，并写出仓库名。" },
+  timerOutOfScope: { en: "This reminder reads only the repositories confirmed when it was set, and what it was to read this time is not one of them.", zh: "这个提醒只读设置时确认过的仓库，这次要读的不在其中。" },
 } as const;
 /** How often a way in is tried before it is given up. */
 const MAX_INVITE_ATTEMPTS = 3;

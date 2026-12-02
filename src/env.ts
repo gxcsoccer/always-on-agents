@@ -24,6 +24,8 @@ export interface Env {
   BRAIN_MODEL: string;
   /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */
   WATCH_FILTER_MODEL?: string;
+  /** The model that judges, apart, whether a person means to read a repository they did not write out this time (RFC #236); the brain's own where unset. */
+  INTENT_MODEL?: string;
   WORKER_MODEL: string;
 
   /** Guards the admin API: creating tenants and inspecting state. */

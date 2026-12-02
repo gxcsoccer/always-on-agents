@@ -2156,7 +2156,7 @@ describe("the run loop, by itself", () => {
         event("deny AB12 https://x/docx/Other", { status: "done", received_at: Date.now() - 30_000, data: { direct: true, origin: ORIGIN, about_question: true } });
         event("summarise it");
         const id = (await runner.next())!;
-        expect(runner.actingFor(id)).toEqual({ connector: "feishu", person: PERSON, origin: ORIGIN, said: [{ text: "summarise it", data: { direct: true, origin: ORIGIN } }], recent: [{ text: "the link", data: { direct: true, origin: ORIGIN } }], recentIds: [earlier] });
+        expect(runner.actingFor(id)).toEqual({ connector: "feishu", person: PERSON, origin: ORIGIN, said: [{ text: "summarise it", data: { direct: true, origin: ORIGIN } }], recent: [{ text: "the link", data: { direct: true, origin: ORIGIN } }], recentIds: [earlier], candidates: [] });
       });
     });
 
@@ -2176,7 +2176,7 @@ describe("the run loop, by itself", () => {
           asks(b, "before", { status: "done", received_at: Date.now() - 30_000, data: { origin: ORIGIN } });
           asks(b, "summarise it");
           const id = (await b.runner.next())!;
-          expect(b.runner.actingFor(id)).toEqual({ connector: "feishu", person: PERSON, origin: ORIGIN, shared: true, said: [{ text: "summarise it", data: HERE }], recent: [{ text: "the link", data: HERE }], recentIds: [mine] });
+          expect(b.runner.actingFor(id)).toEqual({ connector: "feishu", person: PERSON, origin: ORIGIN, shared: true, said: [{ text: "summarise it", data: HERE }], recent: [{ text: "the link", data: HERE }], recentIds: [mine], candidates: [] });
           // Only the tools that say they may be used where several people talk are offered, and may be used.
           await b.runner.execute(id);
           expect(b.asked[0].tools.map((each) => each.name).filter((name) => name.startsWith("feishu_"))).toEqual(["feishu_read_document"]);
