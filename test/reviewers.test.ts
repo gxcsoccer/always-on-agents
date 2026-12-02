@@ -1,0 +1,170 @@
+/**
+ * Asking for reviews in a person's name (RFC #243, docs/design/request-reviewers.zh-CN.md): the facts it is chosen from,
+ * the tuples a person's own words bind, and how a reviewer is told to be one this request added.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { bindWrites, type WriteJudgement, within } from "../src/brain/repo-intent";
+import { reposIn } from "../src/connectors/repos-in";
+import { attribute, codeowners, matcher, type ReviewEvent, reviewerFacts, takeBack } from "../src/connectors/github-reviewers";
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("who owns a file by CODEOWNERS, as GitHub reads it", () => {
+  it("goes by the last line that matches, directories and patterns alike, teams too", () => {
+    const text = ["# owners", "*       @alice", "/docs/ @bob", "*.ts   @carol @acme/web", "src/legacy/** @dave", "src/legacy/keep.ts", ""].join("\n");
+    const files = ["README.md", "docs/a.md", "docs/deep/b.md", "src/x.ts", "src/legacy/y.ts", "src/legacy/keep.ts"];
+    expect(codeowners(text, files)).toEqual([
+      { owner: "acme/web", files: 1 },
+      { owner: "alice", files: 1 },
+      { owner: "bob", files: 2 },
+      { owner: "carol", files: 1 },
+      { owner: "dave", files: 1 },
+    ].sort((a, b) => b.files - a.files || a.owner.localeCompare(b.owner)));
+    expect(matcher("docs/")("docs/x/y.md")).toBe(true);
+    expect(matcher("/docs/")("src/docs/x.md")).toBe(false);
+    expect(matcher("docs")("src/docs/x.md")).toBe(true);
+    expect(matcher("*.md")("a/b/c.md")).toBe(true);
+    expect(matcher("a/*.md")("a/b/c.md")).toBe(false);
+    expect(matcher("**/build")("x/y/build/z")).toBe(true);
+  });
+});
+
+describe("the facts a choice of reviewers is made from", () => {
+  const answers = (more: Record<string, unknown> = {}) => {
+    const base: Record<string, unknown> = {
+      "/repos/acme/core/pulls/5": { number: 5, html_url: "https://github.com/acme/core/pull/5", node_id: "PR_5", state: "open", draft: true, user: { login: "Author", id: 1 }, base: { ref: "main", sha: "basesha" } },
+      "/repos/acme/core/pulls/5/files?per_page=100": [{ filename: "src/a.ts", changes: 50 }, { filename: "docs/b.md", changes: 3 }],
+      "/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha": { content: btoa("*.ts @bob\n/docs/ @carol @author\n"), encoding: "base64" },
+      "/repos/acme/core/pulls/5/requested_reviewers": { users: [{ login: "dave" }], teams: [] },
+      "/repos/acme/core/pulls/5/reviews?per_page=100": [{ user: { login: "erin" }, state: "COMMENTED" }],
+      ...more,
+    };
+    return base;
+  };
+  const serve = (table: Record<string, unknown>, asked: string[]) =>
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const path = url.pathname + url.search;
+      asked.push(path);
+      if (path.startsWith("/repos/acme/core/commits?")) return Response.json(url.searchParams.get("path") === "src/a.ts" ? [{ author: { login: "Frank", type: "User" } }, { author: { login: "frank" } }, { author: { login: "dependabot[bot]", type: "Bot" } }, { author: null }] : []);
+      const assignee = /^\/repos\/acme\/core\/assignees\/(.+)$/.exec(url.pathname);
+      if (assignee) return new Response(null, { status: assignee[1] === "carol" ? 404 : 204 });
+      if (path in table) return Response.json(table[path]);
+      return Response.json({ message: "Not Found" }, { status: 404 });
+    });
+
+  it("reads CODEOWNERS at the base's commit, lists recent committers without bots, and never asks of the author", async () => {
+    const asked: string[] = [];
+    serve(answers(), asked);
+    const { getWith } = await import("../src/connectors/github-reviewers");
+    const facts = (await reviewerFacts(getWith("t"), "acme/core", 5)) as any;
+    expect(facts).toMatchObject({ author: "author", state: "open", draft: true, codeowners_from: ".github/CODEOWNERS", requested: { users: ["dave"], teams: [] }, reviewed: ["erin"] });
+    expect(facts.codeowners.map((each: any) => each.owner).sort()).toEqual(["author", "bob", "carol"]);
+    expect(facts.recent).toEqual([{ login: "frank", commits: 2 }]);
+    // The author is never asked about; whoever cannot be asked is said so.
+    expect(facts.requestable).toEqual({ bob: true, carol: false, frank: true });
+    expect(asked).toContain("/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha");
+    expect(asked.some((each) => each.includes("/assignees/author"))).toBe(false);
+  });
+
+  it("asks of at most fifteen people, the rest said not asked", async () => {
+    const asked: string[] = [];
+    const files = Array.from({ length: 20 }, (_, i) => ({ filename: `src/f${i}.ts`, changes: 20 - i }));
+    serve(answers({ "/repos/acme/core/pulls/5/files?per_page=100": files, "/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha": { content: btoa(files.map((each, i) => `${each.filename} @u${i}`).join("\n")) } }), asked);
+    const { getWith } = await import("../src/connectors/github-reviewers");
+    const facts = (await reviewerFacts(getWith("t"), "acme/core", 5)) as any;
+    const values = Object.values(facts.requestable);
+    expect(asked.filter((each) => each.includes("/assignees/"))).toHaveLength(15);
+    expect(values.filter((each) => each === "not asked")).toHaveLength(values.length - 15);
+  });
+});
+
+describe("whose request a reviewer is (§2 I6)", () => {
+  const ME = 7;
+  const at = (s: number) => 1_000_000 + s * 1000;
+  const ev = (id: number, by: number, s: number, more: Partial<ReviewEvent> = {}): ReviewEvent => ({ id, event: "review_requested", by, at: at(s), ...more });
+  const window = { from: at(0), to: at(1) };
+
+  it("甲 and 乙: someone else asked for 甲 just before; ours asked for both and added 乙: only 乙 is ours", () => {
+    const read = { events: [ev(1, 9, 0, { user: "jia" }), ev(2, ME, 1, { user: "yi" })], complete: true };
+    const got = attribute({ users: ["jia", "yi"], teams: [] }, { users: [], teams: [] }, { users: ["jia", "yi"], teams: [] }, read, ME, window);
+    expect(got.users).toEqual({ jia: { as: "satisfied", why: "someone_else" }, yi: { as: "ours", event: 2, at: at(1) } });
+  });
+
+  it("one there before is not ours; one in the answer with no event of this request's is not claimed", () => {
+    const read = { events: [], complete: true };
+    const got = attribute({ users: ["a", "b"], teams: [] }, { users: ["a"], teams: [] }, { users: ["a", "b"], teams: [] }, read, ME, window);
+    expect(got.users.a).toEqual({ as: "satisfied", why: "before" });
+    expect(got.users.b).toMatchObject({ as: "unknown" });
+  });
+
+  it("two events in the window, ours and another's: not told apart, so not ours; incomplete events: not ours", () => {
+    const both = attribute({ users: ["a"], teams: [] }, { users: [], teams: [] }, { users: ["a"], teams: [] }, { events: [ev(1, ME, 0, { user: "a" }), ev(2, 9, 1, { user: "a" })], complete: true }, ME, window);
+    expect(both.users.a).toMatchObject({ as: "unknown", why: "unclear" });
+    const short = attribute({ users: ["a"], teams: [] }, { users: [], teams: [] }, { users: ["a"], teams: [] }, { events: [ev(1, ME, 0, { user: "a" })], complete: false }, ME, window);
+    expect(short.users.a).toMatchObject({ as: "unknown", why: "incomplete" });
+  });
+
+  it("a team put in its members' place by GitHub is satisfied, never ours", () => {
+    const read = { events: [ev(1, ME, 0, { team: "web" }), { id: 2, event: "review_request_removed" as const, by: 99, at: at(1), team: "web" }], complete: true };
+    const got = attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, read, ME, window);
+    expect(got.teams.web).toEqual({ as: "satisfied", why: "team_assigned" });
+  });
+
+  it("what is taken back: only ours, still asked, not reviewed, nothing about them since our event", () => {
+    const read = { events: [ev(10, ME, 0, { user: "a" }), ev(11, ME, 0, { user: "b" }), ev(12, ME, 0, { user: "c" }), ev(13, 9, 5, { user: "c" }), ev(14, ME, 0, { user: "d" })], complete: true };
+    const now = { users: ["a", "c", "d"], teams: [], reviewed: ["d"] };
+    const { remove, kept } = takeBack({ users: { a: 10, b: 11, c: 12, d: 14 }, teams: {} }, now, read);
+    expect(remove).toEqual({ users: ["a"], teams: [] });
+    expect(kept).toEqual([
+      { target: "b", why: "not_requested" },
+      { target: "c", why: "changed_since" },
+      { target: "d", why: "reviewed" },
+    ]);
+    // Events not read whole: nothing taken back.
+    expect(takeBack({ users: { a: 10 }, teams: {} }, now, { ...read, complete: false }).remove).toEqual({ users: [], teams: [] });
+  });
+});
+
+describe("the tuples a person's own words bind (§2 I1)", () => {
+  const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, ...more });
+
+  it("每天总结 A 和 B，只给 A 中没有 reviewer 的 PR 安排评审: a tuple for A alone, with its condition", () => {
+    const own = ["每天总结 acme/a 和 acme/b，只给 acme/a 中没有 reviewer 的 PR 安排评审"];
+    const bound = bindWrites([j({ condition: "no_reviewer" })], own, reposIn);
+    expect(bound).toEqual([{ action: "request_reviewers", repo: "acme/a", prs: "all_open", condition: "no_reviewer", people: null, per_pr_max: 10 }]);
+    // A call on B, or one wider than its condition, falls outside it.
+    expect(within(bound as any, { repo: "acme/b", number: 1, users: ["x"], teams: [], condition: "no_reviewer" })).toHaveProperty("why");
+    expect(within(bound as any, { repo: "acme/a", number: 1, users: ["x"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(bound as any, { repo: "acme/a", number: 1, users: ["x"], teams: [], condition: "no_reviewer" })).not.toHaveProperty("why");
+  });
+
+  it("a condition this cannot keep makes none, never one without it", () => {
+    expect(bindWrites([j({ condition: "other" })], ["只给 acme/a 中标了 backend 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+  });
+
+  it("the repository, the pull requests and the people must be written out in their own words", () => {
+    expect(bindWrites([j({})], ["给那个仓库安排 reviewer"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ prs: [12] })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ prs: [12] })], ["给 acme/a#12 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ prs: [12] })]);
+    expect(bindWrites([j({ people: { users: ["bob"], teams: [] } })], ["给 acme/a 的 PR 请 alice review"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ people: { users: ["bob"], teams: [] } })], ["给 acme/a 的 PR 只请 @bob review"], reposIn)).toEqual([expect.objectContaining({ people: { users: ["bob"], teams: [] } })]);
+  });
+
+  it("not plain, or not sure: none", () => {
+    expect(bindWrites([j({ asked: "unsure" })], ["acme/a"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ confident: false })], ["acme/a"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ asked: "no" })], ["acme/a"], reposIn)).toHaveProperty("why");
+    expect(bindWrites(undefined, ["acme/a"], reposIn)).toHaveProperty("why");
+  });
+
+  it("only the people named, and no more than said: 只请甲, 找两个", () => {
+    const named = bindWrites([j({ people: { users: ["jia"], teams: [] } })], ["acme/a 只请 jia review"], reposIn) as any;
+    expect(within(named, { repo: "acme/a", number: 3, users: ["yi"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(named, { repo: "acme/a", number: 3, users: ["jia"], teams: [], condition: "none" })).not.toHaveProperty("why");
+    const two = bindWrites([j({ per_pr_max: 2 })], ["给 acme/a 的 PR 找两个 reviewer"], reposIn) as any;
+    expect(within(two, { repo: "acme/a", number: 3, users: ["a", "b", "c"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(two, { repo: "acme/a", number: 3, users: ["a", "b"], teams: [], condition: "none" })).not.toHaveProperty("why");
+  });
+});

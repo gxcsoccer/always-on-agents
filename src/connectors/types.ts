@@ -279,6 +279,13 @@ export function isWaiting(result: unknown): result is Waiting {
  * It sends nothing itself: what the person is shown goes out through the Brain, like everything
  * else said to them.
  */
+/**
+ * One write a person's own words bound whole (RFC #243 §2 I1): which action, on which repository, on which pull requests
+ * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
+ * model chooses), and at most how many at a time on one pull request.
+ */
+export type WriteTuple = { action: "request_reviewers"; repo: string; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number };
+
 export interface ConnectorTool {
   name: string;
   description: string;
@@ -287,6 +294,11 @@ export interface ConnectorTool {
    * what the person named in setting the timer alone. `names` says which things (repositories, say) the words name.
    */
   delegable?: { names: (texts: string[]) => string[] };
+  /**
+   * The one kind of write a timer may be given, by its setter's own words, to make in their name (RFC #243): a tool that
+   * makes it says which. Only by an authorising tuple the setter's own words bound (see WriteTuple).
+   */
+  writes?: WriteTuple["action"];
   /**
    * The only words this tool may say of how a call ended (see ToolContext.outcome), whole: anything else it says is
    * not kept. A tool that has none says nothing of it.
@@ -401,6 +413,15 @@ export interface ToolContext {
    * named in setting it, the only things that count as named by them; and nobody is asked to authorise anything.
    */
   delegated?: { names: string[]; timer: string; stands: () => boolean; /** The person's own authorisation was just used, and well (see usedWell). */ used?: () => void };
+  /** Whether what the writes this call may make rest on still stands (RFC #243 §2 I3a): asked again just before each is sent. */
+  writesStand?: () => boolean;
+  /**
+   * The writes this call may make in the person's name (RFC #243 §2 I1): the tuples their own words bound, judged apart
+   * from anything read. "later": not to be found out just now; `why`: none may be made, and why (to be said).
+   */
+  writeTuples?: (action: WriteTuple["action"]) => Promise<WriteTuple[] | "later" | { why: string }>;
+  /** The one request, or firing, this call is part of: what is asked once per pull request goes by it. */
+  batch?: string;
   /**
    * Set when the person's message replies to one of the agent's own answers in this conversation,
    * as it reached them. `source`: the one thing that answer (or every answer replied to) was

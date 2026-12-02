@@ -11,6 +11,7 @@ import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
+import type { WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
 export type Mark = { subject: string; revision: number; holder: string };
@@ -27,6 +28,11 @@ export interface Delegation {
   tools: string[];
   actions: ["read", "say"];
   made_from: Mark[];
+  /**
+   * The writes it may make (RFC #243): each a whole tuple the setter's own words bound, with the revisions of the messages
+   * it rests on. Stands apart from the reading: either may lapse alone.
+   */
+  writes?: (WriteTuple & { marks: Mark[] })[];
   created_at: number;
 }
 
@@ -61,6 +67,26 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
   if (status === "cancelled") return "cancelled";
   if (d.made_from.some((mark) => standingOfMark(store, mark) !== "stands")) return "withdrawn";
   return "live";
+}
+
+/** Whether the timer itself stands, apart from what it reads or writes (RFC #243): it is the one set then, and not called off. */
+export function firingStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "cancelled" {
+  const d = delegationOf(store, timer);
+  if (!d || (made !== undefined && d.created_at !== made)) return "none";
+  const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
+  if (status === undefined) return "none";
+  return status === "cancelled" ? "cancelled" : "live";
+}
+
+/** The writes a timer still stands to make (RFC #243): the timer itself standing, and each one's own messages standing. */
+export function writesStand(store: BrainStore, timer: string, made?: number): WriteTuple[] {
+  if (firingStands(store, timer, made) !== "live") return [];
+  return (delegationOf(store, timer)?.writes ?? []).filter((each) => each.marks.every((mark) => standingOfMark(store, mark) === "stands")).map(({ marks: _marks, ...tuple }) => tuple);
+}
+
+/** Every message a delegation rests on: what it reads by, and what each of its writes does (held alike, gone alike). */
+export function marksOf(d: Delegation): Mark[] {
+  return [...d.made_from, ...(d.writes ?? []).flatMap((each) => each.marks)];
 }
 
 /** What a message's revision is taken as where its connector gives none with it: as it was heard, until it says otherwise. */
@@ -163,6 +189,9 @@ export function anchorsInUse(store: BrainStore): string[] {
   const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (And one being tried by a run, before it is gone by: see historyFor.)
   const trying = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchor_try:' || r.id WHERE m.key LIKE 'anchor_try:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: [JSON.parse(row.value)] })));
+  // (And what a write a run may make rests on (RFC #243): the person's own messages it was judged from, while it runs;
+  // and those a reminder being set is to write by, held as it is judged, before it is set.)
+  const writing = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON (m.key = 'writes:' || r.id OR m.key = 'write_try:' || r.id) WHERE (m.key LIKE 'writes:%' OR m.key LIKE 'write_try:%') AND r.status = 'running'").flatMap((row) => ((JSON.parse(row.value) as { marks?: Mark[] }).marks ?? []).map((mark) => mark.subject));
   // (And what is still to go out on what a run or work went by: held until it has gone, or is given up.)
   const going = store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) =>
     (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => {
@@ -170,7 +199,7 @@ export function anchorsInUse(store: BrainStore): string[] {
       return key ? of(JSON.stringify({ anchors: JSON.parse(store.meta(key) ?? "[]") })) : [];
     }),
   );
-  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...going])];
+  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...writing, ...going])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
@@ -230,7 +259,7 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
   if (subjects.length === 0) return;
   // (Held: what a timer was made from; a message a repository may still be taken from here; and what anything still
   // under way goes by that rests on a repository taken as someone's (RFC #236).)
-  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)), ...anchoring(store, subjects), ...anchorsInUse(store)]);
+  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => marksOf(JSON.parse(each.delegation) as Delegation).map((mark) => mark.subject)), ...anchoring(store, subjects), ...anchorsInUse(store)]);
   const seq = Number(store.meta("holders_seq") ?? 0) + 1;
   store.setMeta("holders_seq", String(seq));
   const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));
@@ -250,7 +279,7 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
 
 /** Timers taken away (housekeeping): what was made from their messages is settled again, and what was kept of them goes. */
 export function timersGone(store: BrainStore, gone: { delegation: string | null }[]): void {
-  toSync(store, [...new Set(gone.flatMap((each) => (each.delegation ? (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject) : [])))]);
+  toSync(store, [...new Set(gone.flatMap((each) => (each.delegation ? marksOf(JSON.parse(each.delegation) as Delegation).map((mark) => mark.subject) : [])))]);
   store.sql.exec("DELETE FROM delegation_told WHERE timer_id NOT IN (SELECT id FROM timers)");
 }
 

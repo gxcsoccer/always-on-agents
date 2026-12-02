@@ -9,14 +9,15 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { type Anchor, type Judgement, judgeIntent, meant } from "./repo-intent";
+import { type Anchor, type Judgement, bindWrites, judgeIntent, judgeWrites, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity } from "../connectors/github-read";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell, writesStand } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
+import type { WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
 import type { Worker } from "../workers";
@@ -176,11 +177,12 @@ export class RunTools {
    * those tools, where it was set, and the identifiers of the revisions of the messages it was made from. Nothing where
    * the run acts for nobody that way, or nothing is named.
    */
-  #delegation(run: RunRow, at: number, names: string[], anchors: Anchor[]): Delegation | undefined {
+  #delegation(run: RunRow, at: number, names: string[], anchors: Anchor[], writes: (WriteTuple & { marks: Mark[] })[] = []): Delegation | undefined {
     const acting = this.#b.actingFor(run.id);
-    if (!acting || acting.delegated || names.length === 0) return undefined;
+    // (Made where it reads something in their name, or writes something (RFC #243): either alone is enough.)
+    if (!acting || acting.delegated || (names.length === 0 && writes.length === 0)) return undefined;
     const tools = toolsIn(acting, this.#b.toolsOn).filter((each) => each.delegable !== undefined);
-    if (tools.length === 0) return undefined;
+    if (tools.length === 0 && writes.length === 0) return undefined;
     const basis = this.#b.requests.basis(run.id);
     // (The messages it was made from: the person's own, the ones they replied to, and, for a repository they did not
     // write out this time, those of theirs that wrote it out lately (RFC #236), each by its name, as each stands here
@@ -201,7 +203,10 @@ export class RunTools {
       else if (known.revision === mark.revision && known.holder === mark.holder) made.push(mark);
       else return undefined;
     }
+    // (What each write rests on, the same: one taken back or changed since it was judged, and nothing is made.)
+    for (const each of writes) if (each.marks.some((mark) => standingOfMark(this.#s, mark) !== "stands")) return undefined;
     noteMarks(this.#s, made);
+    noteMarks(this.#s, writes.flatMap((each) => each.marks));
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
     return {
       connector: acting.connector,
@@ -212,6 +217,7 @@ export class RunTools {
       tools: tools.map((each) => each.name),
       actions: ["read", "say"],
       made_from: made,
+      ...(writes.length > 0 ? { writes } : {}),
       created_at: at,
     };
   }
@@ -425,6 +431,55 @@ export class RunTools {
       return later ? "later" : undefined;
     };
 
+    // The writes a run may make in the person's name (RFC #243 §2 I1): the tuples their own words this time bind, judged
+    // apart from anything read, once a run (`writes:<run>`). What they rest on (their own messages, each as it stands) is
+    // held while it is judged and while the run goes by it, so that word of one being taken back reaches here.
+    type Writes = { tuples?: WriteTuple[]; why?: string; marks: Mark[] };
+    const writesOf = async (acting: Acting): Promise<Writes | "later"> => {
+      const kept = this.#s.meta(`writes:${run.id}`);
+      if (kept !== undefined) return JSON.parse(kept) as Writes;
+      const basis = this.#b.requests.basis(run.id);
+      const marks: Mark[] = [];
+      for (const event of basis) {
+        const mark = markNow(this.#s, event);
+        if (!mark) return { why: "a message this rests on was taken back or changed", marks: [] };
+        marks.push(mark);
+      }
+      // (Held as it is judged: the registry told first, so that a message seen here for the first time can be held too.)
+      this.#s.setMeta(`write_try:${run.id}`, JSON.stringify({ marks }));
+      toSync(this.#s, marks.map((each) => each.subject));
+      const now = await usable({ repo: "", ref: 0, marks });
+      if (now !== "yes") {
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
+        return now === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
+      }
+      const judged = await judgeWrites(this.#b.env, acting.said.map((each) => each.text), this.#pointed(basis)[0]?.text);
+      const bound = bindWrites(judged, acting.said.map((each) => each.text), reposIn);
+      const made: Writes = Array.isArray(bound) ? { tuples: bound, marks } : { why: bound.why, marks };
+      this.#s.transaction(() => {
+        this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `writes:${run.id}`, JSON.stringify(made));
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
+      });
+      return JSON.parse(this.#s.meta(`writes:${run.id}`)!) as Writes;
+    };
+    const marksStand = (marks: Mark[]) => marks.every((mark) => standingOfMark(this.#s, mark) === "stands");
+    // What a reminder being set is to write in the person's name (RFC #243 §4.1): every repository the model declared,
+    // bound whole by their own words; the model's own may be narrower, never wider. Each with what it rests on.
+    const writesForTimer = async (acts: { action: "request_reviewers"; repo: string }[]): Promise<{ writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }> => {
+      const acting = this.#b.actingFor(run.id);
+      if (!acting || acting.delegated) return { writesWhy: "this run acts for nobody, so a reminder set here does nothing in anyone's name" };
+      const got = await writesOf(acting);
+      if (got === "later") return { writesLater: true };
+      if (!got.tuples) return { writesWhy: got.why ?? "their own words do not ask for this" };
+      const writes: (WriteTuple & { marks: Mark[] })[] = [];
+      for (const act of acts) {
+        const bound = got.tuples.filter((each) => each.action === act.action && each.repo === act.repo);
+        if (bound.length === 0) return { writesWhy: `their own words do not ask for this on ${act.repo}` };
+        for (const each of bound) writes.push({ ...each, marks: got.marks });
+      }
+      return { writes };
+    };
+
     // What of the person's earlier words is kept with a request that waits, or with what is to follow work: what they
     // said lately, as ever (a link, say). No repository is taken out of those words again: a repository not written out
     // goes with it only as an anchor, as decided here (RFC #236).
@@ -433,8 +488,11 @@ export class RunTools {
     // A timer set, with what it was settled it reads (see setTimer). What it reads, the timer, where it was set and the
     // word of it said there go in one step: a reminder that was to read something is set reading it, or not set at all.
     // A replayed call finds the one it set and sets nothing new.
-    const setIt = (id: string, fresh: boolean, settled: { names: string[]; anchors: Anchor[]; unconfirmed: string[]; later?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
+    const setIt = (id: string, fresh: boolean, settled: { names: string[]; anchors: Anchor[]; unconfirmed: string[]; later?: true; writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
       const acting = this.#b.actingFor(run.id);
+      // What it was to do in their name (RFC #243 §4.1): where that cannot be, nothing is set, and the model is told why.
+      if (settled.writesLater) return { ok: false, set: false, note: "Nothing was set: what it is to do in their name could not be confirmed just now. Try again in a little while." };
+      if (settled.writesWhy) return { ok: false, set: false, note: `Nothing was set: ${settled.writesWhy}. Ask them to say it plainly (which repository, which pull requests, any condition, whom), or set it without acts if it is only to read and say.` };
       if (settled.later && settled.unconfirmed.length === 0) return { ok: false, set: false, note: "Nothing was set: whether what it is to read can be taken as theirs could not be confirmed just now. Try again in a little while." };
       if (settled.unconfirmed.length > 0) {
         return { ok: false, set: false, unconfirmed: settled.unconfirmed, note: acting && !acting.delegated ? `Nothing was set: ${settled.unconfirmed.join(", ")} cannot be taken as theirs to read from what they wrote here. Ask them, in a word, to write the repository out as owner/name (or to reply to a message that has it), then set it again; or set it with reads [] if it is not to read one.` : "Nothing was set: this run acts for nobody, so a reminder set here reads no repository in anyone's name. Set it with reads []." };
@@ -443,8 +501,9 @@ export class RunTools {
         if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE status = 'active'")[0].n >= MAX_ACTIVE_TIMERS) throw new Error("too many active timers; cancel one first");
         // What it is given to do in the name of the one person this run acts for, by their own words (not a timer's own
         // run: what such a run sets acts for nobody): see delegation.ts. Only what it was set to read.
-        const made = settled.names.length > 0 ? this.#delegation(run, Date.now(), settled.names, settled.anchors) : undefined;
-        if (settled.names.length > 0 && !made) return { ok: false, set: false, note: "Nothing was set: what it would read rests on a message that was taken back or changed just now, or nothing can be read in their name from here. Ask them to say it again." };
+        const writes = settled.writes ?? [];
+        const made = settled.names.length > 0 || writes.length > 0 ? this.#delegation(run, Date.now(), settled.names, settled.anchors, writes) : undefined;
+        if ((settled.names.length > 0 || writes.length > 0) && !made) return { ok: false, set: false, note: "Nothing was set: what it would read or do rests on a message that was taken back or changed just now, or nothing can be done in their name from here. Ask them to say it again." };
         this.#s.transaction(() => {
           // (Set meanwhile by the same call made again: that one stands, and nothing more is set.)
           if (this.#s.rows("SELECT 1 FROM timers WHERE id = ?", id).length > 0) return;
@@ -453,7 +512,9 @@ export class RunTools {
           const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
           sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
-          if (made) toSync(this.#s, made.made_from.map((each) => each.subject));
+          if (made) toSync(this.#s, [...made.made_from, ...(made.writes ?? []).flatMap((each) => each.marks)].map((each) => each.subject));
+          // (What was held as it was judged is held by the timer from here: let go of as a run's.)
+          this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
@@ -461,7 +522,14 @@ export class RunTools {
           // sees then, not when it fires, what it will read in their name.
           if (made) {
             const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target;
-            this.#b.outbox.notify(`timer-reads:${id}`, run.session_id, null, ((line) => line.replace("{repos}", made.repos.join(/[\u4e00-\u9fff]/.test(line) ? "、" : ", ")))(this.#b.outbox.notice("timerReads", run.session_id)), undefined, place ? { target: place } : undefined);
+            if (made.repos.length > 0) this.#b.outbox.notify(`timer-reads:${id}`, run.session_id, null, ((line) => line.replace("{repos}", made.repos.join(/[\u4e00-\u9fff]/.test(line) ? "、" : ", ")))(this.#b.outbox.notice("timerReads", run.session_id)), undefined, place ? { target: place } : undefined);
+            // What it will write in their name, said the same way (RFC #243 §4.3).
+            for (const [at, each] of (made.writes ?? []).entries()) {
+              const line = this.#b.outbox.notice("timerWrites", run.session_id);
+              const zh = /[\u4e00-\u9fff]/.test(line);
+              const scope = each.prs === "all_open" ? (each.condition === "no_reviewer" ? (zh ? "为没有 reviewer 的 PR" : "for open pull requests with no reviewer") : zh ? "为未关闭的 PR" : "for open pull requests") : zh ? `为 ${each.prs.map((n) => `#${n}`).join("、")}` : `for ${each.prs.map((n) => `#${n}`).join(", ")}`;
+              this.#b.outbox.notify(`timer-writes:${id}:${at}`, run.session_id, null, line.replace("{repos}", each.repo).replace("{scope}", scope), undefined, place ? { target: place } : undefined);
+            }
           }
         });
       }
@@ -471,6 +539,36 @@ export class RunTools {
       if (stored.status !== "active") return { ok: true, id, status: stored.status };
       const delegated = delegationOf(this.#s, id);
       return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(delegated && delegated.repos.length > 0 ? { reads: `When it fires it reads ${delegated.repos.join(", ")} with the authorisation of whoever set it, and nothing else; the system has told this chat so itself: do not repeat it.` } : {}) };
+    };
+
+    // What a call that writes (RFC #243) goes by: the tuples it may make, the one batch it is in, and whether what they rest
+    // on still stands. By what a timer was given to do, its own; otherwise what the person's own words this time bind.
+    const writesContext = (acting: Acting) => {
+      const firing = this.#b.requests.basis(run.id)[0];
+      if (acting.delegated) {
+        const d = acting.delegated;
+        return {
+          writeTuples: async () => {
+            const now = writesStand(this.#s, d.timer, d.made);
+            return now.length > 0 ? now : { why: "this reminder was not set to do that in anyone's name" };
+          },
+          batch: `firing:${firing?.id ?? run.id}`,
+          writesStand: () => writesStand(this.#s, d.timer, d.made).length > 0,
+        };
+      }
+      return {
+        writeTuples: async () => {
+          const got = await writesOf(acting);
+          if (got === "later") return "later" as const;
+          if (!marksStand(got.marks)) return { why: "a message this rests on was taken back or changed" };
+          return got.tuples ?? { why: got.why ?? "their own words do not ask for this" };
+        },
+        batch: `request:${firing?.id ?? run.id}`,
+        writesStand: () => {
+          const kept = this.#s.meta(`writes:${run.id}`);
+          return kept !== undefined && marksStand((JSON.parse(kept) as Writes).marks);
+        },
+      };
     };
 
     const host: ToolHost = {
@@ -605,7 +703,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live", used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live", used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -623,6 +721,20 @@ export class RunTools {
             this.#lapsed(run, acting.delegated.timer);
             const { lapsed: _, ...rest } = result as Record<string, unknown>;
             result = { ...rest, error: `${typeof rest.error === "string" ? rest.error : "the authorisation of whoever set this reminder has lapsed"}. ${LAPSE_TOLD}` };
+          }
+          // Reviews asked for by what a timer was given to do (RFC #243 §4.4): said where it was set, by the system, in fixed
+          // words, once for that request; the model is told it was said.
+          if (typeof result === "object" && result !== null && "reviewers_done" in result) {
+            const { reviewers_done: asked, ...rest } = result as Record<string, unknown> & { reviewers_done?: string[]; url?: string };
+            result = rest;
+            if (acting.delegated && Array.isArray(asked) && asked.length > 0) {
+              const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", acting.delegated.timer)[0]?.target;
+              const line = this.#b.outbox.notice("timerReviewers", run.session_id);
+              const zh = /[\u4e00-\u9fff]/.test(line);
+              const who = asked.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ");
+              this.#b.outbox.notify(`reviewers-done:${key}`, run.session_id, null, line.replace("{who}", who).replace(/\{url\}/g, String(rest.url ?? "")), undefined, place ? { target: place } : undefined);
+              result = { ...rest, note: `${String(rest.note ?? "")} The system has said this where the reminder was set, with how to take it back: do not repeat it.` };
+            }
           }
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
@@ -858,7 +970,7 @@ export class RunTools {
         return { ok: true, deleted: existed };
       },
 
-      setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = []) => {
+      setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = []) => {
         if (delaySeconds < 5 || delaySeconds > 366 * 86_400) throw new Error("delay_seconds must be between 5 and one year");
         if (repeat !== null && repeat < 60) throw new Error("repeat_every_seconds must be at least 60");
         const id = `tmr_${callId.replace(/[^A-Za-z0-9]/g, "").slice(-24)}`;
@@ -866,7 +978,8 @@ export class RunTools {
         // What it is to read when it fires, settled before it is set (RFC #236): a repository not confirmed as the
         // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
         // (One that reads none, or a replayed call, is set at once, as ever.)
-        if (fresh && reads.length > 0) return this.#readsOf(run, reads, historyFor).then((settled) => setIt(id, fresh, settled, delaySeconds, note, repeat, stopAfterReminding));
+        if (fresh && (reads.length > 0 || acts.length > 0))
+          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads, historyFor) : { names: [], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts) : {}]).then(([settled, writes]) => setIt(id, fresh, { ...settled, ...writes }, delaySeconds, note, repeat, stopAfterReminding));
         return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
       },
       listTimers: () => ({
@@ -1136,7 +1249,8 @@ export function unheard(store: BrainStore, sessionKey: string, person: string): 
 
 export function toolsIn(acting: Pick<Acting, "connector" | "shared" | "delegated"> & { said?: { data: Record<string, unknown> }[] }, toolsOf: (connector: string) => ConnectorTool[]): ConnectorTool[] {
   // By what a timer was given to do in the person's name: the tools it was given, of those that may be so given, and no other.
-  if (acting.delegated) return toolsOf(acting.connector).filter((each) => each.delegable !== undefined && acting.delegated!.tools.includes(each.name));
+  // (And a tool that makes a write it was given, by its setter's own words, to make (RFC #243): only that action.)
+  if (acting.delegated) return toolsOf(acting.connector).filter((each) => (each.delegable !== undefined && acting.delegated!.tools.includes(each.name)) || (each.writes !== undefined && (acting.delegated!.acts ?? []).includes(each.writes)));
   // An optional tool: only where every message the run acts on was marked, as it arrived, as one it is offered for.
   const offered = (name: string) => acting.said !== undefined && acting.said.length > 0 && acting.said.every((each) => Array.isArray(each.data.offered) && each.data.offered.includes(name));
   // Where several people talk: a tool that says it may be used there. One that is there for

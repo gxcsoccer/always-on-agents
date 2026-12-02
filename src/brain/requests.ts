@@ -10,7 +10,7 @@ import type { Item } from "../model/openai";
 import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { anchorsStand, delegationOf, delegationStands, firingOf } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -146,7 +146,7 @@ export type Acting = {
   /** For a request carried on, or what follows a task: the repositories it was found to rest on, as found then (RFC #236). */
   anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[];
   /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
-  delegated?: { timer: string; made: number; names: string[]; tools: string[] };
+  delegated?: { timer: string; made: number; names: string[]; tools: string[]; /** The writes it may still make (RFC #243), by action. */ acts?: string[] };
 };
 
 /** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
@@ -1099,7 +1099,9 @@ export class Requests implements Wakes {
     // (A run that acts by what a timer was given to do in someone's name: everything it says goes out only while that stands.)
     const timer = firingOf(this.basis(runId));
     const delegated = timer && this.#s.meta(`delegated:${runId}`) === "ok" ? delegationOf(this.#s, timer) : undefined;
-    const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `delegation|${timer}|${delegated.created_at}`, generation: 0 }] : [];
+    // (One that started reading by none of it, only writing (RFC #243): by what it writes by.)
+    const writing = this.#s.meta(`delegated_reads:${runId}`) === "0";
+    const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `${writing ? "delegation_w" : "delegation"}|${timer}|${delegated.created_at}`, generation: 0 }] : [];
     // (A run that went by repositories taken as someone's (RFC #236): what it says goes out only while that stands.)
     if (this.#s.meta(`anchors:${runId}`) !== undefined) by.push({ connector: BRAIN_GUARD, condition: `anchors|anchors:${runId}`, generation: 0 });
     const guards: Guard[] = [...by, ...noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []))];
@@ -1122,6 +1124,11 @@ export class Requests implements Wakes {
         const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);
         if (kept) {
           if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";
+          continue;
+        }
+        const writes = /^delegation_w\|(.+)\|(\d+)$/.exec(each.condition);
+        if (writes) {
+          if (writesStand(this.#s, writes[1], Number(writes[2])).length === 0) return "what it was done by, in the name of whoever set a reminder, no longer stands";
           continue;
         }
         const named = /^delegation\|(.+)\|(\d+)$/.exec(each.condition);

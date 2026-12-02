@@ -23,7 +23,7 @@ export interface ToolHost {
   memoryRead(path: string): unknown;
   memoryWrite(path: string, content: string): unknown;
   memoryDelete(path: string): unknown;
-  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[]): unknown;
+  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[]): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** Hands a piece of work to one of the workers this run has. */
@@ -167,6 +167,11 @@ export const TOOLS: ToolDefinition[] = [
         items: { type: "string" },
         description: "The GitHub repositories (owner/name) it is to read when it fires, as the person who sets it means them, whether or not they wrote them out (\"总结今天的 PR\" in a group that talks about one repository: that one); [] for a reminder that reads none. Only these are read when it fires, with the authorisation of whoever set it; the result says which could be taken as theirs to read.",
       },
+      acts: {
+        type: "array",
+        items: { type: "object", properties: { action: { type: "string", enum: ["request_reviewers"] }, repo: { type: "string" } }, required: ["action", "repo"], additionalProperties: false },
+        description: "What it is to do on GitHub in the name of whoever sets it when it fires, where their own words ask for it (\"没有 reviewer 的安排合适的 reviewer\"): one entry for each repository they ask it for. [] or omitted for none. Done only as their own words bind it (which pull requests, any condition, whom, how many), checked apart from you; where it cannot be, nothing is set and you are told why.",
+      },
     },
   ),
   tool("list_timers", "List your active timers.", {}),
@@ -301,7 +306,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       // (A call made before reads was asked for, carried out again as it was made: it reads none.)
       if (a.reads === undefined) a.reads = [];
       if (!Array.isArray(a.reads) || a.reads.length > 10 || a.reads.some((each) => typeof each !== "string")) throw new Error("reads is a list of the repositories (owner/name) it is to read when it fires, [] for none; nothing was set");
-      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true, [...new Set((a.reads as string[]).map((each) => each.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()))]);
+      if (a.acts !== undefined && a.acts !== null && (!Array.isArray(a.acts) || a.acts.length > 10 || a.acts.some((each) => (each as { action?: unknown })?.action !== "request_reviewers" || typeof (each as { repo?: unknown })?.repo !== "string"))) throw new Error("acts is a list of { action: \"request_reviewers\", repo: owner/name }, [] for none; nothing was set");
+      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true, [...new Set((a.reads as string[]).map((each) => each.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()))], ((a.acts ?? []) as { action: "request_reviewers"; repo: string }[]).map((each) => ({ action: each.action, repo: each.repo.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase() })));
     case "list_timers":
       return host.listTimers();
     case "cancel_timer":

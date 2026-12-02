@@ -135,6 +135,25 @@ const world = {
   beforeTitleWrite: undefined as undefined | (() => Promise<void>),
   /** How GitHub answers the next change of a pull request outright, where a test says (by status). */
   refuseNextPullWrite: 0,
+  /** Pull requests reviews are asked for on (RFC #243), by "owner/name#n": who wrote it, who is asked, who reviewed, and its review-request events. */
+  rpulls: new Map<string, { author: number; state: "open" | "closed"; merged: boolean; users: string[]; teams: string[]; reviewed: string[]; events: any[] }>(),
+  /** Who may be asked for reviews there, as "owner/name:login". */
+  assignable: new Set<string>(),
+  /** Every write of review requests asked of GitHub, and with which token. */
+  reviewerWrites: [] as { method: string; path: string; body: any; bearer: string }[],
+  /** Something done on GitHub as a request for reviews reaches it, before it is applied (someone else asking, say). */
+  duringReviewers: undefined as undefined | (() => void),
+  /** How many of the next requests for reviews GitHub takes without the answer coming back. */
+  dropReviewerAnswers: 0,
+  /** Who may triage (and so ask for reviews) but not push, as "owner/name:account". */
+  triagers: new Set<string>(),
+};
+let nextEvent = 1;
+/** Someone else asks for a review by hand, as GitHub records it. */
+const askedByHand = (key: string, login: string, by = 9_999) => {
+  const pr = world.rpulls.get(key)!;
+  if (!pr.users.includes(login)) pr.users.push(login);
+  pr.events.push({ id: nextEvent++, event: "review_requested", actor: { id: by }, review_requester: { id: by }, requested_reviewer: { login }, created_at: new Date().toISOString() });
 };
 /** How many reads of a pull request GitHub does not answer just now (see world.readsDownAfterWrite). */
 let pullReadsDown = 0;
@@ -204,6 +223,12 @@ function installWorld() {
   pullReadsDown = 0;
   world.beforeTitleWrite = undefined;
   world.refuseNextPullWrite = 0;
+  world.rpulls.clear();
+  world.assignable.clear();
+  world.reviewerWrites = [];
+  world.duringReviewers = undefined;
+  world.dropReviewerAnswers = 0;
+  world.triagers.clear();
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
   world.repos.set(PRIVATE, { id: 102, private: true, full_name: "acme/core", members: [] });
   world.repos.set("other/thing", { id: 201, private: false, full_name: "other/thing", members: [] });
@@ -323,6 +348,39 @@ function installWorld() {
     if (url.pathname === "/user" && world.userDown) return Response.json({ message: "unavailable" }, { status: 503 });
     if (url.pathname === "/user") return Response.json({ id: user!.account, login: loginOf(user!.account) });
     if (url.pathname === "/user/installations") return Response.json({ installations: [...world.installed].filter(([, on]) => on.id === user!.account).map(([id, on]) => ({ id: Number(id), account: { id: on.id }, html_url: `https://github.com/settings/installations/${id}` })) });
+    // Review requests of a pull request (RFC #243): read, asked for, taken back; who may be asked; the events of it.
+    const rv = /^\/repos\/([^/]+\/[^/]+)\/(?:pulls\/(\d+)(\/requested_reviewers|\/reviews|\/files)?|issues\/(\d+)\/events|assignees\/([^/]+)|commits)$/.exec(url.pathname);
+    const rvKey = rv ? `${rv[1].toLowerCase()}#${rv[2] ?? rv[4]}` : "";
+    if (rv && (rv[5] !== undefined || url.pathname.endsWith("/commits") || world.rpulls.has(rvKey))) {
+      const repoName = rv[1].toLowerCase();
+      if (url.pathname.endsWith("/commits")) return Response.json([]);
+      if (rv[5] !== undefined) return new Response(null, { status: world.assignable.has(`${repoName}:${decodeURIComponent(rv[5]).toLowerCase()}`) ? 204 : 404 });
+      const pr = world.rpulls.get(rvKey)!;
+      const number = Number(rv[2] ?? rv[4]);
+      const shown = () => ({ number, html_url: `https://github.com/${world.repos.get(repoName)!.full_name}/pull/${number}`, node_id: `PR_kw${number}`, state: pr.state, merged: pr.merged, draft: false, user: { login: loginOf(pr.author), id: pr.author }, base: { ref: "main", sha: "base1" }, requested_reviewers: pr.users.map((login) => ({ login })), requested_teams: pr.teams.map((slug) => ({ slug })) });
+      if (rv[4] !== undefined) return Response.json(pr.events);
+      if (rv[3] === "/files") return Response.json([{ filename: "src/a.ts", changes: 10 }]);
+      if (rv[3] === "/reviews") return Response.json(pr.reviewed.map((login) => ({ user: { login }, state: "APPROVED" })));
+      if (rv[3] === "/requested_reviewers") {
+        const method = init?.method ?? "GET";
+        if (method === "GET") return Response.json({ users: pr.users.map((login) => ({ login })), teams: pr.teams.map((slug) => ({ slug })) });
+        const body = JSON.parse(String(init?.body));
+        world.reviewerWrites.push({ method, path: url.pathname, body, bearer });
+        world.duringReviewers?.();
+        const by = user!.account;
+        if (method === "POST") {
+          if ((body.reviewers as string[]).some((login) => login === loginOf(pr.author).toLowerCase())) return Response.json({ message: "Review cannot be requested from pull request author." }, { status: 422 });
+          if ((body.reviewers as string[]).some((login) => !world.assignable.has(`${repoName}:${login}`))) return Response.json({ message: "Reviews may only be requested from collaborators." }, { status: 422 });
+          for (const login of body.reviewers as string[]) if (!pr.users.includes(login)) (pr.users.push(login), pr.events.push({ id: nextEvent++, event: "review_requested", actor: { id: by }, review_requester: { id: by }, requested_reviewer: { login }, created_at: new Date().toISOString() }));
+          for (const slug of body.team_reviewers as string[]) if (!pr.teams.includes(slug)) (pr.teams.push(slug), pr.events.push({ id: nextEvent++, event: "review_requested", actor: { id: by }, review_requester: { id: by }, requested_team: { slug }, created_at: new Date().toISOString() }));
+          if (world.dropReviewerAnswers > 0) return (world.dropReviewerAnswers--, Promise.reject(new Error("network")));
+          return Response.json(shown(), { status: 201 });
+        }
+        for (const login of body.reviewers as string[]) if (pr.users.includes(login)) (pr.users.splice(pr.users.indexOf(login), 1), pr.events.push({ id: nextEvent++, event: "review_request_removed", actor: { id: by }, review_requester: { id: by }, requested_reviewer: { login }, created_at: new Date().toISOString() }));
+        return Response.json(shown());
+      }
+      return Response.json(shown());
+    }
     // A search of one repository's issues and pull requests, by words in their titles.
     if (url.pathname === "/search/issues") {
       if (world.searchRefused) return Response.json({ message: "Validation Failed", errors: [{ message: world.searchRefused, resource: "Search", field: "q", code: "invalid" }] }, { status: 422 });
@@ -475,7 +533,7 @@ function installWorld() {
     if (!tenant && repo.private && !repo.installation && (env as any).GITHUB_APP_ID) return Response.json({ message: "Not Found" }, { status: 404 });
     // (What the one asking may do there: to push, they have to be one of those the repository lets write.)
     if (!at[2]) await world.duringRepo?.();
-    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
+    if (!at[2]) return Response.json({ id: repo.id, private: repo.private, full_name: repo.full_name, permissions: { pull: true, triage: tenant || repo.members.includes(user!.account) || world.triagers.has(`${at[1].toLowerCase()}:${user!.account}`), push: tenant || repo.members.includes(user!.account), admin: !tenant && world.admins.has(`${at[1].toLowerCase()}:${user!.account}`) } });
     if ((init?.method ?? "GET") === "GET") {
       if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
       return Response.json(world.issues.filter((each) => each.repo === at[1].toLowerCase() && loginOf(each.user.id) === url.searchParams.get("creator")));
@@ -8359,5 +8417,225 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
       expect(group.heard().filter((each) => each.includes("只读设置时确认过的仓库"))).toHaveLength(1);
     });
+  });
+});
+
+describe("asking for reviews in a person's name, and a timer doing it as whoever set it (RFC #243)", () => {
+  const KEY = `${PRIVATE}#5`;
+  const URL_ = "https://github.com/acme/core/pull/5";
+  const requests = (args: Record<string, unknown>, id?: string) => call("github_request_reviewers", { repo: PRIVATE, number: 5, condition: "none", team_reviewers: [], ...args }, id);
+  const undoes = (url = URL_) => call("github_undo", { url });
+  /** What the judgement of writes made apart answers (§4.1): the tuples, as the person's own words bind them. */
+  const writesJudged = (...writes: Record<string, unknown>[]) => [say(JSON.stringify({ writes: writes.map((each) => ({ asked: "yes", confident: true, repo: PRIVATE, prs: "all_open", condition: "none", people: null, per_pr_max: null, ...each })) }))];
+  const member = async (chat: string) => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    for (const login of ["bob", "carol", "dave", "jia", "yi"]) world.assignable.add(`${PRIVATE}:${login}`);
+    await authorised(ann);
+    return { ann, group: ann.at(chat) };
+  };
+  const posts = () => world.reviewerWrites.filter((each) => each.method === "POST");
+  const deletes = () => world.reviewerWrites.filter((each) => each.method === "DELETE");
+
+  it("asks, as her and once, only those her words allow; and takes back only those it asked", async () => {
+    const { ann, group } = await member("oc_rv_direct");
+    model.replies([requests({ reviewers: ["bob", "carol"] })], writesJudged({ prs: [5], per_pr_max: 2 }), ...done("请了 bob 和 carol"));
+    await group.says(`给 ${PRIVATE}#5 找两个合适的 reviewer`);
+    expect(posts()).toHaveLength(1);
+    expect(world.tokens.get(posts()[0].bearer)).toMatchObject({ account: ann.account });
+    expect(posts()[0].body).toEqual({ reviewers: ["bob", "carol"], team_reviewers: [] });
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ done: true, asked: ["bob", "carol"] });
+    // Someone else asks dave meanwhile; taking it back takes back only bob and carol.
+    askedByHand(KEY, "dave");
+    model.replies([undoes()], ...done("撤回了"));
+    await group.says(`撤销 ${URL_}`);
+    expect(deletes()).toHaveLength(1);
+    expect(deletes()[0].body).toEqual({ reviewers: ["bob", "carol"], team_reviewers: [] });
+    expect(world.rpulls.get(KEY)!.users).toEqual(["dave"]);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ undone: true });
+  });
+
+  it("甲 and 乙: someone else asks 甲 just as it is sent; only 乙 is its own, and only 乙 is taken back", async () => {
+    const { group } = await member("oc_rv_jiayi");
+    world.duringReviewers = () => {
+      world.duringReviewers = undefined;
+      askedByHand(KEY, "jia");
+    };
+    model.replies([requests({ reviewers: ["jia", "yi"] })], writesJudged({ prs: [5] }), ...done("请了"));
+    await group.says(`给 ${PRIVATE}#5 请 jia 和 yi review`);
+    const said = toolOutputs(modelCalls.at(-2))[0];
+    expect(said.asked).toEqual(["yi"]);
+    expect(said.note).toContain("@jia was asked by someone else just then");
+    model.replies([undoes()], ...done("撤回了"));
+    await group.says(`撤销 ${URL_}`);
+    expect(deletes()[0].body).toEqual({ reviewers: ["yi"], team_reviewers: [] });
+    expect(world.rpulls.get(KEY)!.users).toEqual(["jia"]);
+  });
+
+  it("one batch for a pull request in a request: a second call is turned down; and the people and how many are as she said", async () => {
+    const { group } = await member("oc_rv_batch");
+    model.replies([requests({ reviewers: ["bob"] }, "rv_first"), requests({ reviewers: ["carol"] }, "rv_second")], writesJudged({ prs: [5] }), ...done("好"));
+    await group.says(`给 ${PRIVATE}#5 安排 reviewer`);
+    const [first, second] = toolOutputs(modelCalls.at(-2));
+    expect(first).toMatchObject({ done: true, asked: ["bob"] });
+    expect(second.error).toContain("already asked for once in this request");
+    expect(posts()).toHaveLength(1);
+    // 只请 bob: carol is not hers to ask.
+    model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5], people: { users: ["bob"], teams: [] } }), ...done("不行"));
+    await group.says(`给 ${PRIVATE}#5 只请 bob review`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("only the people they named");
+    // 找两个: three is more than she said.
+    model.replies([requests({ reviewers: ["bob", "carol", "dave"] })], writesJudged({ prs: [5], per_pr_max: 2 }), ...done("不行"));
+    await group.says(`给 ${PRIVATE}#5 找两个 reviewer`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("at most as many as they said");
+    // A condition this cannot keep: nothing, and never without the condition.
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ condition: "other" }), ...done("做不到"));
+    await group.says(`给 ${PRIVATE} 里标了 backend 的 PR 安排 reviewer`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("cannot be kept here");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("a request never answered is not said to be asked, and is never taken back", async () => {
+    const { group } = await member("oc_rv_lost");
+    world.dropReviewerAnswers = 1;
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("不确定"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("could not be confirmed whether reviews were asked for");
+    // (GitHub did take it.) Taken back: nothing of it is the request's own, so nothing is sent.
+    expect(world.rpulls.get(KEY)!.users).toEqual(["bob"]);
+    model.replies([undoes()], ...done("没有可撤的"));
+    await group.says(`撤销 ${URL_}`);
+    expect(deletes()).toHaveLength(0);
+    expect(world.rpulls.get(KEY)!.users).toEqual(["bob"]);
+  });
+
+  it("a timer set to ask for reviews, as its setter's words bind it, says so when set, does it when it fires, and says it did", async () => {
+    const { group } = await member("oc_rv_timer");
+    const sets = (acts: unknown[]) => call("set_timer", { delay_seconds: 60, note: "看看没有 reviewer 的 PR，安排合适的 reviewer", repeat_every_seconds: null, stop_after_reminding: null, reads: [], acts });
+    model.replies([sets([{ action: "request_reviewers", repo: PRIVATE }])], writesJudged({ condition: "no_reviewer" }), [say("")]);
+    await group.says(`1 分钟后，看看 ${PRIVATE} 没有 reviewer 的 PR，安排合适的 reviewer`);
+    const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation);
+    expect(d.writes).toEqual([expect.objectContaining({ action: "request_reviewers", repo: PRIVATE, prs: "all_open", condition: "no_reviewer", people: null })]);
+    expect(group.heard().some((each) => each.includes("请求 review") && each.includes(PRIVATE))).toBe(true);
+    // It fires: the write is offered (nothing else that writes), done as her, and said by the system.
+    model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], ...done("安排好了"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(offered(modelCalls.at(-2))).toContain("github_request_reviewers");
+    expect(offered(modelCalls.at(-2))).not.toContain("github_create_issue");
+    expect(posts()).toHaveLength(1);
+    expect(group.heard().some((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toBe(true);
+  });
+
+  it("a timer's write lapses with the message it rests on, and its reading does not depend on it; nor does a wider call get through", async () => {
+    const { group } = await member("oc_rv_timer_gone");
+    const sets = (acts: unknown[]) => call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts });
+    model.replies([sets([{ action: "request_reviewers", repo: PRIVATE }])], writesJudged({ condition: "no_reviewer" }), [say("")]);
+    await group.says(`每天给 ${PRIVATE} 没有 reviewer 的 PR 安排 reviewer`);
+    // Wider than she said (no condition): turned down, said once by the system.
+    model.replies([requests({ reviewers: ["bob"], condition: "none" })], ...done("不行"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(posts()).toHaveLength(0);
+    // The message it rests on is taken back: the write is no longer offered, and nothing is asked.
+    const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation);
+    for (const mark of d.writes[0].marks) await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 1, ?)", mark.subject, mark.revision + 1, mark.holder);
+    const before = modelCalls.length;
+    model.replies(...done("没事"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    const fired = modelCalls.slice(before);
+    expect(fired.every((each) => !offered(each).includes("github_request_reviewers"))).toBe(true);
+    expect(posts()).toHaveLength(0);
+    model.keep(0);
+  });
+
+  it("one who may only triage may ask; one who may not, may not; and a closed pull request is not asked about", async () => {
+    const { ann, group } = await member("oc_rv_triage");
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [] });
+    world.triagers.add(`${PRIVATE}:${ann.account}`);
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("好"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    expect(posts()).toHaveLength(1);
+    world.triagers.clear();
+    model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5] }), ...done("不行"));
+    await group.says(`给 ${PRIVATE}#5 请 carol review`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("may not ask for reviews");
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    world.rpulls.get(KEY)!.state = "closed";
+    model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5] }), ...done("关了"));
+    await group.says(`给 ${PRIVATE}#5 请 carol review`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("is closed");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("one never answered ends uncertain once it can no longer be told apart: never sent again, never taken back; and a full room is let go of", async () => {
+    const { ann, group } = await member("oc_rv_uncertain");
+    world.dropReviewerAnswers = 1;
+    model.replies([requests({ reviewers: ["bob"] }, "rv_lost")], writesJudged({ prs: [5] }), ...done("不确定"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    const grant = await ann.grant();
+    // Past the time it could still land, read whole: bob is there, so it may have been this; uncertain, for good.
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      const op = await state.storage.get<any>("op:rv_lost");
+      await state.storage.put("op:rv_lost", { ...op, sent_at: Date.now() - 10 * 60_000 });
+    });
+    const again = await grant.requestReviewers("rv_lost", "x", { repo: PRIVATE, repo_id: 102, number: 5, users: ["bob"], teams: [], condition: "none", brain: "b" }, async () => "yes");
+    expect(again).toEqual({ state: "uncertain" });
+    expect(posts()).toHaveLength(1);
+    expect(await grant.requestReviewers("rv_lost", "x", { repo: PRIVATE, repo_id: 102, number: 5, users: ["bob"], teams: [], condition: "none", brain: "b" }, async () => "yes")).toEqual({ state: "uncertain" });
+    // The room: thirty settled long ago are let go, each leaving its receipt; thirty still to be taken back are not.
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      const long = Date.now() - 10 * 3_600_000;
+      for (let i = 0; i < 30; i++) await state.storage.put(`op:old_${i}`, { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv: { asked: { users: ["x"], teams: [] }, condition: "none", batch: `old${i}`, attributed: { users: {}, teams: {} }, nothing: "none_left" }, log: "confirmed", stage: "posted", created_at: long, deadline: long, generation: 1, account: ann.account, mark: "m", brain: "b", v: 2 });
+      await state.storage.delete("op:rv_lost");
+    });
+    model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5] }), ...done("好"));
+    await group.says(`给 ${PRIVATE}#5 请 carol review`);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ done: true, asked: ["carol"] });
+    expect(await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get("receipt:old_0"))).toBeDefined();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const key of (await state.storage.list({ prefix: "op:" })).keys()) await state.storage.delete(key);
+      for (let i = 0; i < 30; i++) await state.storage.put(`op:keep_${i}`, { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv: { asked: { users: ["x"], teams: [] }, condition: "none", batch: `keep${i}`, attributed: { users: { x: { as: "ours", event: 1, at: 1 } }, teams: {} } }, log: "confirmed", stage: "posted", created_at: 1, deadline: 1, generation: 1, account: ann.account, mark: "m", brain: "b", v: 2 });
+    });
+    model.replies([requests({ reviewers: ["dave"] })], writesJudged({ prs: [5] }), ...done("满了"));
+    await group.says(`给 ${PRIVATE}#5 请 dave review`);
+    expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("too many requests for reviews");
+  });
+
+  it("a timer's reading lapses with what it was read by, and its write, resting on her own words, stays", async () => {
+    const { ann } = await member("oc_rv_apart");
+    const chat = "oc_rv_apart_2";
+    world.messages.set("om_rv_note", { chat, by: "ou_colleague", text: `${PRIVATE} 的 PR 积压了` });
+    const sets = call("set_timer", { delay_seconds: 60, note: "看看 PR，安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+    model.replies([sets], writesJudged({}), [say("")]);
+    await ann.at(chat).replies("om_rv_note", `每天看看这个，给 ${PRIVATE} 的 PR 安排 reviewer`);
+    const stub = ann.at(chat).stub;
+    const d = JSON.parse((await rowsOf(stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation);
+    expect(d.repos).toEqual([PRIVATE]);
+    expect(d.writes).toHaveLength(1);
+    // The message she replied to is taken back: what it read by is gone; what it writes by (her own words) is not.
+    const replied = d.made_from.find((each: any) => !d.writes[0].marks.some((mark: any) => mark.subject === each.subject));
+    expect(replied).toBeDefined();
+    await rowsOf(stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 1, ?)", replied.subject, replied.revision + 1, replied.holder);
+    const before = modelCalls.length;
+    model.replies([requests({ reviewers: ["bob"] })], ...done("好"));
+    await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(stub);
+    expect(offered(modelCalls[before])).toContain("github_request_reviewers");
+    expect(offered(modelCalls[before])).not.toContain("github_read");
+    expect(posts()).toHaveLength(1);
+    // What the run says of it goes out by what it was done by (its writing), not by the reading that lapsed.
+    expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ done: true, asked: ["bob"] });
+  });
+
+  it("reads, as her, the facts reviewers are chosen from", async () => {
+    const { group } = await member("oc_rv_facts");
+    world.files.set(`${PRIVATE}:.github/CODEOWNERS`, "*.ts @bob\n");
+    model.replies([call("github_read", { repo: PRIVATE, what: "reviewers", number: 5 })], ...done("看了"));
+    await group.says(`看看 ${PRIVATE}#5 该请谁 review`);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ author: "user4242", state: "open", codeowners: [{ owner: "bob", files: 1 }], requestable: { bob: true } });
+    expect(world.reviewerWrites).toHaveLength(0);
   });
 });
