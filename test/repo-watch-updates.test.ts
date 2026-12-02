@@ -1,0 +1,474 @@
+/**
+ * Updates of a watched repository said in the chat (RFC #231): comments, state changes, review requests and reviews,
+ * each taken in once by its event key, judged in batches by one structured decision within the tenant's working
+ * hours, and said by the system, under the thing's first message, only as it still may be when it is sent. With the
+ * real Registry and Brain, and stand-ins for GitHub, the chat service and the model.
+ */
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { githubWatchRepo, updateOf } from "../src/connectors/github-watch";
+import type { ToolContext } from "../src/connectors";
+import { WATCH_UPDATE_SINGLES } from "../src/brain/watch";
+import { nextWithin, withinHours } from "../src/watch-hours";
+
+const TENANT = "upd";
+const APP = "cli_upd";
+const ORG = "org_upd";
+const INSTALLATION = "77";
+const HOUR = 3_600_000;
+const ALL_DAY = { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5, 6, 7], from: 0, to: 24 };
+
+type Thing = { kind: "issue" | "pr"; id: number; number: number; title: string; login: string; user_id: number; state: string; created_at: string; requested?: { id: number; login: string }[] };
+
+const world = {
+  things: new Map<number, Thing>(),
+  /** Comments by id: what they say, and whether they were deleted. */
+  comments: new Map<number, { body: string; deleted?: boolean }>(),
+  /** Who is in each chat. */
+  members: new Map<string, string[]>(),
+  sent: [] as { to: string; reply?: string; text: string; mentions: string[] }[],
+  /** What the model is to answer, in turn (a decision, or "fail"); and what it was asked. */
+  decisions: [] as (Record<string, unknown> | "fail")[],
+  asked: [] as { model: string; name: string; input: string }[],
+  /** The chat service says not now to every message. */
+  busy: false,
+};
+
+const registry = () => (env as any).REGISTRY.getByName("global");
+const brainOf = (chat: string) => (env as any).BRAIN.getByName(`${TENANT}:chat:${chat}`);
+const iso = (at: number) => new Date(at).toISOString().replace(/\.\d{3}Z$/, "Z");
+const textsTo = (chat: string) => world.sent.filter((each) => each.to === chat);
+
+function install() {
+  world.things.clear();
+  world.comments.clear();
+  world.members.clear();
+  world.sent.length = 0;
+  world.decisions.length = 0;
+  world.asked.length = 0;
+  world.busy = false;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const method = init?.method ?? "GET";
+    const bearer = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "").replace(/^Bearer /, "");
+    if (url.pathname.endsWith("/responses")) {
+      const body = JSON.parse(String(init?.body));
+      world.asked.push({ model: body.model, name: body.text?.format?.name, input: body.input?.[0]?.content ?? "" });
+      const next = body.text?.format?.name === "filter" ? { probability: 0.9 } : world.decisions.shift();
+      if (next === undefined || next === "fail") return Response.json({ error: { message: "unavailable" } }, { status: 503 });
+      return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(next) }] }], usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500 } });
+    }
+    if (url.host === "open.feishu.cn") {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url.pathname.endsWith("/auth/v3/tenant_access_token/internal")) return Response.json({ code: 0, tenant_access_token: "t-app", expire: 7200 });
+      const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
+      if (members) return Response.json({ code: 0, data: { items: (world.members.get(members[1]) ?? []).map((each) => ({ member_id: each })), has_more: false } });
+      const chat = /\/im\/v1\/chats\/([^/]+)(\/members\/is_in_chat)?$/.exec(url.pathname);
+      if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: true } : { external: false, tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      const reply = /\/im\/v1\/messages\/([^/]+)\/reply$/.exec(url.pathname);
+      if (url.pathname.endsWith("/im/v1/messages") || reply) {
+        const content = JSON.parse(body.content);
+        if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
+        const parts = body.msg_type === "post" ? content.zh_cn.content.flat() : [];
+        const text = body.msg_type === "post" ? parts.map((each: any) => each.text ?? "").join("") : String(content.text ?? "");
+        const mentions = body.msg_type === "post" ? parts.filter((each: any) => each.tag === "at").map((each: any) => each.user_id) : [...text.matchAll(/<at user_id="([^"]+)">/g)].map((each) => each[1]);
+        world.sent.push({ to: reply ? `reply:${reply[1]}` : body.receive_id, ...(reply ? { reply: reply[1] } : {}), text, mentions });
+        return Response.json({ code: 0, data: { message_id: `om_${world.sent.length}` } });
+      }
+      return Response.json({ code: 0, data: {} });
+    }
+    if (url.host !== "api.github.com") throw new Error(`unexpected fetch to ${url.href}`);
+    const asApp = bearer.split(".").length === 3;
+    const minted = /^\/app\/installations\/([^/]+)\/access_tokens$/.exec(url.pathname);
+    if (minted && asApp) {
+      const wanted = JSON.parse(String(init?.body));
+      if (String(wanted.repositories?.[0] ?? "").toLowerCase() !== "site") return Response.json({ message: "not there" }, { status: 422 });
+      return Response.json({ token: `ghs_${minted[1]}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: [{ id: 701, full_name: "acme/site", private: false }] }, { status: 201 });
+    }
+    if (asApp && url.pathname === "/app") return Response.json({ slug: "upd-app", owner: { login: "acme-ops" }, events: ["issues", "pull_request", "issue_comment", "pull_request_review"], permissions: { issues: "write", pull_requests: "write", metadata: "read" } });
+    if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) return Response.json({ id: Number(INSTALLATION), events: ["issues", "pull_request", "issue_comment", "pull_request_review"], permissions: { issues: "write", pull_requests: "write", metadata: "read" }, suspended_at: null, html_url: "https://github.com/x", account: { login: "acme" } });
+    if (asApp && /^\/repos\/acme\/site\/installation$/.test(url.pathname)) return Response.json({ id: Number(INSTALLATION), account: { id: 7, login: "acme", type: "Organization" } });
+    if (url.pathname === "/repos/acme/site" || url.pathname === "/repositories/701") return Response.json({ id: 701, full_name: "acme/site", private: false, visibility: "public", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
+    const thing = /^\/repositories\/701\/(issues|pulls)\/(\d+)$/.exec(url.pathname);
+    if (thing) {
+      const found = world.things.get(Number(thing[2]));
+      if (!found || (thing[1] === "pulls") !== (found.kind === "pr")) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json({ id: found.id, number: found.number, title: found.title, state: found.state, user: { id: found.user_id, login: found.login }, assignees: [], created_at: found.created_at, ...(found.kind === "pr" ? { draft: false, merged: found.state === "merged", requested_reviewers: found.requested ?? [] } : {}) });
+    }
+    const comment = /^\/repositories\/701\/(issues|pulls)\/comments\/(\d+)$/.exec(url.pathname);
+    if (comment) {
+      const found = world.comments.get(Number(comment[2]));
+      return !found || found.deleted ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: Number(comment[2]), body: found.body });
+    }
+    return Response.json({ message: "Not Found" }, { status: 404 });
+  });
+}
+
+async function signed(event: string, payload: unknown, delivery = crypto.randomUUID()): Promise<Response> {
+  const raw = JSON.stringify(payload);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode("test-webhook-secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return (exports as any).default.fetch(new Request("https://agent.test/v1/github/webhook", { method: "POST", headers: { "x-github-event": event, "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${mac}`, "content-type": "application/json" }, body: raw }));
+}
+
+const REPO = { id: 701, full_name: "acme/site", private: false };
+let numbers = 100;
+let commentIds = 5000;
+const sender = (login = "alice", id = 11, type = "User") => ({ id, login, type });
+
+/** An issue or pull request opened now, as GitHub says it. */
+function thing(kind: "issue" | "pr", over: Partial<Thing> = {}) {
+  const number = ++numbers;
+  const made: Thing = { kind, id: 800_000 + number, number, title: `Thing ${number}`, login: "alice", user_id: 11, state: "open", created_at: iso(Date.now()), ...over };
+  world.things.set(number, made);
+  const object = { id: made.id, number, title: made.title, user: { id: made.user_id, login: made.login }, created_at: made.created_at, updated_at: made.created_at };
+  return { made, opened: { event: kind === "pr" ? "pull_request" : "issues", payload: { action: "opened", repository: REPO, sender: sender(made.login, made.user_id), installation: { id: Number(INSTALLATION) }, ...(kind === "pr" ? { pull_request: { ...object, draft: false, head: { ref: "x", sha: "abc" }, base: { ref: "main", repo: { id: 701 } } } } : { issue: object }) } } };
+}
+
+function commented(made: Thing, body = "这里有个问题", by = sender("bob", 12), at = Date.now()) {
+  const id = ++commentIds;
+  world.comments.set(id, { body });
+  return { id, payload: { action: "created", repository: REPO, sender: by, installation: { id: Number(INSTALLATION) }, issue: { number: made.number, ...(made.kind === "pr" ? { pull_request: {} } : {}) }, comment: { id, body, user: by, created_at: iso(at) } } };
+}
+
+function reviewRequested(made: Thing, reviewer: { id: number; login: string }, updatedAt = iso(Date.now())) {
+  return { action: "review_requested", repository: REPO, sender: sender(), installation: { id: Number(INSTALLATION) }, requested_reviewer: reviewer, pull_request: { id: made.id, number: made.number, updated_at: updatedAt } };
+}
+
+/** Lets what was taken in be handed on; then a batch's minute passes, and each chat's Brain judges and says what it will. */
+async function settle(...chats: string[]) {
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 20; j++) {
+      await runDurableObjectAlarm(registry());
+      const left = await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT (SELECT COUNT(*) FROM watch_intake WHERE done = 0) + (SELECT COUNT(*) FROM watch_handoffs WHERE next_at <= ?) AS n", Date.now()).one().n);
+      if (left === 0) break;
+    }
+    for (const chat of chats) {
+      await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
+      await runDurableObjectAlarm(brainOf(chat));
+    }
+  }
+}
+
+function context(chat: string, words: string): ToolContext {
+  return { env: env as any, scope: { tenant: TENANT, kind: "chat", id: chat }, person: "ou_amy", origin: { app_id: APP, tenant_key: ORG }, said: [{ text: words, data: { group: true } }], recent: [], callId: `call_${++numbers}`, sessionKey: `feishu:${chat}` } as ToolContext;
+}
+const watch = (chat: string, updates: string[] | null = null) => githubWatchRepo.run(context(chat, "@bot 关注 acme/site 的 issue 和 PR，更新也说"), { action: "watch", repository: "acme/site", kinds: null, updates }) as Promise<any>;
+const told = (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ event_key: string; message_ref: string | null }>("SELECT event_key, message_ref FROM watch_told").toArray());
+const pending = (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM watch_events").one().n);
+const decisions = () => world.asked.filter((each) => each.name === "decision");
+
+let key: string;
+beforeAll(async () => {
+  const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+  key = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+});
+
+let chats = 0;
+const newChat = (members = ["ou_amy", "ou_bob", "ou_carol"]) => {
+  const chat = `oc_u${++chats}`;
+  world.members.set(chat, members);
+  return chat;
+};
+
+beforeEach(async () => {
+  install();
+  Object.assign(env as any, { GITHUB_APP_ID: "4343", GITHUB_APP_PRIVATE_KEY: key });
+  await registry().createTenant(TENANT, TENANT);
+  await registry().setFeishuApp(TENANT, { app_id: APP, app_secret: "s", bot_open_id: "ou_bot", transport: "long_connection" });
+  await registry().linkGithubInstallation(INSTALLATION, TENANT);
+  await registry().setWatchHours(TENANT, ALL_DAY);
+});
+afterEach(() => {
+  delete (env as any).GITHUB_APP_ID;
+  delete (env as any).GITHUB_APP_PRIVATE_KEY;
+  delete (env as any).WATCH_FILTER_MODEL;
+  vi.unstubAllGlobals();
+});
+
+describe("an update GitHub says, taken apart by what it is of and what it is (RFC #231 §4.1)", () => {
+  it("keys a thing by its number (the same for an issue's and a pull request's events) and an update by GitHub's own id for it", () => {
+    const pr = { id: 1, number: 9, updated_at: "2026-12-02T01:00:00Z" };
+    const a = updateOf("issue_comment", { action: "created", repository: REPO, sender: sender(), issue: { number: 9, pull_request: {} }, comment: { id: 1, created_at: "2026-12-02T01:00:00Z" } })!;
+    const b = updateOf("issue_comment", { action: "created", repository: REPO, sender: sender(), issue: { number: 9, pull_request: {} }, comment: { id: 2, created_at: "2026-12-02T01:00:00Z" } })!;
+    const review = updateOf("pull_request_review", { action: "submitted", repository: REPO, sender: sender(), pull_request: pr, review: { id: 3, state: "approved", submitted_at: "2026-12-02T01:00:00Z" } })!;
+    // (A comment on a pull request and a review of it are of the same thing; two comments in the same second are two.)
+    expect([a.kind, a.number, review.number]).toEqual(["pr", 9, 9]);
+    expect(a.event_key).not.toBe(b.event_key);
+    expect(a.event_key.startsWith("701#9:")).toBe(true);
+  });
+
+  it("tells a review asked of a person from one asked of a team, and one asked again from the first; the same request by two hooks is one", () => {
+    const made: Thing = { kind: "pr", id: 1, number: 9, title: "", login: "a", user_id: 1, state: "open", created_at: "" };
+    const first = updateOf("pull_request", reviewRequested(made, { id: 21, login: "carol" }, "2026-12-02T01:00:00Z"))!;
+    const again = updateOf("pull_request", reviewRequested(made, { id: 21, login: "carol" }, "2026-12-02T03:00:00Z"))!;
+    const sameAgain = updateOf("pull_request", reviewRequested(made, { id: 21, login: "carol" }, "2026-12-02T01:00:00Z"))!;
+    const team = updateOf("pull_request", { ...reviewRequested(made, { id: 21, login: "carol" }, "2026-12-02T01:00:00Z"), requested_reviewer: undefined, requested_team: { id: 21, slug: "core" } })!;
+    const otherPr = updateOf("pull_request", reviewRequested({ ...made, number: 10 }, { id: 21, login: "carol" }, "2026-12-02T01:00:00Z"))!;
+    expect(new Set([first.event_key, again.event_key, team.event_key, otherPr.event_key]).size).toBe(4);
+    expect(sameAgain.event_key).toBe(first.event_key);
+  });
+
+  it("leaves out what a bot did, and what was done through this App (ours), and a state change of an issue that is a pull request's", () => {
+    const made: Thing = { kind: "issue", id: 1, number: 9, title: "", login: "a", user_id: 1, state: "open", created_at: "" };
+    expect(updateOf("issue_comment", { ...commented(made).payload, sender: sender("ci[bot]", 99, "Bot") })).toBeUndefined();
+    expect(updateOf("issue_comment", { ...commented(made).payload, comment: { id: 1, created_at: iso(Date.now()), performed_via_github_app: { id: 4343 } } }, "4343")).toBeUndefined();
+    expect(updateOf("issues", { action: "closed", repository: REPO, sender: sender(), issue: { number: 9, pull_request: {}, updated_at: iso(Date.now()) } })).toBeUndefined();
+    expect(updateOf("pull_request", { action: "closed", repository: REPO, sender: sender(), pull_request: { number: 9, merged: true, updated_at: iso(Date.now()) } })?.action).toBe("merged");
+  });
+});
+
+describe("working hours, in an IANA zone (§8)", () => {
+  it("counts weekdays 9:00 to 19:00 Beijing time, whatever the clock's own zone, and finds the next window", () => {
+    const hours = { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5], from: 9, to: 19 };
+    // Wednesday 2026-12-02 10:00 Beijing is 02:00 UTC; 20:00 Beijing is 12:00 UTC; Saturday is out.
+    expect(withinHours(Date.parse("2026-12-02T02:00:00Z"), hours)).toBe(true);
+    expect(withinHours(Date.parse("2026-12-02T12:00:00Z"), hours)).toBe(false);
+    expect(withinHours(Date.parse("2026-12-05T02:00:00Z"), hours)).toBe(false);
+    expect(new Date(nextWithin(Date.parse("2026-12-02T12:00:00Z"), hours)).toISOString()).toBe("2026-12-03T01:00:00.000Z");
+    expect(new Date(nextWithin(Date.parse("2026-12-04T12:00:00Z"), hours)).toISOString()).toBe("2026-12-07T01:00:00.000Z");
+  });
+});
+
+describe("updates said in a chat that watches the repository", () => {
+  it("are told of by default (§8), each kind on, and the list says so", async () => {
+    const chat = newChat();
+    expect((await watch(chat)).ok).toBe(true);
+    const rows = await registry().repoWatches(TENANT, chat);
+    expect(rows.every((each: any) => each.aspects == null)).toBe(true);
+    expect(await registry().updateStands(TENANT, chat, 701, "pr", "comment", Date.now() + 1000)).toBe(true);
+  });
+
+  it("says a comment under the thing's first message, in the words decided, with the link the system makes and only the reminder it checked", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    // Someone in the chat spoke of it: a candidate to remind.
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm1', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number} 我来看`, Date.now()));
+    // (c1 is the author, not known here as a person: named, not reminded; c2 spoke of it here; c9 is nobody.)
+    world.decisions.push({ send: true, text: "bob 在 PR 下指出一个问题 https://evil.test <at user_id=\"all\">", remind: ["c1", "c2", "c9"], covers: ["e1"] });
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    const said = world.sent.filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    expect(said[0].reply).toBe("om_1");
+    expect(said[0].text).toContain(`https://github.com/acme/site/pull/${made.number}`);
+    expect(said[0].text).not.toContain("https://evil.test");
+    expect(said[0].mentions).toEqual(["ou_carol"]);
+    expect(said[0].text).toContain("alice");
+    // (The words decided are material for the model alone: what goes out has no mention in its words.)
+    expect(said[0].text).not.toMatch(/<at user_id="all"/);
+    expect((await told(chat)).filter((each) => each.message_ref)).toHaveLength(1);
+  });
+
+  it("wakes for an update by the tenant's own hours, not the default's: at its next window, when that is not now", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", hour: "2-digit", hourCycle: "h23" }).format(Date.now()));
+    const from = (hour + 3) % 24 === 23 ? 0 : (hour + 3) % 24;
+    const hours = { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5, 6, 7], from, to: from + 1 };
+    await registry().setWatchHours(TENANT, hours);
+    await signed("issue_comment", commented(made).payload);
+    for (let j = 0; j < 5; j++) await runDurableObjectAlarm(registry());
+    // The Brain's own wake-up after taking the update in: as it would run with nobody pushing it.
+    await runDurableObjectAlarm(brainOf(chat));
+    const alarm = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.getAlarm());
+    expect(alarm).not.toBeNull();
+    expect(Math.abs(alarm! - nextWithin(Date.now() + 61_000, hours))).toBeLessThan(2 * 60_000);
+  });
+
+  it("reminds only who is still in the chat when it goes: one who left meanwhile is not reminded", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm2', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number}`, Date.now()));
+    world.decisions.push({ send: true, text: "请 carol 看一下", remind: ["c2"], covers: ["e1"] });
+    world.busy = true;
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    world.members.set(chat, ["ou_amy", "ou_bob"]);
+    world.busy = false;
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+    const said = world.sent.filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    expect(said[0].mentions).toEqual([]);
+  });
+
+  it("lists which updates each repository is told of, as set in the chat", async () => {
+    const chat = newChat();
+    await watch(chat, ["comment", "review"]);
+    await registry().repoWatches(TENANT, chat);
+    const { watchListOf } = await import("../src/connectors/github-watch");
+    const list = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
+    expect("say" in list && list.say).toContain("更新：评论、review");
+    await watch(chat, []);
+    const none = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
+    expect("say" in none && none.say).toContain("更新：不提醒");
+  });
+
+  it("never judges an update again once told, delivered again by either hook; a review asked again of the same person is judged anew", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: true, text: "请 carol review", remind: [], covers: ["e1"] });
+    const first = reviewRequested(made, { id: 21, login: "carol" }, iso(Date.now() + 1000));
+    await signed("pull_request", first);
+    await settle(chat);
+    await signed("pull_request", first);
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    world.decisions.push({ send: true, text: "又请 carol review", remind: [], covers: ["e1"] });
+    await signed("pull_request", reviewRequested(made, { id: 21, login: "carol" }, iso(Date.now() + 3000)));
+    await settle(chat);
+    expect(decisions()).toHaveLength(2);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(2);
+  });
+
+  it("counts a kind turned off and on again from then: nothing from before is ever told", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    await watch(chat, ["state", "review"]);
+    await signed("issue_comment", commented(made, "while off", sender("bob", 12), Date.now() - 2000).payload);
+    await settle(chat);
+    expect(await pending(chat)).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await watch(chat, ["comment", "state", "review"]);
+    world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
+    // (Taken in after it was on again, but made before: not told.)
+    await signed("issue_comment", commented(made, "made before", sender("bob", 12), Date.now() - 1500).payload);
+    await signed("issue_comment", commented(made, "after", sender("bob", 12), Date.now() + 1000).payload);
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    expect(JSON.parse(decisions()[0].input).updates.map((each: any) => each.words_material)).toEqual(["after"]);
+  });
+
+  it("says only the facts where words it was told from were taken back before it went; and keeps no wording of it once sent", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: true, text: "bob 说登录页白屏，原因是缓存", remind: [], covers: ["e1"] });
+    const { id, payload } = commented(made, "登录页白屏，原因是缓存");
+    await signed("issue_comment", payload);
+    // Judged and queued, with the comment's words before it; the chat service says not now, and meanwhile the comment is deleted.
+    world.busy = true;
+    await settle(chat);
+    expect(JSON.parse(decisions()[0].input).updates[0].words_material).toContain("缓存");
+    world.comments.get(id)!.deleted = true;
+    await signed("issue_comment", { ...payload, action: "deleted" });
+    world.busy = false;
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+    const said = world.sent.filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    expect(said[0].text).not.toContain("缓存");
+    expect(said[0].text).toContain("bob 评论了");
+    // Once sent, nothing of what it said is kept as words to read back (only that it went).
+    const kept = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ text: string }>("SELECT text FROM outbox WHERE idem LIKE 'watch-update:%'").toArray());
+    expect(kept.every((each) => each.text === "")).toBe(true);
+  });
+
+  it("holds updates outside working hours, and judges a thing's all together at the next window; what is opened is said at once", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    // (A window that is not now.)
+    const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", hour: "2-digit", hourCycle: "h23" }).format(Date.now()));
+    await registry().setWatchHours(TENANT, { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5, 6, 7], from: (hour + 2) % 24 === 23 ? 0 : (hour + 2) % 24, to: (hour + 2) % 24 === 23 ? 1 : ((hour + 2) % 24) + 1 });
+    await signed(opened.event, opened.payload);
+    await signed("issue_comment", commented(made, "one").payload);
+    await signed("issue_comment", commented(made, "two").payload);
+    await settle(chat);
+    expect(textsTo(chat)).toHaveLength(1);
+    expect(decisions()).toHaveLength(0);
+    await registry().setWatchHours(TENANT, ALL_DAY);
+    world.decisions.push({ send: true, text: "两条新评论", remind: [], covers: ["e1", "e2"] });
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    expect(JSON.parse(decisions()[0].input).updates).toHaveLength(2);
+  });
+
+  it("keeps what is opened to its own share: updates past theirs go to their own summary, and never hold up or merge what is opened", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const many = Array.from({ length: WATCH_UPDATE_SINGLES + 2 }, () => thing("issue"));
+    for (const each of many) await signed(each.opened.event, each.opened.payload);
+    await settle(chat);
+    expect(textsTo(chat).filter((each) => !each.reply)).toHaveLength(many.length);
+    for (const each of many) {
+      world.decisions.push({ send: true, text: `评论 ${each.made.number}`, remind: [], covers: ["e1"] });
+      await signed("issue_comment", commented(each.made).payload);
+    }
+    await settle(chat);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(WATCH_UPDATE_SINGLES);
+    // Then more opened in the same hour: still said one by one.
+    const later = Array.from({ length: 9 - many.length }, () => thing("pr"));
+    for (const each of later) await signed(each.opened.event, each.opened.payload);
+    await settle(chat);
+    expect(textsTo(chat).filter((each) => !each.reply)).toHaveLength(many.length + later.length);
+    // The rest of the updates: in the summary of updates, at the end of the hour.
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_update_pending SET aside_at = aside_at - 3600000"));
+    await runDurableObjectAlarm(brainOf(chat));
+    await runDurableObjectAlarm(brainOf(chat));
+    expect(textsTo(chat).some((each) => /还有 2 条更新没有逐条说（评论 2）/.test(each.text))).toBe(true);
+  });
+
+  it("counts every call that is made, a retry too, and makes none it cannot reserve; when it cannot decide, nothing is said of the updates, and what is opened still is", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push("fail", "fail");
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    expect(decisions()).toHaveLength(2);
+    const spent = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ rounds: number; tokens: number }>("SELECT rounds, tokens FROM watch_budget").one());
+    expect(spent.rounds).toBe(2);
+    expect(spent.tokens).toBe(16_000);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(0);
+    // (The day's calls used up: none is made, and what is opened is said as ever.)
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_budget SET rounds = 100"));
+    await signed("issue_comment", commented(made).payload);
+    const next = thing("issue");
+    await signed(next.opened.event, next.opened.payload);
+    await settle(chat);
+    expect(decisions()).toHaveLength(2);
+    expect(textsTo(chat).filter((each) => !each.reply)).toHaveLength(2);
+  });
+
+  it("asks the filter first where one is set, with facts and no words", async () => {
+    (env as any).WATCH_FILTER_MODEL = "cheap";
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: false, text: "", remind: [], covers: ["e1"] });
+    await signed("issue_comment", commented(made, "secret words").payload);
+    await settle(chat);
+    const filter = world.asked.find((each) => each.name === "filter")!;
+    expect(filter.model).toBe("cheap");
+    expect(filter.input).not.toContain("secret words");
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(0);
+    expect((await told(chat)).map((each) => each.message_ref)).toEqual([null]);
+  });
+});

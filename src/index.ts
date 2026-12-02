@@ -86,6 +86,14 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
     }
   }
   // What the branches the tenant's sandbox work pushes to begin with (null: back to the default, agent/).
+  // A tenant's working hours, within which updates of watched repositories are said (RFC #231 §8).
+  if (path[0] === "tenants" && path[2] === "watch-hours" && path.length === 3) {
+    if (method === "GET") return json({ hours: await registry(env).watchHours(path[1]) });
+    if (method === "PUT" || method === "POST") {
+      const made = await registry(env).setWatchHours(path[1], (await body()).hours);
+      return "error" in made ? json(made, 400) : json(made);
+    }
+  }
   if (path[0] === "tenants" && path[2] === "branch-prefix" && path.length === 3) {
     if (method === "GET") return json({ prefix: (await registry(env).branchPrefix(path[1])) ?? null });
     if (method === "POST" || method === "PUT") {

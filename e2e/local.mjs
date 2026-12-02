@@ -662,6 +662,45 @@ const scenarios = {
       return { ok: Boolean(watches) && Boolean(told) && pinged === 202 && delivered === 202, pinged, watched: watches?.map((each) => `${each.repo}:${each.kind}:${each.status}`), delivered, told: told?.text };
     },
   },
+  // RFC #231: a chat that watches a repository is told of a comment on what was opened there, in working hours: judged
+  // by the model from its facts, and said by the system under the first message of that issue.
+  "repo-watch-updates": {
+    needs: [],
+    stood: true,
+    sandbox: false,
+    async run(base, stood) {
+      const f = await feishu(base, stood);
+      const t = f.tenant.slice(4);
+      const chat = `oc_updates_${t}`;
+      const repo = stood.watchedRepo(`e2e/updates-${t}`);
+      const admin = { authorization: `Bearer ${vars.ADMIN_KEY}`, "content-type": "application/json" };
+      // (Every hour of every day, so the run does not wait for a working day.)
+      const hours = await local(`${base}/v1/admin/tenants/${f.tenant}/watch-hours`, { method: "PUT", headers: admin, body: JSON.stringify({ hours: { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5, 6, 7], from: 0, to: 24 } }) }).then((r) => r.status);
+      const { webhook_secret: secret } = await local(`${base}/v1/admin/tenants/${f.tenant}/github-repos`, { method: "POST", headers: admin, body: JSON.stringify({ repo: repo.full_name }) }).then((r) => r.json());
+      const hook = async (event, payload) => {
+        const raw = JSON.stringify(payload);
+        const signature = `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
+        return (await local(`${base}/v1/github/webhook`, { method: "POST", headers: { "content-type": "application/json", "x-github-event": event, "x-github-delivery": randomBytes(8).toString("hex"), "x-hub-signature-256": signature }, body: raw })).status;
+      };
+      await hook("ping", { zen: "e2e", hook: { id: 1, active: true, events: ["issues", "pull_request", "issue_comment"] }, repository: { id: repo.id, full_name: repo.full_name } });
+      const amy = f.someone("amy");
+      await amy.says(`${repo.full_name} 有新的 issue 或 PR 在这里提醒一下，评论之类的更新也说`, { chat });
+      let watches;
+      for (const end = Date.now() + 180_000; !watches && Date.now() < end; await sleep(1_000)) {
+        const got = await local(`${base}/v1/admin/feishu-apps/${f.app}/chats/${chat}/watches`, { headers: admin }).then((r) => r.json());
+        if (got.watches?.length > 0) watches = got.watches;
+      }
+      const m = mark();
+      const opened = stood.openIssue(repo, `登录页白屏 ${m}`);
+      await hook("issues", opened);
+      const first = await f.sent((each) => each.to === chat && each.text.includes(m), 120_000);
+      // A comment that asks something of the people here: the model is to judge it worth saying.
+      const delivered = await hook("issue_comment", stood.comment(repo, opened.issue.number, `已经定位到原因：Safari 17 下缓存失效，修复需要前端同学确认方案 ${m}`));
+      const reply = await f.sent((each) => each.to.startsWith("reply:") && each.text.includes(`/issues/${opened.issue.number}`), 300_000);
+      const brain = await local(`${base}/v1/admin/scopes/${encodeURIComponent(`${f.tenant}:chat:${chat}`)}`, { headers: admin }).then((r) => r.json()).catch(() => ({}));
+      return { watch_updates: brain.watch_updates, ok: hours === 200 && Boolean(watches) && Boolean(first) && delivered === 202 && Boolean(reply), hours, watched: watches?.map((each) => `${each.repo}:${each.kind}:${each.status}`), first: first?.text, delivered, reply: reply?.text, under: reply?.to };
+    },
+  },
   // #223: a group chat asks to watch a repository whose GitHub word reaches here only through the App, while the App is
   // not yet sent its issues and pull_request events. The watch waits; the chat is told what is missing and who can turn
   // it on; whoever runs the service is sent a card; once the events are ticked (and GitHub says the installation

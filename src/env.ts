@@ -22,6 +22,8 @@ export interface Env {
   OPENAI_BASE_URL: string;
   OPENAI_API_KEY: string;
   BRAIN_MODEL: string;
+  /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */
+  WATCH_FILTER_MODEL?: string;
   WORKER_MODEL: string;
 
   /** Guards the admin API: creating tenants and inspecting state. */

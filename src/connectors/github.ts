@@ -18,7 +18,7 @@ import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-len
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
 import { githubRead } from "./github-read";
-import { githubWatchRepo, openedOf } from "./github-watch";
+import { githubWatchRepo, materialGoneOf, openedOf, updateOf } from "./github-watch";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
 
@@ -379,7 +379,7 @@ export async function commentStanding(env: Env, scope: Scope, subject: string): 
  * hand. While the account is theirs there: given up, it is nobody's again. None where that
  * cannot be asked just now (they are then taken as not known, which lets nothing through).
  */
-async function personAs(env: Env, tenant: string, account: string): Promise<{ person: string; binding: string } | null> {
+export async function personAs(env: Env, tenant: string, account: string): Promise<{ person: string; binding: string } | null> {
   if (!/^\d+$/.test(account)) return null;
   try {
     const noted = await registry(env).githubPersonGrant(tenant, account);
@@ -454,6 +454,12 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   // the repository's own conversation, which is not woken for it.
   const opened = openedOf(type, payload);
   if (opened) await registry(env).takeOpened(tenant, opened, opened);
+  // Updates of what is there (RFC #231): comments, state changes, review requests and reviews; none of their words kept,
+  // and nothing of what we did ourselves. And words an update was told from that were taken back.
+  const update = updateOf(type, payload, env.GITHUB_APP_ID || undefined);
+  if (update) await registry(env).takeUpdate(tenant, update, update);
+  const gone = materialGoneOf(type, payload);
+  if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 
   const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
   if (!normalized) return json({ ignored: `nothing to do for ${type}.${payload.action ?? ""}` }, 202);
