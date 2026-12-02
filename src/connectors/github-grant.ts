@@ -82,6 +82,14 @@ const unsettled = (op: Op) => op.log === "maybe_sent" || op.log === "unconfirmed
  * waited on for WRITE_TIMEOUT_MS, and this is well beyond it. Until then a step seen as it was before is not known yet.
  */
 export const LAND_MS = 5 * 60_000;
+/** How long one not known is looked at again before it is uncertain for good (RFC #243): every state has its end. */
+export const SETTLE_WITHIN_MS = 24 * 3_600_000;
+/**
+ * Whether a word of what a request for reviews came to is owed where it was asked: settled as asking someone in the
+ * person's name, after the call that made it had answered (or after it ended without answering), and not told yet. Read
+ * from the record as it is, never kept apart from it, so that it cannot be lost between two writes.
+ */
+const owesWord = (op: Op): boolean => op.kind === "reviewers" && (op.log === "confirmed" || op.log === "differs") && op.rv?.pending === true && !op.rv.told && Object.values(op.rv.attributed?.users ?? {}).concat(Object.values(op.rv.attributed?.teams ?? {})).some((each) => each.as === "ours");
 const mayStillLand = (op: Op, now = Date.now()) => !op.accepted && now < (op.sent_at ?? now) + LAND_MS;
 /** Taken back by asking (the design's invariant 3): done by this itself, judged done as planned, with a state to go back to, not taken back yet. */
 const undoable = (op: Op): boolean =>
@@ -1021,7 +1029,8 @@ export class GithubGrant extends DurableObject<Env> {
     const claimed = await this.ctx.storage.transaction(async (txn) => {
       const now = await txn.get<Op>(key);
       if (!now || now.log !== "planned") return false;
-      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+      // (Owed a word of what it comes to, from here, unless this very call settles it and answers it: see #tellOwed.)
+      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now(), rv: { ...now.rv!, pending: true } } satisfies Op);
       const at = Date.now() + LAND_MS;
       const set = await txn.getAlarm();
       if (set === null || set > at) await txn.setAlarm(at);
@@ -1032,14 +1041,12 @@ export class GithubGrant extends DurableObject<Env> {
     if (sent.state === "refused") return await this.#advance(key, { log: "refused", ended: "refused", why: `github_${sent.status}`, ...(sent.detail ? { detail: sent.detail } : {}) }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     if (sent.state === "unauthorised") return await this.#refused(acting.version), await this.#advance(key, { log: "refused", ended: "changed" }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     // (Not answered: looked at again by this object's own wake-up, by reading only, until it is settled.)
-    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed", rv: { ...(await this.ctx.storage.get<Op>(key))!.rv!, pending: true } }), await this.#wakeIn(LAND_MS), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
+    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed" }), await this.#wakeIn(LAND_MS), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     const kept = (await this.ctx.storage.get<Op>(key))!;
     await this.#advance(key, { accepted: true, rv: { ...kept.rv!, present: presentOf(sent.body), answered_at: sent.at } });
-    await this.#settleReviewers(key);
-    const answered = (await this.ctx.storage.get<Op>(key))!;
-    // (Answered not settled: what it comes to is owed where it was asked, once it is known.)
-    if (unsettled(answered)) await this.#advance(key, { rv: { ...answered.rv!, pending: true } });
-    return reviewersAnswerFrom(answered);
+    // (Settled here, within the call that answers it: no word owed of it after; see #settleOne.)
+    await this.#settleReviewers(key, true);
+    return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
   }
 
   /**
@@ -1049,23 +1056,19 @@ export class GithubGrant extends DurableObject<Env> {
    * a whole reading is had, presumed not written where none of its targets is requested, otherwise uncertain; a day on,
    * uncertain whatever.
    */
-  async #settleReviewers(key: string): Promise<void> {
-    await this.#settleOne(key);
-    // (One still not settled is looked at again by this object's own wake-up, until it is: see alarm.)
+  async #settleReviewers(key: string, inCall = false): Promise<void> {
+    await this.#settleOne(key, inCall);
+    // (One still not settled is looked at again by this object's own wake-up, until it is: see alarm. One settled with a
+    // word owed of it is told at once: see #tellOwed.)
     const after = await this.ctx.storage.get<Op>(key);
     if (after && unsettled(after)) await this.#wakeIn(LAND_MS);
-    // One the person was told was not known yet, settled now as asking someone in their name: owed where it was asked,
-    // written down with its settling, whichever way in this was (see #tellOwed).
-    if (after && !unsettled(after) && after.rv?.pending && !after.rv.owed && !after.rv.told && reviewersAnswerFrom(after).state === "done" && (reviewersAnswerFrom(after) as { ours: string[] }).ours.length > 0) {
-      await this.#advance(key, { rv: { ...after.rv, owed: true } });
-      await this.#wakeIn(0);
-    }
+    else if (after && owesWord(after)) await this.#wakeIn(0);
   }
 
   /** Tells, where it was asked, what each owed came to; kept owed until the conversation says it has it, tried again until then. */
   async #tellOwed(): Promise<boolean> {
     let left = false;
-    for (const [key, op] of (await this.#steps()).filter(([, each]) => each.kind === "reviewers" && each.rv?.owed)) {
+    for (const [key, op] of (await this.#steps()).filter(([, each]) => owesWord(each))) {
       const answer = reviewersAnswerFrom(op);
       if (answer.state !== "done" || !op.brain || !op.rv?.say) {
         await this.#advance(key, { rv: { ...op.rv!, owed: undefined, told: true } });
@@ -1107,15 +1110,16 @@ export class GithubGrant extends DurableObject<Env> {
       if (unsettled((await this.ctx.storage.get<Op>(key)) ?? op)) left = true;
     }
     const owed = await this.#tellOwed();
-    return left ? LAND_MS : owed ? 15_000 : undefined;
+    // (The soonest of what is owed: a word not told yet sooner than one not settled yet.)
+    return owed ? 15_000 : left ? LAND_MS : undefined;
   }
 
-  async #settleOne(key: string): Promise<void> {
+  async #settleOne(key: string, inCall = false): Promise<void> {
     const op = await this.ctx.storage.get<Op>(key);
     if (!op || !unsettled(op) || op.kind !== "reviewers" || !op.rv?.targets || op.sent_at === undefined) return;
     const held = await this.#token();
     const now = Date.now();
-    const old = now >= op.sent_at + 24 * 3_600_000;
+    const old = now >= op.sent_at + SETTLE_WITHIN_MS;
     if (!held || held === "later") return void (old && (await this.#advance(key, { log: "uncertain" })));
     const get = getWith(held.token);
     const read = await eventsSince(get, op.repo, op.number!, op.sent_at - SKEW_MS);
@@ -1131,7 +1135,8 @@ export class GithubGrant extends DurableObject<Env> {
       const waiting = all.some((each) => each.as === "unknown" && (each.why === "no_event" || each.why === "incomplete"));
       if (waiting && now < op.sent_at + LAND_MS && !old) return void (op.log === "maybe_sent" && (await this.#advance(key, { log: "unconfirmed" })));
       const allOk = all.every((each) => each.as === "ours" || each.as === "satisfied");
-      await this.#advance(key, { log: allOk ? "confirmed" : "differs", rv: { ...op.rv, attributed } });
+      // (What it came to, and whether a word of it is still owed, in one write: settled within the call that answers it, none is.)
+      await this.#advance(key, { log: allOk ? "confirmed" : "differs", rv: { ...op.rv, attributed, ...(inCall ? { pending: undefined } : {}) } });
       return;
     }
     // Never answered: never anyone's (§2 I6).
@@ -1216,10 +1221,15 @@ export class GithubGrant extends DurableObject<Env> {
   async #settleTakeBack(key: string): Promise<void> {
     const op = await this.ctx.storage.get<Op>(key);
     if (!op || !unsettled(op) || !op.rv_undo || op.sent_at === undefined) return;
+    // (Never known, a day on: uncertain, for good, like a request never answered; looked at no more.)
+    const unknown = async () => {
+      if (op.log === "maybe_sent") await this.#advance(key, { log: "unconfirmed" });
+      if (Date.now() >= op.sent_at! + SETTLE_WITHIN_MS) await this.#advance(key, { log: "uncertain" });
+    };
     const held = await this.#token();
-    if (!held || held === "later") return void (op.log === "maybe_sent" && (await this.#advance(key, { log: "unconfirmed" })));
+    if (!held || held === "later") return unknown();
     const now = await standingOf(getWith(held.token), op.repo, op.number!);
-    if (typeof now !== "object") return void (op.log === "maybe_sent" && (await this.#advance(key, { log: "unconfirmed" })));
+    if (typeof now !== "object") return unknown();
     const gone = op.rv_undo.removed.users.every((each) => !now.users.includes(each)) && op.rv_undo.removed.teams.every((each) => !now.teams.includes(each));
     if (gone) {
       await this.#advance(key, { log: "confirmed", changed: true });

@@ -757,7 +757,7 @@ export class RunTools {
               const line = this.#b.outbox.notice("timerReviewers", run.session_id);
               const zh = /[\u4e00-\u9fff]/.test(line);
               const who = asked.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ");
-              this.#b.outbox.notify(`reviewers-done:${key}`, run.session_id, null, line.replace("{who}", who).replace(/\{url\}/g, String(rest.url ?? "")), undefined, place ? { target: place } : undefined);
+              this.#b.outbox.notify(`reviewers-told:${key}`, run.session_id, null, line.replace("{who}", who).replace(/\{url\}/g, String(rest.url ?? "")), undefined, place ? { target: place } : undefined);
               result = { ...rest, note: `${String(rest.note ?? "")} The system has said this where the reminder was set, with how to take it back: do not repeat it.` };
             }
           }

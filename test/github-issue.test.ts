@@ -8770,4 +8770,69 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     }
     expect(group.heard().filter((each) => each.includes("设置人已经不能在那个仓库请求 review"))).toHaveLength(1);
   });
+
+  describe("the recovery path's invariants (§ 实现说明)", () => {
+    const opAt = (grant: any, key: string) => runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get<any>(key));
+    const put = (grant: any, key: string, value: unknown) => runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.put(key, value));
+
+    it("R1: what is owed is read from the outcome itself: settled with a word owed and nothing else written, it is still told", async () => {
+      const { ann, group } = await member("oc_rv_r1");
+      model.replies([requests({ reviewers: ["bob"] }, "rv_r1")], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      const grant = await ann.grant();
+      // As if settled after the call had answered, and nothing more written (the process stopped just then).
+      const op = await opAt(grant, "op:rv_r1");
+      await put(grant, "op:rv_r1", { ...op, rv: { ...op.rv, pending: true } });
+      await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now()));
+      await runDurableObjectAlarm(grant);
+      await rest(group.stub);
+      expect(group.heard().filter((each) => each.includes("最终已生效") && each.includes("@bob"))).toHaveLength(1);
+      expect((await opAt(grant, "op:rv_r1")).rv.told).toBe(true);
+    });
+
+    it("R2: one word of it under one key, whichever way it is said", async () => {
+      const { ann, group } = await member("oc_rv_r2");
+      const sets = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: null, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+      model.replies([sets], writesJudged({ when: "when_it_fires" }), [say("")]);
+      await group.says(`1 分钟后给 ${PRIVATE} 的 PR 安排 reviewer`);
+      model.replies([requests({ reviewers: ["bob"] }, "rv_r2")], ...done("好了"));
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+      await rest(group.stub);
+      // The grant says it once more (as if it were owed): the conversation has it already, under the same key.
+      const grant = await ann.grant();
+      const op = await opAt(grant, "op:rv_r2");
+      await put(grant, "op:rv_r2", { ...op, rv: { ...op.rv, pending: true } });
+      await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now()));
+      await runDurableObjectAlarm(grant);
+      await rest(group.stub);
+      expect(await rowsOf(group.stub, "SELECT idem FROM outbox WHERE idem LIKE 'reviewers-%'")).toEqual([{ idem: "reviewers-told:rv_r2" }]);
+    });
+
+    it("R3: every state has its end: a taking back never known, a day on, is uncertain and looked at no more", async () => {
+      const { ann, group } = await member("oc_rv_r3");
+      const grant = await ann.grant();
+      void group;
+      const long = Date.now() - 26 * 3_600_000;
+      await put(grant, "op:undo_r3", { kind: "pull_undo", target_kind: "reviewers", undoes: "op:x", repo: PRIVATE, repo_id: 102, number: 77, private: false, title: "", body: "", pull: { number: 77, url: "https://github.com/acme/core/pull/77" }, rv_undo: { removed: { users: ["bob"], teams: [] }, kept: [] }, log: "unconfirmed", stage: "lost", sent_at: long, created_at: long, deadline: long, generation: 1, account: ann.account, mark: "m", brain: "b", session: "s", v: 2 });
+      await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now()));
+      await runDurableObjectAlarm(grant);
+      expect((await opAt(grant, "op:undo_r3")).log).toBe("uncertain");
+      expect(await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm())).toBeNull();
+    });
+
+    it("R4: the wake-up is the soonest of all that is owed", async () => {
+      const { ann, group } = await member("oc_rv_r4");
+      const grant = await ann.grant();
+      void group;
+      const now = Date.now();
+      // One not settled (looked at again in five minutes) and one word owed that cannot be told just now (in seconds).
+      await put(grant, "op:unsettled_r4", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv: { asked: { users: ["x"], teams: [] }, targets: { users: ["x"], teams: [] }, condition: "none", batch: "b4", pending: true }, log: "unconfirmed", stage: "lost", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: "b", session: "s", v: 2 });
+      await put(grant, "op:owed_r4", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 6, private: false, title: "", body: "", pull: { number: 6, url: URL_ }, rv: { asked: { users: ["y"], teams: [] }, condition: "none", batch: "b5", pending: true, say: { session: "nowhere" }, attributed: { users: { y: { as: "ours", event: 1, at: 1 } }, teams: {} } }, log: "confirmed", stage: "posted", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_r4" }), v: 2 });
+      await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now()));
+      await runDurableObjectAlarm(grant);
+      const alarm = await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
+      expect(alarm).toEqual(expect.any(Number));
+      expect(alarm! - Date.now()).toBeLessThanOrEqual(15_000);
+    });
+  });
 });

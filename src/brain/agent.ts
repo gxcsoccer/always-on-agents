@@ -860,7 +860,8 @@ export class BrainAgent extends DurableObject<Env> {
    * was asked, by the system, in fixed words, once for that call.
    */
   async reviewersSettled(sessionKey: string, call: string, url: string, who: string[], target?: string): Promise<{ ok: boolean }> {
-    const idem = `reviewers-settled:${call}`;
+    // (One word of it, whichever way it is said: the same key as the word said as the call answered.)
+    const idem = `reviewers-told:${call}`;
     // (Said already: that is the answer, however often asked.)
     if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return { ok: true };
     const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
