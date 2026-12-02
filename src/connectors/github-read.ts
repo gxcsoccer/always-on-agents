@@ -13,6 +13,7 @@ import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
+import { getWith, reviewerFacts } from "./github-reviewers";
 import { searchOf } from "./github-search";
 import { type GithubGrant, grantName, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
@@ -158,6 +159,10 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
     const query = String(args.query ?? "").trim();
     return query.length > 200 ? "the search is too long" : { what, query };
   }
+  if (what === "reviewers") {
+    const number = Number(args.number);
+    return Number.isSafeInteger(number) && number > 0 ? { what, number } : "say which pull request, by its number";
+  }
   if (what === "issue") {
     const number = Number(args.number);
     return Number.isSafeInteger(number) && number > 0 ? { what, number } : "say which issue or pull request, by its number";
@@ -168,7 +173,7 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
     const ref = typeof args.ref === "string" && args.ref.trim() ? args.ref.trim() : undefined;
     return { what, path, ...(ref ? { ref } : {}) };
   }
-  return "say what to read: search, issue or file";
+  return "say what to read: search, issue, file or reviewers";
 }
 
 /**
@@ -223,12 +228,18 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
 
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
+  // (What needs nobody's word to read here, anyone's or the chat's: by the reminder still standing to do anything.)
+  const reminderOver = () => context.delegated !== undefined && !(context.delegated.live ?? context.delegated.stands)();
 
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const identity = await readingIdentity(env, scope, repo);
   if (identity.kind === "undetermined") return later(identity.step);
   if (identity.kind === "public") {
-    if (delegationOver()) return refuse("delegation over");
+    if (reminderOver()) return refuse("delegation over");
+    if (asked.what === "reviewers") {
+      const facts = await reviewerFacts(getWith(undefined), repo, asked.number);
+      return facts === "unreachable" ? later("public read") : bounded(facts);
+    }
     const answers = await readWith(undefined, paths);
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
@@ -238,7 +249,13 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
-      if (delegationOver()) return refuse("delegation over");
+      if (reminderOver()) return refuse("delegation over");
+      if (asked.what === "reviewers") {
+        const facts = await reviewerFacts(getWith(token.token), repo, asked.number);
+        if (facts === "unreachable") return later("installation read");
+        context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
+        return bounded(facts);
+      }
       const answers = await readWith(token.token, paths);
       if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
@@ -310,6 +327,15 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (repository === "not_connected") return refuse("not the organisation's");
   // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   if (delegationOver()) return refuse("delegation over");
+  if (asked.what === "reviewers") {
+    const got = (await grant.readReviewers(repo, repository.id, asked.number).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["readReviewers"]>> | "unreachable";
+    if (got === "later" || got === "unreachable") return later(`grant ${got}`);
+    if (got === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+    if (got === "no_access" || got === "unauthorised") return refuse(got);
+    context.delegated?.used?.();
+    context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, got.account, got.mark), generation: got.generation });
+    return bounded(got.facts);
+  }
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
   // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
@@ -328,7 +354,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.
@@ -337,7 +363,7 @@ export const githubRead: ConnectorTool = {
   delegable: { names: (texts) => [...new Set(texts.flatMap((each) => reposIn(each)))] },
   parameters: {
     repo: { type: "string" },
-    what: { type: "string", enum: ["search", "issue", "file"] },
+    what: { type: "string", enum: ["search", "issue", "file", "reviewers"] },
     query: { type: "string" },
     number: { type: "number" },
     path: { type: "string" },

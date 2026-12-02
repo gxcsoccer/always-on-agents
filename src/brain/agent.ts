@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync } from "./delegation";
+import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -679,7 +679,9 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
-        for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        // (What each reminder it set was to write by was judged under, by the run and the call: with the run.)
+        this.#store.sql.exec("DELETE FROM meta WHERE key LIKE ? OR key LIKE ?", `writes:${gone.id}:%`, `write_try:${gone.id}:%`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is
         // there: taken out now, and only then is the mark let go (both, or neither).
         if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
@@ -851,6 +853,30 @@ export class BrainAgent extends DurableObject<Env> {
 
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {
     return this.#requests.conditionReported(connector, subject, event);
+  }
+
+  /**
+   * A request for reviews made from here, settled only after it was answered (RFC #243 §4.4): who it asked, said where it
+   * was asked, by the system, in fixed words, once for that call.
+   */
+  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[], target?: string, timer?: string): Promise<{ ok: boolean; never?: true }> {
+    // (One word of it, whichever way it is said: the same key as the word said as the call answered.)
+    const idem = `reviewers-told:${call}`;
+    // (Said already: that is the answer, however often asked.)
+    if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return { ok: true };
+    const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
+    // (No such conversation here: there is nowhere to say it, now or later.)
+    if (!session) return { ok: false, never: true };
+    if (who.length === 0) return { ok: true };
+    // (By what a reminder was given to do: in the reminder's own words, and its writing used well.)
+    const line = this.#outbox.notice(timer ? "timerReviewers" : "reviewersSettled", session.id);
+    const zh = /[\u4e00-\u9fff]/.test(line);
+    // (To the place it was asked, as frozen then; queued, not merely tried: answered done only once it is there.)
+    this.#outbox.enqueue(idem, session.id, null, line.replace("{who}", who.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ")).replace(/\{url\}/g, url), undefined, undefined, target ? { target } : undefined);
+    if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length === 0) return { ok: false };
+    if (timer) (usedWell(this.#store, timer, "write"), usedWell(this.#store, timer, "lapse"));
+    await this.#wakeBy(Date.now());
+    return { ok: true };
   }
 
   // ------------------------------------------------------------------ tasks

@@ -132,12 +132,13 @@ describe("the moves a step makes, and no others", () => {
   it("is the table, all of it", () => {
     expect(TRANSITIONS).toEqual({
       planned: ["maybe_sent", "refused", "confirmed"],
-      maybe_sent: ["confirmed", "differs", "unconfirmed", "refused", "presumed_unwritten"],
-      unconfirmed: ["confirmed", "differs", "presumed_unwritten"],
+      maybe_sent: ["confirmed", "differs", "unconfirmed", "refused", "presumed_unwritten", "uncertain"],
+      unconfirmed: ["confirmed", "differs", "presumed_unwritten", "uncertain"],
       confirmed: [],
       differs: [],
       refused: [],
       presumed_unwritten: [],
+      uncertain: [],
     });
     // GitHub's refusal is said only by GitHub: a step sent and not heard of is never taken for it, only presumed.
     expect(forward("unconfirmed", "refused")).toBe(false);

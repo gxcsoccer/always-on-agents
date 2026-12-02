@@ -17,7 +17,7 @@ import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./his
 import { placeOfTimer } from "./timers";
 import { reposIn } from "../connectors/repos-in";
 import { CANDIDATE_MS } from "./repo-intent";
-import { delegationOf, delegationStands, firingOf, syncing, tellOnce, usedWell } from "./delegation";
+import { delegationOf, delegationStands, firingOf, firingStands, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -1139,11 +1139,12 @@ export class Runner {
     type Why = "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled";
     // How it stands here, as kept: read again after every wait below, and last just before it is decided (word of a
     // message taken back may come in while one is under way, by the very settling it waits on).
+    // (The timer itself first; then what it reads and what it writes, each apart (RFC #243): either still standing is enough.)
     const kept = (): Why => {
-      const now = delegationStands(this.#s, timer);
-      return now === "live" ? "ok" : now === "withdrawn" ? "delegationWithdrawn" : "cancelled";
+      if (firingStands(this.#s, timer) !== "live") return "cancelled";
+      return (readsGiven(d) && delegationStands(this.#s, timer) === "live") || writesStand(this.#s, timer).length > 0 ? "ok" : "delegationWithdrawn";
     };
-    const unsettled = () => d.made_from.some((mark) => syncing(this.#s, mark.subject));
+    const unsettled = () => marksOf(d).some((mark) => syncing(this.#s, mark.subject));
     // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
     // reach it before that. Settled first, where it can be now: a timer set earlier in this same wake-up, say.)
     if (kept() === "ok" && unsettled()) await this.#b.settleHolders().catch(() => undefined);
@@ -1153,6 +1154,8 @@ export class Runner {
     if (why === "ok" && unsettled()) why = "delegationUnknown";
     else if (why === "ok") why = placed === "yes" ? "ok" : placed === "gone" ? "delegationGone" : placed === "outside" ? "delegationOutside" : "delegationUnknown";
     this.#s.setMeta(`delegated:${runId}`, why);
+    // (Whether it reads by the delegation at all, as it starts (RFC #243): what it says goes out by what it was done by.)
+    if (why === "ok") this.#s.setMeta(`delegated_reads:${runId}`, readsGiven(d) && delegationStands(this.#s, timer) === "live" ? "1" : "0");
     if (why === "ok") return usedWell(this.#s, timer, "start");
     // (A settling still under way after it was tried just now is said once, like anything else not known: see tellOnce.)
     if (why === "cancelled") return;
@@ -1180,8 +1183,15 @@ export class Runner {
     const timer = firingOf(this.#b.requests.basis(runId));
     if (timer) {
       const d = delegationOf(this.#s, timer);
-      if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || delegationStands(this.#s, timer) !== "live") return undefined;
-      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: d.repos, tools: d.tools } };
+      if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || firingStands(this.#s, timer) !== "live") return undefined;
+      // What it reads, and what it writes, each only while what that rests on stands (RFC #243): one gone leaves the other.
+      // (Given anything to read, and that standing: one given only writes reads nothing, by the same test as its start.)
+      const reads = readsGiven(d) && delegationStands(this.#s, timer) === "live";
+      const acts = [...new Set(writesStand(this.#s, timer).map((each) => each.action))];
+      if (!reads && acts.length === 0) return undefined;
+      // (One given only writes reads still what needs nobody's word to read here (anyone may, or this chat is linked to it),
+      // to find what to write on: never in anyone's name, the names it reads by being none.)
+      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos : [], tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 ? { acts } : {}) } };
     }
     const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;
     return this.actingOn(this.#b.requests.basis(runId), resumed?.recent, resumed?.anchors);
