@@ -933,8 +933,7 @@ export class GithubGrant extends DurableObject<Env> {
     try {
       await before;
       const key = `lease:${line}`;
-      const held = await this.ctx.storage.get<{ until: number }>(key);
-      if (held && held.until > Date.now()) return busy;
+      if (await this.#leased(line)) return busy;
       await this.ctx.storage.put(key, { until: Date.now() + LAND_MS });
       try {
         return await go();
@@ -979,26 +978,38 @@ export class GithubGrant extends DurableObject<Env> {
    * in a few dozen bytes (the design's rule of keeping), so that asked again by that call it is still that answer and
    * nothing is done.
    */
-  async #letGo(key: string): Promise<void> {
+  async #letGo(key: string): Promise<boolean> {
     const first = await this.ctx.storage.get<Op>(key);
     // (One never sent, not while its line is held: a step under way there is going on with it, and may claim it. The
     // transaction below keeps the two apart regardless; this only lets the one under way go on.)
-    if (first?.log === "planned" && first.line && (this.#lines.has(first.line) || (await this.ctx.storage.get(`lease:${first.line}`)))) return;
+    if (first?.log === "planned" && first.line && (await this.#held(first.line))) return false;
     // (A taking back's answer reads the step it takes back: read before, outside the one transaction below.)
     const undoKind = first?.kind === "pull_undo" ? first.target_kind : undefined;
-    await this.ctx.storage.transaction(async (txn) => {
+    return this.ctx.storage.transaction(async (txn) => {
       let op = await txn.get<Op>(key);
-      if (!op) return;
+      if (!op) return false;
       // Only what is settled leaves a receipt: one unsettled is never let go; one never sent is settled first, as never
       // done, in this same transaction, so that it is either claimed to be sent or let go, never both.
-      if (unsettled(op)) return;
+      if (unsettled(op)) return false;
       if (PULL_KINDS.has(op.kind ?? "")) {
         if (op.log === "planned") op = { ...op, log: "refused", stage: stageOf("refused"), ended: "abandoned" };
         const answer = op.kind === "pull_undo" ? undoAnswerFrom(op, undoKind) : pullAnswerFrom(op);
         await txn.put(`receipt:${key.slice("op:".length)}`, { kind: op.kind, answer, ...(op.brain ? { brain: op.brain } : {}), ...(op.session ? { session: op.session } : {}) });
       }
       await txn.delete(key);
+      return true;
     });
+  }
+
+  /** Whether a line is held now: by a step under way here, or by a lease that has not run out (one check, everywhere). */
+  async #held(line: string): Promise<boolean> {
+    return this.#lines.has(line) || (await this.#leased(line));
+  }
+
+  /** Whether a lease on a line, written down, has not run out. */
+  async #leased(line: string): Promise<boolean> {
+    const lease = await this.ctx.storage.get<{ until: number }>(`lease:${line}`);
+    return lease !== undefined && lease.until > Date.now();
   }
 
   /** What a call that was let go was answered, from its receipt. */
@@ -1082,14 +1093,20 @@ export class GithubGrant extends DurableObject<Env> {
     // Steps of pull requests long settled: let go now, each leaving its receipt (so asked again it is still that answer).
     const left: [string, Op][] = [];
     for (const [key, each] of all) {
-      if (PULL_KINDS.has(each.kind ?? "") && evictable(key, each, now, needed)) await this.#letGo(key);
-      else left.push([key, each]);
+      // (Counted as gone only where it was let go: one kept, though looked at, is still there.)
+      if (PULL_KINDS.has(each.kind ?? "") && evictable(key, each, now, needed) && (await this.#letGo(key))) continue;
+      left.push([key, each]);
     }
     const kept = left.filter(([, each]) => !identity(each) && !undoReceipt(each)).sort(([, a], [, b]) => a.created_at - b.created_at);
-    for (let over = kept.length - MAX_OPS + 1; over > 0; over--) {
-      const oldest = kept.findIndex(([key, each]) => evictable(key, each, now, needed));
+    const tried = new Set<string>();
+    for (let over = kept.length - MAX_OPS + 1; over > 0; ) {
+      const oldest = kept.findIndex(([key, each]) => !tried.has(key) && evictable(key, each, now, needed));
       if (oldest < 0) return false;
-      await this.#letGo(kept.splice(oldest, 1)[0][0]);
+      const [key] = kept[oldest];
+      tried.add(key);
+      if (!(await this.#letGo(key))) continue;
+      kept.splice(oldest, 1);
+      over--;
     }
     return true;
   }

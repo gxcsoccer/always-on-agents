@@ -4638,6 +4638,46 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         });
       });
 
+      describe("room counted by what was let go, not by what was looked at (review of 263c6e6)", () => {
+        for (const lease of ["still held", "run out"]) {
+          it(`with 29 steps to take back and an expired step never sent, its line's lease ${lease}`, async () => {
+            const { ann, work } = await ready();
+            await work.open();
+            const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind !== "pull") await state.storage.delete(key);
+            });
+            for (let i = 1; i <= 29; i++) expect((await work.edit(500, { title: `Edit ${i}`, body: `Text ${i}` })).status).toBe(200);
+            pullReadsDown = 1;
+            expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_planned")).toMatchObject({ state: "unknown" });
+            const counted = async () =>
+              runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+                const rows = [...(await state.storage.list<any>({ prefix: "op:" })).values()];
+                for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind === "pull_ready") await state.storage.put(key, { ...each, created_at: 1, deadline: 1 });
+                return rows.filter((each) => !(each.kind === "pull" && each.log !== "planned" && each.log !== "refused")).length;
+              });
+            expect(await counted()).toBe(30);
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              const opening = [...(await state.storage.list<any>({ prefix: "op:" })).values()].find((each) => each.kind === "pull");
+              await state.storage.put(`lease:${opening.line}`, { until: lease === "still held" ? Date.now() + 60_000 : Date.now() - 1 });
+            });
+            const begun = await (await ann.grant()).begin(ann.who, "call_draft", { repo: PRIVATE, repo_id: 102, private: true, title: "A new issue", body: "x" }, brain);
+            const after = await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => ({
+              rows: [...(await state.storage.list<any>({ prefix: "op:" })).values()].filter((each) => !(each.kind === "pull" && each.log !== "planned" && each.log !== "refused")).length,
+              planned: (await state.storage.get("op:call_planned")) !== undefined,
+              receipt: (await state.storage.get("receipt:call_planned")) !== undefined,
+            }));
+            if (lease === "still held") {
+              expect(begun).toBe("full");
+              expect(after).toEqual({ rows: 30, planned: true, receipt: false });
+            } else {
+              expect(begun).toMatchObject({ stage: "asked" });
+              expect(after).toEqual({ rows: 30, planned: false, receipt: true });
+            }
+          });
+        }
+      });
+
       describe("each move of the table, as it is made", () => {
         const editLog = (ann: ReturnType<typeof someone>, title: string) => logOf(ann, (row) => row.kind === "pull_edit" && row.title === title);
 
