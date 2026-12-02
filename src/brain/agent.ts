@@ -150,6 +150,7 @@ export class BrainAgent extends DurableObject<Env> {
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
       // (Through the chat connector a person was verified in: only Feishu's chats are places several people talk here.)
+      settleHolders: () => this.#holdersOwed(),
       standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       reminders: this.#reminders,
       toolsOf,

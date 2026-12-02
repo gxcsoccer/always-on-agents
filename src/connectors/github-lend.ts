@@ -296,7 +296,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // repositories they named, and the work waits for it. Once they have given it, it is looked at again from the start.
   const redirect = redirectUri(env);
   // (Nobody is asked to authorise from a timer: the work waits for nobody, and it is said that their authorisation lapsed.)
-  if (authorised === false && actor.delegated) return about.look ? { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } } : refused("the GitHub authorisation of whoever set this reminder has lapsed; nothing was started, and they are not asked from here");
+  // (Said as what it waits on, with nothing asked for: the reminder's run says, once, in fixed words, that it lapsed.)
+  if (authorised === false && actor.delegated) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
   if (authorised === false && redirect && about.call) {
     // (Only looking: what it would wait on, with nothing asked for or kept.)
     if (about.look) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } };

@@ -316,7 +316,9 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
     const subject = `feishu:message:${event.message_id}`;
     // (Kept first: a conversation told only later that it holds something made from it finds out then.)
     await registry(env).noteRecalled(subject);
-    const holders = new Set([scopeName({ tenant: app.tenant, kind: "chat", id: chat }), ...(await registry(env).holdersOf(subject))]);
+    // (Only those that hold something made from it, as they told the registry: a person's own chat has an id like a
+    // group's, and is no group's conversation.)
+    const holders = new Set(await registry(env).holdersOf(subject));
     for (const holder of holders) await env.BRAIN.getByName(holder).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
   }
   // The bot was added to a group: recording is turned on there, where the app does it by default

@@ -171,12 +171,22 @@ export class RunTools {
     const texts = [...acting.said.map((each) => each.text), ...this.#pointed(basis).map((each) => each.text)];
     const names = [...new Set(tools.flatMap((each) => each.delegable!.names(texts)))];
     if (tools.length === 0 || names.length === 0) return undefined;
-    // (The messages it was made from: the person's own, and the ones they replied to, each by its name.)
+    // (The messages it was made from: the person's own, and the ones they replied to, each by its name, as each stands
+    // here now: one known at a revision is taken at that revision; one taken back already, or changed since it was said
+    // as the connector gave it, makes no delegation; one not known yet is noted as heard.)
     const replied: Mark[] = basis.flatMap((event) => {
       const to = (JSON.parse(event.data ?? "{}") as { replies_to?: unknown }).replies_to;
       return typeof to === "string" ? [{ subject: to, revision: 0, holder: AS_HEARD }] : [];
     });
-    const made = [...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied];
+    const made: Mark[] = [];
+    for (const mark of [...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied]) {
+      const known = this.#s.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
+      if (known?.deleted) return undefined;
+      if (!known) made.push(mark);
+      else if (mark.holder === AS_HEARD) made.push({ subject: mark.subject, revision: known.revision, holder: known.holder });
+      else if (known.revision === mark.revision && known.holder === mark.holder) made.push(mark);
+      else return undefined;
+    }
     noteMarks(this.#s, made);
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
     return {

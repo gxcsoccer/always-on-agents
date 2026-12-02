@@ -94,6 +94,8 @@ export interface RunnerHost {
    * the organisation's own (see delegation.ts). "unknown" where that cannot be found out just now.
    */
   standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
+  /** Tells the registry where this conversation stands on the messages its timers were made from, as far as it can now (see syncHolders). */
+  settleHolders(): Promise<void>;
   /** Every worker this deployment lists. */
   workers(): Worker[];
   /** Finished work the person this run is for can go on from: see Tasks. */
@@ -1123,6 +1125,8 @@ export class Runner {
     let why: "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled" = kept === "live" ? "ok" : kept === "withdrawn" ? "delegationWithdrawn" : "cancelled";
     // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
     // reach it before that. Not known, then.)
+    // (Settled first, where it can be now: a timer set earlier in this same wake-up, say.)
+    if (why === "ok" && d.made_from.some((mark) => syncing(this.#s, mark.subject))) await this.#b.settleHolders().catch(() => undefined);
     if (why === "ok" && d.made_from.some((mark) => syncing(this.#s, mark.subject))) why = "delegationUnknown";
     if (why === "ok" && this.#s.scope().kind === "chat") {
       const now = await this.#b.standsFor(d.connector, d.origin, d.person).catch(() => "unknown" as const);
@@ -1130,6 +1134,7 @@ export class Runner {
     }
     this.#s.setMeta(`delegated:${runId}`, why);
     if (why === "ok") return usedWell(this.#s, timer, "start");
+    // (A settling still under way after it was tried just now is said once, like anything else not known: see tellOnce.)
     if (why === "cancelled") return;
     const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", runId)[0]?.session_id;
     // (Said once, in the same step as it is kept as said: see tellOnce.)

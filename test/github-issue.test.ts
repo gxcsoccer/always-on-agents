@@ -6511,6 +6511,67 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(notices()).toBe(1);
   });
 
+  it("says once, in fixed words, that her authorisation lapsed when work a timer hands over would be lent it (outside review at 1a86a67, P1a)", async () => {
+    const { ann, group } = await member("oc_timer_lapse_hand");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    await (await ann.grant()).drop(ann.account);
+    const hand = () => model.replies([call("hand_over", { worker: "sandbox", title: "看 issue", brief: "列出没关的 issue。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    hand();
+    await fire(group.stub);
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toContain("has lapsed");
+    hand();
+    await fire(group.stub);
+    expect(group.heard().filter((each) => /授权已经失效|has lapsed/.test(each))).toHaveLength(1);
+  });
+
+  it("makes the delegation from what is known of the messages it rests on: as they stand, and none from one taken back (outside review at 1a86a67, P1 marks)", async () => {
+    const { ann } = await member("oc_timer_marks");
+    // A message she replies to, known here already at another revision: taken as it stands, and it reads.
+    world.messages.set("om_marked", { chat: "oc_timer_marks", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });
+    const here = ann.at("oc_timer_marks");
+    await here.stub.revise("feishu:message:om_marked", 2, false, "hx");
+    model.replies([sets()], [say("")]);
+    await here.replies("om_marked", "每天帮我盯一下这个");
+    const made = JSON.parse(await delegationOf(here.stub));
+    expect(made.made_from).toContainEqual({ subject: "feishu:message:om_marked", revision: 2, holder: "hx" });
+    model.replies([reads({ repo: VAULT, what: "search", query: "第八" })], ...done("有"));
+    await fire(here.stub);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: 1 });
+    // One she replies to that was taken back already: no delegation is made of it.
+    world.messages.set("om_gone_note", { chat: "oc_timer_marks", by: "ou_colleague", text: `${VAULT} 有个问题` });
+    await here.stub.revise("feishu:message:om_gone_note", Number.MAX_SAFE_INTEGER, true, "");
+    model.replies([sets()], [say("")]);
+    await here.replies("om_gone_note", "每天也帮我盯这个");
+    expect(await delegationOf(here.stub)).toBeNull();
+  });
+
+  it("tells only the conversations holding something made from a message of her own chat that it was recalled: no chat of that id (outside review at 1a86a67, P2 DM)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    const alone = await authorised(ann);
+    model.replies([sets()], [say("")]);
+    const said = await alone.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    await wake(alone.stub);
+    await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: said, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    const ghost = (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "chat", id: `oc_${ann.openId}` }));
+    expect(await rowsOf(ghost, "SELECT subject FROM revisions")).toEqual([]);
+    expect(await rowsOf(alone.stub, "SELECT deleted FROM revisions WHERE subject = ?", `feishu:message:${said}`)).toEqual([{ deleted: 1 }]);
+  });
+
+  it("settles where it stands with the registry before deciding a firing cannot be confirmed, and says nothing of a settling still under way (outside review at 1a86a67, P2 same wake)", async () => {
+    const { group } = await member("oc_timer_same_wake");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    // Still to settle as the timer fires, in the same wake-up: settled first, and it reads.
+    const made = JSON.parse(await delegationOf(group.stub));
+    await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify(Object.fromEntries(made.made_from.map((mark: any, at: number) => [mark.subject, 1000 + at]))));
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("有"));
+    await fire(group.stub);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: 1 });
+    expect(group.heard().join("\\n")).not.toMatch(/暂时无法确认|could not be confirmed just now/);
+  });
+
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
     const { group } = await member("oc_timer_old");
     // A timer from before this (no delegation): its run acts for nobody.
