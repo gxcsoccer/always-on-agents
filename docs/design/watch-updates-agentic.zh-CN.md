@@ -268,4 +268,5 @@ text: null, data: { batch }, session_key: <该对象主消息所在的会话；�
 - **过滤模型**由 `WATCH_FILTER_MODEL` 指定；没有配置时不做过滤，直接进入判断（预算上限照样约束）。
 - **工作时间**是租户设置：`GET/PUT /v1/admin/tenants/:id/watch-hours`，默认 `Asia/Shanghai`、工作日 9–19 点。
 - **更新的根**：新建通知或第一条更新消息送达时，用回执里的消息 id 记为根，之后的更新回复在它下面，7 天后不再沿用。
-- **还没做**：§5，即缺少新三类事件时复用 #223 的引导。目前缺事件时，更新只是收不到。这一项另开 PR。
+- **每类更新是一个独立的关注行**（§5）：`issue.comment`、`issue.state`、`pr.comment`、`pr.state`、`pr.review`，和 `issue`、`pr` 在同一张表、走同一套 #223 机制：`kindState` 按各自的事件（`issue_comment`、`issues`、`pull_request`、`pull_request_review`）和权限判断，缺了就进入等待，群里说明缺什么、找谁，部署方收到卡片，开通后自动开始并说一声。新建的关注照常生效，只有缺事件的那几类更新在等。关掉一类再打开是一个新的关注行，从那时算起。
+- **已有的关注**在上线后由 Registry 的定时任务按同一规则补上更新类别（`giveUpdates`，用 `reaches` + `watchRepo`），缺事件的同样进入等待并说明。只通过仓库自己的 webhook 接收、又缺事件的仓库，没有可以等待的对象，和现在设置时一样不设。

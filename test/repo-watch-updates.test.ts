@@ -34,7 +34,11 @@ const world = {
   asked: [] as { model: string; name: string; input: string }[],
   /** The chat service says not now to every message. */
   busy: false,
+  /** What the App itself declares, and what its installation is sent and was granted. */
+  appEvents: [] as string[],
+  installEvents: [] as string[],
 };
+const ALL_EVENTS = ["issues", "pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"];
 
 const registry = () => (env as any).REGISTRY.getByName("global");
 const brainOf = (chat: string) => (env as any).BRAIN.getByName(`${TENANT}:chat:${chat}`);
@@ -49,6 +53,8 @@ function install() {
   world.decisions.length = 0;
   world.asked.length = 0;
   world.busy = false;
+  world.appEvents = [...ALL_EVENTS];
+  world.installEvents = [...ALL_EVENTS];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const method = init?.method ?? "GET";
@@ -87,9 +93,11 @@ function install() {
       if (String(wanted.repositories?.[0] ?? "").toLowerCase() !== "site") return Response.json({ message: "not there" }, { status: 422 });
       return Response.json({ token: `ghs_${minted[1]}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: [{ id: 701, full_name: "acme/site", private: false }] }, { status: 201 });
     }
-    if (asApp && url.pathname === "/app") return Response.json({ slug: "upd-app", owner: { login: "acme-ops" }, events: ["issues", "pull_request", "issue_comment", "pull_request_review"], permissions: { issues: "write", pull_requests: "write", metadata: "read" } });
-    if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) return Response.json({ id: Number(INSTALLATION), events: ["issues", "pull_request", "issue_comment", "pull_request_review"], permissions: { issues: "write", pull_requests: "write", metadata: "read" }, suspended_at: null, html_url: "https://github.com/x", account: { login: "acme" } });
+    if (asApp && url.pathname === "/app") return Response.json({ slug: "upd-app", owner: { login: "acme-ops" }, events: world.appEvents, permissions: { issues: "write", pull_requests: "write", metadata: "read" } });
+    if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) return Response.json({ id: Number(INSTALLATION), events: world.installEvents, permissions: { issues: "write", pull_requests: "write", metadata: "read" }, suspended_at: null, html_url: "https://github.com/organizations/acme/settings/installations/77", account: { login: "acme" } });
     if (asApp && /^\/repos\/acme\/site\/installation$/.test(url.pathname)) return Response.json({ id: Number(INSTALLATION), account: { id: 7, login: "acme", type: "Organization" } });
+    if (url.pathname === "/repos/solo/hooked" || url.pathname === "/repositories/702") return Response.json({ id: 702, full_name: "solo/hooked", private: false, visibility: "public", owner: { id: 9 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
+    if (asApp && /^\/repos\/solo\/hooked\/installation$/.test(url.pathname)) return Response.json({ message: "Not Found" }, { status: 404 });
     if (url.pathname === "/repos/acme/site" || url.pathname === "/repositories/701") return Response.json({ id: 701, full_name: "acme/site", private: false, visibility: "public", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
     const thing = /^\/repositories\/701\/(issues|pulls)\/(\d+)$/.exec(url.pathname);
     if (thing) {
@@ -234,11 +242,11 @@ describe("working hours, in an IANA zone (§8)", () => {
 });
 
 describe("updates said in a chat that watches the repository", () => {
-  it("are told of by default (§8), each kind on, and the list says so", async () => {
+  it("are told of by default (§8): each kind of update is a watch of its own, active where its events reach here", async () => {
     const chat = newChat();
     expect((await watch(chat)).ok).toBe(true);
     const rows = await registry().repoWatches(TENANT, chat);
-    expect(rows.every((each: any) => each.aspects == null)).toBe(true);
+    expect(rows.map((each: any) => `${each.kind}:${each.status}`).sort()).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.review:active", "pr.state:active", "pr:active"]);
     expect(await registry().updateStands(TENANT, chat, 701, "pr", "comment", Date.now() + 1000)).toBe(true);
   });
 
@@ -470,5 +478,78 @@ describe("updates said in a chat that watches the repository", () => {
     expect(filter.input).not.toContain("secret words");
     expect(world.sent.filter((each) => each.reply)).toHaveLength(0);
     expect((await told(chat)).map((each) => each.message_ref)).toEqual([null]);
+  });
+});
+
+describe("updates whose GitHub events do not reach here yet (§5): waiting, said, and started by themselves, as #223's watches", () => {
+  const setRows = async (chat: string) => (await registry().repoWatches(TENANT, chat)).map((each: any) => `${each.kind}:${each.status}`).sort();
+
+  it("watches what is opened at once and lets only the kinds of update that lack their events wait, saying what is missing and who can turn it on", async () => {
+    world.appEvents = ["issues", "pull_request"];
+    world.installEvents = ["issues", "pull_request"];
+    const chat = newChat();
+    const set = await watch(chat);
+    expect(set.ok).toBe(true);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    await settle(chat);
+    const said = textsTo(chat).map((each) => each.text).join("\n");
+    expect(said).toMatch(/Issue comment/);
+    expect(said).toMatch(/Pull request review/);
+    expect(said).toMatch(/开通后会自动开始/);
+    // What is opened is said meanwhile, as ever.
+    const { opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    expect(textsTo(chat).some((each) => each.text.includes("新 issue"))).toBe(true);
+  });
+
+  it("starts the waiting kinds by itself once GitHub sends their events, says so, and then tells of a comment", async () => {
+    world.appEvents = ["issues", "pull_request"];
+    world.installEvents = ["issues", "pull_request"];
+    const chat = newChat();
+    await watch(chat);
+    await settle(chat);
+    world.appEvents = [...ALL_EVENTS];
+    world.installEvents = [...ALL_EVENTS];
+    await signed("installation", { action: "new_permissions_accepted", installation: { id: Number(INSTALLATION) }, sender: sender() });
+    await settle(chat);
+    expect(await setRows(chat)).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.review:active", "pr.state:active", "pr:active"]);
+    expect(textsTo(chat).some((each) => /已开始关注/.test(each.text) && /评论/.test(each.text))).toBe(true);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: true, text: "bob 评论了", remind: [], covers: ["e1"] });
+    await signed("issue_comment", commented(made, "after", sender("bob", 12), Date.now() + 1000).payload);
+    await settle(chat);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(1);
+  });
+
+  it("gives a watch set before updates were known its kinds of update, by the same rule: waiting (and said) where their events are missing", async () => {
+    world.appEvents = ["issues", "pull_request"];
+    world.installEvents = ["issues", "pull_request"];
+    const chat = newChat();
+    await watch(chat, []);
+    expect(await setRows(chat)).toEqual(["issue:active", "pr:active"]);
+    // As a watch made before this was: marked once to be given its updates (by default on), and the registry sees to it.
+    await registry().giveUpdatesTo(TENANT, chat);
+    await settle(chat);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    expect(textsTo(chat).some((each) => /Issue comment/.test(each.text))).toBe(true);
+  });
+});
+
+describe("a repository reached only through a webhook of its own that is not sent some kinds of update (§5)", () => {
+  it("watches what it can and says which kinds of update will not be told, and why; never refuses the whole watch for them", async () => {
+    // (Not covered by the App: its own webhook, pinged with only the events it is sent.)
+    world.installEvents = [...ALL_EVENTS];
+    await registry().linkGithubRepo("solo/hooked", TENANT);
+    await registry().notePing("solo/hooked", { events: ["issues", "pull_request", "issue_comment"], active: true });
+    const chat = newChat();
+    const set = (await githubWatchRepo.run(context(chat, "@bot 关注 solo/hooked 的 issue 和 PR，更新也说"), { action: "watch", repository: "solo/hooked", kinds: null, updates: null })) as any;
+    expect(set.ok).toBe(true);
+    expect(set.note).toMatch(/review/i);
+    expect(set.note).toMatch(/Pull request review/);
+    const rows = (await registry().repoWatches(TENANT, chat)).map((each: any) => `${each.kind}:${each.status}`).sort();
+    expect(rows).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.state:active", "pr:active"]);
   });
 });

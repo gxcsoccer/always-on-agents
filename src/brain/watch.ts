@@ -13,7 +13,7 @@
 import { type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf } from "../connectors/github-watch";
 import type { Env } from "../env";
 import { structured } from "../model/openai";
-import { type WatchAspect, type WatchKind, type WatchNotice, registry } from "../registry";
+import { type BaseKind, type WatchAspect, type WatchNotice, registry } from "../registry";
 import { DEFAULT_WORK_HOURS, type WorkHours, nextWithin, withinHours } from "../watch-hours";
 import type { BrainStore, Row, Wakes } from "./store";
 
@@ -472,7 +472,7 @@ export class Watch implements Wakes {
       });
     }
     if (out.kind === "update-summary") {
-      const kept = JSON.parse(out.item) as { repo_id: number; items: { kind: WatchKind; aspect: WatchAspect; at: number }[] };
+      const kept = JSON.parse(out.item) as { repo_id: number; items: { kind: BaseKind; aspect: WatchAspect; at: number }[] };
       if (late(Date.now())) return drop();
       if (!withinHours(Date.now(), await this.#hours())) return { hold: nextWithin(Date.now(), await this.#hours()) };
       if (sent("update-summary", kept.repo_id, Math.floor(Date.now() / HOUR)) > 0) return { hold: (Math.floor(Date.now() / HOUR) + 1) * HOUR };
