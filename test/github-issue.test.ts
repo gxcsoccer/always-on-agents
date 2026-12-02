@@ -6512,6 +6512,20 @@ describe("CI reads through github_read", () => {
     expect(reads.every((read) => world.tokens.get(read.token)?.account === ann.account)).toBe(true);
   });
 
+  it("tells the asker how to reconnect after a mid-read 401 and invites them on their next request", async () => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    const ctx = context(ann);
+    githubCI({ refusedAt: "/actions/jobs/8" });
+    const result = await githubRead.run(ctx, args);
+    expect(result).toMatchObject({ error: expect.stringContaining("Ask for this read again") });
+    expect(result).not.toHaveProperty("checks");
+    expect(ctx.identified).not.toHaveBeenCalled();
+    expect(ctx.outcome).toHaveBeenCalledWith("unreadable: unauthorised");
+    expect(await githubRead.run({ ...ctx, callId: "ci-reconnect" }, args)).toMatchObject({ waiting: { on: "authorisation" } });
+  });
+
   it.each([undefined, "/pulls/5", "/commits/" + sha + "/check-runs", "/actions/runs/7", "/actions/jobs/8", "recheck"])("checks the personal grant throughout CI reads, refusal at %s", async (refusedAt) => {
     const ann = someone();
     world.repos.get(PRIVATE)!.members = [ann.account];

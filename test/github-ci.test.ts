@@ -96,7 +96,7 @@ describe("CI for the current pull request head", () => {
     expect(await ciFacts(async () => ({ status, body: {} }), repo, 3)).toEqual({ error: "there is no pull request of that number there" });
   });
 
-  it.each([429, 503, 403])("reports a retryable GitHub response at every read stage (%i)", async (status) => {
+  it.each([429, 503, 403])("preserves check conclusions only for transient detail failures (%i)", async (status) => {
     for (const stage of ["pull", "checks", "run", "jobs", "recheck"]) {
       const { get } = fixture();
       let first = true;
@@ -105,8 +105,63 @@ describe("CI for the current pull request head", () => {
         first = false;
         return part === stage ? { status, body: { message: "API rate limit exceeded" } } : get(path);
       };
-      expect(await ciFacts(sometimesDown, repo, 3), stage).toBe("unreachable");
+      const result = await ciFacts(sometimesDown, repo, 3);
+      if (stage === "run" || stage === "jobs") {
+        expect(result, stage).toMatchObject({ head_sha: sha, complete_check_list: true, checks: [{ name: "verify", conclusion: "failure", steps_unavailable: true, steps_retryable: true }] });
+      } else expect(result, stage).toBe("unreachable");
     }
+  });
+
+  it("returns the other job's evidence even if one job endpoint is unreachable", async () => {
+    const { get } = fixture();
+    const mixed: Get = async (path) => {
+      if (path.includes("/check-runs")) {
+        const checks = [9, 8].map((id) => ({ head_sha: sha, name: "check-" + id, status: "completed", conclusion: "failure", details_url: run + "/job/" + id }));
+        return { status: 200, body: { total_count: 2, check_runs: checks } };
+      }
+      return path.endsWith("/jobs/9") ? "unreachable" : get(path);
+    };
+    expect(await ciFacts(mixed, repo, 3)).toMatchObject({ checks: [
+      { name: "check-9", conclusion: "failure", steps_retryable: true },
+      { name: "check-8", failed_jobs: [{ failed_steps: ["contract"] }] },
+    ] });
+  });
+
+  it.each([8, 10])("explains the detail cap only when it skips a check (%i eligible checks)", async (count) => {
+    const { get } = fixture();
+    const jobsRead: number[] = [];
+    const matrix: Get = async (path) => {
+      if (path.includes("/check-runs")) {
+        const checks = Array.from({ length: count }, (_, i) => ({ head_sha: sha, name: "ci-" + i, status: "completed", conclusion: "failure", details_url: run + "/job/" + (10 + i) }));
+        return { status: 200, body: { total_count: count, check_runs: checks } };
+      }
+      if (path.includes("/actions/jobs/")) {
+        const id = Number(path.split("/").at(-1));
+        jobsRead.push(id);
+        return { status: 200, body: { ...job, id } };
+      }
+      return get(path);
+    };
+    const result = await ciFacts(matrix, repo, 3);
+    expect(jobsRead).toEqual([10, 11, 12, 13, 14, 15, 16, 17]);
+    expect(result).toMatchObject({ complete_check_list: true });
+    if (result === "unreachable") throw new Error("expected check summaries");
+    expect(result.checks).toHaveLength(count);
+    if (count === 8) expect(result).not.toHaveProperty("step_details_note");
+    else {
+      expect(result.step_details_note).toContain("Additional checks skipped: 2");
+      expect((result.checks as object[]).slice(8)).toEqual([8, 9].map((i) => ({ name: "ci-" + i, status: "completed", conclusion: "failure", steps_unavailable: true })));
+    }
+  });
+
+  it("discards partial evidence when the PR changes", async () => {
+    const { get } = fixture({ nextHead: other });
+    expect(await ciFacts(get, repo, 3, async () => "unreachable")).toMatchObject({ error: expect.stringContaining("head changed") });
+  });
+
+  it("refuses an unexpected 401 from Actions", async () => {
+    const { get } = fixture();
+    expect(await ciFacts(get, repo, 3, async () => ({ status: 401, body: null }))).toBe("unreachable");
   });
 
   it("respects a next-page Link even when the reported count fits on this page", async () => {
