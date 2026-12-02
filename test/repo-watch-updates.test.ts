@@ -96,22 +96,25 @@ function install() {
     const minted = /^\/app\/installations\/([^/]+)\/access_tokens$/.exec(url.pathname);
     if (minted && asApp) {
       const wanted = JSON.parse(String(init?.body));
-      if (String(wanted.repositories?.[0] ?? "").toLowerCase() !== "site") return Response.json({ message: "not there" }, { status: 422 });
-      return Response.json({ token: `ghs_${minted[1]}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: [{ id: 701, full_name: "acme/site", private: false }] }, { status: 201 });
+      const short = String(wanted.repositories?.[0] ?? "").toLowerCase();
+      if (short !== "site" && short !== "secret") return Response.json({ message: "not there" }, { status: 422 });
+      return Response.json({ token: `ghs_${minted[1]}`, expires_at: new Date(Date.now() + HOUR).toISOString(), repositories: [short === "site" ? { id: 701, full_name: siteName, private: false } : { id: 703, full_name: "acme/secret", private: true }] }, { status: 201 });
     }
     if (asApp && url.pathname === "/app") return Response.json({ slug: "upd-app", owner: { login: "acme-ops" }, events: world.appEvents, permissions: { issues: "write", pull_requests: "write", metadata: "read" } });
     if (asApp && url.pathname === `/app/installations/${INSTALLATION}`) return Response.json({ id: Number(INSTALLATION), events: world.installEvents, permissions: { issues: "write", pull_requests: "write", metadata: "read" }, suspended_at: null, html_url: "https://github.com/organizations/acme/settings/installations/77", account: { login: "acme" } });
-    if (asApp && /^\/repos\/acme\/site\/installation$/.test(url.pathname)) return Response.json({ id: Number(INSTALLATION), account: { id: 7, login: "acme", type: "Organization" } });
+    if (asApp && /^\/repos\/acme\/(site|secret)\/installation$/.test(url.pathname)) return Response.json({ id: Number(INSTALLATION), account: { id: 7, login: "acme", type: "Organization" } });
+    // A private repository the installation covers, read with its token only.
+    if (url.pathname === "/repos/acme/secret" || url.pathname === "/repositories/703") return bearer ? Response.json({ id: 703, full_name: "acme/secret", private: true, visibility: "private", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) }) : Response.json({ message: "Not Found" }, { status: 404 });
     if (url.pathname === "/repos/solo/hooked" || url.pathname === "/repositories/702") return Response.json({ id: 702, full_name: "solo/hooked", private: false, visibility: "public", owner: { id: 9 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
     if (asApp && /^\/repos\/solo\/hooked\/installation$/.test(url.pathname)) return Response.json({ message: "Not Found" }, { status: 404 });
     if (url.pathname === "/repos/acme/site" || url.pathname === "/repositories/701") return Response.json({ id: 701, full_name: siteName, private: false, visibility: "public", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
-    const thing = /^\/repositories\/701\/(issues|pulls)\/(\d+)$/.exec(url.pathname);
+    const thing = /^\/repositories\/70[13]\/(issues|pulls)\/(\d+)$/.exec(url.pathname);
     if (thing) {
       const found = world.things.get(Number(thing[2]));
       if (!found || (thing[1] === "pulls") !== (found.kind === "pr")) return Response.json({ message: "Not Found" }, { status: 404 });
       return Response.json({ id: found.id, number: found.number, title: found.title, state: found.state, user: { id: found.user_id, login: found.login }, assignees: [], created_at: found.created_at, ...(found.kind === "pr" ? { draft: false, merged: found.state === "merged", requested_reviewers: found.requested ?? [] } : {}) });
     }
-    const comment = /^\/repositories\/701\/(issues|pulls)\/comments\/(\d+)$/.exec(url.pathname);
+    const comment = /^\/repositories\/70[13]\/(issues|pulls)\/comments\/(\d+)$/.exec(url.pathname);
     if (comment) {
       const found = world.comments.get(Number(comment[2]));
       return !found || found.deleted ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: Number(comment[2]), body: found.body });
@@ -970,5 +973,101 @@ describe("Codex's third review: a removed watch, the attempted cover set, the wi
       expect(advanced).toBe(true);
       expect(world.sent).toHaveLength(0);
     } finally {clock.mockRestore();}
+  });
+});
+
+describe("an update in a private repository counts only from when the chat's link to it began (updateStandsHere, §10.1)", () => {
+  const SECRET = { id: 703, full_name: "acme/secret", private: true };
+  const link = (chat: string) => registry().linkChatRepo(TENANT, chat, "acme/secret", { repo_id: 703, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const comment = (made: Thing, at: number, body = "一条评论") => {
+    const id = ++commentIds;
+    world.comments.set(id, { body });
+    return { action: "created", repository: SECRET, sender: sender("bob", 12), installation: { id: Number(INSTALLATION) }, issue: { number: made.number }, comment: { id, body, user: sender("bob", 12), created_at: iso(at) } };
+  };
+  /** A chat watching acme/secret, with the opened issue said; then its link made anew at T, after the watch began. */
+  async function linkedAnew() {
+    const chat = newChat();
+    await link(chat);
+    const set = (await githubWatchRepo.run(context(chat, "@bot 关注 acme/secret 的 issue 和 PR，更新也说"), { action: "watch", repository: "acme/secret", kinds: null, updates: null })) as any;
+    expect(set.ok).toBe(true);
+    const number = ++numbers;
+    const made: Thing = { kind: "issue", id: 800_000 + number, number, title: `Secret ${number}`, login: "alice", user_id: 11, state: "open", created_at: iso(Date.now()) };
+    world.things.set(number, made);
+    await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
+    await settle(chat);
+    await pause(1100);
+    const between = Date.now();
+    await pause(1100);
+    await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
+    await link(chat);
+    const T = Date.now();
+    await pause(1100);
+    return { chat, made, between, T };
+  }
+
+  it("in judging: one from before T is not even judged; one from after T is", async () => {
+    const { chat, made, between } = await linkedAnew();
+    await signed("issue_comment", comment(made, between));
+    await settle(chat);
+    expect(decisions()).toHaveLength(0);
+    world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
+    await signed("issue_comment", comment(made, Date.now()));
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(1);
+  });
+
+  it("in a single send: one judged before the link was made anew is not sent once its time falls before T", async () => {
+    const chat = newChat();
+    await link(chat);
+    await githubWatchRepo.run(context(chat, "@bot 关注 acme/secret 的 issue 和 PR，更新也说"), { action: "watch", repository: "acme/secret", kinds: null, updates: null });
+    const number = ++numbers;
+    const made: Thing = { kind: "issue", id: 800_000 + number, number, title: `Secret ${number}`, login: "alice", user_id: 11, state: "open", created_at: iso(Date.now()) };
+    world.things.set(number, made);
+    await signed("issues", { action: "opened", repository: SECRET, sender: sender(), installation: { id: Number(INSTALLATION) }, issue: { id: made.id, number, title: made.title, user: { id: 11, login: "alice" }, created_at: made.created_at, updated_at: made.created_at } });
+    await settle(chat);
+    await pause(1100);
+    world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
+    world.busy = true;
+    await signed("issue_comment", comment(made, Date.now()));
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    await pause(1100);
+    await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
+    await link(chat);
+    world.busy = false;
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+    expect(world.sent.filter((each) => each.reply)).toHaveLength(0);
+  });
+
+  it("in a summary: only what came after T is counted", async () => {
+    const chat = newChat();
+    await link(chat);
+    await githubWatchRepo.run(context(chat, "@bot 关注 acme/secret 的 issue 和 PR，更新也说"), { action: "watch", repository: "acme/secret", kinds: null, updates: null });
+    const number = ++numbers;
+    const made: Thing = { kind: "issue", id: 800_000 + number, number, title: `Secret ${number}`, login: "alice", user_id: 11, state: "open", created_at: iso(Date.now()) };
+    world.things.set(number, made);
+    await runInDurableObject(brainOf(chat), async (o, state) => {
+      await o.inspect();
+      for (let i = 0; i < WATCH_UPDATE_SINGLES; i++) state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 703, 'update')", `before${i}`, Math.floor(Date.now() / HOUR));
+    });
+    await pause(1100);
+    const before = Date.now();
+    world.decisions.push({ send: true, text: "一条", remind: [], covers: ["e1"] });
+    await signed("issue_comment", comment(made, before));
+    await settle(chat);
+    await pause(1100);
+    await registry().unlinkChatRepo(TENANT, chat, "acme/secret");
+    await link(chat);
+    await pause(1100);
+    world.decisions.push({ send: true, text: "两条", remind: [], covers: ["e1"] });
+    await signed("issue_comment", comment(made, Date.now()));
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_update_pending SET aside_at = aside_at - 3600000"));
+    await settle(chat);
+    const summary = world.sent.find((each) => /条更新没有逐条说/.test(each.text));
+    expect(summary?.text).toContain("还有 1 条更新");
   });
 });
