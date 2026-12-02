@@ -52,6 +52,8 @@ const world = {
   searchLeaks: false,
   /** GitHub gives no answer to git asked as a stranger, or to the App asking for a token. */
   gitDown: false,
+  /** How git answers a stranger for one repository, where a test says. */
+  gitAnswers: new Map<string, () => Response>(),
   /** How long git takes to answer a stranger's look, where a test says (ms). */
   gitSlow: 0,
   appDown: false,
@@ -93,6 +95,8 @@ const world = {
   external: new Set<string>(),
   /** The chat service gives no answer about chats. */
   chatsDown: false,
+  /** The chat service holds every message off for now (429). */
+  messagesHeld: false,
   cardsRefused: false,
   /** Who has left which chat, as "chat:open_id". */
   gone: new Set<string>(),
@@ -148,6 +152,7 @@ function installWorld() {
   world.reposDown = false;
   world.userDown = false;
   world.gitDown = false;
+  world.gitAnswers.clear();
   world.appDown = false;
   world.renewalsDown = false;
   world.duringWrite = undefined;
@@ -159,6 +164,7 @@ function installWorld() {
   renamed.clear();
   world.backDown = false;
   world.givenBack = [];
+  world.messagesHeld = false;
   world.chatsDown = false;
   world.cardsRefused = false;
   world.people.clear();
@@ -211,6 +217,7 @@ function installWorld() {
       if (chat && (init?.method ?? "GET") === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: bearer.startsWith("t-cli_says_") ? bearer.includes("outside") : world.external.has(chat[1]), tenant_key: ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
       // (The chat service refusing to show any card, outright.)
       if (world.cardsRefused && (url.pathname.endsWith("/ephemeral/v1/send") || body.msg_type === "interactive")) return Response.json({ code: 230099, msg: "refused" }, { status: 400 });
+      if (world.messagesHeld && (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname))) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
       if (url.pathname.endsWith("/im/v1/messages") || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url.pathname)) {
         const content = JSON.parse(body.content);
         const words = body.msg_type === "text" || body.msg_type === "post";
@@ -248,6 +255,7 @@ function installWorld() {
     // Git, asked as a stranger would: only what anyone may read is there.
     const git = url.host === "github.com" ? /^\/([^/]+\/[^/]+?)\.git\/info\/refs$/.exec(url.pathname) : null;
     if (git && world.gitSlow > 0) await new Promise((done) => setTimeout(done, world.gitSlow));
+    if (git && world.gitAnswers.has(git[1].toLowerCase())) return world.gitAnswers.get(git[1].toLowerCase())!();
     if (git) return world.gitDown ? new Response("", { status: 503 }) : world.repos.get(git[1].toLowerCase())?.private === false ? new Response("refs") : new Response("", { status: 401 });
     if (url.host !== "api.github.com") throw new Error(`unexpected fetch to ${url.href}`);
     // The App asks for a token of one installation, for one repository: only where that installation covers it.
@@ -6211,6 +6219,68 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await (env as any).TASKS.getByName("plan_left").start({ id: "plan_left", prompt: "x", brain: scope, repository: `https://github.com/${VAULT}`, repositories: [`https://github.com/${PRIVATE}`], lend: linked });
     expect(await sandboxWorker.start!(env as any, { id: "plan_next", brief: "接着", options: {}, brain: scope, continue_from: "plan_left", delegation: { names: [PRIVATE], live: true } } as never)).toMatchObject({ state: "refused", error: expect.stringContaining("did not name") });
     expect(await startOf("plan_next")).toBeUndefined();
+  });
+
+  it("stops work only on a plain no from a fresh look as a stranger: not on a limit, a move, or for work already started (Codex's review of faf9f2d, 1)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_probe" });
+    const start = (id: string) => sandboxWorker.start!(env as any, { id, brief: "看看", options: { repository: `https://github.com/${VAULT}` }, brain: scope } as never);
+    world.gitAnswers.set(VAULT, () => new Response("", { status: 403, headers: { "retry-after": "60" } }));
+    expect(await start("probe_403")).toMatchObject({ state: "started" });
+    world.gitAnswers.set(VAULT, () => new Response("", { status: 301, headers: { location: "https://github.com/acme/vault-renamed.git/info/refs" } }));
+    expect(await start("probe_301")).toMatchObject({ state: "started" });
+    // Started once; asked again (a replay), now answered no: what was started stands.
+    world.gitAnswers.delete(VAULT);
+    world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: false });
+    expect(await start("probe_again")).toMatchObject({ state: "started" });
+    world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: true });
+    expect(await start("probe_again")).toMatchObject({ state: "started" });
+    // A plain no, fresh: not started.
+    expect(await start("probe_no")).toMatchObject({ state: "refused" });
+  });
+
+  it("reads, in a timer's run, nothing outside what she named: not as anyone, not under the chat's link (Codex's review of faf9f2d, 2)", async () => {
+    const { group } = await member("oc_timer_bounds");
+    await registry().linkChatRepo(TENANT, "oc_timer_bounds", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+    reported(PUBLIC, 3, "公开的");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    for (const repo of [PUBLIC, VAULT]) {
+      model.replies([reads({ repo, what: "search", query: "的" })], ...done("不行"));
+      await fire(group.stub);
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("cannot be read from here");
+    }
+  });
+
+  it("stops borrowing when the chat service says what she set it with was recalled, as it does for a message (Codex's review of faf9f2d, 3)", async () => {
+    const { group } = await member("oc_timer_recall");
+    model.replies([sets()], [say("")]);
+    const said = await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const id = said.replace(`om_`, `om_oc_timer_recall_`);
+    expect(JSON.parse(await delegationOf(group.stub)).made_from).toEqual([expect.objectContaining({ subject: `feishu:message:${id}` })]);
+    // Recalled in the chat (recording is not on there): the chat service's word reaches the delegation.
+    await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: id, chat_id: "oc_timer_recall", recall_time: String(Date.now()), recall_type: "message_owner" } });
+    model.replies(...done("好"));
+    await fire(group.stub);
+    expect(offered(modelCalls.at(-2))).not.toContain("github_read");
+  });
+
+  it("stops at use, and keeps from the chat, what was read or lent by a delegation called off meanwhile (Codex's review of faf9f2d, 4)", async () => {
+    const { group } = await member("oc_timer_use");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const timer = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+    // What is read is held, and the timer called off before it is said: not said.
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], [call("send_message", { text: "有一条：第七个" })], [say("")]);
+    world.messagesHeld = true;
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await wake(group.stub);
+    await rowsOf(group.stub, "UPDATE timers SET status = 'cancelled' WHERE id = ?", timer);
+    world.messagesHeld = false;
+    await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await rest(group.stub);
+    expect(group.heard().join("\\n")).not.toContain("第七个");
+    // A token lent by a delegation asks of that very one: another made since, or none at all, is not it.
+    expect(await group.stub.delegationLive("no-such-task", { timer, made: 1 })).toBe(false);
   });
 
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {

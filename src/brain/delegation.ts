@@ -59,8 +59,20 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
   return "live";
 }
 
-/** Each message's revision, as its connector gave it with the message: none for one it gave nothing of the kind with. */
+/** What a message's revision is taken as where its connector gives none with it: as it was heard, until it says otherwise. */
+export const AS_HEARD = "as-heard";
+
+/**
+ * Each message's revision, as its connector gave it with the message; or, for one it gave none with, the message by its
+ * own name (`<source>:message:<id>`) as it was heard, which word of it being taken back (see Revisions) ends.
+ */
 export function markOf(event: InboxRow): Mark | undefined {
   const data = event.data ? (JSON.parse(event.data) as { subject?: unknown; revision?: unknown; holder?: unknown }) : {};
-  return typeof data.subject === "string" ? { subject: data.subject, revision: Number(data.revision ?? 0), holder: String(data.holder ?? "") } : undefined;
+  if (typeof data.subject === "string") return { subject: data.subject, revision: Number(data.revision ?? 0), holder: String(data.holder ?? "") };
+  return event.source_id ? { subject: `${event.source}:message:${event.source_id}`, revision: 0, holder: AS_HEARD } : undefined;
+}
+
+/** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
+export function noteMarks(store: BrainStore, marks: Mark[]): void {
+  for (const mark of marks) store.sql.exec("INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 0, ?)", mark.subject, mark.revision, mark.holder);
 }

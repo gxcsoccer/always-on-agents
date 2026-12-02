@@ -82,7 +82,24 @@ const UNREADABLE =
   "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which. (What can be tried for the case that it is not connected here: asking for it in a group chat of the organisation's own puts up a card there, through which an administrator of the repository confirms it on GitHub, and is told what is missing if they cannot)";
 
 /** Whether anyone at all may read a repository with git: asked as a stranger would. "unknown" where GitHub gave no answer about that. */
-export async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
+/**
+ * Whether git, asked as a stranger now, says outright that it has nothing there for them (not there, or not theirs to
+ * read: 401 or 404, with nothing said of a limit). True only for that; a limit, a move elsewhere, a server's trouble or
+ * no answer is not that (false, or "unknown").
+ */
+export async function strangerCannotRead(repo: string): Promise<boolean | "unknown"> {
+  try {
+    const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
+    await answer.body?.cancel();
+    if (answer.status === 200) return false;
+    const limited = answer.headers.get("retry-after") !== null || answer.headers.get("x-ratelimit-remaining") === "0";
+    return (answer.status === 401 || answer.status === 404) && !limited ? true : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   try {
     const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
     await answer.body?.cancel();
@@ -523,7 +540,7 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // In a group: still the organisation's own, and the person still in it, asked now.
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
   // Lent by what a timer was given to do: only while that stands, as the conversation it was lent in says now.
-  if (lend.delegation !== undefined && (await env.BRAIN.getByName(task.brain).delegationLive(task.id).catch(() => false)) !== true) return undefined;
+  if (lend.delegation !== undefined && (await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation).catch(() => false)) !== true) return undefined;
   // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)

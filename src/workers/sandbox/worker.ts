@@ -1,7 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
-import { lendsTo, repositoryNamed, standsUnder } from "../../connectors/github-app";
+import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
-import { anyoneReads, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
 import type { Published } from "./task";
 import type { Started, Worker } from "../types";
@@ -166,14 +166,13 @@ export const sandboxWorker: Worker = {
     // What is to be read with nobody's credential lent with it, anew (not what earlier work left): only where anyone can read it now. Where that cannot
     // be found out just now, not known: started as before; where it cannot, nothing is started, and nothing more is said
     // of why than that (whether it is there, or not public, is not this chat's to learn from this).
+    // (A start already taken answers for itself: what was started is never undone by a look made after it.)
     const fresh = Object.entries(plan.repos).filter(([repo, source]) => source.by === "anyone" && !(seed ? [seed.repository ?? "", ...(seed.others ?? [])].map(repositoryNamed).includes(repo) : false)).map(([repo]) => repo);
+    const taken = fresh.length > 0 ? await child.status().catch(() => undefined) : undefined;
+    if (taken && "phase" in taken) return told(taken as { phase: string; error?: string });
     for (const repo of fresh) {
-      const open = await anyoneReads(repo);
-      // (Not known: started as ever, the task itself saying how its clone went; only a plain no stops it here.)
-      if (open !== false) continue;
-      // (Nor where this conversation is let use the tenant's credential for it, as the task asks for it as it works: by a
-      // chat's link, or as the repository's own conversation. Not known: started as before.)
-      if (await lendsTo(env, { scope: work.brain }, repo, "read").catch(() => true)) continue;
+      // (Only a plain no stops it here: a limit, a move, anything else not known, and it is started as ever.)
+      if ((await strangerCannotRead(repo)) !== true) continue;
       return { state: "refused", error: "这次未能读取，工作没有开始。(It could not be read as anyone, and nothing here lends it anyone's authorisation.)" };
     }
     if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };

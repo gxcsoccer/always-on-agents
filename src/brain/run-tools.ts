@@ -9,7 +9,7 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { type Delegation, delegationOf, firingOf, markOf } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks } from "./delegation";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -171,11 +171,13 @@ export class RunTools {
     const texts = [...acting.said.map((each) => each.text), ...this.#pointed(basis).map((each) => each.text)];
     const names = [...new Set(tools.flatMap((each) => each.delegable!.names(texts)))];
     if (tools.length === 0 || names.length === 0) return undefined;
-    // (The messages it was made from: the person's own, and the ones they replied to that the conversation holds.)
-    const replied = basis.flatMap((event) => {
+    // (The messages it was made from: the person's own, and the ones they replied to, each by its name.)
+    const replied: Mark[] = basis.flatMap((event) => {
       const to = (JSON.parse(event.data ?? "{}") as { replies_to?: unknown }).replies_to;
-      return typeof to === "string" ? this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE json_extract(data, '$.subject') = ? LIMIT 1", to) : [];
+      return typeof to === "string" ? [{ subject: to, revision: 0, holder: AS_HEARD }] : [];
     });
+    const made = [...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied];
+    noteMarks(this.#s, made);
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
     return {
       connector: acting.connector,
@@ -185,7 +187,7 @@ export class RunTools {
       repos: names,
       tools: tools.map((each) => each.name),
       actions: ["read", "say"],
-      made_from: [...basis, ...replied].map(markOf).filter((each): each is NonNullable<typeof each> => each !== undefined),
+      made_from: made,
       created_at: at,
     };
   }
@@ -404,7 +406,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer } } : {}), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" } } : {}), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;

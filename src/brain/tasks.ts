@@ -336,9 +336,14 @@ export class Tasks implements Wakes {
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
-  /** Whether the delegation work was handed over by (see delegation.ts) still stands: true for work that goes by none. */
-  delegationLive(taskId: string): boolean {
+  /**
+   * Whether the delegation work was handed over by (see delegation.ts) still stands: true for work that goes by none.
+   * Asked by what was lent under a delegation it names (`expected`): only that very one, and nothing where the work goes
+   * by none, or by another.
+   */
+  delegationLive(taskId: string, expected?: { timer: string; made: number }): boolean {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
@@ -1546,7 +1551,8 @@ export class Tasks implements Wakes {
         }
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
-        if ((bound !== undefined && !worker) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+        // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
+        if ((bound !== undefined && !worker) || !this.delegationLive(taskId) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";

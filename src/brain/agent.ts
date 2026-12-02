@@ -785,8 +785,8 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
-  async delegationLive(taskId: string): Promise<boolean> {
-    return this.#tasks.delegationLive(taskId);
+  async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
+    return this.#tasks.delegationLive(taskId, expected);
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */
