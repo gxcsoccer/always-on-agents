@@ -131,6 +131,10 @@ const world = {
   afterPullWrite: undefined as undefined | ((pull: any) => void),
   /** How many reads of a pull request, after a write is taken, GitHub does not answer. */
   readsDownAfterWrite: 0,
+  /** Something that happens as a change of a pull request's title reaches GitHub, before it is applied (it may throw: then it never is). */
+  beforeTitleWrite: undefined as undefined | (() => Promise<void>),
+  /** How GitHub answers the next change of a pull request outright, where a test says (by status). */
+  refuseNextPullWrite: 0,
 };
 /** How many reads of a pull request GitHub does not answer just now (see world.readsDownAfterWrite). */
 let pullReadsDown = 0;
@@ -198,6 +202,8 @@ function installWorld() {
   world.afterPullWrite = undefined;
   world.readsDownAfterWrite = 0;
   pullReadsDown = 0;
+  world.beforeTitleWrite = undefined;
+  world.refuseNextPullWrite = 0;
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
   world.repos.set(PRIVATE, { id: 102, private: true, full_name: "acme/core", members: [] });
   world.repos.set("other/thing", { id: 201, private: false, full_name: "other/thing", members: [] });
@@ -442,6 +448,16 @@ function installWorld() {
         if (pullReadsDown > 0) return (pullReadsDown--, Response.json({ message: "unavailable" }, { status: 503 }));
         await world.duringPullRead?.();
         return Response.json(described(pull));
+      }
+      if (world.refuseNextPullWrite) {
+        const status = world.refuseNextPullWrite;
+        world.refuseNextPullWrite = 0;
+        return Response.json({ message: "refused" }, { status });
+      }
+      if (body.title !== undefined && world.beforeTitleWrite) {
+        const wait = world.beforeTitleWrite;
+        world.beforeTitleWrite = undefined;
+        await wait();
       }
       if (body.title !== undefined) pull.title = body.title;
       if (body.body !== undefined) pull.body = body.body;
@@ -4080,9 +4096,9 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         // Its author closes it, then rewrites its text (the mark goes with it): it is not found as ours any more.
         world.pulls[0].state = "closed";
         expect(await work.open()).toMatchObject({ status: 409, body: { message: expect.stringContaining("closed") } });
+        // Known by its number now: still that one, still closed; never another.
         world.pulls[0].body = "rewritten by hand";
-        expect(await work.open()).toMatchObject({ status: 503 });
-        expect(await work.open()).toMatchObject({ status: 503 });
+        expect(await work.open()).toMatchObject({ status: 409 });
         expect(world.pullWrites.filter((each) => each.method === "POST")).toHaveLength(1);
         expect(world.pulls).toHaveLength(1);
       });
@@ -4099,7 +4115,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         await alone.says("可以 review 了");
         expect(toolOutputs(modelCalls.at(-2))).toEqual([expect.objectContaining({ ready: true, already: true })]);
         // Taken back: the change of title (the latest that changed something), not the ready, nor a no-op.
-        expect(await undoBy(ann, "call_u1")).toMatchObject({ state: "undone", op: { kind: "pull_edit", to: { title: "Fix (v2)" } } });
+        expect(await undoBy(ann, "call_u1")).toMatchObject({ state: "undone", op: { kind: "pull_edit", after: { title: "Fix (v2)" } } });
         expect(world.pulls[0]).toMatchObject({ title: "Fix the flaky test", draft: false });
       });
 
@@ -4260,6 +4276,187 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           return { settled: observed.published[PRIVATE].sha === B, owed: observed.pulls[PRIVATE].unnoted ?? [], after: state.storage.kv.get<any>("state").pulls[PRIVATE].unnoted ?? [] };
         });
         expect(seen).toEqual({ settled: true, owed: [B], after: [B] });
+      });
+    });
+
+    describe("one step at a time on a line, by one state machine (review of b587b0c)", () => {
+      const URL_ = "https://github.com/acme/core/pull/500";
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId);
+      const rows = async (person: ReturnType<typeof someone>) => runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:" })).entries()].map(([key, each]) => ({ key, ...each })));
+      const logOf = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) => (await rows(person)).find(find)?.log;
+      /** Time passes for one step: sent long enough ago that it can no longer land. */
+      const aged = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) =>
+        runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => {
+          for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (find(each)) await state.storage.put(key, { ...each, sent_at: Date.now() - 6 * 60_000 });
+        });
+
+      it("a change that never reached GitHub is not known while it may still land; after, seen as it was, it was not written (1)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        world.beforeTitleWrite = async () => {
+          throw new Error("connection reset before it is applied");
+        };
+        expect((await work.edit(500, { title: "First", body: "First body" })).status).toBe(503);
+        expect(world.pulls[0].title).toBe("Fix the flaky test");
+        // (GitHub gives a write no id to ask about: while it may still land, nothing else is done on the line.)
+        expect((await work.edit(500, { title: "Second", body: "Second body" })).status).toBe(503);
+        expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "First")).toBe("unconfirmed");
+        await aged(ann, (row) => row.kind === "pull_edit" && row.title === "First");
+        expect((await work.edit(500, { title: "Second", body: "Second body" })).status).toBe(200);
+        expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "First")).toBe("refused");
+        expect(world.pulls[0].title).toBe("Second");
+      });
+
+      it("an opening found again by its mark is judged as any other: a title a maintainer changed is differs, and it is not closed (2)", async () => {
+        const { ann, work } = await ready();
+        world.dropPullAnswers = 1;
+        expect((await work.open()).status).toBe(503);
+        world.pulls[0].title = "Maintainer's changed title";
+        await work.open();
+        expect(await undoBy(ann, "call_found")).toMatchObject({ state: "nothing_left" });
+        expect({ log: await logOf(ann, (row) => row.kind === "pull"), actual: world.pulls[0].state }).toEqual({ log: "differs", actual: "open" });
+      });
+
+      it("is answered, asked again, by what is written of it now: a ready settled later is ready (5)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        world.dropPullAnswers = 1;
+        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready")).toMatchObject({ state: "unknown" });
+        expect(world.pulls[0].draft).toBe(false);
+        expect((await work.edit(500, { title: "new", body: "text" })).status).toBe(200);
+        expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("confirmed");
+        const writes = world.pullWrites.length;
+        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready")).toMatchObject({ state: "done", check: "confirmed" });
+        // (Asked again, never written again.)
+        expect(world.pullWrites).toHaveLength(writes);
+      });
+
+      it("lets nothing pass a write still under way on its line: a taking back waits for it (4)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        let entered!: () => void;
+        let release!: () => void;
+        const inside = new Promise<void>((resolve) => (entered = resolve));
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        world.beforeTitleWrite = async () => {
+          entered();
+          await gate;
+        };
+        const first = work.edit(500, { title: "In flight", body: "In flight body" });
+        await inside;
+        const undo = undoBy(ann, "call_inflight");
+        await Promise.race([undo, new Promise((resolve) => setTimeout(resolve, 300))]);
+        expect(world.pulls[0].state).toBe("open");
+        release();
+        expect((await first).status).toBe(200);
+        // Then it goes on: the change, now done, is what is taken back; the pull request stays open.
+        expect(await undo).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        expect(world.pulls[0]).toMatchObject({ state: "open", title: "Fix the flaky test" });
+      });
+
+      it("never lets go of a step not settled, nor of what it needs, to make room (3)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        world.dropPullAnswers = 1;
+        expect((await work.edit(500, { title: "Awaiting receipt", body: "Text" })).status).toBe(503);
+        const grant = await ann.grant();
+        await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+          for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) {
+            if (each.kind === "pull_edit") {
+              await state.storage.put(key, { ...each, created_at: 1, deadline: 1 });
+              for (let i = 0; i < 29; i++) await state.storage.put(`op:other-${i}`, { ...each, line: `another${i}`, title: `unrelated${i}`, log: "confirmed", changed: undefined, stage: "posted", created_at: 2, deadline: 1 });
+            }
+          }
+        });
+        await grant.begin(ann.who, "call_issue", { repo: PRIVATE, repo_id: 102, private: true, title: "A new issue", body: "Separate" }, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }));
+        expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "Awaiting receipt")).toBe("unconfirmed");
+        expect(await undoBy(ann, "call_aged")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        expect({ title: world.pulls[0].title, state: world.pulls[0].state }).toEqual({ title: "Fix the flaky test", state: "open" });
+      });
+
+      describe("each move of the table, as it is made", () => {
+        const editLog = (ann: ReturnType<typeof someone>, title: string) => logOf(ann, (row) => row.kind === "pull_edit" && row.title === title);
+
+        it("planned → maybe_sent → confirmed: sent, taken, read back as planned", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          await work.edit(500, { title: "One", body: "b" });
+          expect(await editLog(ann, "One")).toBe("confirmed");
+        });
+
+        it("planned → confirmed: already as planned, nothing sent, nothing to take back", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          const writes = world.pullWrites.length;
+          await work.edit(500, { title: "Fix the flaky test", body: "The test waited on a timer." });
+          expect(await editLog(ann, "Fix the flaky test")).toBe("confirmed");
+          expect((await rows(ann)).find((row) => row.kind === "pull_edit")!.changed).toBeUndefined();
+          expect(world.pullWrites).toHaveLength(writes);
+        });
+
+        it("planned → refused: the check just before writing fails; nothing sent", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await (await ann.grant()).drop();
+          };
+          await work.edit(500, { title: "Two", body: "b" });
+          expect(await editLog(ann, "Two")).toBe("refused");
+        });
+
+        it("maybe_sent → differs: taken, and read back otherwise (someone changed it just then)", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.afterPullWrite = (pull) => {
+            world.afterPullWrite = undefined;
+            pull.title = "Someone's, just then";
+          };
+          expect(await work.edit(500, { title: "Three", body: "b" })).toMatchObject({ status: 200, body: { note: expect.stringContaining("not as written") } });
+          expect(await editLog(ann, "Three")).toBe("differs");
+        });
+
+        it("maybe_sent → unconfirmed: nothing says whether it was taken", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.dropPullAnswers = 1;
+          await work.edit(500, { title: "Four", body: "b" });
+          expect(await editLog(ann, "Four")).toBe("unconfirmed");
+        });
+
+        it("maybe_sent → refused: GitHub turns it away outright", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.refuseNextPullWrite = 422;
+          await work.edit(500, { title: "Five", body: "b" });
+          expect(await editLog(ann, "Five")).toBe("refused");
+        });
+
+        it("unconfirmed → confirmed, and unconfirmed → differs: settled by reading, before anything else on the line", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.dropPullAnswers = 1;
+          await work.edit(500, { title: "Six", body: "b" });
+          await work.edit(500, { title: "Seven", body: "b" });
+          expect(await editLog(ann, "Six")).toBe("confirmed");
+          world.dropPullAnswers = 1;
+          await work.edit(500, { title: "Eight", body: "b" });
+          world.pulls[0].title = "A maintainer's";
+          await work.edit(500, { title: "Nine", body: "b" });
+          expect(await editLog(ann, "Eight")).toBe("differs");
+        });
+
+        it("unconfirmed → refused: seen as it was before, once it can no longer land", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.beforeTitleWrite = async () => {
+            throw new Error("reset");
+          };
+          await work.edit(500, { title: "Ten", body: "b" });
+          await aged(ann, (row) => row.title === "Ten");
+          await work.edit(500, { title: "Eleven", body: "b" });
+          expect(await editLog(ann, "Ten")).toBe("refused");
+        });
       });
     });
 

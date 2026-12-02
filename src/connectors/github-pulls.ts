@@ -72,31 +72,66 @@ export function whyNot(pull: PullFacts, ours: Ours): Why | undefined {
 }
 
 export type Held = { token: string; account: number };
-/** Of a write GitHub took, what reading it back after showed: as written; not as written (someone changed it just then); or not known (it could not be read). */
-export type Check = "confirmed" | "differs" | "unconfirmed";
+
+/** What a pull request is, as far as a step plans it and is judged by: the one state every confirmation compares. */
+export interface PullState {
+  title: string;
+  body: string;
+  draft: boolean;
+  state: "open" | "closed";
+  base: string;
+}
+export const stateOf = (pull: PullFacts): PullState => ({ title: pull.title, body: pull.body, draft: pull.draft, state: pull.state, base: pull.base });
+/** Where two states differ, by name (text compared without trailing space). */
+export function differences(one: PullState, other: PullState): string[] {
+  return (["title", "body", "draft", "state", "base"] as const).filter((key) => (key === "body" || key === "title" ? one[key].trimEnd() !== other[key].trimEnd() : one[key] !== other[key]));
+}
+
 /**
- * What a step came to. Done: GitHub took it, or it was already so (`already`: this step changed nothing). Refused,
- * stopped, unauthorised, no_access, failed: nothing was written (stopped: the check made just before writing failed).
- * Unknown: no answer that says; `sent`, where that was of the write itself (it may have been done).
+ * The one confirmation (the design's invariant 7), for every way a step is looked at again: read back after it was
+ * written, settled later by its number, or found again by its mark. Its pull request is to be the work's (by who opened
+ * it, its mark, its branch, and a head the work pushed: see `owned`); then it is as planned (confirmed), as it was before
+ * where the write can no longer land (not written), as it was before while it still may (not known yet), or anything
+ * else (differs). An opening has no "before": found at all, it was written.
  */
-export type Outcome =
-  | { state: "done"; pull: PullFacts; already?: true; check: Check; differs?: string[] }
-  | { state: "refused"; why: Why; pull?: PullFacts; detail?: string }
-  | { state: "stopped" }
-  | { state: "unauthorised" }
-  | { state: "no_access" }
-  | { state: "unknown"; sent?: true }
-  | { state: "failed" };
-/** Asked just before anything is written, after every read and wait: whether it may still be written (see the design's invariant 4). */
-export type Guard = () => Promise<boolean>;
+export function judge(pull: PullFacts, ours: Ours, after: PullState, before: PullState | undefined, mayStillLand: boolean): "confirmed" | "differs" | "not_written" | undefined {
+  if (owned(pull, ours) !== undefined) return "differs";
+  const now = stateOf(pull);
+  if (differences(now, after).length === 0) return "confirmed";
+  if (before && differences(now, before).length === 0) return mayStillLand ? undefined : "not_written";
+  return "differs";
+}
+
+/** Whether a pull request is the work's at all: opened by this person, carrying the line's mark, from its branch, at a commit the work pushed. Why not, where it is not. */
+export function owned(pull: PullFacts, ours: Ours): Why | undefined {
+  if (pull.author !== ours.account) return "author";
+  if (!pull.body.trimEnd().endsWith(ours.mark)) return "mark";
+  if (pull.head.repo !== ours.repo || pull.head.ref !== ours.branch) return "branch";
+  if (!ours.heads.includes(pull.head.sha)) return "moved";
+  return undefined;
+}
+
+/** What a write came to, before anything is read back: taken (GitHub answered that it was), refused outright, or not known (it may have been). */
+export type Wrote = { state: "accepted"; pull?: PullFacts } | { state: "refused"; why: Why; detail?: string } | { state: "unauthorised" } | { state: "no_access" } | { state: "failed" } | { state: "unknown" };
 
 const api = (held: Held, path: string, init: RequestInit = {}) =>
-  fetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) });
+  fetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
 
-/** GitHub's word, where it turned something away outright, as an outcome. */
-const refusal = (status: number): Outcome => (status === 401 ? { state: "unauthorised" } : status === 403 || status === 404 || status === 410 ? { state: "no_access" } : { state: "failed" });
-/** The answer to a write: a refusal outright (nothing written), or nothing that says (it may have been). */
-const writeRefused = (status: number): Outcome => (status >= 500 || status === 0 ? { state: "unknown", sent: true } : status === 422 ? { state: "refused", why: "not_accepted" } : refusal(status));
+/** How long any one request to GitHub is waited on. */
+export const WRITE_TIMEOUT_MS = 20_000;
+
+/** GitHub's word, where it turned a write away outright (nothing written); or nothing that says (it may have been). */
+async function wroteOf(answer: Response): Promise<Wrote> {
+  if (answer.ok) return { state: "accepted", pull: factsOf(await answer.json().catch(() => null)) };
+  if (answer.status === 422) {
+    const said = (await answer.json().catch(() => null)) as { message?: unknown; errors?: { message?: unknown }[] } | null;
+    const detail = [said?.message, ...(said?.errors ?? []).map((each) => each.message)].filter((each): each is string => typeof each === "string").join("; ").slice(0, 300);
+    return { state: "refused", why: "not_accepted", ...(detail ? { detail } : {}) };
+  }
+  if (answer.status === 401) return { state: "unauthorised" };
+  if (answer.status === 403 || answer.status === 404 || answer.status === 410) return { state: "no_access" };
+  return answer.status >= 500 ? { state: "unknown" } : { state: "failed" };
+}
 
 /** Of GitHub's description of one, what is gone by; nothing where it is not one. */
 export function factsOf(value: unknown): PullFacts | undefined {
@@ -132,21 +167,21 @@ export function factsOf(value: unknown): PullFacts | undefined {
   };
 }
 
-/** One pull request as it is now; or why it cannot be read. */
-export async function readPull(held: Held, repo: string, number: number): Promise<PullFacts | Outcome> {
+/** One pull request as it is now; or why it cannot be read ("unknown": not now). */
+export async function readPull(held: Held, repo: string, number: number): Promise<PullFacts | "unknown" | "unauthorised" | "no_access"> {
   let answer: Response;
   try {
     answer = await api(held, `/repos/${repo}/pulls/${number}`);
   } catch {
-    return { state: "unknown" };
+    return "unknown";
   }
   // (Not found is not "not there": GitHub answers so at times for what is.)
-  if (answer.status === 404 || answer.status === 410) return { state: "unknown" };
-  if (!answer.ok) return refusal(answer.status);
-  return factsOf(await answer.json().catch(() => null)) ?? { state: "failed" };
+  if (answer.status === 404 || answer.status === 410) return "unknown";
+  if (answer.status === 401) return "unauthorised";
+  if (answer.status === 403) return "no_access";
+  if (!answer.ok) return "unknown";
+  return factsOf(await answer.json().catch(() => null)) ?? "unknown";
 }
-
-export const isFacts = (value: PullFacts | Outcome): value is PullFacts => "number" in value;
 
 /** The commit a branch is at now: null where there is no such branch; undefined where that cannot be found out. */
 export async function branchHead(held: Held, repo: string, branch: string): Promise<string | null | undefined> {
@@ -162,12 +197,10 @@ export async function branchHead(held: Held, repo: string, branch: string): Prom
 }
 
 /**
- * Looks for one already opened by the opening this mark is of: from the work's branch, whatever its state. Found and
- * ours: that one. Found and not ours any more (another base, closed, merged, pushed to by someone else since): refused,
- * with why. Not found, but another already open from the branch: refused ("taken"; GitHub takes one at a time). Nothing:
- * "none". Not known: undefined.
+ * The pull requests from the work's branch, whatever their state: the one carrying the line's mark (whoever opened
+ * it), and any other open from the branch. Undefined where that cannot be found out.
  */
-export async function findOurs(held: Held, ours: Ours): Promise<Outcome | "none" | undefined> {
+export async function fromBranch(held: Held, ours: Ours): Promise<{ marked?: PullFacts; other?: PullFacts } | undefined> {
   const owner = ours.repo.split("/")[0];
   let answer: Response;
   try {
@@ -175,114 +208,44 @@ export async function findOurs(held: Held, ours: Ours): Promise<Outcome | "none"
   } catch {
     return undefined;
   }
-  if (!answer.ok) return answer.status === 401 || answer.status === 403 ? refusal(answer.status) : undefined;
+  if (!answer.ok) return undefined;
   const listed = (await answer.json().catch(() => null)) as unknown;
   if (!Array.isArray(listed)) return undefined;
   const pulls = listed.map(factsOf).filter((each): each is PullFacts => each !== undefined && each.head.ref === ours.branch);
-  // (Carrying the mark, whoever opened it: one that is not theirs is not taken for theirs, and that is what is said.)
-  const marked = pulls.filter((each) => each.body.trimEnd().endsWith(ours.mark));
-  for (const each of marked) if (whyNot(each, ours) === undefined) return { state: "done", pull: each, already: true, check: "confirmed" };
-  if (marked.length > 0) return { state: "refused", why: whyNot(marked[0], ours)!, pull: marked[0] };
-  const open = pulls.find((each) => each.state === "open" && each.head.repo === ours.repo);
-  if (open) return { state: "refused", why: "taken", pull: open };
-  return "none";
+  const marked = pulls.find((each) => each.body.trimEnd().endsWith(ours.mark));
+  const other = pulls.find((each) => each !== marked && each.state === "open" && each.head.repo === ours.repo);
+  return { ...(marked ? { marked } : {}), ...(other ? { other } : {}) };
 }
 
-/** Opens it, as a draft, with this title and text (the text already ending as bodyWith makes it), where the guard still holds; and reads it back. */
-export async function createPull(held: Held, ours: Ours, title: string, body: string, guard: Guard): Promise<Outcome> {
-  if (!(await guard())) return { state: "stopped" };
-  let answer: Response;
+/** Asks GitHub to open it, as a draft, from the work's branch into the base. */
+export async function postPull(held: Held, ours: Ours, planned: PullState): Promise<Wrote> {
   try {
-    answer = await api(held, `/repos/${ours.repo}/pulls`, { method: "POST", body: JSON.stringify({ title, body, head: ours.branch, base: ours.base, draft: true }) });
+    return await wroteOf(await api(held, `/repos/${ours.repo}/pulls`, { method: "POST", body: JSON.stringify({ title: planned.title, body: planned.body, head: ours.branch, base: planned.base, draft: true }) }));
   } catch {
-    return { state: "unknown", sent: true };
+    return { state: "unknown" };
   }
-  if (answer.status === 422) {
-    const said = (await answer.json().catch(() => null)) as { message?: unknown; errors?: { message?: unknown }[] } | null;
-    const detail = [said?.message, ...(said?.errors ?? []).map((each) => each.message)].filter((each): each is string => typeof each === "string").join("; ").slice(0, 300);
-    return { state: "refused", why: "not_accepted", ...(detail ? { detail } : {}) };
-  }
-  if (answer.status !== 201) return writeRefused(answer.status);
-  const made = factsOf(await answer.json().catch(() => null));
-  if (!made) return { state: "unknown", sent: true };
-  return readBack(held, ours.repo, made, { title, body, draft: true, state: "open" });
 }
 
-/** Reads one back after GitHub took a write to it: as written, not as written, or not known. */
-async function readBack(held: Held, repo: string, written: PullFacts, want: Partial<Pick<PullFacts, "title" | "body" | "draft" | "state">>): Promise<Outcome> {
-  const now = await readPull(held, repo, written.number);
-  if (!isFacts(now)) return { state: "done", pull: written, check: "unconfirmed" };
-  const differs = (Object.keys(want) as (keyof typeof want)[]).filter((key) => (key === "body" ? now.body.trimEnd() !== String(want.body).trimEnd() : now[key] !== want[key]));
-  return { state: "done", pull: now, ...(differs.length > 0 ? { check: "differs" as const, differs } : { check: "confirmed" as const }) };
-}
-
-/**
- * Changes its title and text from `from` to `to`, where it is ours and they are still as `from`: already as `to`, it is
- * done and nothing is written (`already`); neither, someone else changed it, and nothing is written (`detail` says
- * which). Taking an update back is the same, the other way round. `from`, where not known yet (an update's first
- * try), is what is read: kept by `keep` before anything is written. The guard is asked after that, just before writing.
- */
-export async function editPull(held: Held, ours: Ours, number: number, to: { title: string; body: string }, from: { title: string; body: string } | undefined, keep: (from: { title: string; body: string }) => Promise<void>, guard: Guard): Promise<Outcome> {
-  const now = await readPull(held, ours.repo, number);
-  if (!isFacts(now)) return now;
-  const why = whyNot(now, ours);
-  if (why) return { state: "refused", why, pull: now };
-  const same = (one: { title: string; body: string }) => one.title === now.title && one.body.trimEnd() === now.body.trimEnd();
-  if (same(to)) return { state: "done", pull: now, already: true, check: "confirmed" };
-  const before = from ?? { title: now.title, body: now.body };
-  if (!from) await keep(before);
-  if (!same(before)) return { state: "refused", why: "changed", pull: now, detail: [before.title !== now.title ? "title" : "", before.body.trimEnd() !== now.body.trimEnd() ? "body" : ""].filter(Boolean).join(" and ") };
-  if (!(await guard())) return { state: "stopped" };
-  let answer: Response;
+/** Asks GitHub to change its title and text, or to close it. */
+export async function patchPull(held: Held, repo: string, number: number, change: { title: string; body: string } | { state: "closed" }): Promise<Wrote> {
   try {
-    answer = await api(held, `/repos/${ours.repo}/pulls/${number}`, { method: "PATCH", body: JSON.stringify({ title: to.title, body: to.body }) });
+    return await wroteOf(await api(held, `/repos/${repo}/pulls/${number}`, { method: "PATCH", body: JSON.stringify(change) }));
   } catch {
-    return { state: "unknown", sent: true };
+    return { state: "unknown" };
   }
-  if (!answer.ok) return writeRefused(answer.status);
-  return readBack(held, ours.repo, now, { title: to.title, body: to.body });
 }
 
-/**
- * Marks it ready for review (`draft` false), or back to a draft (true), where it is ours: already so, it is done and
- * nothing is written (`already`). GitHub does this only through its GraphQL API. The guard is asked just before writing.
- */
-export async function setDraft(held: Held, ours: Ours, number: number, draft: boolean, guard: Guard): Promise<Outcome> {
-  const now = await readPull(held, ours.repo, number);
-  if (!isFacts(now)) return now;
-  const why = whyNot(now, ours);
-  if (why) return { state: "refused", why, pull: now };
-  if (now.draft === draft) return { state: "done", pull: now, already: true, check: "confirmed" };
-  if (!(await guard())) return { state: "stopped" };
+/** Asks GitHub to mark it ready for review, or back to a draft: only through its GraphQL API. */
+export async function draftPull(held: Held, nodeId: string, draft: boolean): Promise<Wrote> {
   const mutation = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
-  let answer: Response;
   try {
-    answer = await api(held, "/graphql", { method: "POST", body: JSON.stringify({ query: `mutation($id: ID!) { ${mutation}(input: { pullRequestId: $id }) { pullRequest { isDraft } } }`, variables: { id: now.node_id } }) });
+    const answer = await api(held, "/graphql", { method: "POST", body: JSON.stringify({ query: `mutation($id: ID!) { ${mutation}(input: { pullRequestId: $id }) { pullRequest { isDraft } } }`, variables: { id: nodeId } }) });
+    if (!answer.ok) return await wroteOf(answer);
+    const said = (await answer.json().catch(() => null)) as { errors?: unknown[] } | null;
+    if (!said) return { state: "unknown" };
+    // (GraphQL says what went wrong beside a 200: an error there is a refusal outright, nothing done.)
+    return Array.isArray(said.errors) && said.errors.length > 0 ? { state: "failed" } : { state: "accepted" };
   } catch {
-    return { state: "unknown", sent: true };
+    return { state: "unknown" };
   }
-  if (!answer.ok) return writeRefused(answer.status);
-  const said = (await answer.json().catch(() => null)) as { errors?: unknown[] } | null;
-  // (GraphQL says what went wrong beside a 200: an error there is a refusal outright, nothing done.)
-  if (!said) return { state: "unknown", sent: true };
-  if (Array.isArray(said.errors) && said.errors.length > 0) return { state: "failed" };
-  return readBack(held, ours.repo, now, { draft });
-}
-
-/** Takes back its opening: closes it, where it is ours (already closed, it is done; merged, or changed by someone else, it is not touched). The guard is asked just before writing. */
-export async function closePull(held: Held, ours: Ours, number: number, guard: Guard): Promise<Outcome> {
-  const now = await readPull(held, ours.repo, number);
-  if (!isFacts(now)) return now;
-  const why = whyNot(now, ours);
-  if (why === "closed") return { state: "done", pull: now, already: true, check: "confirmed" };
-  if (why) return { state: "refused", why, pull: now };
-  if (!(await guard())) return { state: "stopped" };
-  let answer: Response;
-  try {
-    answer = await api(held, `/repos/${ours.repo}/pulls/${number}`, { method: "PATCH", body: JSON.stringify({ state: "closed" }) });
-  } catch {
-    return { state: "unknown", sent: true };
-  }
-  if (!answer.ok) return writeRefused(answer.status);
-  return readBack(held, ours.repo, now, { state: "closed" });
 }

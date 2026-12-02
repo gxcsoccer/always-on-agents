@@ -1336,7 +1336,7 @@ export class TaskSandbox extends DurableObject<Env> {
       answer = await grant.pullEdit(of, `edit:${state.id}:${crypto.randomUUID()}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where });
     }
     if (answer.state === "done") {
-      const read = answer.check === "differs" ? ` GitHub took it, but read back just after, its ${answer.differs?.join(" and ") || "state"} was not as written (someone changed it just then): say so; it is not something to take back from here.` : answer.check === "unconfirmed" ? " GitHub took it, but it could not be read back just after to see it so: say that it is not confirmed." : "";
+      const read = answer.check === "differs" ? ` GitHub took it, but read back just after, its ${answer.differs?.join(" and ") || "state"} was not as written (someone changed it just then): say so; it is not something to take back from here.` : answer.check === "unconfirmed" ? " GitHub took it, but it could not be read back just after: say that it is not confirmed yet." : "";
       const note = `${asked.act === "open" ? (answer.already ? "It was opened before, from this work; it is that one." : "Opened as a draft, in the name of the person who asked.") : answer.already ? "It was already so; nothing was changed." : "Changed, in the name of the person who asked."}${read} Give its link in what you answer; the person can mark it ready, or take back what was done, by asking.`;
       return { status: asked.act === "open" && !answer.already ? 201 : 200, body: { number: answer.number, html_url: answer.url, ...(asked.act === "open" ? { draft: true } : {}), note } };
     }

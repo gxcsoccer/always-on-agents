@@ -4,7 +4,8 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { bodyOf, bodyWith, branchHead, closePull, createPull, editPull, findOurs, type Ours, setDraft, whyNot } from "../src/connectors/github-pulls";
+import { forward, TRANSITIONS } from "../src/connectors/github-grant";
+import { bodyOf, bodyWith, branchHead, differences, draftPull, factsOf, fromBranch, judge, type Ours, owned, patchPull, postPull, readPull, stateOf, whyNot } from "../src/connectors/github-pulls";
 
 const REPO = "acme/core";
 const BRANCH = "agent/t1-fix-login";
@@ -99,194 +100,81 @@ describe("the text it is opened with", () => {
   it("ends with where it came from and its mark, naming nothing that made it; and what was asked is read back out of it", () => {
     const text = bodyWith("Fixes the login page.\n", MARK);
     expect(text).toBe(`Fixes the login page.\n\n---\nOpened as a draft from a conversation, at its author's request.\n${MARK}`);
-    expect(text).not.toMatch(/cli_|bot|app_id/i);
     expect(bodyOf(text, MARK)).toBe("Fixes the login page.");
     expect(bodyOf("written by hand", MARK)).toBe("written by hand");
   });
 });
 
-describe("opening it", () => {
-  it("opens it as a draft from the work's branch, whatever was asked, and reads it back", async () => {
-    const done = await createPull(held, ours(), "Fix login", bodyWith("Fixes it.", MARK), yes);
-    expect(done).toMatchObject({ state: "done", check: "confirmed", pull: { number: 41, draft: true, head: { ref: BRANCH, sha: A } } });
-    expect(done).not.toHaveProperty("differs");
-    expect(world.writes).toEqual([{ method: "POST", path: "/repos/acme/core/pulls", body: { title: "Fix login", body: bodyWith("Fixes it.", MARK), head: BRANCH, base: "main", draft: true } }]);
+describe("the one confirmation, for every way a step is looked at again", () => {
+  const facts = (more: Partial<Pull> = {}) => factsOf(describedAs({ number: 41, title: "Fix login", body: bodyWith("Fixes it.", MARK), state: "open", merged: false, draft: true, user: ME, head: { ref: BRANCH, sha: A, repo: REPO }, base: "main", ...more }))!;
+  const planned = stateOf(facts());
+
+  it("is confirmed only where the whole of what was planned is so: title, text, draft, open or closed, base; at a head the work pushed", () => {
+    expect(judge(facts(), ours(), planned, undefined, false)).toBe("confirmed");
+    for (const more of [{ title: "Other" }, { body: bodyWith("Other.", MARK) }, { draft: false }, { state: "closed" as const }, { base: "release" }]) expect(judge(facts(more), ours(), planned, undefined, false)).toBe("differs");
+    // Not the work's at all (another's, unmarked, another head): differs, whatever it says.
+    expect(judge(facts({ user: 9 }), ours(), planned, undefined, false)).toBe("differs");
+    expect(judge(facts({ head: { ref: BRANCH, sha: C, repo: REPO } }), ours(), planned, undefined, false)).toBe("differs");
+    expect(owned(facts({ head: { ref: BRANCH, sha: C, repo: REPO } }), ours())).toBe("moved");
   });
 
-  it("says where what was read back is not what was written (someone changed it just then)", async () => {
-    world.afterWrite = (pull) => (pull.title = "Someone else's title");
-    expect(await createPull(held, ours(), "Fix login", bodyWith("Fixes it.", MARK), yes)).toMatchObject({ state: "done", check: "differs", differs: ["title"] });
+  it("takes one seen as it was before for not written only once the write can no longer land; until then it is not known", () => {
+    const before = stateOf(facts({ title: "Before" }));
+    expect(judge(facts({ title: "Before" }), ours(), planned, before, true)).toBeUndefined();
+    expect(judge(facts({ title: "Before" }), ours(), planned, before, false)).toBe("not_written");
+    // Neither before nor as planned: differs.
+    expect(judge(facts({ title: "Third" }), ours(), planned, before, false)).toBe("differs");
+    expect(differences(stateOf(facts({ title: "Third" })), planned)).toEqual(["title"]);
   });
+});
 
-  it("is not known where no answer came back; and is found again, by its mark, as the one opened, and opened only once", async () => {
-    world.dropAnswers = 1;
-    expect(await createPull(held, ours(), "Fix login", bodyWith("Fixes it.", MARK), yes)).toEqual({ state: "unknown", sent: true });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "done", already: true, pull: { number: 41 } });
-    expect(world.writes.filter((each) => each.method === "POST")).toHaveLength(1);
+describe("the moves a step makes, and no others", () => {
+  it("is the table, all of it", () => {
+    expect(TRANSITIONS).toEqual({
+      planned: ["maybe_sent", "refused", "confirmed"],
+      maybe_sent: ["confirmed", "differs", "unconfirmed", "refused"],
+      unconfirmed: ["confirmed", "differs", "refused"],
+      confirmed: [],
+      differs: [],
+      refused: [],
+    });
+    const logs = Object.keys(TRANSITIONS) as (keyof typeof TRANSITIONS)[];
+    for (const from of logs) for (const to of logs) expect(forward(from, to)).toBe(from === to || TRANSITIONS[from].includes(to));
+    // Never back to planned, never out of an end.
+    expect(forward("maybe_sent", "planned")).toBe(false);
+    expect(forward("unconfirmed", "maybe_sent")).toBe(false);
+    expect(forward("refused", "confirmed")).toBe(false);
+    expect(forward("differs", "confirmed")).toBe(false);
   });
+});
 
-  it("finds nothing of its own where there is nothing; GitHub's refusal is said with GitHub's words", async () => {
-    expect(await findOurs(held, ours())).toBe("none");
+describe("what GitHub says to each write, before anything is read back", () => {
+  it("is taken, refused outright, or not known", async () => {
+    expect(await postPull(held, ours(), { title: "Fix login", body: bodyWith("Fixes it.", MARK), draft: true, state: "open", base: "main" })).toMatchObject({ state: "accepted", pull: { number: 41, draft: true } });
+    expect(world.writes.at(-1)).toEqual({ method: "POST", path: "/repos/acme/core/pulls", body: { title: "Fix login", body: bodyWith("Fixes it.", MARK), head: BRANCH, base: "main", draft: true } });
     world.createAnswer = () => Response.json({ message: "Validation Failed", errors: [{ message: "No commits between main and agent/t1-fix-login" }] }, { status: 422 });
-    expect(await createPull(held, ours(), "Fix login", bodyWith("Fixes it.", MARK), yes)).toEqual({ state: "refused", why: "not_accepted", detail: "Validation Failed; No commits between main and agent/t1-fix-login" });
+    expect(await postPull(held, ours(), { title: "x", body: "y", draft: true, state: "open", base: "main" })).toEqual({ state: "refused", why: "not_accepted", detail: "Validation Failed; No commits between main and agent/t1-fix-login" });
+    world.createAnswer = undefined;
+    world.dropAnswers = 1;
+    expect(await patchPull(held, REPO, 41, { title: "t", body: "b" })).toEqual({ state: "unknown" });
+    expect(await draftPull(held, "PR_41", false)).toEqual({ state: "accepted" });
+    expect(world.writes.at(-1)!.body.query).toContain("markPullRequestReadyForReview");
+    expect(await draftPull(held, "PR_nothing", true)).toEqual({ state: "failed" });
   });
 
-  it("takes back as its own only one that is ours by every count; any other is not taken, and why is said", async () => {
-    // Opened by someone else (another account), with the mark copied: not ours.
-    there({ user: 9 });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "author" });
-    world.pulls = [];
-    // The same head, into another base.
-    there({ base: "release" });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "base" });
-    world.pulls = [];
-    there({ state: "closed" });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "closed" });
-    world.pulls = [];
-    there({ state: "closed", merged: true });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "merged" });
-    world.pulls = [];
-    // The branch pushed to by someone else since the work pushed it.
-    there({ head: { ref: BRANCH, sha: C, repo: REPO } });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "moved" });
-    world.pulls = [];
-    // Another opening's (another mark): not this one; and one is open from the branch, so none is opened beside it.
+  it("finds the one carrying the line's mark, and any other open from the branch", async () => {
+    expect(await fromBranch(held, ours())).toEqual({});
     there({ body: "by hand" });
-    expect(await findOurs(held, ours())).toMatchObject({ state: "refused", why: "taken", pull: { number: 41 } });
-    // Ours by every count: that one.
-    world.pulls = [];
-    there();
-    expect(await findOurs(held, ours())).toMatchObject({ state: "done", already: true, pull: { number: 41 } });
-  });
-});
-
-describe("one rule of what is ours, for every step after", () => {
-  it("is by who opened it, its mark, its branch, its base, that it is open, and that its head is a commit the work pushed", () => {
-    const facts = { number: 1, url: "u", node_id: "n", state: "open" as const, merged: false, draft: true, title: "t", body: bodyWith("x", MARK), author: ME, head: { repo: REPO, ref: BRANCH, sha: A }, base: "main" };
-    expect(whyNot(facts, ours())).toBeUndefined();
-    expect(whyNot({ ...facts, head: { ...facts.head, sha: B } }, ours({ heads: [A, B] }))).toBeUndefined();
-    expect(whyNot({ ...facts, head: { ...facts.head, sha: B } }, ours())).toBe("moved");
-    expect(whyNot({ ...facts, head: { ...facts.head, repo: "fork/core" } }, ours())).toBe("branch");
-  });
-});
-
-describe("updating it", () => {
-  const to = { title: "Fix login (v2)", body: bodyWith("Fixes it, and the redirect.", MARK) };
-
-  it("reads first, keeps what it was, writes, and reads back", async () => {
-    const pull = there();
-    const kept: unknown[] = [];
-    expect(await editPull(held, ours(), pull.number, to, undefined, async (from) => void kept.push(from), yes)).toMatchObject({ state: "done", pull: { title: "Fix login (v2)" } });
-    expect(kept).toEqual([{ title: "Fix login", body: bodyWith("Fixes the login page.", MARK) }]);
-    expect(world.writes).toEqual([{ method: "PATCH", path: `/repos/acme/core/pulls/${pull.number}`, body: to }]);
+    expect(await fromBranch(held, ours())).toMatchObject({ other: { number: 41 } });
+    there({ state: "closed" });
+    expect(await fromBranch(held, ours())).toMatchObject({ marked: { number: 42, state: "closed" }, other: { number: 41 } });
+    expect(await readPull(held, REPO, 42)).toMatchObject({ number: 42 });
+    expect(await readPull(held, REPO, 99)).toBe("unknown");
+    expect(whyNot((await readPull(held, REPO, 42)) as any, ours())).toBe("closed");
   });
 
-  it("tried again: already as asked, nothing is written; as it was, it is written; anything else, someone changed it, and nothing is", async () => {
-    const pull = there();
-    const from = { title: pull.title, body: pull.body };
-    const keep = async () => {};
-    pull.title = to.title;
-    pull.body = to.body;
-    expect(await editPull(held, ours(), pull.number, to, from, keep, yes)).toMatchObject({ state: "done", already: true });
-    pull.title = from.title;
-    pull.body = from.body;
-    expect(await editPull(held, ours(), pull.number, to, from, keep, yes)).toMatchObject({ state: "done" });
-    pull.title = "A maintainer's title";
-    pull.body = to.body;
-    expect(await editPull(held, ours(), pull.number, { title: "Again", body: to.body }, to, keep, yes)).toMatchObject({ state: "refused", why: "changed", detail: "title" });
-    expect(pull.title).toBe("A maintainer's title");
-  });
-
-  it("is not done where it is not ours any more: its base changed, someone pushed to it, it was closed", async () => {
-    const keep = async () => {};
-    const rebased = there({ base: "release" });
-    expect(await editPull(held, ours(), rebased.number, to, undefined, keep, yes)).toMatchObject({ state: "refused", why: "base" });
-    const pushed = there({ head: { ref: BRANCH, sha: C, repo: REPO } });
-    expect(await editPull(held, ours(), pushed.number, to, undefined, keep, yes)).toMatchObject({ state: "refused", why: "moved" });
-    const closed = there({ state: "closed" });
-    expect(await editPull(held, ours(), closed.number, to, undefined, keep, yes)).toMatchObject({ state: "refused", why: "closed" });
-    expect(world.writes).toEqual([]);
-  });
-
-  it("taken back is the same the other way round: written back only from what was written", async () => {
-    const pull = there();
-    const from = { title: pull.title, body: pull.body };
-    await editPull(held, ours(), pull.number, to, undefined, async () => {}, yes);
-    expect(await editPull(held, ours(), pull.number, from, to, async () => {}, yes)).toMatchObject({ state: "done" });
-    expect(pull.title).toBe("Fix login");
-    // Changed since by a maintainer: not taken back over what they wrote.
-    await editPull(held, ours(), pull.number, to, undefined, async () => {}, yes);
-    pull.body = bodyWith("A maintainer rewrote this.", MARK);
-    expect(await editPull(held, ours(), pull.number, from, to, async () => {}, yes)).toMatchObject({ state: "refused", why: "changed", detail: "body" });
-    expect(pull.body).toBe(bodyWith("A maintainer rewrote this.", MARK));
-  });
-});
-
-describe("marking it ready, and back to a draft", () => {
-  it("marks it ready where it is ours, and back to a draft as its taking back; already so, nothing is asked", async () => {
-    const pull = there();
-    expect(await setDraft(held, ours(), pull.number, false, yes)).toMatchObject({ state: "done", pull: { draft: false } });
-    expect(world.writes.at(-1)).toMatchObject({ method: "POST", path: "/graphql", body: { query: expect.stringContaining("markPullRequestReadyForReview"), variables: { id: `PR_${pull.number}` } } });
-    expect(await setDraft(held, ours(), pull.number, false, yes)).toMatchObject({ state: "done", already: true });
-    expect(await setDraft(held, ours(), pull.number, true, yes)).toMatchObject({ state: "done", pull: { draft: true } });
-    expect(world.writes.at(-1)!.body.query).toContain("convertPullRequestToDraft");
-    expect(world.writes).toHaveLength(2);
-  });
-
-  it("is not done where someone else pushed to it", async () => {
-    const pull = there({ head: { ref: BRANCH, sha: C, repo: REPO } });
-    expect(await setDraft(held, ours(), pull.number, false, yes)).toMatchObject({ state: "refused", why: "moved" });
-    expect(world.writes).toEqual([]);
-  });
-});
-
-describe("taking back its opening", () => {
-  it("closes it where it is ours; closed already, it is done", async () => {
-    const pull = there();
-    expect(await closePull(held, ours(), pull.number, yes)).toMatchObject({ state: "done", pull: { state: "closed" } });
-    expect(await closePull(held, ours(), pull.number, yes)).toMatchObject({ state: "done", already: true });
-    expect(world.writes).toHaveLength(1);
-  });
-
-  it("leaves it open where a maintainer has pushed a commit of their own to it, though the title and text are as they were", async () => {
-    const pull = there({ head: { ref: BRANCH, sha: C, repo: REPO } });
-    expect(await closePull(held, ours(), pull.number, yes)).toMatchObject({ state: "refused", why: "moved" });
-    expect(pull.state).toBe("open");
-    // Merged: never closed.
-    const merged = there({ state: "closed", merged: true });
-    expect(await closePull(held, ours(), merged.number, yes)).toMatchObject({ state: "refused", why: "merged" });
-  });
-});
-
-describe("where a branch is", () => {
-  it("is the commit GitHub says; none where there is no such branch", async () => {
+  it("says where a branch is: the commit GitHub says; none where there is no such branch", async () => {
     expect(await branchHead(held, REPO, BRANCH)).toBe(A);
     expect(await branchHead(held, REPO, "agent/nothing")).toBeNull();
-  });
-});
-
-describe("the check just before writing, and what is read back", () => {
-  it("writes nothing where the check made just before writing fails, after every read", async () => {
-    const pull = there();
-    const no = async () => false;
-    expect(await createPull(held, ours(), "Fix login", bodyWith("Fixes it.", MARK), no)).toEqual({ state: "stopped" });
-    expect(await editPull(held, ours(), pull.number, { title: "x", body: bodyWith("y", MARK) }, undefined, async () => {}, no)).toEqual({ state: "stopped" });
-    expect(await setDraft(held, ours(), pull.number, false, no)).toEqual({ state: "stopped" });
-    expect(await closePull(held, ours(), pull.number, no)).toEqual({ state: "stopped" });
-    expect(world.writes).toEqual([]);
-  });
-
-  it("asks the check after what it was is kept, and only then writes", async () => {
-    const pull = there();
-    const order: string[] = [];
-    await editPull(held, ours(), pull.number, { title: "x", body: bodyWith("y", MARK) }, undefined, async () => void order.push("kept"), async () => (order.push("checked"), true));
-    expect(order).toEqual(["kept", "checked"]);
-    expect(world.writes).toHaveLength(1);
-  });
-
-  it("does not say a write is confirmed where it could not be read back", async () => {
-    const pull = there();
-    world.afterWrite = (written) => void world.pulls.splice(world.pulls.indexOf(written), 1);
-    expect(await closePull(held, ours(), pull.number, yes)).toMatchObject({ state: "done", check: "unconfirmed" });
   });
 });
