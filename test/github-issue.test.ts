@@ -4464,6 +4464,58 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         });
       });
 
+      describe("asked again after its record was let go (review of 316174e)", () => {
+        /** Its time long past: the next step begun lets its record go. */
+        const expire = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) =>
+          runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => {
+            for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (find(each)) await state.storage.put(key, { ...each, created_at: 1, deadline: 1 });
+          });
+        const gone = async (person: ReturnType<typeof someone>, call: string) => runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => (await state.storage.get(`op:${call}`)) === undefined);
+
+        it("a taking back that found nothing is that answer still: nothing written, nothing done since taken back", async () => {
+          const { ann, work } = await ready();
+          world.afterPullWrite = (pull) => {
+            world.afterPullWrite = undefined;
+            pull.title = "Maintainer correction";
+          };
+          await work.open();
+          expect((await undoBy(ann, "call_old_empty")).state).toBe("nothing_left");
+          await expire(ann, (row) => row.kind === "pull_undo");
+          expect((await work.edit(500, { title: "Next title", body: "Next description" })).status).toBe(200);
+          expect(await gone(ann, "call_old_empty")).toBe(true);
+          const writes = world.pullWrites.length;
+          expect((await undoBy(ann, "call_old_empty")).state).toBe("nothing_left");
+          expect({ writes: world.pullWrites.length - writes, title: world.pulls[0].title }).toEqual({ writes: 0, title: "Next title" });
+        });
+
+        it("a taking back that was done is that answer still: the change made since is not taken back", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          await work.edit(500, { title: "A", body: "a" });
+          expect((await undoBy(ann, "call_old_done")).state).toBe("undone");
+          await expire(ann, (row) => row.kind === "pull_undo" || row.kind === "pull_edit");
+          expect((await work.edit(500, { title: "B", body: "b" })).status).toBe(200);
+          expect(await gone(ann, "call_old_done")).toBe(true);
+          const writes = world.pullWrites.length;
+          expect((await undoBy(ann, "call_old_done")).state).toBe("undone");
+          expect({ writes: world.pullWrites.length - writes, title: world.pulls[0].title }).toEqual({ writes: 0, title: "B" });
+        });
+
+        it("a marking ready is that answer still: not marked ready again after it was taken back", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready")).toMatchObject({ state: "done", check: "confirmed" });
+          expect((await undoBy(ann, "call_undo_ready")).state).toBe("undone");
+          await expire(ann, (row) => row.kind === "pull_ready" || row.kind === "pull_undo");
+          expect((await work.edit(500, { title: "C", body: "c" })).status).toBe(200);
+          expect(await gone(ann, "call_old_ready")).toBe(true);
+          const writes = world.pullWrites.length;
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready")).toMatchObject({ state: "done" });
+          expect({ writes: world.pullWrites.length - writes, draft: world.pulls[0].draft }).toEqual({ writes: 0, draft: true });
+        });
+      });
+
       describe("each move of the table, as it is made", () => {
         const editLog = (ann: ReturnType<typeof someone>, title: string) => logOf(ann, (row) => row.kind === "pull_edit" && row.title === title);
 

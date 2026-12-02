@@ -640,6 +640,9 @@ export class GithubGrant extends DurableObject<Env> {
     return this.#onLine(known[1].line, { state: "unknown" }, async () => {
       const key = `op:${call}`;
       const kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<PullAnswer>(call);
+      if (receipt) return receipt;
       const acting = await this.#acting(of);
       if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: acting };
       if ((await this.#reconcile(known[1].line!, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: "unknown" };
@@ -666,6 +669,9 @@ export class GithubGrant extends DurableObject<Env> {
     return this.#onLine(known[1].line, { state: "unknown" }, async () => {
       const key = `op:${call}`;
       const kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<PullAnswer>(call);
+      if (receipt) return receipt;
       const acting = await this.#acting(of);
       if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: acting };
       if ((await this.#reconcile(known[1].line!, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: "unknown" };
@@ -716,6 +722,9 @@ export class GithubGrant extends DurableObject<Env> {
     return this.#onLine(line, { state: "unknown" }, async () => {
       const key = `op:${call}`;
       let kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<UndoAnswer>(call);
+      if (receipt) return receipt;
       const acting = await this.#acting({ generation: known[1].generation, mark: known[1].mark!, account: known[1].account! });
       if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#undoAnswerOf(key) : { state: acting === "later" ? "later" : "changed" };
       if ((await this.#reconcile(line, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#undoAnswerOf(key) : { state: "unknown" };
@@ -924,6 +933,25 @@ export class GithubGrant extends DurableObject<Env> {
     return listed.filter(([, each]) => each.kind === "pull");
   }
 
+  /**
+   * Lets a kept one go. A step of a pull request leaves its receipt, under its call, for good: what it was answered,
+   * in a few dozen bytes (the design's rule of keeping), so that asked again by that call it is still that answer and
+   * nothing is done.
+   */
+  async #letGo(key: string): Promise<void> {
+    const op = await this.ctx.storage.get<Op>(key);
+    if (op && PULL_KINDS.has(op.kind ?? "")) {
+      const { op: _op, ...answer } = op.kind === "pull_undo" ? await this.#undoAnswerOf(key) : { ...(await this.#answerOf(key)), op: undefined };
+      await this.ctx.storage.put(`receipt:${key.slice("op:".length)}`, { kind: op.kind, answer });
+    }
+    await this.ctx.storage.delete(key);
+  }
+
+  /** What a call that was let go was answered, from its receipt. */
+  async #receiptOf<T>(call: string): Promise<T | undefined> {
+    return (await this.ctx.storage.get<{ answer: T }>(`receipt:${call}`))?.answer;
+  }
+
   /** The next place in the order steps of pull requests are begun here. */
   async #nextSeq(): Promise<number> {
     const next = ((await this.ctx.storage.get<number>("seq")) ?? 0) + 1;
@@ -993,13 +1021,17 @@ export class GithubGrant extends DurableObject<Env> {
     const all = listed ?? (await this.#steps());
     const needed = neededBy(all);
     const now = Date.now();
-    // Takings back long done: let go (they are not counted).
-    for (const [key, each] of all) if (undoReceipt(each) && evictable(key, each, now, needed)) await this.ctx.storage.delete(key);
-    const kept = all.filter(([, each]) => !identity(each) && !undoReceipt(each)).sort(([, a], [, b]) => a.created_at - b.created_at);
+    // Steps of pull requests long settled: let go now, each leaving its receipt (so asked again it is still that answer).
+    const left: [string, Op][] = [];
+    for (const [key, each] of all) {
+      if (PULL_KINDS.has(each.kind ?? "") && evictable(key, each, now, needed)) await this.#letGo(key);
+      else left.push([key, each]);
+    }
+    const kept = left.filter(([, each]) => !identity(each) && !undoReceipt(each)).sort(([, a], [, b]) => a.created_at - b.created_at);
     for (let over = kept.length - MAX_OPS + 1; over > 0; over--) {
       const oldest = kept.findIndex(([key, each]) => evictable(key, each, now, needed));
       if (oldest < 0) return false;
-      await this.ctx.storage.delete(kept.splice(oldest, 1)[0][0]);
+      await this.#letGo(kept.splice(oldest, 1)[0][0]);
     }
     return true;
   }
