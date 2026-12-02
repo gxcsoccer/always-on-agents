@@ -526,6 +526,10 @@ export const MIGRATIONS: string[] = [
    CREATE TRIGGER IF NOT EXISTS task_refusals_end AFTER UPDATE OF status, pending ON tasks BEGIN
      DELETE FROM task_refusals WHERE task_id = NEW.id AND (NEW.status != 'needs_input' OR NEW.pending IS NULL OR json_extract(NEW.pending, '$.id') IS NOT task_refusals.question_id);
    END;`,
+  // 57: what a timer was given to do in the name of whoever set it (RFC #228, see delegation.ts), kept with it from when
+  // it was set; and, for work a run of it handed over, which delegation (by its timer and when it was made) it goes by.
+  // (The column is added before it, where it is not there yet: see timerDelegation.)
+  `CREATE TABLE IF NOT EXISTS task_delegation (task_id TEXT PRIMARY KEY, timer_id TEXT NOT NULL, made INTEGER NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -583,7 +587,13 @@ function memberLeftAt(sql: SqlStorage): void {
   if (!has.has("guessed_at")) sql.exec("ALTER TABLE side_chat_members ADD COLUMN guessed_at INTEGER");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt };
+/** A timer's delegation (step 57), where the column is not there yet: a database brought back to an earlier step keeps it. */
+function timerDelegation(sql: SqlStorage): void {
+  const has = new Set((sql.exec("SELECT name FROM pragma_table_info('timers')").toArray() as { name: string }[]).map((each) => each.name));
+  if (!has.has("delegation")) sql.exec("ALTER TABLE timers ADD COLUMN delegation TEXT");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

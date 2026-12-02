@@ -9,6 +9,7 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
+import { type Delegation, delegationOf, firingOf, markOf } from "./delegation";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -156,6 +157,45 @@ export class RunTools {
    * shown now; or another member's, only as the chat connector fetched it when the message arrived. Nothing for a
    * message written in a topic, or one whose only link is to where an exchange began.
    */
+  /**
+   * What a timer set now is given to do in the name of the one person this run acts for by their own messages: the
+   * tools of theirs that may be so given, the things their words in this request (or a message they replied to) name for
+   * those tools, where it was set, and the identifiers of the revisions of the messages it was made from. Nothing where
+   * the run acts for nobody that way, or nothing is named.
+   */
+  #delegation(run: RunRow, at: number): Delegation | undefined {
+    const acting = this.#b.actingFor(run.id);
+    if (!acting || acting.delegated) return undefined;
+    const tools = toolsIn(acting, this.#b.toolsOn).filter((each) => each.delegable !== undefined);
+    const basis = this.#b.requests.basis(run.id);
+    const texts = [...acting.said.map((each) => each.text), ...this.#pointed(basis).map((each) => each.text)];
+    const names = [...new Set(tools.flatMap((each) => each.delegable!.names(texts)))];
+    if (tools.length === 0 || names.length === 0) return undefined;
+    // (The messages it was made from: the person's own, and the ones they replied to that the conversation holds.)
+    const replied = basis.flatMap((event) => {
+      const to = (JSON.parse(event.data ?? "{}") as { replies_to?: unknown }).replies_to;
+      return typeof to === "string" ? this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE json_extract(data, '$.subject') = ? LIMIT 1", to) : [];
+    });
+    const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
+    return {
+      connector: acting.connector,
+      person: acting.person,
+      origin: acting.origin,
+      place,
+      repos: names,
+      tools: tools.map((each) => each.name),
+      actions: ["read", "say"],
+      made_from: [...basis, ...replied].map(markOf).filter((each): each is NonNullable<typeof each> => each !== undefined),
+      created_at: at,
+    };
+  }
+
+  /** The authorisation of whoever set a timer lapsed: said where the timer was set, once for that timer (see delegation.ts). */
+  #lapsed(run: RunRow, timer: string): void {
+    const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+    this.#b.outbox.notify(`delegation:${timer}:delegationLapsed`, run.session_id, null, this.#b.outbox.notice("delegationLapsed", run.session_id), undefined, place ? { target: place } : undefined);
+  }
+
   #pointed(events: InboxRow[]): { text: string; from: number }[] {
     const words: { text: string; from: number }[] = [];
     events.forEach((event, from) => {
@@ -347,7 +387,7 @@ export class RunTools {
         // the person, and the run's own words about the task's result are not to be taken away with it.)
         if (!receipt) this.#b.outside.add(callId);
         // Which tool and for whom. Not its arguments: they can name what the person is reading.
-        this.#s.audit(acting.person, "tool.used", { tool: name, call: key });
+        this.#s.audit(acting.person, "tool.used", { tool: name, call: key, ...(acting.delegated ? { via_timer: acting.delegated.timer } : {}) });
         let waits = false;
         let outcome: string | undefined;
         try {
@@ -364,12 +404,14 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer } } : {}), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
           }
           if (outcome !== undefined) ended(outcome);
+          // (By what a timer was given to do: the person's authorisation lapsed. Said where it was set, once for the timer.)
+          if (acting.delegated && typeof result === "object" && result !== null && (result as { lapsed?: unknown }).lapsed === "authorisation") this.#lapsed(run, acting.delegated.timer);
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
           if (typeof result === "object" && result !== null && "waiting" in result && !isWaiting(result)) return UNUSABLE;
@@ -616,6 +658,12 @@ export class RunTools {
         const asked = this.#b.reminders.asked(run.id);
         const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
         sql.exec("INSERT OR IGNORE INTO timers (id, due_at, every_s, session_key, note, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, due, repeat, session.session_key, note, kept, Date.now());
+        // What it is given to do in the name of the one person this run acts for, where it acts for one by their own words
+        // (not a timer's own run: what such a run sets acts for nobody): see delegation.ts.
+        if (this.#s.rows("SELECT 1 FROM timers WHERE id = ? AND delegation IS NULL", id).length > 0) {
+          const made = this.#delegation(run, Date.now());
+          if (made) sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify(made), id);
+        }
         // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
         // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
         sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
@@ -699,14 +747,17 @@ export class RunTools {
         // (Put together only for a worker that looks: no other is told any of it.)
         const looks = acting !== undefined && worker.prepareStart !== undefined;
         const basis = looks ? this.#b.requests.basis(run.id) : [];
+        // (By what a timer was given to do: what the person named in setting it, and the delegation itself, never paired
+        // with this run's messages, which are the timer's.)
         const actor = acting && looks
           ? {
               person: acting.person,
               connector: acting.connector,
               origin: acting.origin,
               ...(acting.shared ? { shared: true as const } : {}),
-              said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
-              recent: acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])),
+              said: acting.delegated ? [] : acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
+              recent: acting.delegated ? [] : acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at], text: each.text }] : [])),
+              ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made } } : {}),
             }
           : undefined;
         // Made again for a request that waited: for the person it was kept for, and only while what
@@ -720,6 +771,10 @@ export class RunTools {
               ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, undefined, undefined, attach)
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
+          // (Not read, from a run a timer started that acts for nobody because the timer was set before timers kept who
+          // set them: said so, so that it can be set again.)
+          const old = firingOf(this.#b.requests.basis(run.id));
+          if (old && !acting && !delegationOf(this.#s, old) && err instanceof Error && err.message.includes("这次未能读取")) throw new Error(`${err.message} This reminder was set before reminders could read as whoever set them; it has to be set again for that.`);
           // Made again for a request that waited, and whether what it waited for still holds could not be found out
           // just now: the request goes back to waiting as it was, and is taken up again by itself. Nothing is said.
           if (!(err instanceof NotKnownYet) || !carried || this.#b.requests.continuationOf(run.id)?.id !== key) throw err;
@@ -732,6 +787,11 @@ export class RunTools {
         // again, by itself, once what it waits for holds.
         if ("waiting" in started) {
           if (!acting) throw new Error("this cannot be started yet, and there is nobody here it could wait for; nothing was handed over");
+          // (By what a timer was given to do: nobody is asked from a timer to authorise anything. Said once.)
+          if (acting.delegated) {
+            this.#lapsed(run, acting.delegated.timer);
+            return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was handed over, and they are not asked from here. They have to authorise again themselves, and then ask again" };
+          }
           // (Told to wait again while being carried on: only as the request this very run still carries.)
           if (carried && (this.#b.requests.continuationOf(run.id)?.id !== key || this.#b.requests.continuationOf(run.id)?.status !== "resuming")) throw new Error("what this was waiting as has ended; nothing was handed over");
           // (What it named to attach is kept as it named it, by ref and nothing more: whether each may be had is
@@ -840,7 +900,9 @@ export function unheard(store: BrainStore, sessionKey: string, person: string): 
   return store.rows<InboxRow>("SELECT * FROM inbox WHERE status = 'pending' AND kind = 'message' AND session_key = ? AND json_extract(principal, '$.kind') = 'human' AND json_extract(principal, '$.id') = ? ORDER BY id LIMIT 1", sessionKey, person)[0];
 }
 
-export function toolsIn(acting: Pick<Acting, "connector" | "shared"> & { said?: { data: Record<string, unknown> }[] }, toolsOf: (connector: string) => ConnectorTool[]): ConnectorTool[] {
+export function toolsIn(acting: Pick<Acting, "connector" | "shared" | "delegated"> & { said?: { data: Record<string, unknown> }[] }, toolsOf: (connector: string) => ConnectorTool[]): ConnectorTool[] {
+  // By what a timer was given to do in the person's name: the tools it was given, of those that may be so given, and no other.
+  if (acting.delegated) return toolsOf(acting.connector).filter((each) => each.delegable !== undefined && acting.delegated!.tools.includes(each.name));
   // An optional tool: only where every message the run acts on was marked, as it arrived, as one it is offered for.
   const offered = (name: string) => acting.said !== undefined && acting.said.length > 0 && acting.said.every((each) => Array.isArray(each.data.offered) && each.data.offered.includes(name));
   // Where several people talk: a tool that says it may be used there. One that is there for

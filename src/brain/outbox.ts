@@ -68,6 +68,12 @@ const NOTICES = {
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
   tomorrow: { en: "I have reached today's usage limit here and will pick this up tomorrow.", zh: "我今天的用量已经用完，明天接着处理。" },
   failed: { en: "Something went wrong on my side and I could not finish handling that. Please try again.", zh: "我这边出了问题，没能处理完。请再试一次。" },
+  // What a timer could not do as whoever set it, and why: once for each timer and reason (see delegation.ts).
+  delegationGone: { en: "This time I did not use the authorisation of whoever set this reminder: they are no longer in this chat.", zh: "这次没有使用设置这个提醒的人的授权：他已经不在这个群里。" },
+  delegationOutside: { en: "This time I did not use the authorisation of whoever set this reminder: this chat now has people from outside the organisation in it.", zh: "这次没有使用设置这个提醒的人的授权：这个群现在有组织外的成员。" },
+  delegationWithdrawn: { en: "This time I did not use the authorisation of whoever set this reminder: what they said in setting it was taken back or changed.", zh: "这次没有使用设置这个提醒的人的授权：设置提醒时说的话已经被撤回或修改。" },
+  delegationUnknown: { en: "This time I did not use the authorisation of whoever set this reminder: it could not be confirmed just now.", zh: "这次没有使用设置这个提醒的人的授权：暂时无法确认。" },
+  delegationLapsed: { en: "The GitHub authorisation of whoever set this reminder has lapsed; they have to authorise again themselves and then ask again.", zh: "设置这个提醒的人的 GitHub 授权已经失效，需要本人重新授权后再说一次。" },
 } as const;
 /** How often a way in is tried before it is given up. */
 const MAX_INVITE_ATTEMPTS = 3;

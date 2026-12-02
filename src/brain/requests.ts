@@ -125,7 +125,17 @@ export interface RequestsHost {
 
 /** The one person a run acts for, and their own messages it rests on. */
 /** `shared` is set where the conversation is one several people share: only tools that say they may be used there are. */
-export type Acting = { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[] };
+export type Acting = {
+  connector: string;
+  person: string;
+  origin: Record<string, string>;
+  shared?: true;
+  said: Said[];
+  recent: Said[];
+  recentIds: number[];
+  /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
+  delegated?: { timer: string; made: number; names: string[]; tools: string[] };
+};
 
 /** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
 export const HAND_OVER = "hand_over";

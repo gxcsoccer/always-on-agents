@@ -21,6 +21,7 @@ import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRev
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
+import { standsInChat } from "../connectors/feishu-docs";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
@@ -147,6 +148,8 @@ export class BrainAgent extends DurableObject<Env> {
       listening: () => this.#side.listening(),
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
+      // (Through the chat connector a person was verified in: only Feishu's chats are places several people talk here.)
+      standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       reminders: this.#reminders,
       toolsOf,
       toolsOn: (connector: string) => toolsOn(this.env, connector),
@@ -670,13 +673,15 @@ export class BrainAgent extends DurableObject<Env> {
       // (By when it last was due, not by when it was set: one set long ago that has only now fired
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
       // And not while a firing of it is still to be taken up, however late it fired.
-      this.#store.sql.exec("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed'))", old, old);
+      // (Nor one whose delegation work handed over by it still goes by, while that work is unfinished: see delegation.ts.)
+      this.#store.sql.exec("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT d.timer_id FROM task_delegation d JOIN tasks t ON t.id = d.task_id WHERE t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')) AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed'))", old, old);
       this.#store.sql.exec("DELETE FROM task_events WHERE at < ?", old);
       this.#store.sql.exec("DELETE FROM tasks WHERE status IN ('succeeded', 'failed', 'lost', 'cancelled') AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM task_bounds WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_follows WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_handed WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_refusals WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_delegation WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_queued WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_releases WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
@@ -777,6 +782,11 @@ export class BrainAgent extends DurableObject<Env> {
     this.#watch.opened(dest, item);
     await this.#wakeBy(Date.now());
     return { ok: true };
+  }
+
+  /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
+  async delegationLive(taskId: string): Promise<boolean> {
+    return this.#tasks.delegationLive(taskId);
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */

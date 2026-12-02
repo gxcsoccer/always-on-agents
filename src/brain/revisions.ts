@@ -67,10 +67,7 @@ export class Revisions {
   standing(event: InboxRow): "stands" | "changed" | "deleted" | "withdrawn" {
     const data = event.data ? (JSON.parse(event.data) as { subject?: string; revision?: number; holder?: string }) : {};
     if (!data.subject) return "stands";
-    const current = this.#s.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", data.subject)[0];
-    if (current?.deleted) return "deleted";
-    if (current && current.holder === NOT_FOR_THE_AGENT && current.revision > (data.revision ?? 0)) return "withdrawn";
-    return current && current.revision === data.revision && current.holder !== "" && current.holder === data.holder ? "stands" : "changed";
+    return standingOfMark(this.#s, { subject: data.subject, revision: data.revision ?? 0, holder: data.holder ?? "" });
   }
 
   /**
@@ -139,4 +136,16 @@ export class Revisions {
       if (standing) this.revise(subject, standing.revision, standing.deleted, standing.holder);
     }
   }
+}
+
+/**
+ * Whether what a message said, known by its revision's identifiers (as kept with it, or with something made from it),
+ * still stands, says something else now, or is gone: by what is kept of each subject's revisions, which outlasts the
+ * message's own record.
+ */
+export function standingOfMark(store: BrainStore, mark: { subject: string; revision: number; holder: string }): "stands" | "changed" | "deleted" | "withdrawn" {
+  const current = store.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
+  if (current?.deleted) return "deleted";
+  if (current && current.holder === NOT_FOR_THE_AGENT && current.revision > mark.revision) return "withdrawn";
+  return current && current.revision === mark.revision && current.holder !== "" && current.holder === mark.holder ? "stands" : "changed";
 }

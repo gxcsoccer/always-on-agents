@@ -29,6 +29,8 @@ export interface Actor {
   /** What they wrote in the messages this was asked in, and shortly before: each with the message it is of. */
   said: { ref: number; text: string }[];
   recent: { ref: number; text: string }[];
+  /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
+  delegated?: { names: string[]; timer: string; made: number };
 }
 
 /**
@@ -89,6 +91,11 @@ export interface Work {
    * worker says (by refusing) if what it left can no longer be had.
    */
   continue_from?: string;
+  /**
+   * Handed over by what a timer was given to do in someone's name (RFC #228): the only repositories it may be on, read
+   * and never written; and whether that delegation still stands as of this start.
+   */
+  delegation?: { names: string[]; live: boolean };
   /**
    * How far the tenant lets this piece of work go: how long it may run and how often it may ask
    * the model. Fixed as the work is handed over; a worker that has such bounds of its own goes

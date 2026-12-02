@@ -7,6 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { delegationOf, delegationStands } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -326,9 +327,19 @@ export class Tasks implements Wakes {
   }
 
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
-  #lendOf(taskId: string): { lend?: unknown } {
+  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
-    return kept === undefined ? {} : { lend: JSON.parse(kept) as unknown };
+    // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    const d = by ? delegationOf(this.#s, by.timer_id) : undefined;
+    const delegation = by ? { names: d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" } : undefined;
+    return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+  }
+
+  /** Whether the delegation work was handed over by (see delegation.ts) still stands: true for work that goes by none. */
+  delegationLive(taskId: string): boolean {
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
   /**
@@ -345,7 +356,8 @@ export class Tasks implements Wakes {
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
     // as whoever makes it again established from what they wrote.
-    const asked = () => (asker !== undefined ? [asker] : [...new Set(this.#b.deciders(run.id).map((p) => p.id))]);
+    // (By what a timer was given to do in someone's name: that person, as the delegation has it; see delegation.ts.)
+    const asked = () => (asker !== undefined ? [asker] : actor?.delegated ? [actor.person] : [...new Set(this.#b.deciders(run.id).map((p) => p.id))]);
 
     // The row is written before anything is started. A retry of this tool call finds it by op_id
     // and continues with the same task id, so a lost response can never start a second task.
@@ -547,6 +559,9 @@ export class Tasks implements Wakes {
         this.#a.write(id, looked, from);
         this.#s.sql.exec("INSERT OR IGNORE INTO task_bounds (task_id, bounds) VALUES (?, ?)", id, JSON.stringify({ lifetime_ms: this.#limits().task_minutes * 60_000, model_calls: this.#limits().task_model_calls }));
         workIs(this.#s, { id, worker: WORKER, sessionKey, person: requestedBy }, "open");
+        // Handed over by what a timer was given to do: which delegation it goes by, asked of at every start of it and at
+        // every use of what was lent it (see #lendOf, delegationLive).
+        if (actor?.delegated) this.#s.sql.exec("INSERT OR IGNORE INTO task_delegation (task_id, timer_id, made) VALUES (?, ?, ?)", id, actor.delegated.timer, actor.delegated.made);
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.
         // (Kept apart from who the task is credited to. Handed over in a run a person's words started, it is that
         // person's or nobody's. Handed over in a run that a timer's firing or a task's end started, nobody wrote and it is
