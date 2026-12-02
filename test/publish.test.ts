@@ -26,6 +26,19 @@ describe("what sandbox work may push to (docs/design/draft-prs.zh-CN.md)", () =>
   it("is read back as it was kept, and a kept plan that says something else of it is not taken", () => {
     const kept = JSON.parse(JSON.stringify(planFor(["https://github.com/acme/core"], ["acme/core"], undefined, ["acme/core"])));
     expect(publishes(readPlan(kept, ["acme/core"]), "acme/core")).toBe("person");
-    expect(publishes(readPlan({ repos: { "acme/core": { by: "person", publish: "yes" } }, push: false }, ["acme/core"]), "acme/core")).toBeUndefined();
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "person", publish: "yes" } } }, ["acme/core"]), "acme/core")).toBeUndefined();
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "tenant", right: "repo", publish: "yes" } } }, ["acme/core"]), "acme/core")).toBeUndefined();
+  });
+
+  it("is decided for each repository by itself, the tenant's one too; and a plan kept before that is read as it meant (push on the plan: the tenant's one repository)", () => {
+    // Kept as it is decided now: for each.
+    expect(planFor(["https://github.com/acme/core"], [], "repo")).toEqual({ repos: { "acme/core": { by: "tenant", right: "repo", publish: true } } });
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "tenant", right: "repo" } } }, ["acme/core"]), "acme/core")).toBeUndefined();
+    // Kept before: push on the plan says it of the tenant's one repository, and of nothing else.
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "tenant", right: "link:v1" } }, push: true }, ["acme/core"]), "acme/core")).toBe("tenant");
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "tenant", right: "link:v1", publish: true } }, push: false }, ["acme/core"]), "acme/core")).toBeUndefined();
+    expect(publishes(readPlan({ repos: { "acme/core": { by: "person", publish: true } }, push: false }, ["acme/core"]), "acme/core")).toBe("person");
+    // Several under a tenant's right, kept with push: none (each reads as anyone would).
+    expect(readPlan({ repos: { "acme/core": { by: "tenant", right: "repo" }, "acme/site": { by: "tenant", right: "repo" } }, push: true }, [])).toEqual({ repos: { "acme/core": { by: "anyone" }, "acme/site": { by: "anyone" } } });
   });
 });
