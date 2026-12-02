@@ -942,7 +942,8 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
   };
 }
 
-
+/** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */
+export const watchedName = (repository: unknown): string => String(repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
 /**
  * Asked for in a group chat, outright, by someone there: that the chat watch a repository for new issues and pull
  * requests, or stop. An act: not where the run has read outside text. The repository is the one the person named
@@ -951,7 +952,7 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
 export const githubWatchRepo: ConnectorTool = {
   name: "github_watch_repo",
   description:
-    "For a group chat: when someone here asks for exactly that, naming the repository (owner/name), sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), and of their updates in working hours (new comments, state changes such as closed, merged or reopened, review requests and reviews), or stops it (\"别再提醒了\"). The system says each one here itself, as it happens: you do not, and you set no timer for it. This is for each new thing or update as it comes; a summary or digest at set times (\"每天早上汇总一下这个仓库的动态\") is a timer instead (set_timer). kinds: which of the two, null for both. updates: which kinds of update to be told of, of comment, state, review (\"评论不用提醒\" leaves comment out; [] for none); null keeps what is set, and a new watch is told of all three. Calling it again with only updates changes just that. To say what this chat watches, use list_repo_watches.",
+    "For a group chat: when someone here asks to be told of new issues or pull requests in a repository (owner/name), or of their updates, also as part of a larger request, sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), and of their updates in working hours (new comments, state changes such as closed, merged or reopened, review requests and reviews), or stops it (\"别再提醒了\"). The system says each one here itself, as it happens: you do not, and you set no timer for it. This is for each new thing or update as it comes; a summary or digest at set times (\"每天早上汇总一下这个仓库的动态\") is a timer instead (set_timer). kinds: which of the two, null for both. updates: which kinds of update to be told of, of comment, state, review (\"评论不用提醒\" leaves comment out; [] for none); null keeps what is set, and a new watch is told of all three. Calling it again with only updates changes just that. To say what this chat watches, use list_repo_watches. An update names the people it asks something of, and the system tries, from what it can see, not to repeat what this chat was already told; it cannot be sure to know everything already talked about here. A newly opened one is told as it is opened, at any hour, in the system's own words, even where someone here already raised it. Where they asked for more than this does, set this part and say what it does not do; but where what it does not do is a condition they set (no repeats of what was already raised here, nothing at certain times), ask first, saying that limit: a notice once sent cannot be taken back by stopping the watch.",
   effect: "act",
   optional: true,
   shared: true,
@@ -963,7 +964,7 @@ export const githubWatchRepo: ConnectorTool = {
   },
   run: async (context, args) => {
     const { env, scope, origin } = context;
-    const name = String(args.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+    const name = watchedName(args.repository);
     const app = await registry(env).feishuApp(origin.app_id ?? "");
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };

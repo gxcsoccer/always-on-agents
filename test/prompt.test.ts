@@ -33,3 +33,27 @@ describe("what the model is told of the place its messages are shown in", () => 
     expect(shows(chat, at({}, "no-such"))).toBeUndefined();
   });
 });
+
+describe("a request only part of which can be done", () => {
+  it("is told to do that part and say what was left, both in the guidance and in a tool's own words", async () => {
+    const { githubWatchRepo } = await import("../src/connectors/github-watch");
+    // The guidance for someone waiting: the part that can be done is done, and what was not is said, with why.
+    const waiting = buildInstructions(parts());
+    expect(waiting).toMatch(/only part of what they ask can be done[^\n]*do that part/);
+    expect(waiting).toMatch(/what you did not do and why/);
+    // Asking first only where the part alone would go against what they want.
+    expect(waiting).toMatch(/Ask first instead only where doing that part alone would go against what they want/);
+    // Whatever the tool: a condition they set that the part would break, past taking back, is asked first too.
+    expect(waiting).toMatch(/would break a condition they set[^\n]*stopping it afterwards does not take back/);
+    // A tool's description does not keep it to requests that are exactly what it does.
+    expect(githubWatchRepo.description).not.toMatch(/exactly that/);
+    expect(githubWatchRepo.description).toMatch(/part of a larger request/);
+    // And keeps the exception: a condition the part alone cannot keep, where a notice once sent cannot be taken back, is asked first.
+    expect(githubWatchRepo.description).toMatch(/condition they set[^"]*ask first, saying that limit/);
+    // And says what it leaves undone now that updates are told: a newly opened one at any hour, even where already raised.
+    expect(githubWatchRepo.description).toMatch(/A newly opened one is told as it is opened, at any hour[^"]*already raised it/);
+    // And promises no more than it does: what was talked about here is not surely left out of updates.
+    expect(githubWatchRepo.description).toMatch(/cannot be sure to know everything already talked about here/);
+    expect(githubWatchRepo.description).not.toMatch(/leaves out what this chat was already told or said/);
+  });
+});
