@@ -7,7 +7,8 @@
  * for a repository they named themselves. What is read is said where it was asked, and only while
  * what it was read under stands (see `identified`, and readHolds in github-grant.ts).
  */
-import { scopeName } from "../events";
+import { type Scope, scopeName } from "../events";
+import type { Env } from "../env";
 import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
@@ -170,6 +171,46 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
   return "say what to read: search, issue or file";
 }
 
+/**
+ * How a repository would be read in a place, by what that place can read it with, asked now (RFC #236): as anyone (it is
+ * public); under this chat's link to it; not here at all (the chat is linked to it otherwise); or only with someone's own
+ * authorisation. "undetermined" where that cannot be found out just now: never taken as any of the others. The one
+ * answer for a read here, a reminder being set, and work being handed over.
+ */
+export type ReadingIdentity =
+  | { kind: "public"; repository: Awaited<ReturnType<typeof repositoryOf>> }
+  | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number } }
+  | { kind: "chat-elsewhere"; repository: Awaited<ReturnType<typeof repositoryOf>> }
+  | { kind: "personal"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown"> }
+  | { kind: "undetermined"; step: string };
+
+export async function readingIdentity(env: Env, scope: Scope, repo: string): Promise<ReadingIdentity> {
+  // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
+  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
+  if (repository === "unknown") return { kind: "undetermined", step: "repository" };
+  // One anyone may read: read as anyone, whoever asks, wherever.
+  const open =
+    repository !== "not_connected"
+      ? !repository.private
+      : await (async () => {
+          const probe = await readWith(undefined, [`/repos/${repo}`]);
+          if (probe === "unreachable") return "later" as const;
+          const [answer] = probe;
+          if (answer.status === 200) return (answer.body as { private?: unknown } | null)?.private === false;
+          return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
+        })();
+  if (open === "later") return { kind: "undetermined", step: "public probe" };
+  if (open) return { kind: "public", repository };
+  // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
+  if (scope.kind === "chat" && repository !== "not_connected") {
+    const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
+    if (link === "unknown") return { kind: "undetermined", step: "chat link" };
+    if (link === "no") return { kind: "chat-elsewhere", repository };
+    if (typeof link === "object") return { kind: "chat-bound", repository, link };
+  }
+  return { kind: "personal", repository };
+}
+
 async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope, origin } = context;
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
@@ -183,31 +224,17 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
 
-  // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
-  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-  if (repository === "unknown") return later("repository");
-  // One anyone may read: read as anyone, whoever asks, wherever.
-  const open =
-    repository !== "not_connected"
-      ? !repository.private
-      : await (async () => {
-          const probe = await readWith(undefined, [`/repos/${repo}`]);
-          if (probe === "unreachable") return "later" as const;
-          const [answer] = probe;
-          if (answer.status === 200) return (answer.body as { private?: unknown } | null)?.private === false;
-          return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
-        })();
-  if (open === "later") return later("public probe");
-  if (open) {
+  // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
+  const identity = await readingIdentity(env, scope, repo);
+  if (identity.kind === "undetermined") return later(identity.step);
+  if (identity.kind === "public") {
     if (delegationOver()) return refuse("delegation over");
     const answers = await readWith(undefined, paths);
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
-  // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
-  if (scope.kind === "chat" && repository !== "not_connected") {
-    const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-    if (link === "unknown") return later("chat link");
-    if (link === "no") return refuse("chat link elsewhere");
+  if (identity.kind === "chat-elsewhere") return refuse("chat link elsewhere");
+  if (identity.kind === "chat-bound") {
+    const { link, repository } = identity;
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
@@ -220,6 +247,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   // Otherwise as the person who asked, with their own authorisation: in their private chat, or in a chat that is the
   // organisation's own now; for a repository they named themselves (and that message is what this rests on).
+  const repository = identity.kind === "personal" ? identity.repository : "not_connected";
   // (By what a timer was given to do in someone's name: their own authorisation only for what was confirmed in setting it
   // (RFC #236). What anyone may read, or what this chat is linked to, is read as above, within the place it was set.)
   if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };

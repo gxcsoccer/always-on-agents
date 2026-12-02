@@ -121,8 +121,12 @@ const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
  * those rests on, as it was taken. Kept under `key` (`anchors:<run>`, `task_anchors:<task>`); nothing kept: nothing to
  * go by, and so it stands. The one test for every use of an anchor (see docs/design/repo-resolved-by-model.zh-CN.md).
  */
-export function anchorsStand(store: BrainStore, key: string): boolean {
-  const kept = JSON.parse(store.meta(key) ?? "[]") as { marks: Mark[] }[];
+export function anchorsStand(store: BrainStore, key: string, missing: "stands" | "gone" = "stands"): boolean {
+  // (Where something says it went by what is kept under the key, and nothing is kept there any more: that is not taken
+  // as standing (a guard asks so).)
+  const raw = store.meta(key);
+  if (raw === undefined) return missing === "stands";
+  const kept = JSON.parse(raw) as { marks: Mark[] }[];
   return kept.every((each) => each.marks.every((mark) => standingOfMark(store, mark) === "stands"));
 }
 
@@ -146,7 +150,14 @@ export function anchorsInUse(store: BrainStore): string[] {
   const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (And one being tried by a run, before it is gone by: see historyFor.)
   const trying = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchor_try:' || r.id WHERE m.key LIKE 'anchor_try:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: [JSON.parse(row.value)] })));
-  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying])];
+  // (And what is still to go out on what a run or work went by: held until it has gone, or is given up.)
+  const going = store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) =>
+    (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => {
+      const key = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1];
+      return key ? of(JSON.stringify({ anchors: JSON.parse(store.meta(key) ?? "[]") })) : [];
+    }),
+  );
+  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...going])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */

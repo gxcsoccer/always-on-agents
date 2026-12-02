@@ -6917,8 +6917,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
 
   it("review g: reports a recalled reminder when its start-time reconciliation learns it was recalled", async () => {
     const { group } = await member("oc_review_notice");
-    model.replies([sets(undefined, undefined, [PUBLIC])], [say("")]);
-    await group.says(`每天帮我盯着 ${PUBLIC} 的 issue`);
+    model.replies([sets()], [say("")]);
+    // (One read in her name: what anyone may read goes into no delegation.)
+    await group.says(`每天帮我盯着 ${PRIVATE} 的 issue`);
     await wake(group.stub);
     const made = JSON.parse(await delegationOf(group.stub));
     const subject = made.made_from[0].subject;
@@ -7291,10 +7292,56 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_anchors:%'")).toEqual([]);
       });
 
+      it("holds what is still to go out on what a run went by, after the run, until it has gone; and sends nothing on what is no longer kept", async () => {
+        const { group } = await member("oc_use_pending");
+        vi.useFakeTimers({ now: Date.now() - 3 * DAY, toFake: ["Date"] });
+        let said: string;
+        try {
+          model.replies(...done("好"));
+          said = await group.says(`我们最近在看 ${PRIVATE}`);
+        } finally {
+          vi.useRealTimers();
+        }
+        const subject = `feishu:message:${said!.replace("om_", "om_oc_use_pending_")}`;
+        const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_use_pending" });
+        model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), ...done("读到了"));
+        await group.says("总结下今天的 issue");
+        const run = (await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'anchors:%' LIMIT 1"))[0].key.slice("anchors:".length);
+        // Its words let go; the run over; a reply of it still to go out (held back for now).
+        await rowsOf(group.stub, "UPDATE inbox SET text = NULL WHERE source_id = ?", said!.replace("om_", "om_oc_use_pending_"));
+        await rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT 'still-to-go', ?, '读到了', 'pending', ?, ?, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", run, Date.now(), Date.now() + DAY, JSON.stringify([{ connector: "brain", condition: `anchors|anchors:${run}`, generation: 0 }]));
+        const resettle = async (seq: number) => {
+          await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: seq }));
+          await wake(group.stub);
+        };
+        await resettle(9_200);
+        expect(await registry().holdersOf(subject)).toEqual([scope]);
+        // Gone out: let go.
+        await rowsOf(group.stub, "UPDATE outbox SET status = 'sent' WHERE idem = 'still-to-go'");
+        await resettle(9_201);
+        expect(await registry().holdersOf(subject)).toEqual([]);
+        // Something to go out on what is no longer kept at all: not sent.
+        await rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT 'on-nothing', 'gone-run', '读到了', 'pending', ?, 0, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", Date.now(), JSON.stringify([{ connector: "brain", condition: "anchors|anchors:gone-run", generation: 0 }]));
+        await wake(group.stub);
+        expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'on-nothing'"))[0].status).not.toBe("sent");
+      });
+
+      it("hands over, from a reminder's run, work on one anyone may read, read as anyone, as a read would be", async () => {
+        const { group } = await member("oc_use_sandbox_public");
+        model.replies([sets()], [say("")]);
+        await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+        model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+        await fire(group.stub);
+        const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+        expect(task).toBeDefined();
+        const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+        expect(starts.at(-1)?.args.plan).toMatchObject({ repos: { [PUBLIC]: { by: "anyone" } }, push: false });
+      });
+
       it("sets a reminder that also reads one anyone may read, without asking anyone about that one", async () => {
         const { group } = await member("oc_use_public");
         model.replies([sets("看看", 86_400, [PRIVATE, PUBLIC])], [say("")]);
-        await group.says(`每天看下 ${PRIVATE} 的 issue，顺便也看看公开的那个`);
+        await group.says(`每天看下 ${PRIVATE} 的 issue，顺便也看看 ${PUBLIC}`);
         expect(toolOutputs()[0]).toMatchObject({ ok: true });
         expect(JSON.parse(await delegationOf(group.stub)).repos).toEqual([PRIVATE]);
       });

@@ -167,7 +167,9 @@ export const sandboxWorker: Worker = {
     if (work.delegation) {
       if (!work.delegation.live) return notStarted("the reminder this was handed over from was called off, or what it was set with was taken back or changed; nothing was started");
       const names = work.delegation.names.map((each) => each.toLowerCase());
-      const beyond = Object.keys(plan.repos).filter((each) => !names.includes(each));
+      // (Only what would be read in their name has to be among what they named (RFC #236): what anyone may read is read as
+      // anyone, and what this chat is linked to under the link, within the place, as a read is.)
+      const beyond = Object.entries(plan.repos).filter(([repo, source]) => source.by === "person" && !names.includes(repo)).map(([repo]) => repo);
       if (beyond.length > 0) return notStarted(`whoever set this reminder did not name ${beyond.join(", ")} in setting it, so nothing is read there in their name; nothing was started`);
       const kept = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map((each) => repositoryNamed(each)).filter(Boolean) : [];
       if (kept.some((each) => !names.includes(each))) return notStarted("what that earlier piece of work left holds repositories whoever set this reminder did not name in setting it, so it is not gone on from in their name; hand this over as something new on what they named");

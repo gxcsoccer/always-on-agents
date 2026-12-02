@@ -1121,7 +1121,7 @@ export class Requests implements Wakes {
         // (What was gone by, by repositories taken as someone's (RFC #236): every message it rests on, as taken.)
         const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);
         if (kept) {
-          if (!anchorsStand(this.#s, kept[1])) return "what it went by, a repository taken as someone's, no longer stands";
+          if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";
           continue;
         }
         const named = /^delegation\|(.+)\|(\d+)$/.exec(each.condition);

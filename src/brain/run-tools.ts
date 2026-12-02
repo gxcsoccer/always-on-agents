@@ -11,8 +11,8 @@ import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type Anchor, type Judgement, judgeIntent, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
-import { anyoneReads, reposOf } from "../connectors/github-lend";
-import { linkedNow } from "../connectors/github-app";
+import { reposOf } from "../connectors/github-lend";
+import { readingIdentity } from "../connectors/github-read";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
@@ -233,22 +233,25 @@ export class RunTools {
         unconfirmed.push(repo);
         continue;
       }
+      // How it would be read here, first (see readingIdentity): only what needs someone's own authorisation goes into
+      // what is read in their name; what anyone may read, or this chat is linked to, needs nobody's word.
+      const identity = await readingIdentity(this.#b.env, this.#s.scope(), repo);
+      if (identity.kind === "undetermined") {
+        later = true;
+        continue;
+      }
+      if (identity.kind === "public" || identity.kind === "chat-bound") continue;
+      if (identity.kind === "chat-elsewhere") {
+        unconfirmed.push(repo);
+        continue;
+      }
       if (acting && !acting.delegated && said.some((text) => reposIn(text).includes(repo))) {
         names.push(repo);
         continue;
       }
       const anchor = acting && !acting.delegated ? await historyFor(acting, repo) : undefined;
-      if (anchor && anchor !== "later") {
-        names.push(repo);
-        anchors.push(anchor);
-        continue;
-      }
-      // (What anyone may read, or what this chat is linked to, needs nobody's word: read within the place, as anyone or
-      // under the link, when it fires. Not taken into what is read in anyone's name.)
-      if ((await anyoneReads(repo)) === true) continue;
-      const link = this.#s.scope().kind === "chat" ? await linkedNow(this.#b.env, this.#s.scopeName(), repo).catch(() => "unknown" as const) : "none";
-      if (typeof link === "object") continue;
-      if (anchor === "later" || link === "unknown") later = true;
+      if (anchor === "later") later = true;
+      else if (anchor) (names.push(repo), anchors.push(anchor));
       else unconfirmed.push(repo);
     }
     return { names, anchors, unconfirmed, ...(later ? { later: true as const } : {}) };
@@ -943,7 +946,7 @@ export class RunTools {
           if (options.link_chat === true) return found;
           const writes = Array.isArray(options.publish) ? (options.publish as unknown[]).map((each) => String(each).replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()) : [];
           for (const repo of reposOf(options)) {
-            if (writes.includes(repo) || said.some((text) => reposIn(text).includes(repo)) || (await anyoneReads(repo)) === true) continue;
+            if (writes.includes(repo) || said.some((text) => reposIn(text).includes(repo)) || (await readingIdentity(this.#b.env, this.#s.scope(), repo)).kind !== "personal") continue;
             const anchor = await historyFor(acting, repo);
             if (anchor && anchor !== "later") found.push(anchor);
           }
@@ -954,9 +957,9 @@ export class RunTools {
         // is not handed over; said where it was set, once, in fixed words, as for a read (RFC #236).)
         if (acting?.delegated) {
           for (const repo of reposOf(options)) {
-            if (acting.delegated.names.includes(repo) || (await anyoneReads(repo)) === true) continue;
-            const link = this.#s.scope().kind === "chat" ? await linkedNow(this.#b.env, this.#s.scopeName(), repo).catch(() => "unknown" as const) : "none";
-            if (typeof link === "object" || link === "unknown") continue;
+            if (acting.delegated.names.includes(repo)) continue;
+            // (By how it would be read here: only what needs their own authorisation is held to what they named.)
+            if ((await readingIdentity(this.#b.env, this.#s.scope(), repo)).kind !== "personal") continue;
             sayOnScope(this.#s, this.#b.outbox, run.session_id, acting.delegated.timer, "timerOutOfScope");
             throw new Error("This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and that is not one of them; nothing was handed over. The system has said so where it was set: do not repeat it.");
           }
