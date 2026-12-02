@@ -9,7 +9,7 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks, tellOnce, usedWell } from "./delegation";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -195,7 +195,7 @@ export class RunTools {
   /** The authorisation of whoever set a timer lapsed: said where the timer was set, once for that timer (see delegation.ts). */
   #lapsed(run: RunRow, timer: string): void {
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
-    this.#b.outbox.notify(`delegation:${timer}:delegationLapsed`, run.session_id, null, this.#b.outbox.notice("delegationLapsed", run.session_id), undefined, place ? { target: place } : undefined);
+    this.#b.outbox.notify(tellOnce(this.#s, timer, "lapse", "delegationLapsed"), run.session_id, null, this.#b.outbox.notice("delegationLapsed", run.session_id), undefined, place ? { target: place } : undefined);
   }
 
   #pointed(events: InboxRow[]): { text: string; from: number }[] {
@@ -414,6 +414,8 @@ export class RunTools {
           if (outcome !== undefined) ended(outcome);
           // (By what a timer was given to do: the person's authorisation lapsed. Said where it was set, once for the timer.)
           if (acting.delegated && typeof result === "object" && result !== null && (result as { lapsed?: unknown }).lapsed === "authorisation") this.#lapsed(run, acting.delegated.timer);
+          // (Read well on it: a lapse said before may be said once again, should it lapse again.)
+          else if (acting.delegated && outcome === "read") usedWell(this.#s, acting.delegated.timer, "lapse");
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
           if (typeof result === "object" && result !== null && "waiting" in result && !isWaiting(result)) return UNUSABLE;
@@ -738,6 +740,8 @@ export class RunTools {
         // Said before anything is started: a worker the Brain starts does not take a waiting request's place.
         if (replaces !== null) throw new Error(`the worker "${name}" cannot take the place of a request that waits; if the person no longer wants that one, call it off first, then hand this over`);
         if (continueFrom !== null && !worker.goes_on) throw new Error(`the worker "${name}" cannot go on with an earlier piece of work; hand this over as something new, and say in the brief what it follows`);
+        // (A chat is not linked to a repository from a reminder: that is for someone in it to ask for themselves.)
+        if (this.#b.actingFor(run.id)?.delegated && options.link_chat === true) throw new Error("the chat is not linked from a reminder: linking it to a repository is for someone in it to ask for themselves; nothing was handed over");
         // Only its own options go to it: another worker's, left null, are not its business nor part of its record.
         const own = Object.fromEntries(Object.entries(options).filter(([key]) => key in (worker.options ?? {})));
         // What is to follow it in the person's name: only what this run may do in their name
@@ -794,8 +798,10 @@ export class RunTools {
         // again, by itself, once what it waits for holds.
         if ("waiting" in started) {
           if (!acting) throw new Error("this cannot be started yet, and there is nobody here it could wait for; nothing was handed over");
-          // (By what a timer was given to do: nobody is asked from a timer to authorise anything. Said once.)
+          // (By what a timer was given to do: nobody is asked from a timer to do anything. Where it is their
+          // authorisation it waits on, that it lapsed is said, once; anything else is said to be not done from a reminder.)
           if (acting.delegated) {
+            if (started.waiting.on !== "authorisation") return { error: "this cannot be done from a reminder: it waits on something someone has to do; nothing was handed over" };
             this.#lapsed(run, acting.delegated.timer);
             return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was handed over, and they are not asked from here. They have to authorise again themselves, and then ask again" };
           }

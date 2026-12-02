@@ -76,3 +76,21 @@ export function markOf(event: InboxRow): Mark | undefined {
 export function noteMarks(store: BrainStore, marks: Mark[]): void {
   for (const mark of marks) store.sql.exec("INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 0, ?)", mark.subject, mark.revision, mark.holder);
 }
+
+/**
+ * The name a reason given about a timer's delegation is said under, once (see Outbox.notify): kept, and said once again
+ * only after the delegation was used well since it was last said (see usedWell). `kind`: reasons found as a run starts,
+ * or the setter's authorisation lapsing as it is used.
+ */
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string {
+  const epoch = Number(store.meta(`delegation_epoch:${timer}:${kind}`) ?? 0);
+  store.setMeta(`delegation_told:${timer}:${kind}`, "1");
+  return `delegation:${timer}:${why}:${kind}:${epoch}`;
+}
+
+/** The delegation was used well (a run started on it; something read on it): a reason said before may be said once again. */
+export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse"): void {
+  if (store.meta(`delegation_told:${timer}:${kind}`) === undefined) return;
+  store.setMeta(`delegation_epoch:${timer}:${kind}`, String(Number(store.meta(`delegation_epoch:${timer}:${kind}`) ?? 0) + 1));
+  store.sql.exec("DELETE FROM meta WHERE key = ?", `delegation_told:${timer}:${kind}`);
+}
