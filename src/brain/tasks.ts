@@ -7,7 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
-import { delegationOf, delegationStands } from "./delegation";
+import { delegationOf, delegationStands, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -363,6 +363,14 @@ export class Tasks implements Wakes {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
+  }
+
+  /**
+   * That a person's own authorisation, lent to work under the delegation it names, was just used: a token was taken for
+   * it. A lapse met after this is said again (see usedWell); work on what needs no one's authorisation says nothing here.
+   */
+  delegationUsed(taskId: string, expected: { timer: string; made: number }): void {
+    if (this.delegationLive(taskId, expected)) usedWell(this.#s, expected.timer, "lapse");
   }
 
   /**

@@ -546,7 +546,10 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
   if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
-  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  const token = await env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  // (Under a delegation, a token taken is the person's authorisation used: a lapse after it is said again.)
+  if (token !== undefined && lend.delegation !== undefined) await env.BRAIN.getByName(task.brain).delegationUsed(task.id, lend.delegation).catch(() => undefined);
+  return token;
 }
 
 /**

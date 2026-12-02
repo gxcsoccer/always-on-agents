@@ -800,6 +800,11 @@ export class BrainAgent extends DurableObject<Env> {
     return this.#tasks.delegationLive(taskId, expected);
   }
 
+  /** That a person's authorisation lent under a delegation was used (see Tasks.delegationUsed). */
+  async delegationUsed(taskId: string, expected: { timer: string; made: number }): Promise<void> {
+    this.#tasks.delegationUsed(taskId, expected);
+  }
+
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */
   async watchState(dest: Dest, notice: WatchNotice): Promise<{ ok: true }> {
     this.#watch.state(dest, notice);

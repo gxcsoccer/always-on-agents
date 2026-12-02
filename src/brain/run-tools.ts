@@ -75,6 +75,12 @@ export interface RunToolsHost {
   readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen" | "guardOf" | "guardsOf" | "stands">;
 }
 
+/**
+ * Given with a lapse met under a delegation (see #lapsed): the place it was set in is told by the system, in fixed words,
+ * once; the model is told so, and that it is not to say it again.
+ */
+const LAPSE_TOLD = "The place this reminder was set in has already been told this by the system, in fixed words: do not say it again, in any words, and ask nobody to authorise anything. Say nothing more of it.";
+
 export class RunTools {
   readonly #s: BrainStore;
   readonly #b: RunToolsHost;
@@ -420,16 +426,19 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" } } : {}), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live", used: () => usedWell(this.#s, acting.delegated!.timer, "lapse") } } : {}), ...this.#answering(run, acting, carried !== undefined), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
           }
           if (outcome !== undefined) ended(outcome);
           // (By what a timer was given to do: the person's authorisation lapsed. Said where it was set, once for the timer.)
-          if (acting.delegated && typeof result === "object" && result !== null && (result as { lapsed?: unknown }).lapsed === "authorisation") this.#lapsed(run, acting.delegated.timer);
-          // (Read well on it: a lapse said before may be said once again, should it lapse again.)
-          else if (acting.delegated && outcome === "read") usedWell(this.#s, acting.delegated.timer, "lapse");
+          // (The model is told it was said, so it says nothing of it itself.)
+          if (acting.delegated && typeof result === "object" && result !== null && (result as { lapsed?: unknown }).lapsed === "authorisation") {
+            this.#lapsed(run, acting.delegated.timer);
+            const { lapsed: _, ...rest } = result as Record<string, unknown>;
+            result = { ...rest, error: `${typeof rest.error === "string" ? rest.error : "the authorisation of whoever set this reminder has lapsed"}. ${LAPSE_TOLD}` };
+          }
           // A tool that says it waits and does not say it whole has not answered: what it gave is
           // not passed on (it can name the way in), nothing is kept, and nothing else is changed.
           if (typeof result === "object" && result !== null && "waiting" in result && !isWaiting(result)) return UNUSABLE;
@@ -816,7 +825,7 @@ export class RunTools {
           if (acting.delegated) {
             if (started.waiting.on !== "authorisation") return { error: "this cannot be done from a reminder: it waits on something someone has to do; nothing was handed over" };
             this.#lapsed(run, acting.delegated.timer);
-            return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was handed over, and they are not asked from here. They have to authorise again themselves, and then ask again" };
+            return { error: `the GitHub authorisation of whoever set this reminder has lapsed; nothing was handed over. ${LAPSE_TOLD}` };
           }
           // (Told to wait again while being carried on: only as the request this very run still carries.)
           if (carried && (this.#b.requests.continuationOf(run.id)?.id !== key || this.#b.requests.continuationOf(run.id)?.status !== "resuming")) throw new Error("what this was waiting as has ended; nothing was handed over");

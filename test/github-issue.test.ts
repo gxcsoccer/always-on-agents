@@ -6572,6 +6572,99 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(group.heard().join("\\n")).not.toMatch(/暂时无法确认|could not be confirmed just now/);
   });
 
+  it("review g: a successful personally bound handoff rearms the next lapse notice", async () => {
+    const { ann, group } = await member("oc_review_work_cycle");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const hand = () => model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    const notices = () => group.heard().filter(each => /授权已经失效|has lapsed/.test(each)).length;
+    await (await ann.grant()).drop(ann.account);
+    hand(); await fire(group.stub);
+    expect(notices()).toBe(1);
+    await authorised(ann);
+    hand(); await fire(group.stub);
+    const started = await rowsOf(group.stub, "SELECT t.id, b.record FROM tasks t JOIN task_lends b ON t.id=b.task_id");
+    expect(started).toHaveLength(1);
+    expect(JSON.parse(started[0].record).kind).toBe("github-person");
+    // The work uses what was lent it: a token taken with her authorisation (as the sandbox does).
+    expect(await lentToken(env as any, JSON.parse(started[0].record), { id: started[0].id, brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_review_work_cycle" }), repo: PRIVATE })).toMatch(/^ghu_/);
+    model.replies(...done("好"));
+    await group.stub.taskEvent(started[0].id, 1, "result", { text: "检查完成" });
+    await rest(group.stub);
+    expect(await rowsOf(group.stub, "SELECT status FROM tasks WHERE id = ?", started[0].id)).toEqual([{status:"succeeded"}]);
+    await (await ann.grant()).drop(ann.account);
+    hand(); await fire(group.stub);
+    expect(notices()).toBe(2);
+  });
+
+  it("review g: a read of what needs no one's authorisation does not make a lapse be said again", async () => {
+    const { ann, group } = await member("oc_review_public");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 和 ${PUBLIC} 没有关闭的 issue`);
+    await (await ann.grant()).drop(ann.account);
+    const notices = () => group.heard().filter((each) => /授权已经失效|has lapsed/.test(each)).length;
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], [say("")]);
+    await fire(group.stub);
+    expect(notices()).toBe(1);
+    model.replies([reads({ repo: PUBLIC, what: "search", query: "时区" })], [say("")]);
+    await fire(group.stub);
+    expect(toolOutputs(modelCalls.at(-1))[0]).toMatchObject({ total: expect.any(Number) });
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], [say("")]);
+    await fire(group.stub);
+    expect(notices()).toBe(1);
+  });
+
+  it("review g: tells the model the place was told already, in fixed words, so a model following that adds nothing", async () => {
+    const { ann, group } = await member("oc_review_once");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    await (await ann.grant()).drop(ann.account);
+    const hand = () => model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    hand(); await fire(group.stub);
+    const told = JSON.stringify(toolOutputs(modelCalls.at(-1)));
+    expect(told).toMatch(/already been told[^"]*fixed words/);
+    expect(told).toMatch(/do not say it again/);
+    hand(); await fire(group.stub);
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/already been told/);
+    // A read, likewise.
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], [say("")]);
+    await fire(group.stub);
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/already been told/);
+    const fixed = group.heard().filter(each => /授权已经失效|has lapsed/.test(each)).length;
+    expect({ fixed, heard: group.heard().length }).toEqual({ fixed: 1, heard: group.heard().length });
+    expect(group.heard().filter((each) => !/授权已经失效|has lapsed/.test(each) && /授权|authoris/.test(each))).toEqual([]);
+  });
+
+  it("review g: reports a recalled reminder when its start-time reconciliation learns it was recalled", async () => {
+    const { group } = await member("oc_review_notice");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PUBLIC} 的 issue`);
+    await wake(group.stub);
+    const made = JSON.parse(await delegationOf(group.stub));
+    const subject = made.made_from[0].subject;
+    await registry().noteRecalled(subject);
+    await rowsOf(group.stub, "INSERT OR REPLACE INTO meta(key,value) VALUES('holders_sync',?)", JSON.stringify({[subject]:2200}));
+    const real = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    let calls = 0;
+    const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const stub = real(name);
+      return new Proxy(stub, { get: (target, key) => key !== "syncHolders" ? (target as any)[key] : async (...args: unknown[]) => {
+        if (++calls === 1) throw Error("registry is busy");
+        return target.syncHolders(...args);
+      }});
+    });
+    try {
+      model.replies([say("")]);
+      await fire(group.stub);
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(await rowsOf(group.stub,"SELECT deleted FROM revisions WHERE subject=?",subject)).toEqual([{deleted:1}]);
+      expect.soft(await rowsOf(group.stub,"SELECT reason FROM delegation_told WHERE kind='start'")).toContainEqual({reason:"delegationWithdrawn"});
+      expect(await rowsOf(group.stub,"SELECT value FROM meta WHERE key LIKE 'delegated:%'")).toContainEqual({value:"delegationWithdrawn"});
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
     const { group } = await member("oc_timer_old");
     // A timer from before this (no delegation): its run acts for nobody.

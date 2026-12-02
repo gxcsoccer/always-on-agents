@@ -400,7 +400,7 @@ export interface ToolContext {
    * Set where the run acts by what a timer was given to do in the name of whoever set it (RFC #228): what the person
    * named in setting it, the only things that count as named by them; and nobody is asked to authorise anything.
    */
-  delegated?: { names: string[]; timer: string; stands: () => boolean };
+  delegated?: { names: string[]; timer: string; stands: () => boolean; /** The person's own authorisation was just used, and well (see usedWell). */ used?: () => void };
   /**
    * Set when the person's message replies to one of the agent's own answers in this conversation,
    * as it reached them. `source`: the one thing that answer (or every answer replied to) was
