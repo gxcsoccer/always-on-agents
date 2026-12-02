@@ -740,8 +740,10 @@ const scenarios = {
       const told = await f.sent((each) => each.to === chat && /Issues/.test(each.text) && /已通知部署方/.test(each.text) && /最多等 7 天/.test(each.text), 120_000);
       const card = await f.sent((each) => each.to === ops.openId && each.type === "interactive", 120_000);
       // The events are ticked on the App and accepted on the installation; GitHub says so.
-      stood.state.app = { events: ["issues", "pull_request", "issue_comment"], permissions: stood.state.app.permissions };
-      stood.accept(installation, ["issues", "pull_request", "issue_comment"]);
+      // (Every event the watch's kinds need, updates' too: each kind waits on its own event, RFC #231 §10.1 d.)
+      const all = ["issues", "pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"];
+      stood.state.app = { events: all, permissions: stood.state.app.permissions };
+      stood.accept(installation, all);
       const changed = await hook("installation", { action: "new_permissions_accepted", installation: { id: Number(installation) }, sender: { id: 1, login: "e2e-owner" } });
       const started = await f.sent((each) => each.to === chat && /已开始关注/.test(each.text), 120_000);
       const active = await watches();
