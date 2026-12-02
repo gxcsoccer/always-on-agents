@@ -1496,6 +1496,8 @@ export class Runner {
     // point at decides what an answer is shown as written from.
     const leads = rows.some((row) => row.is_user === 1 && (row.item.includes('"_pointed"') || row.item.includes('"_chain"')));
     const acting = (quotedOf.size > 0 || leads) && runId ? this.actingFor(runId) : undefined;
+    // What this run's own messages reply to directly: the only place a proposal's list is given again (design §2 R3).
+    const directNow = runId ? this.#b.requests.basis(runId).flatMap((event) => { const d = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown }; return d.replied_directly === true && typeof d.replies_to === "string" ? [d.replies_to] : []; }) : [];
     // Whose earlier words may be led back to in this run: the person it acts for, where several
     // people talk; in a person's own scope, theirs.
     // (Where the run acts for nobody there, the one person who wrote everything it was started
@@ -1562,10 +1564,12 @@ export class Runner {
           entries.push({ item: { role: "assistant", content: `[The message of yours they are replying to, sent at ${new Date(each.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${each.text}` }, starts: at === 0 && !led });
           // A proposal it carried, for this very person (design §2 R3): its items as they saw them, by number, and how to
           // carry it out, so that nothing of it has to be read again or typed out anew.
-          const items = acting ? this.#s.rows<{ id: string; repo: string; number: number; users: string; teams: string; condition: string }>("SELECT id, repo, number, users, teams, condition FROM proposals WHERE outbox_id = ? AND person = ? ORDER BY seq", each.outbox_id, acting.person) : [];
+          // (Only for this run's own message, replying directly to it: an older turn, or a reply only to where a thread
+          // began, keeps the placeholder.)
+          const items = acting && row.run_id === runId && directNow.length > 0 ? this.#s.rows<{ id: string; repo: string; number: number; users: string; teams: string; condition: string }>(`SELECT id, repo, number, users, teams, condition FROM proposals WHERE outbox_id = ? AND person = ? AND said_subject IN (${directNow.map(() => "?").join(",")}) ORDER BY seq`, each.outbox_id, acting.person, ...directNow) : [];
           if (items.length > 0) {
             const list = items.map((item, n) => `${n + 1}. ${item.repo} #${item.number}: ${[...(JSON.parse(item.users) as string[]), ...(JSON.parse(item.teams) as string[]).map((team) => `@${team}`)].join(", ")}${item.condition === "no_reviewer" ? " (only if it has no reviewer yet)" : ""}`).join("\n");
-            entries.push({ item: { role: "user", content: `[System: that message carried your proposal ${items[0].id}, as they saw it:]\n${list}\n[If their reply accepts it, or keeps only some of it, call github_request_reviewers with from_proposal "${items[0].id}" and the number of each pull request they keep, once each; nothing else is needed. If it does not, do nothing of it.]` }, starts: false });
+            entries.push({ item: { role: "user", content: `[System: that message carried your proposal ${items[0].id}, as they saw it:]\n${list}\n[If their reply accepts it, or keeps only some of it, call github_request_reviewers once for each item they keep, with from_proposal "${items[0].id}" and item set to its number in this list, every other field null: who and under what condition are taken from the proposal. If it does not, do nothing of it.]` }, starts: false });
           }
         });
         // The turn as it is kept, with each message's ref under it. (What it was before that is remembered for as long as this is held: see #withPictures.)

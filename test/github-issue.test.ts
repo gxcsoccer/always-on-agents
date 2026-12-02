@@ -8617,6 +8617,8 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
 
   describe("authorised as a trusted colleague would be (docs/design/writes-like-a-colleague.zh-CN.md)", () => {
     const proposes = (args: Record<string, unknown>, id: string) => requests({ ...args, propose: true }, id);
+    const nulls = { repo: null, number: null, reviewers: null, team_reviewers: null, condition: null, propose: null, from_proposal: null, item: null };
+    const fromProposal = (id: string, item: number, callId?: string) => call("github_request_reviewers", { ...nulls, from_proposal: id, item }, callId);
     const carries = (proposal: string, text = "我建议这样安排：") => call("send_message", { text, proposal });
     const lastSent = () => `om_sent_${world.sent.length}`;
 
@@ -8654,14 +8656,39 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(posts()).toHaveLength(0);
       // From the record: the model is given the proposal's items, and names only it and the number.
       const before = modelCalls.length;
-      model.replies([call("github_request_reviewers", { from_proposal: "proposal_rv_p", number: 5, repo: PRIVATE, reviewers: [], team_reviewers: [], condition: "none" })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
+      model.replies([fromProposal("proposal_rv_p", 1)], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
       await group.replies(proposal, "好");
       const given = JSON.stringify(modelCalls[before]);
       expect(given).toContain("carried your proposal proposal_rv_p");
       expect(given).toContain("1. acme/core #5: bob, carol");
       expect(posts()).toHaveLength(1);
       expect(posts()[0].body).toEqual({ reviewers: ["bob", "carol"], team_reviewers: [] });
+      // Her next message, about something else: the list is not given again.
+      const after = modelCalls.length;
+      model.replies(...done("好的"));
+      await group.says("谢谢");
+      expect(JSON.stringify(modelCalls.slice(after))).not.toContain("carried your proposal");
     });
+
+    it("the same number in two repositories: each item carried out as it was shown, by its number; proposing and carrying out at once is refused (Codex on 3a7f5d6)", async () => {
+      const { ann, group } = await member("oc_col_two");
+      world.repos.set(PUBLIC, { ...world.repos.get(PUBLIC)!, members: [ann.account] });
+      world.rpulls.set(`${PUBLIC}#5`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PUBLIC}:carol`);
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_t1"), proposes({ repo: PUBLIC, reviewers: ["carol"] }, "rv_t2")], [carries("proposal_rv_t1")], [say("")]);
+      await group.says(`给 ${PRIVATE} 和 ${PUBLIC} 的 PR 看看谁合适`);
+      const proposal = lastSent();
+      // Both modes at once: refused before anything.
+      // (Refused before anything is judged.)
+      model.replies([call("github_request_reviewers", { ...nulls, from_proposal: "proposal_rv_t1", item: 1, propose: true })], ...done("不行"));
+      await group.replies(proposal, "确认");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not both");
+      expect(posts()).toHaveLength(0);
+      model.replies([fromProposal("proposal_rv_t1", 1, "rv_one"), fromProposal("proposal_rv_t1", 2, "rv_two")], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("两项都请了"));
+      await group.replies(proposal, "两项都执行");
+      expect(posts().map((each) => [each.path, each.body.reviewers])).toEqual([[`/repos/${PRIVATE}/pulls/5/requested_reviewers`, ["bob"]], [`/repos/${PUBLIC}/pulls/5/requested_reviewers`, ["carol"]]]);
+    });
+
 
     it("a proposal: redrawn under another condition before it is sent; at most 10 a pull request, 20 pull requests (§4)", async () => {
       const { group } = await member("oc_col_limits");

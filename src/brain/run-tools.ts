@@ -624,7 +624,15 @@ export class RunTools {
           const seq = (this.#s.rows<{ n: number | null }>("SELECT MAX(seq) AS n FROM proposals WHERE id = ?", id)[0].n ?? 0) + 1;
           this.#s.sql.exec("INSERT INTO proposals (id, seq, run_id, session_id, repo, repo_id, number, users, teams, condition, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, seq, run.id, run.session_id, item.repo, item.repo_id, item.number, JSON.stringify(item.users), JSON.stringify(item.teams), item.condition, Date.now());
         }
-        return { id, items: this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM proposals WHERE id = ?", id)[0].n };
+        // (Its list, as it will be shown, has to leave room in the one message that carries it: an item that would not fit
+        // is not added, so that what there is can be sent, and another proposed after.)
+        const rows = this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE id = ? ORDER BY seq", id);
+        if (renderProposal(rows, item.repo).length > MAX_MESSAGE_TEXT - 1_000) {
+          if (same) this.#s.sql.exec("UPDATE proposals SET users = ?, teams = ?, condition = ? WHERE id = ? AND seq = ?", same.users, same.teams, same.condition, id, same.seq);
+          else this.#s.sql.exec("DELETE FROM proposals WHERE id = ? AND seq = (SELECT MAX(seq) FROM proposals WHERE id = ?)", id, id);
+          return { error: "this proposal's list would be too long for one message: send it as it is, then propose the rest in another" };
+        }
+        return { id, items: rows.length };
       });
 
     // What a call that writes (RFC #243) goes by: the tuples it may make, the one batch it is in, and whether what they rest

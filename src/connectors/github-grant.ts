@@ -27,7 +27,7 @@ import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-g
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
 import { type Attributed, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
-import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting } from "./types";
+import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting, type WriteTuple } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -2585,7 +2585,7 @@ export const githubRequestReviewers: ConnectorTool = {
   // Not done after a piece of work, nor carried on from one (RFC #243 §2 I8).
   follows: false,
   writes: "request_reviewers",
-  parameters: { repo: { type: "string" }, number: { type: "integer" }, reviewers: { type: "array", items: { type: "string" } }, team_reviewers: { type: "array", items: { type: "string" } }, condition: { type: "string", enum: ["none", "no_reviewer"] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `number` for each pull request they kept (and nothing else: who and under what condition are taken from the proposal as they saw it)." } },
+  parameters: { repo: { type: ["string", "null"] }, number: { type: ["integer", "null"] }, reviewers: { type: ["array", "null"], items: { type: "string" } }, team_reviewers: { type: ["array", "null"], items: { type: "string" } }, condition: { type: ["string", "null"], enum: ["none", "no_reviewer", null] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `item` for each item they kept, every other field null (who, where and under what condition are taken from the proposal as they saw it). Never with propose." }, item: { type: ["integer", "null"], description: "With from_proposal: the item's number in the proposal's list as it was shown." } },
   run: reviewersAct,
 };
 
@@ -2618,15 +2618,19 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   if (context.after) return { error: `this is not done after a piece of work; ${NOTHING_ASKED}` };
   // A proposal they accepted (design §2 R3): what is asked is the item as it was frozen and shown, never retyped.
   let args = given;
-  if (typeof given.from_proposal === "string" && given.from_proposal !== "") {
-    const number = Number(given.number);
+  // The item of the proposal this call carries out, selected whole: nothing of it is looked for again among the rest.
+  let chosen: WriteTuple | undefined;
+  const fromProposal = typeof given.from_proposal === "string" && given.from_proposal !== "";
+  if (fromProposal && given.propose === true) return { error: `a call either proposes or carries out a proposal they accepted, not both; ${NOTHING_ASKED}` };
+  if (fromProposal) {
+    if (!Number.isSafeInteger(given.item) || Number(given.item) < 1) return { error: `say which item of the proposal, by its number in the list; ${NOTHING_ASKED}` };
     const tuples = await context.writeTuples?.("request_reviewers");
     if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
     if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
     if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
-    const item = tuples.find((each) => each.exact && each.from === given.from_proposal && Array.isArray(each.prs) && each.prs.includes(number));
-    if (!item || !item.people) return { error: stoppedHere("that pull request is not an item of the proposal they accepted (or not as they kept it)", "item", !!context.delegated) };
-    args = { repo: item.repo, number, reviewers: item.people.users, team_reviewers: item.people.teams, condition: item.condition };
+    chosen = tuples.find((each) => each.exact && each.from === given.from_proposal && each.item === Number(given.item));
+    if (!chosen || !chosen.people || !Array.isArray(chosen.prs)) return { error: stoppedHere("that is not an item of the proposal they accepted (or not one they kept)", "item", !!context.delegated) };
+    args = { repo: chosen.repo, number: chosen.prs[0], reviewers: chosen.people.users, team_reviewers: chosen.people.teams, condition: chosen.condition };
   }
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
   const number = Number(args.number);
@@ -2660,7 +2664,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
   if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
   if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
-  const tuple = within(tuples, { repo, number, users, teams, condition });
+  const tuple = chosen ?? within(tuples, { repo, number, users, teams, condition });
   if ("why" in tuple) return { error: stoppedHere(tuple.why, "item", !!context.delegated), ...(context.delegated ? { scope: "outside" } : {}) };
   // (By what a timer was given to do: why it was not done this time is said by the system, once, where it was set (§4.4).)
   const told = (why: string) => (context.delegated ? { told: why } : {});

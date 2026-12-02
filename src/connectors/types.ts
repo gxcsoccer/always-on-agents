@@ -284,7 +284,7 @@ export function isWaiting(result: unknown): result is Waiting {
  * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
  * model chooses), and at most how many at a time on one pull request.
  */
-export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; and which proposal. */ exact?: true; from?: string };
+export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
 
 export interface ConnectorTool {
   name: string;

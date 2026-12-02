@@ -246,7 +246,7 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
         if (!item || !Number.isSafeInteger(k.item)) return { why: "what they kept is not an item of the proposal; ask them which" };
         if (k.users.some((u) => !item.users.includes(u)) || k.teams.some((t) => !item.teams.includes(t))) return { why: "they named someone the proposal did not have for that pull request; ask them to say it again" };
         if (k.users.length + k.teams.length === 0) continue;
-        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition, people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, ...(item.id ? { from: item.id } : {}), by: "proposal" });
+        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition, people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, ...(item.id ? { from: item.id } : {}), item: k.item, by: "proposal" });
       }
       continue;
     }
