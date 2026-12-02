@@ -162,8 +162,9 @@ export class Registry extends DurableObject<Env> {
       -- The newest settling of each conversation that said it no longer holds a message: no settling older than this is
       -- written down (it is told again, under a newer number), so nothing need be kept of each message no longer held.
       CREATE TABLE IF NOT EXISTS message_holders_floor (scope TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-      -- Steps done once, by name (see the end of this block).
-      CREATE TABLE IF NOT EXISTS registry_once (name TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      -- (Rows saying a conversation no longer holds a message are written by earlier versions only: found at a start by
+      -- this, and folded into floors; see the end of this block.)
+      CREATE INDEX IF NOT EXISTS message_holders_gone ON message_holders (scope) WHERE present = 0;
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -194,13 +195,15 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS scopes (name TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL, first_at INTEGER NOT NULL, noted_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tenant_usage (tenant TEXT NOT NULL, day TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (tenant, day));
     `);
-    // (Once: rows from before, saying a conversation no longer holds a message, become its floor. Nothing writes such a
-    // row now, so it is not looked for again.)
-    ctx.storage.transactionSync(() => {
-      if (ctx.storage.sql.exec("INSERT OR IGNORE INTO registry_once (name, at) VALUES ('holders_floor_fold', ?) RETURNING name", Date.now()).toArray().length === 0) return;
-      ctx.storage.sql.exec("INSERT INTO message_holders_floor (scope, seq) SELECT scope, MAX(seq) FROM message_holders WHERE present = 0 GROUP BY scope ON CONFLICT (scope) DO UPDATE SET seq = MAX(message_holders_floor.seq, excluded.seq)");
-      ctx.storage.sql.exec("DELETE FROM message_holders WHERE present = 0");
-    });
+    // Rows saying a conversation no longer holds a message (written by an earlier version, also one run again between
+    // two starts of this) become its floor: looked for at each start by the index on them alone, and folded, all or
+    // nothing, only where there are any.
+    if (ctx.storage.sql.exec("SELECT 1 FROM message_holders WHERE present = 0 LIMIT 1").toArray().length > 0) {
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec("INSERT INTO message_holders_floor (scope, seq) SELECT scope, MAX(seq) FROM message_holders WHERE present = 0 GROUP BY scope ON CONFLICT (scope) DO UPDATE SET seq = MAX(message_holders_floor.seq, excluded.seq)");
+        ctx.storage.sql.exec("DELETE FROM message_holders WHERE present = 0");
+      });
+    }
     this.#addColumn("github_repos", "secret TEXT");
     // Links kept from when a chat had one repository are links like any other from now on. The rows
     // they were kept in are left (and a link taken away here is taken from there too), so that an
@@ -2017,7 +2020,7 @@ export class Registry extends DurableObject<Env> {
       const recorded = taken.filter((each) => each.seq >= floor);
       for (const each of recorded) {
         if (each.present) {
-          sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 1, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq", each.subject, scope, each.seq, now);
+          sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 1, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = 1, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq", each.subject, scope, each.seq, now);
           continue;
         }
         // No longer held: the row goes (unless a newer settling said it is held), and the floor rises to this one.

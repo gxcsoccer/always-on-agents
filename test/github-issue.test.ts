@@ -6448,24 +6448,42 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 2 }])).toEqual({ recorded: [subject], recalled: [subject] });
   });
 
-  it("folds rows from before into floors once, not at every start (Codex's review of ca97c8b, P3)", async () => {
+  it("folds rows saying no longer held into floors at a start only where there are any, all or nothing; and a hold told after one is seen (Codex's reviews of ca97c8b, P3, and eb78e41)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_fold" });
     const subject = "feishu:message:om_fold";
-    const counted = (state: DurableObjectState) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM message_holders WHERE scope = ? AND present = 0", scope).toArray()[0].n;
+    const legacy = (state: DurableObjectState, seq: number) => state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, ?, 1) ON CONFLICT (subject, scope) DO UPDATE SET present = 0, seq = excluded.seq", subject, scope, seq);
     const start = (instance: any, state: DurableObjectState) => new instance.constructor(state, env);
+    const floorOf = (state: DurableObjectState) => state.storage.sql.exec("SELECT seq FROM message_holders_floor WHERE scope = ?", scope).toArray();
     await runInDurableObject(registry(), async (instance: any, state: DurableObjectState) => {
-      // A row from before (as the deployed version wrote it): folded at the first start after.
-      state.storage.sql.exec("DELETE FROM registry_once WHERE name = 'holders_floor_fold'");
-      state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, 7, 1)", subject, scope);
+      // An ordinary start, with none: nothing is folded, and nothing more than a look is made.
+      const statements: string[] = [];
+      const exec = state.storage.sql.exec.bind(state.storage.sql);
+      const spy = vi.spyOn(state.storage.sql, "exec").mockImplementation(((query: string, ...rest: unknown[]) => (statements.push(query), exec(query, ...rest))) as any);
+      try {
+        start(instance, state);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(statements.filter((query) => /message_holders_floor \(scope, seq\) SELECT|DELETE FROM message_holders WHERE present = 0/.test(query))).toEqual([]);
+      // A row written by an older version running between two starts of this one (a rollback and a deploy again):
+      // folded at the next start, whenever that is.
+      legacy(state, 8);
       start(instance, state);
-      expect(counted(state)).toBe(0);
-      expect(state.storage.sql.exec("SELECT seq FROM message_holders_floor WHERE scope = ?", scope).toArray()).toEqual([{ seq: 7 }]);
-      // Started again: not looked at again (a row like that is not left by anything now; one put here stays).
-      state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, 9, 1)", subject, scope);
+      expect(floorOf(state)).toEqual([{ seq: 8 }]);
+      expect(state.storage.sql.exec("SELECT 1 FROM message_holders WHERE scope = ?", scope).toArray()).toEqual([]);
+      // All or nothing: where the clearing fails, no floor is written either.
+      legacy(state, 10);
+      state.storage.sql.exec("CREATE TRIGGER fold_fails BEFORE DELETE ON message_holders WHEN old.present = 0 BEGIN SELECT RAISE(ABORT, 'no'); END");
+      expect(() => start(instance, state)).toThrow();
+      state.storage.sql.exec("DROP TRIGGER fold_fails");
+      expect(floorOf(state)).toEqual([{ seq: 8 }]);
       start(instance, state);
-      expect(counted(state)).toBe(1);
-      state.storage.sql.exec("DELETE FROM message_holders WHERE scope = ?", scope);
+      expect(floorOf(state)).toEqual([{ seq: 10 }]);
     });
+    // And one written after a start, not folded yet: a newer hold told then is a hold.
+    await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => void legacy(state, 11));
+    expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 12 }])).toMatchObject({ recorded: [subject] });
+    expect(await registry().holdersOf(subject)).toEqual([scope]);
   });
 
   it("never lets an older word that a conversation holds a message undo a newer one that it does not, however late it comes (Codex's review of adcd529, 2)", async () => {
