@@ -8638,14 +8638,16 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(replied).toBeDefined();
     await rowsOf(stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 1, ?)", replied.subject, replied.revision + 1, replied.holder);
     const before = modelCalls.length;
-    model.replies([requests({ reviewers: ["bob"] })], ...done("好"));
+    model.replies([call("github_read", { repo: PUBLIC, what: "search", query: "x" }), requests({ reviewers: ["bob"] })], ...done("好"));
     await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(stub);
     expect(offered(modelCalls[before])).toContain("github_request_reviewers");
+    // (What needs nobody's word is still read, by its writing standing: its reading lapsed is not this.)
+    expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ repo: PUBLIC });
     // (Reading on, it may: only what needs nobody's word; nothing of hers, its reading having lapsed.)
     expect(posts()).toHaveLength(1);
     // What the run says of it goes out by what it was done by (its writing), not by the reading that lapsed.
-    expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ done: true, asked: ["bob"] });
+    expect(toolOutputs(modelCalls[before + 1])[1]).toMatchObject({ done: true, asked: ["bob"] });
   });
 
   it("reads, as her, the facts reviewers are chosen from", async () => {
@@ -9011,7 +9013,8 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
     await group.says(`每天给 ${PRIVATE}#5 请 bob review`);
     const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers WHERE delegation IS NOT NULL LIMIT 1"))[0].delegation);
-    expect([d.repos, d.tools, d.made_from]).toEqual([[], [], []]);
+    expect([d.repos, d.made_from]).toEqual([[], []]);
+    expect(d.tools).toContain("github_read");
     model.replies([requests({ reviewers: ["bob"] })], ...done("review 已安排"));
     await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(group.stub);
@@ -9057,5 +9060,15 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     const [publicRead, privateRead] = toolOutputs(modelCalls[before + 1]);
     expect(publicRead).toMatchObject({ state: "open" });
     expect(String(privateRead.error)).toContain("only the repositories confirmed");
+  });
+
+  it("an undo answered none, with an earlier try of it kept, answers none for good (fourth outside review)", async () => {
+    const { ann } = await member("oc_rv_none_kept");
+    const grant = await ann.grant();
+    const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_none_kept" });
+    await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.put("op:undo_planned", { kind: "pull_undo", target_kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 99, private: false, title: "", body: "", pull: { number: 99, url: "https://github.com/acme/core/pull/99" }, log: "planned", stage: "asked", created_at: 1, deadline: 1, generation: 1, account: ann.account, mark: "m", brain, session: "chat", v: 2 }));
+    expect(await grant.undo("https://github.com/acme/core/pull/98", brain, "chat", false, "undo_planned", async () => "yes")).toMatchObject({ state: "none" });
+    expect(await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get("op:undo_planned"))).toBeUndefined();
+    expect(await grant.undo("https://github.com/acme/core/pull/98", brain, "chat", false, "undo_planned", async () => "yes")).toMatchObject({ state: "none" });
   });
 });

@@ -228,12 +228,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
 
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
+  // (What needs nobody's word to read here, anyone's or the chat's: by the reminder still standing to do anything.)
+  const reminderOver = () => context.delegated !== undefined && !(context.delegated.live ?? context.delegated.stands)();
 
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const identity = await readingIdentity(env, scope, repo);
   if (identity.kind === "undetermined") return later(identity.step);
   if (identity.kind === "public") {
-    if (delegationOver()) return refuse("delegation over");
+    if (reminderOver()) return refuse("delegation over");
     if (asked.what === "reviewers") {
       const facts = await reviewerFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
@@ -247,7 +249,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
-      if (delegationOver()) return refuse("delegation over");
+      if (reminderOver()) return refuse("delegation over");
       if (asked.what === "reviewers") {
         const facts = await reviewerFacts(getWith(token.token), repo, asked.number);
         if (facts === "unreachable") return later("installation read");

@@ -316,9 +316,12 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
     // (Only where members were seen put in its place by the one who took the team off, just then: otherwise it was taken off,
     // and that is not known to be assignment.)
-    const removed = about.find((each) => each.event === "review_request_removed" && mine.length === 1 && each.at >= mine[0].at && each.by !== account && each.by !== -1);
+    // Taken off within this request's own window, by someone said, the team no longer in what GitHub answered with, and
+    // members put in its place by that same one then, after ours: assigned. A removal otherwise is only a removal seen.
+    const inOwn = (at: number) => at >= window.from - SKEW_MS && at <= window.to + SKEW_MS;
+    const removed = mine.length === 1 ? about.find((each) => each.event === "review_request_removed" && each.at >= mine[0].at && inOwn(each.at) && each.by !== account && each.by !== -1) : undefined;
     if (kind === "team" && mine.length === 1 && others.length === 0 && removed) {
-      const members = read.events.some((each) => each.event === "review_requested" && each.user !== undefined && each.by === removed.by && Math.abs(each.at - removed.at) <= SKEW_MS);
+      const members = !now.includes(target) && read.events.some((each) => each.event === "review_requested" && each.user !== undefined && each.by === removed.by && each.at >= mine[0].at && Math.abs(each.at - removed.at) <= SKEW_MS && inOwn(each.at));
       return members ? { as: "satisfied", why: "team_assigned" } : { as: "unknown", why: "unclear" };
     }
     // (Not in what GitHub answered the request with: not added by it, whatever events say.)

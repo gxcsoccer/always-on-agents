@@ -290,3 +290,26 @@ describe("Codex's round on ecc69de: a team removed by hand", () => {
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, { events: assigned, complete: true }, 7, { from: 1000, to: 2000 }).teams.web).toEqual({ as: "satisfied", why: "team_assigned" });
   });
 });
+
+describe("the fourth outside review: assigned only as GitHub does it", () => {
+  it("members seen before ours, or a team still asked, is not assignment", () => {
+    const base = [{ id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" }, { id: 11, event: "review_request_removed" as const, by: 8, at: 1500, team: "web" }];
+    // Members put there before our own request: not in its place.
+    const earlier = [...base, { id: 9, event: "review_requested" as const, by: 8, at: 990, user: "m1" }];
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, { events: earlier, complete: true }, 7, { from: 1000, to: 2000 }).teams.web.as).not.toBe("satisfied");
+    // Still asked, as GitHub answered: not replaced.
+    const still = [...base, { id: 12, event: "review_requested" as const, by: 8, at: 1500, user: "m1" }];
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: ["web"] }, { events: still, complete: true }, 7, { from: 1000, to: 2000 }).teams.web).not.toEqual({ as: "satisfied", why: "team_assigned" });
+  });
+});
+
+describe("Codex on d58d444: assignment within this request's own window, tied to its members", () => {
+  it("a removal minutes later, with someone else asked just before it, is only a removal seen", () => {
+    const events = [
+      { id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" },
+      { id: 11, event: "review_requested" as const, by: 8, at: 1000 + 210_000, user: "other" },
+      { id: 12, event: "review_request_removed" as const, by: 8, at: 1000 + 240_000, team: "web" },
+    ];
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, { events, complete: true }, 7, { from: 1000, to: 1000 }).teams.web.as).toBe("unknown");
+  });
+});

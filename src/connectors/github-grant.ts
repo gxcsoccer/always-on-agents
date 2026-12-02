@@ -853,7 +853,11 @@ export class GithubGrant extends DurableObject<Env> {
   /** "Nothing of it here": kept as this call's answer for good, for its own conversation, as any other receipt (§2 I4). */
   async #noneKept(call: string, brain: string, session: string): Promise<UndoAnswer> {
     const answer: UndoAnswer = { state: "none" };
-    await this.ctx.storage.put(`receipt:${call}`, { kind: "pull_undo", answer, brain, session });
+    // (Any try of it kept is ended with it, in the same step: never let go later as anything else.)
+    await this.ctx.storage.transaction(async (txn) => {
+      await txn.delete(`op:${call}`);
+      await txn.put(`receipt:${call}`, { kind: "pull_undo", answer, brain, session });
+    });
     return answer;
   }
 

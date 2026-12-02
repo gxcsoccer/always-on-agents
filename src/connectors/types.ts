@@ -412,7 +412,15 @@ export interface ToolContext {
    * Set where the run acts by what a timer was given to do in the name of whoever set it (RFC #228): what the person
    * named in setting it, the only things that count as named by them; and nobody is asked to authorise anything.
    */
-  delegated?: { names: string[]; timer: string; stands: () => boolean; /** The person's own authorisation was just used, and well (see usedWell). */ used?: () => void };
+  delegated?: {
+    names: string[];
+    timer: string;
+    /** Whether what it reads in the person's name by still stands (its reading's basis; or, reading by none, its writing's). */
+    stands: () => boolean;
+    /** Whether the reminder itself still stands to do anything: for what is read needing nobody's word (RFC #243). */
+    live?: () => boolean;
+    /** The person's own authorisation was just used, and well (see usedWell). */ used?: () => void;
+  };
   /** Whether what the writes this call may make rest on still stands (RFC #243 §2 I3a): asked again just before each is sent. */
   writesStand?: (tuple?: WriteTuple) => boolean;
   /**
