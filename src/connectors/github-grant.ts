@@ -2585,7 +2585,7 @@ export const githubRequestReviewers: ConnectorTool = {
   // Not done after a piece of work, nor carried on from one (RFC #243 §2 I8).
   follows: false,
   writes: "request_reviewers",
-  parameters: { repo: { type: "string" }, number: { type: "integer" }, reviewers: { type: "array", items: { type: "string" } }, team_reviewers: { type: "array", items: { type: "string" } }, condition: { type: "string", enum: ["none", "no_reviewer"] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." } },
+  parameters: { repo: { type: "string" }, number: { type: "integer" }, reviewers: { type: "array", items: { type: "string" } }, team_reviewers: { type: "array", items: { type: "string" } }, condition: { type: "string", enum: ["none", "no_reviewer"] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `number` for each pull request they kept (and nothing else: who and under what condition are taken from the proposal as they saw it)." } },
   run: reviewersAct,
 };
 
@@ -2613,9 +2613,21 @@ export function stoppedHere(why: string, reach: "request" | "item" | "now" | "wi
   return `${head}. This holds for the whole request: say it once, without trying the pull requests one by one. ${how}. ${NOTHING_ASKED}`;
 }
 
-async function reviewersAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+async function reviewersAct(context: ToolContext, given: Record<string, unknown>): Promise<unknown> {
   const { env, scope } = context;
   if (context.after) return { error: `this is not done after a piece of work; ${NOTHING_ASKED}` };
+  // A proposal they accepted (design §2 R3): what is asked is the item as it was frozen and shown, never retyped.
+  let args = given;
+  if (typeof given.from_proposal === "string" && given.from_proposal !== "") {
+    const number = Number(given.number);
+    const tuples = await context.writeTuples?.("request_reviewers");
+    if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
+    if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
+    if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
+    const item = tuples.find((each) => each.exact && each.from === given.from_proposal && Array.isArray(each.prs) && each.prs.includes(number));
+    if (!item || !item.people) return { error: stoppedHere("that pull request is not an item of the proposal they accepted (or not as they kept it)", "item", !!context.delegated) };
+    args = { repo: item.repo, number, reviewers: item.people.users, team_reviewers: item.people.teams, condition: item.condition };
+  }
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
   const number = Number(args.number);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };

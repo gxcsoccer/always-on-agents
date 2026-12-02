@@ -1560,6 +1560,13 @@ export class Runner {
           const source = eligibleSource(JSON.parse(each.reads) as { connector: string; tool: string; args: string; identity: string }[], acting, this.#b.toolsOn, each.person, carrying);
           const from = source ? linksOf([{ args: JSON.stringify(source.request) }]) : [];
           entries.push({ item: { role: "assistant", content: `[The message of yours they are replying to, sent at ${new Date(each.sent_at).toISOString()}${from.length > 0 ? `, written from ${from.join(", ")}` : ""}:]\n${each.text}` }, starts: at === 0 && !led });
+          // A proposal it carried, for this very person (design §2 R3): its items as they saw them, by number, and how to
+          // carry it out, so that nothing of it has to be read again or typed out anew.
+          const items = acting ? this.#s.rows<{ id: string; repo: string; number: number; users: string; teams: string; condition: string }>("SELECT id, repo, number, users, teams, condition FROM proposals WHERE outbox_id = ? AND person = ? ORDER BY seq", each.outbox_id, acting.person) : [];
+          if (items.length > 0) {
+            const list = items.map((item, n) => `${n + 1}. ${item.repo} #${item.number}: ${[...(JSON.parse(item.users) as string[]), ...(JSON.parse(item.teams) as string[]).map((team) => `@${team}`)].join(", ")}${item.condition === "no_reviewer" ? " (only if it has no reviewer yet)" : ""}`).join("\n");
+            entries.push({ item: { role: "user", content: `[System: that message carried your proposal ${items[0].id}, as they saw it:]\n${list}\n[If their reply accepts it, or keeps only some of it, call github_request_reviewers with from_proposal "${items[0].id}" and the number of each pull request they keep, once each; nothing else is needed. If it does not, do nothing of it.]` }, starts: false });
+          }
         });
         // The turn as it is kept, with each message's ref under it. (What it was before that is remembered for as long as this is held: see #withPictures.)
         const turn = shown(item);

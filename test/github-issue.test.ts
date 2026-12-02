@@ -8636,24 +8636,43 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(writes.at(-1).marks.length).toBeGreaterThanOrEqual(2);
     });
 
-    it("a proposal she accepts by replying to it: exactly its list goes out, as the system showed it (§5.2, §5.4, §5.10)", async () => {
+    it("a proposal she accepts by replying to it: carried out from the record, as the system showed it, the model given its items (§5.2, §5.4, §5.10)", async () => {
       const { group } = await member("oc_col_prop");
-      model.replies([proposes({ reviewers: ["bob", "carol"] }, "rv_p")], [carries("proposal_rv_p")], [say("")]);
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_p"), proposes({ reviewers: ["carol"] }, "rv_p2")], [carries("proposal_rv_p")], [say("")]);
       await group.says(`给 ${PRIVATE} 的 PR 看看谁 review 合适`);
       expect(posts()).toHaveLength(0);
       const proposal = lastSent();
+      // Merged by pull request under one condition: one item, both people.
       expect(JSON.stringify(world.sent.at(-1))).toContain("1. acme/core #5");
       expect(JSON.stringify(world.sent.at(-1))).toContain("bob、carol");
-      // A part of the list only: turned down (one batch for the pull request would leave the rest out).
+      // (Kept restricted here, as a turn that went by private access is: the model sees a placeholder for its words.)
+      expect(await rowsOf(group.stub, "SELECT restricted FROM said ORDER BY outbox_id DESC LIMIT 1")).toEqual([{ restricted: 1 }]);
+      // A part of the list typed anew: turned down (one batch for the pull request would leave the rest out).
       model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("不行"));
       await group.replies(proposal, "确认");
       expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("exactly those of the proposal");
       expect(posts()).toHaveLength(0);
-      // The whole of it: sent.
-      model.replies([requests({ reviewers: ["bob", "carol"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
+      // From the record: the model is given the proposal's items, and names only it and the number.
+      const before = modelCalls.length;
+      model.replies([call("github_request_reviewers", { from_proposal: "proposal_rv_p", number: 5, repo: PRIVATE, reviewers: [], team_reviewers: [], condition: "none" })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
       await group.replies(proposal, "好");
+      const given = JSON.stringify(modelCalls[before]);
+      expect(given).toContain("carried your proposal proposal_rv_p");
+      expect(given).toContain("1. acme/core #5: bob, carol");
       expect(posts()).toHaveLength(1);
       expect(posts()[0].body).toEqual({ reviewers: ["bob", "carol"], team_reviewers: [] });
+    });
+
+    it("a proposal: redrawn under another condition before it is sent; at most 10 a pull request, 20 pull requests (§4)", async () => {
+      const { group } = await member("oc_col_limits");
+      const many = Array.from({ length: 11 }, (_, i) => `p${i}`);
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_c1"), proposes({ reviewers: ["carol"], condition: "no_reviewer" }, "rv_c2"), proposes({ reviewers: many.slice(0, 10), condition: "no_reviewer" }, "rv_c3")], [carries("proposal_rv_c1")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
+      const [, redrawn, over] = toolOutputs(modelCalls.at(-2));
+      expect(redrawn).toMatchObject({ proposed: true, items: 1 });
+      expect(String(over.error)).toContain("more than 10");
+      expect(JSON.stringify(world.sent.at(-1))).toContain("请 carol review（仅当还没有 reviewer）");
+      expect(JSON.stringify(world.sent.at(-1))).not.toContain("bob");
     });
 
     it("a 确认 that replies to no proposal, or to someone else's, or to a proposal taken back, does nothing (§5.2, §5.6, §5.9)", async () => {
