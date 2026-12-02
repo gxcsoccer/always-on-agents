@@ -235,11 +235,13 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   const app = await registry(env).feishuApp(actor.origin.app_id);
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repositories are the person's to say: each named whole in their own words.
-  const said = [...actor.said, ...actor.recent];
+  // (Written out in what they said, or in the message they replied to; or, not written out, taken as theirs as decided
+  // where they asked (RFC #236). Their earlier words are not read for repositories here.)
+  const said = [...actor.said, ...(actor.pointed ?? [])];
   // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
   // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
   // (By what a timer was given to do in their name: what they named in setting it, and that alone; ref 0 stands for it.)
-  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
+  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? actor.anchors?.find((each) => each.repo === repo) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
@@ -417,7 +419,7 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   const app = await registry(env).feishuApp(actor.origin.app_id);
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repository is for someone there to say: named whole in their own words.
-  if (![...actor.said, ...actor.recent].some((each) => reposIn(each.text).includes(repo))) return ORDINARY;
+  if (![...actor.said, ...(actor.pointed ?? [])].some((each) => reposIn(each.text).includes(repo)) && !actor.anchors?.some((each) => each.repo === repo)) return ORDINARY;
   // One anyone may read needs no setting up.
   const open = await anyoneReads(repo);
   if (open === true) return ORDINARY;

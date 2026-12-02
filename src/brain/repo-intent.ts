@@ -9,6 +9,7 @@
  * else, can make it surer, or point it elsewhere.
  */
 import { structured } from "../model/openai";
+import type { Mark } from "./delegation";
 import type { Env } from "../env";
 
 /** How long a repository a person wrote out here stays one they may be taken to mean without writing it again (§9). */
@@ -16,6 +17,14 @@ export const CANDIDATE_MS = 30 * 24 * 3_600_000;
 
 /** One repository a person wrote out here lately, and the messages of theirs (inbox ids) that wrote it. */
 export type Candidate = { repo: string; ids: number[] };
+
+/**
+ * One repository taken as the person's to read, and what that rests on (RFC #236): the repository exactly as it was
+ * confirmed, the message of theirs it was taken from (its inbox id), and that message's revision. Carried as it is to
+ * whatever goes on from it (work handed over, a request that waits, what follows a task): nothing else is read again
+ * out of the words. It stands only while that message stands.
+ */
+export type Anchor = { repo: string; ref: number; marks: Mark[] };
 
 /** What the judgement made apart came to. */
 export type Judgement = { read: "read" | "no" | "unsure"; confident: boolean; candidate: string | null };

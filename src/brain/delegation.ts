@@ -9,6 +9,7 @@ import { HOLDERS_AT_ONCE } from "../registry";
 import type { Outbox } from "./outbox";
 import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
+import { reposIn } from "../connectors/repos-in";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
 export type Mark = { subject: string; revision: number; holder: string };
@@ -74,6 +75,35 @@ export function markOf(event: InboxRow): Mark | undefined {
   return event.source_id ? { subject: `${event.source}:message:${event.source_id}`, revision: 0, holder: AS_HEARD } : undefined;
 }
 
+/**
+ * A message's revision as it stands here now, to go by (RFC #236): the one known here, where the message was heard as it
+ * came; that very one, where the connector gave it; none where it was taken back, or says something else now. One not
+ * known yet is noted as heard.
+ */
+export function markNow(store: BrainStore, event: InboxRow): Mark | undefined {
+  const mark = markOf(event);
+  if (!mark) return undefined;
+  const known = store.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
+  if (known?.deleted) return undefined;
+  if (!known) return (noteMarks(store, [mark]), mark);
+  if (mark.holder === AS_HEARD) return { subject: mark.subject, revision: known.revision, holder: known.holder };
+  return known.revision === mark.revision && known.holder === mark.holder ? mark : undefined;
+}
+
+/**
+ * Of these messages, those a repository may be taken from here still (RFC #236): a person's own message that wrote one
+ * out, whose words are still kept (the inbox keeps them as long as such a message counts). Word of them being taken back
+ * is to reach this conversation as long as that is so.
+ */
+export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
+  const held = new Set<string>();
+  for (const subject of subjects) {
+    const rows = store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND (json_extract(data, '$.subject') = ?1 OR source || ':message:' || source_id = ?1) LIMIT 5", subject);
+    if (rows.some((row) => markOf(row)?.subject === subject && reposIn(row.text ?? "").length > 0)) held.add(subject);
+  }
+  return held;
+}
+
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
 export function noteMarks(store: BrainStore, marks: Mark[]): void {
   for (const mark of marks) store.sql.exec("INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 0, ?)", mark.subject, mark.revision, mark.holder);
@@ -129,7 +159,8 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
   // (At most as many as the registry writes down at once, those owed longest first: the rest at the next wake-up.)
   const subjects = Object.keys(queue).sort((a, b) => queue[a]! - queue[b]!).slice(0, HOLDERS_AT_ONCE);
   if (subjects.length === 0) return;
-  const held = new Set(store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)));
+  // (Held: what a timer was made from; and a message a repository may still be taken from here (RFC #236).)
+  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)), ...anchoring(store, subjects)]);
   const seq = Number(store.meta("holders_seq") ?? 0) + 1;
   store.setMeta("holders_seq", String(seq));
   const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));

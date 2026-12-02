@@ -9,10 +9,11 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { type Judgement, judgeIntent, meant } from "./repo-intent";
+import { type Anchor, type Judgement, judgeIntent, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
 import { anyoneReads, reposOf } from "../connectors/github-lend";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks, sayLapsed, sayOnScope, toSync, usedWell } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markNow, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell } from "./delegation";
+import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -40,6 +41,8 @@ export const READ_OUTSIDE = "this run has read text from outside through a tool.
 /** What a run's tools need from the Brain they are part of. */
 export interface RunToolsHost {
   readonly env: Env;
+  /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
+  settleHolders(): Promise<void>;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
   /** The one person this run acts for, decided from what is stored. */
@@ -172,7 +175,7 @@ export class RunTools {
    * those tools, where it was set, and the identifiers of the revisions of the messages it was made from. Nothing where
    * the run acts for nobody that way, or nothing is named.
    */
-  #delegation(run: RunRow, at: number, names: string[], history: number[]): Delegation | undefined {
+  #delegation(run: RunRow, at: number, names: string[], anchors: Anchor[]): Delegation | undefined {
     const acting = this.#b.actingFor(run.id);
     if (!acting || acting.delegated || names.length === 0) return undefined;
     const tools = toolsIn(acting, this.#b.toolsOn).filter((each) => each.delegable !== undefined);
@@ -186,9 +189,8 @@ export class RunTools {
       const to = (JSON.parse(event.data ?? "{}") as { replies_to?: unknown }).replies_to;
       return typeof to === "string" ? [{ subject: to, revision: 0, holder: AS_HEARD }] : [];
     });
-    const earlier = history.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${history.map(() => "?").join(",")}) ORDER BY id`, ...history);
     const made: Mark[] = [];
-    for (const mark of [...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied, ...earlier.map(markOf).filter((each): each is Mark => each !== undefined)]) {
+    for (const mark of [...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied, ...anchors.flatMap((each) => each.marks)]) {
       if (made.some((each) => each.subject === mark.subject)) continue;
       const known = this.#s.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
       if (known?.deleted) return undefined;
@@ -217,25 +219,24 @@ export class RunTools {
    * each written out in what they said this time or in the message they replied to; or one they wrote out here lately
    * that the judgement made apart is sure they mean. The rest are not confirmed, and the reminder is not set.
    */
-  async #readsOf(run: RunRow, reads: string[], historyFor: (acting: Acting, repo: string) => Promise<number[] | undefined>): Promise<{ names: string[]; history: number[]; unconfirmed: string[] }> {
+  async #readsOf(run: RunRow, reads: string[], historyFor: (acting: Acting, repo: string) => Promise<Anchor | undefined>): Promise<{ names: string[]; anchors: Anchor[]; unconfirmed: string[] }> {
     const acting = this.#b.actingFor(run.id);
-    if (!acting || acting.delegated) return { names: [], history: [], unconfirmed: reads };
+    if (!acting || acting.delegated) return { names: [], anchors: [], unconfirmed: reads };
     const said = [...acting.said.map((each) => each.text), ...this.#pointed(this.#b.requests.basis(run.id)).map((each) => each.text)];
     const names: string[] = [];
-    const history = new Set<number>();
+    const anchors: Anchor[] = [];
     const unconfirmed: string[] = [];
     for (const repo of reads) {
       if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) unconfirmed.push(repo);
       else if (said.some((text) => reposIn(text).includes(repo))) names.push(repo);
       else {
-        const ids = await historyFor(acting, repo);
-        if (ids) (names.push(repo), ids.forEach((id) => history.add(id)));
+        const anchor = await historyFor(acting, repo);
+        if (anchor) (names.push(repo), anchors.push(anchor));
         else unconfirmed.push(repo);
       }
     }
-    return { names, history: [...history], unconfirmed };
+    return { names, anchors, unconfirmed };
   }
-
 
   /** The authorisation of whoever set a timer lapsed: said where the timer was set, once for that timer (see delegation.ts). */
   #lapsed(run: RunRow, timer: string): void {
@@ -321,73 +322,100 @@ export class RunTools {
 
     // Which repository the person means where their words this time do not write it out (RFC #236): one they wrote out
     // here lately, taken as meant only where the judgement made apart, from their own words this time alone, is sure.
-    // Asked once a run, of all their candidates at once; the messages it rests on are kept with the request.
-    const historyIds = new Set<number>();
-    let judged: Promise<Judgement | undefined> | undefined;
-    const historyFor = async (acting: Acting, repo: string): Promise<number[] | undefined> => {
+    // What is decided is kept with the run (`intent:<run>`, `anchors:<run>`), so that every tool of the run, and the run
+    // made again after an interruption, goes by the one decision: judged once a run, never again.
+    const anchorsOf = (): Anchor[] => JSON.parse(this.#s.meta(`anchors:${run.id}`) ?? "[]") as Anchor[];
+    const keepAnchor = (anchor: Anchor) => {
+      const all = anchorsOf();
+      if (!all.some((each) => each.repo === anchor.repo)) this.#s.setMeta(`anchors:${run.id}`, JSON.stringify([...all, anchor]));
+    };
+    // (Stands only while the message it rests on stands, as this conversation knows it; and only once the registry has it
+    // that this conversation holds that message, so that word of it being taken back reaches here: settled first where it can be.)
+    const usable = async (anchor: Anchor): Promise<boolean> => {
+      if (anchor.marks.some((mark) => syncing(this.#s, mark.subject))) await this.#b.settleHolders().catch(() => undefined);
+      return anchor.marks.every((mark) => !syncing(this.#s, mark.subject) && standingOfMark(this.#s, mark) === "stands");
+    };
+    const judgementOf = async (acting: Acting & { candidates: NonNullable<Acting["candidates"]> }): Promise<Judgement | undefined> => {
+      const kept = this.#s.meta(`intent:${run.id}`);
+      if (kept !== undefined) return (JSON.parse(kept) as { judged: Judgement | null }).judged ?? undefined;
+      const judged = await judgeIntent(this.#b.env, acting.said.map((each) => each.text), this.#pointed(this.#b.requests.basis(run.id))[0]?.text, acting.candidates.map((each) => each.repo));
+      // (First kept wins: two tools of the run asking at once come to the one decision.)
+      this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `intent:${run.id}`, JSON.stringify({ judged: judged ?? null }));
+      return (JSON.parse(this.#s.meta(`intent:${run.id}`)!) as { judged: Judgement | null }).judged ?? undefined;
+    };
+    const historyFor = async (acting: Acting, repo: string): Promise<Anchor | undefined> => {
       if (acting.delegated) return undefined;
-      // (A request carried on, or what follows a task: on exactly the messages it was found to rest on, kept with it.)
+      const decided = anchorsOf().find((each) => each.repo === repo);
+      if (decided) return (await usable(decided)) ? decided : undefined;
+      // (A request carried on, or what follows a task: on exactly the anchors it was found to rest on, kept with it. One
+      // kept before anchors were kept has none: the person is asked again.)
       if (acting.candidates === undefined) {
-        const at = acting.recent.findIndex((each) => reposIn(each.text).includes(repo));
-        return at >= 0 && acting.recentIds[at] !== undefined ? [acting.recentIds[at]!] : undefined;
+        const kept = (acting.anchors ?? []).find((each) => each.repo === repo);
+        if (!kept || !(await usable(kept))) return undefined;
+        keepAnchor(kept);
+        return kept;
       }
       const found = acting.candidates.find((each) => each.repo === repo);
       if (!found) return undefined;
-      judged ??= judgeIntent(this.#b.env, acting.said.map((each) => each.text), this.#pointed(this.#b.requests.basis(run.id))[0]?.text, acting.candidates.map((each) => each.repo));
-      if (!meant(await judged, repo)) return undefined;
-      for (const id of found.ids) historyIds.add(id);
-      return found.ids;
+      if (!meant(await judgementOf(acting as Acting & { candidates: NonNullable<Acting["candidates"]> }), repo)) return undefined;
+      // (On the latest message of theirs that wrote it out and still stands, as it stands here now: its revision noted.)
+      for (const row of this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${found.ids.map(() => "?").join(",")}) ORDER BY id DESC`, ...found.ids)) {
+        const mark = markNow(this.#s, row);
+        if (!mark) continue;
+        const anchor = { repo, ref: row.id, marks: [mark] };
+        // (The registry is told this conversation holds that message, before it is gone by.)
+        toSync(this.#s, [mark.subject]);
+        if (!(await usable(anchor))) continue;
+        keepAnchor(anchor);
+        return anchor;
+      }
+      return undefined;
     };
 
     // What of the person's earlier words is kept with a request that waits, or with what is to follow work: what they
-    // said lately, but of what wrote out a repository only what this run was sure they meant (RFC #236), so that what is
-    // carried on later does not take a repository from their earlier words that this run did not.
-    const keptRecent = (acting: Acting): number[] => {
-      const ids = acting.recentIds.filter((id, at) => acting.candidates === undefined || historyIds.has(id) || reposIn(acting.recent[at]?.text ?? "").length === 0);
-      return [...new Set([...ids, ...historyIds])];
-    };
+    // said lately that names no repository (a link, say); a repository goes with it only as an anchor, as decided here
+    // (RFC #236), so that nothing carried on later takes a repository out of their words again.
+    const keptRecent = (acting: Acting): number[] => acting.recentIds.filter((_, at) => reposIn(acting.recent[at]?.text ?? "").length === 0);
 
-    // A timer set, with what it was settled it reads (see setTimer).
-    const setIt = (id: string, fresh: boolean, settled: { names: string[]; history: number[]; unconfirmed: string[] }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
-        if (settled.unconfirmed.length > 0) {
-          return { ok: false, set: false, unconfirmed: settled.unconfirmed, note: this.#b.actingFor(run.id) && !this.#b.actingFor(run.id)!.delegated ? `Nothing was set: ${settled.unconfirmed.join(", ")} cannot be taken as theirs to read from what they wrote here. Ask them, in a word, to write the repository out as owner/name (or to reply to a message that has it), then set it again; or set it with reads [] if it is not to read one.` : "Nothing was set: this run acts for nobody, so a reminder set here reads no repository in anyone's name. Set it with reads []." };
-        }
-        if (fresh && this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE status = 'active'")[0].n >= MAX_ACTIVE_TIMERS) {
-          throw new Error("too many active timers; cancel one first");
-        }
-        const due = Date.now() + delaySeconds * 1_000;
-        // Who set it and whom they named, for when it fires: it may remind them then.
-        const asked = this.#b.reminders.asked(run.id);
-        const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
-        sql.exec("INSERT OR IGNORE INTO timers (id, due_at, every_s, session_key, note, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", id, due, repeat, session.session_key, note, kept, Date.now());
-        // What it is given to do in the name of the one person this run acts for, where it acts for one by their own words
-        // (not a timer's own run: what such a run sets acts for nobody): see delegation.ts. Only what it was set to read.
-        let reading: string[] = [];
-        if (fresh && this.#s.rows("SELECT 1 FROM timers WHERE id = ? AND delegation IS NULL", id).length > 0) {
-          const made = this.#delegation(run, Date.now(), settled.names, settled.history);
+    // A timer set, with what it was settled it reads (see setTimer). What it reads, the timer, where it was set and the
+    // word of it said there go in one step: a reminder that was to read something is set reading it, or not set at all.
+    // A replayed call finds the one it set and sets nothing new.
+    const setIt = (id: string, fresh: boolean, settled: { names: string[]; anchors: Anchor[]; unconfirmed: string[] }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
+      const acting = this.#b.actingFor(run.id);
+      if (settled.unconfirmed.length > 0) {
+        return { ok: false, set: false, unconfirmed: settled.unconfirmed, note: acting && !acting.delegated ? `Nothing was set: ${settled.unconfirmed.join(", ")} cannot be taken as theirs to read from what they wrote here. Ask them, in a word, to write the repository out as owner/name (or to reply to a message that has it), then set it again; or set it with reads [] if it is not to read one.` : "Nothing was set: this run acts for nobody, so a reminder set here reads no repository in anyone's name. Set it with reads []." };
+      }
+      if (fresh) {
+        if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE status = 'active'")[0].n >= MAX_ACTIVE_TIMERS) throw new Error("too many active timers; cancel one first");
+        // What it is given to do in the name of the one person this run acts for, by their own words (not a timer's own
+        // run: what such a run sets acts for nobody): see delegation.ts. Only what it was set to read.
+        const made = settled.names.length > 0 ? this.#delegation(run, Date.now(), settled.names, settled.anchors) : undefined;
+        if (settled.names.length > 0 && !made) return { ok: false, set: false, note: "Nothing was set: what it would read rests on a message that was taken back or changed just now, or nothing can be read in their name from here. Ask them to say it again." };
+        this.#s.transaction(() => {
+          // Who set it and whom they named, for when it fires: it may remind them then.
+          const asked = this.#b.reminders.asked(run.id);
+          const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
+          sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
+          // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
+          if (made) toSync(this.#s, made.made_from.map((each) => each.subject));
+          // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
+          // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
+          sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
+          // What it reads, said where it was set, by the system and in fixed words, as it is set (RFC #236): the person
+          // sees then, not when it fires, what it will read in their name.
           if (made) {
-            sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify(made), id);
-            // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
-            toSync(this.#s, made.made_from.map((each) => each.subject));
-            reading = made.repos;
+            const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target;
+            this.#b.outbox.notify(`timer-reads:${id}`, run.session_id, null, this.#b.outbox.notice("timerReads", run.session_id).replace("{repos}", made.repos.join("、")), undefined, place ? { target: place } : undefined);
           }
-        }
-        // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
-        // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
-        sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
-        // What it reads, said where it was set, by the system and in fixed words, as it is set (RFC #236): the person sees
-        // then, not when it fires, what it will read in their name. Once, with the timer.
-        if (reading.length > 0) {
-          const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target;
-          this.#b.outbox.notify(`timer-reads:${id}`, run.session_id, null, this.#b.outbox.notice("timerReads", run.session_id).replace("{repos}", reading.join("、")), undefined, place ? { target: place } : undefined);
-        }
-        // A replayed call set nothing new: it is told when the timer it set fires next, or, if
-        // that timer has fired for the last time or been cancelled since, that it will not.
-        const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];
-        if (stored.status !== "active") return { ok: true, id, status: stored.status };
-        const delegated = delegationOf(this.#s, id);
-        return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(delegated && delegated.repos.length > 0 ? { reads: `When it fires it reads ${delegated.repos.join(", ")} with the authorisation of whoever set it, and nothing else; the system has told this chat so itself: do not repeat it.` } : {}) };
-      };
+        });
+      }
+      // A replayed call set nothing new: it is told when the timer it set fires next, or, if
+      // that timer has fired for the last time or been cancelled since, that it will not.
+      const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];
+      if (stored.status !== "active") return { ok: true, id, status: stored.status };
+      const delegated = delegationOf(this.#s, id);
+      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(delegated && delegated.repos.length > 0 ? { reads: `When it fires it reads ${delegated.repos.join(", ")} with the authorisation of whoever set it, and nothing else; the system has told this chat so itself: do not repeat it.` } : {}) };
+    };
 
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
@@ -470,9 +498,10 @@ export class RunTools {
         const evidence = () => {
           // (What follows a task rests on the messages the task was asked for in.)
           const said = (after ? after.made : this.#b.requests.basis(run.id)).map((each) => each.id);
-          const recent = [...new Set([...[...relied].map((index) => acting.recentIds[index]).filter((each): each is number => each !== undefined), ...historyIds])];
+          const recent = [...relied].map((index) => acting.recentIds[index]).filter((each): each is number => each !== undefined && keptRecent(acting).includes(each));
+          const anchors = anchorsOf();
           // `bound`: the messages the tool said its action rests on. A reply to one of these is about this request.
-          return { said, recent, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent] };
+          return { said, recent, anchors, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent, ...anchors.map((each) => each.ref)] };
         };
         const notAfter = (carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS;
         if (carried && Date.now() > notAfter) {
@@ -782,7 +811,7 @@ export class RunTools {
         // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
         // (One that reads none, or a replayed call, is set at once, as ever.)
         if (fresh && reads.length > 0) return this.#readsOf(run, reads, historyFor).then((settled) => setIt(id, fresh, settled, delaySeconds, note, repeat, stopAfterReminding));
-        return setIt(id, fresh, { names: [], history: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
+        return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
       },
       listTimers: () => ({
         // The agent's own timers: not a task's watchdog, which is the system's and is told by the task it names.
@@ -852,21 +881,20 @@ export class RunTools {
         const may = acting ? thenable(acting, this.#b.toolsOn) : [];
         const unknown = then.filter((each) => !may.includes(each));
         if (unknown.length > 0) throw new Error(`${unknown.join(", ")} cannot be named to follow this work: ${may.length > 0 ? `only ${may.join(", ")} can here` : "nothing can be done in a person's name from this run"}; nothing was handed over`);
-        // (Their earlier words the work may rest on for a repository they did not write out this time: for a request
-        // carried on, exactly those it was found to rest on; otherwise only those that wrote out a repository the work is
-        // on and the judgement made apart is sure they mean (RFC #236), never merely what they said lately.)
-        const recentFor = async (acting: Acting, options: Record<string, unknown>): Promise<{ ref: number; text: string }[]> => {
-          const kept = acting.recent.flatMap((each, at) => (acting.recentIds[at] !== undefined ? [{ ref: acting.recentIds[at]!, text: each.text }] : []));
-          if (acting.candidates === undefined) return kept;
+        // (What a repository the work is on and they did not write out this time rests on: the anchor decided for it
+        // (RFC #236), and nothing read out of their words again. One anyone may read needs nobody's word, and is not judged.)
+        const anchorsFor = async (acting: Acting, options: Record<string, unknown>): Promise<{ repo: string; ref: number }[]> => {
           const said = [...acting.said.map((each) => each.text), ...this.#pointed(this.#b.requests.basis(run.id)).map((each) => each.text)];
-          const ids = new Set<number>();
-          // (One anyone may read needs nobody's word: the person is not asked about it, nor is anything judged.)
-          for (const repo of reposOf(options)) if (!said.some((text) => reposIn(text).includes(repo)) && (await anyoneReads(repo)) !== true) for (const id of (await historyFor(acting, repo)) ?? []) ids.add(id);
-          if (ids.size === 0) return [];
-          return this.#s.rows<{ id: number; text: string | null }>(`SELECT id, text FROM inbox WHERE id IN (${[...ids].map(() => "?").join(",")}) ORDER BY id`, ...ids).flatMap((row) => (row.text !== null ? [{ ref: row.id, text: row.text }] : []));
+          const found: { repo: string; ref: number }[] = [];
+          for (const repo of reposOf(options)) {
+            if (said.some((text) => reposIn(text).includes(repo)) || (await anyoneReads(repo)) === true) continue;
+            const anchor = await historyFor(acting, repo);
+            if (anchor) found.push({ repo: anchor.repo, ref: anchor.ref });
+          }
+          return found;
         };
-        const leaning = acting && !acting.delegated ? await recentFor(acting, options) : [];
-        const following = acting && then.length > 0 ? { tools: then, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting) } } : undefined;
+        const anchored = acting && !acting.delegated ? await anchorsFor(acting, options) : [];
+        const following = acting && then.length > 0 ? { tools: then, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: anchorsOf() } } : undefined;
         // What is known here of the one person this run acts for, for a worker that looks at the work
         // before it is written: who, through which connector and verified origin, and what they
         // wrote, each with the message it is of. Never whoever a task's end or a timer stands for,
@@ -883,7 +911,9 @@ export class RunTools {
               origin: acting.origin,
               ...(acting.shared ? { shared: true as const } : {}),
               said: acting.delegated ? [] : acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
-              recent: acting.delegated ? [] : leaning,
+              // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
+              recent: [],
+              ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
               ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made } } : {}),
             }
           : undefined;
@@ -934,7 +964,7 @@ export class RunTools {
           // (What it named to attach is kept as it named it, by ref and nothing more: whether each may be had is
           // looked at when the hand-over is made again, as things stand then.)
           const again = { worker: name, title, brief, continue_from: continueFrom, replaces: null, then: then.length > 0 ? then : null, ...(attach.length > 0 ? { attach } : {}), ...own };
-          const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting) } }, key, HAND_OVER, { ...started.waiting, request: again });
+          const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: anchorsOf() } }, key, HAND_OVER, { ...started.waiting, request: again });
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
           return answer;
         }

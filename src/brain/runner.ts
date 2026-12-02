@@ -1173,7 +1173,8 @@ export class Runner {
       if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || delegationStands(this.#s, timer) !== "live") return undefined;
       return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: d.repos, tools: d.tools } };
     }
-    return this.actingOn(this.#b.requests.basis(runId), this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[] }).recent : undefined);
+    const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;
+    return this.actingOn(this.#b.requests.basis(runId), resumed?.recent, resumed?.anchors);
   }
 
   /**
@@ -1189,10 +1190,10 @@ export class Runner {
     const events = this.#b.requests.basis(runId);
     const then = events.length === 1 ? this.#thenOf(events[0]) : undefined;
     if (!then) return undefined;
-    const kept = JSON.parse(then.events) as { said: number[]; recent: number[] };
+    const kept = JSON.parse(then.events) as { said: number[]; recent: number[]; anchors?: Acting["anchors"] };
     const made = kept.said.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${kept.said.map(() => "?").join(",")}) ORDER BY id`, ...kept.said);
     if (made.length === 0 || made.length !== kept.said.length || made.some((each) => each.text === null)) return undefined;
-    const acting = this.actingOn(made, kept.recent);
+    const acting = this.actingOn(made, kept.recent, kept.anchors);
     if (!acting) return undefined;
     // Where what was written can be changed afterwards and that is told: every message this rests on still says what it said.
     const earlier = kept.recent.length === 0 ? [] : this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${kept.recent.map(() => "?").join(",")})`, ...kept.recent);
@@ -1243,7 +1244,7 @@ export class Runner {
    * The same judgement over given messages: `events` as what was asked, and, if `kept` is given,
    * exactly those earlier messages as what came shortly before (instead of looking for them).
    */
-  actingOn(events: InboxRow[], kept?: number[]): { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[]; candidates?: { repo: string; ids: number[] }[] } | undefined {
+  actingOn(events: InboxRow[], kept?: number[], anchors?: Acting["anchors"]): { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[]; candidates?: { repo: string; ids: number[] }[]; anchors?: Acting["anchors"] } | undefined {
     const scope = this.#s.scope();
     if (events.length === 0) return undefined;
     const source = events[0].source;
@@ -1318,7 +1319,7 @@ export class Runner {
         }
       }
     }
-    return { connector: source, person, origin, ...(shared ? { shared: true as const } : {}), said: events.map(said), recent: recent.map(said), recentIds: recent.map((each) => each.id), ...(kept ? {} : { candidates }) };
+    return { connector: source, person, origin, ...(shared ? { shared: true as const } : {}), said: events.map(said), recent: recent.map(said), recentIds: recent.map((each) => each.id), ...(kept ? { anchors: anchors ?? [] } : { candidates }) };
   }
 
   /**

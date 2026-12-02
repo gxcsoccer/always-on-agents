@@ -3886,7 +3886,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     const unnamed = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [] }));
     expect(unnamed).toMatchObject({ kind: "refused", reason: expect.stringContaining(PRIVATE) });
     // Named in their own words of the last day (or the message they replied to): as ever.
-    const named = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }));
+    const named = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: {} }, { said: [{ ref: 9, text: "接着弄" }], recent: [], anchors: [{ repo: PRIVATE, ref: 4 }] }));
     expect(named).toMatchObject({ kind: "bound" });
     // Lent theirs before on a message of theirs naming it (kept with the earlier work, by its reference): that message
     // names it still, and it is lent on that one (review of 9ac9218, 2).
@@ -3922,13 +3922,13 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC) });
     const handedEarlier = { handed: { on: [{ repo: PUBLIC }] } };
     // A public one not named: needs no naming. A private one named in their words of the last day: lent with that message.
-    const prepared = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
+    const prepared = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [], anchors: [{ repo: PRIVATE, ref: 4 }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
     expect((prepared as { record: PersonLend }).record).toMatchObject({ repo: PRIVATE, ref: 4 });
     expect((prepared as { record: PersonLend }).record.others).toBeUndefined();
     // Where the public look at one says it is open, and the look of the organisation's own says it is not (two looks that
     // disagree): it is not lent without a message of theirs naming it.
     world.gitDown = true;
-    const unsure = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [{ ref: 4, text: `看下 ${PRIVATE}` }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
+    const unsure = await lendForStart(env as any, { ...about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }, { said: [{ ref: 9, text: "接着弄" }], recent: [], anchors: [{ repo: PRIVATE, ref: 4 }] }), earlier: { handed: { on: [{ repo: PUBLIC }] } } } as never);
     world.gitDown = false;
     const kept = (unsure as { record?: PersonLend }).record;
     if (kept) expect([kept.ref, ...(kept.others ?? []).map((each) => each.ref)]).not.toContain(0);
@@ -4133,7 +4133,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     // Nothing of a token is in it.
     expect(JSON.stringify(record)).not.toMatch(/gh[usr]_/);
     // Named a little before, and given as its address: the same.
-    expect((await lendForStart(env as any, about(ann, PRIVATE, {}, { said: [{ ref: 9, text: "看下测试" }], recent: [{ ref: 4, text: `仓库是 https://github.com/${PRIVATE}` }] })) as any).record.ref).toBe(4);
+    expect((await lendForStart(env as any, about(ann, PRIVATE, {}, { said: [{ ref: 9, text: "看下测试" }], recent: [], anchors: [{ repo: PRIVATE, ref: 4 }] })) as any).record.ref).toBe(4);
     // An authorisation given before each giving had a mark gets one the first time it is lent on, and keeps it.
     await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
       const stored = (await state.storage.get<any>("grant"))!;
@@ -6558,6 +6558,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     model.replies(...done("好"));
     await fire(group.stub);
     await rowsOf(group.stub, "UPDATE timers SET created_at = ?, due_at = ?", Date.now() - 40 * DAY, Date.now() - 40 * DAY);
+    // (And the words of the message it was made from are let go by then too: a repository is no longer taken from it (RFC #236).)
+    await rowsOf(group.stub, "UPDATE inbox SET received_at = ?", Date.now() - 40 * DAY);
     await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
     model.replies(...done("好"));
     await group.says("在吗");
@@ -6577,6 +6579,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     model.replies(...done("好"));
     await fire(group.stub);
     await rowsOf(group.stub, "UPDATE timers SET created_at = ?, due_at = ?", Date.now() - 40 * DAY, Date.now() - 40 * DAY);
+    // (And the words of the message it was made from are let go by then too: a repository is no longer taken from it (RFC #236).)
+    await rowsOf(group.stub, "UPDATE inbox SET received_at = ?", Date.now() - 40 * DAY);
     await rowsOf(group.stub, "INSERT OR REPLACE INTO meta(key,value) VALUES('holders_owed',?)", JSON.stringify([subject]));
     await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
     model.replies(...done("好"));
@@ -6649,7 +6653,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await here.stub.revise("feishu:message:om_gone_note", Number.MAX_SAFE_INTEGER, true, "");
     model.replies([sets(undefined, undefined, [VAULT])], [say("")]);
     await here.replies("om_gone_note", "每天也帮我盯这个");
-    expect(await delegationOf(here.stub)).toBeNull();
+    // Nothing is set: a reminder that was to read something is set reading it, or not at all.
+    expect(toolOutputs()[0]).toMatchObject({ ok: false, set: false });
+    expect(await rowsOf(here.stub, "SELECT id FROM timers")).toHaveLength(1);
   });
 
   it("tells only the conversations holding something made from a message of her own chat that it was recalled: no chat of that id (outside review at 1a86a67, P2 DM)", async () => {
@@ -7054,6 +7060,55 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(toolOutputs()[0]).toMatchObject({ ok: false, set: false, unconfirmed: [VAULT] });
       expect(toolOutputs()[0].note).toContain("write the repository out");
       expect(group.heard().filter((each) => each.includes("提醒已设"))).toEqual([]);
+    });
+
+    it("lends work only the repository that was confirmed, not another the same earlier message wrote out (review of 94f2ada, 1)", async () => {
+      const { group } = await member("oc_hist_two");
+      await earlier(group, `我们最近在看 ${PRIVATE} 和 ${VAULT}`, 3);
+      // Confirmed: the one. Work on both is not started there: the other was not confirmed, however the message wrote it.
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, repositories: [`https://github.com/${VAULT}`], then: null })], judges("read", PRIVATE), [say("")]);
+      await group.says("把今天的 issue 都看一下");
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/not named|nothing was started|没有开始/);
+      // Nor read by what was decided for the first.
+      model.replies([reads({ repo: VAULT, what: "issue", number: 8 })], judges("read", PRIVATE), ...done("要确认"));
+      await group.says("把今天的 issue 都看一下");
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("write it as owner/name");
+    });
+
+    it("judges once a run, and every tool of the run goes by that one decision (review of 94f2ada, 2)", async () => {
+      const { group } = await member("oc_hist_once");
+      await earlier(group, `我们最近在看 ${PRIVATE}`, 2);
+      const before = judgement().length;
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), [reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("读到了"));
+      await group.says("总结下今天的 issue");
+      expect(judgement().length).toBe(before + 1);
+      expect(toolOutputs(modelCalls.at(-2)).at(-1)).toMatchObject({ total: 1 });
+    });
+
+    it("reads nothing by an earlier message of hers once it was taken back (review of 94f2ada)", async () => {
+      const { group } = await member("oc_hist_recalled");
+      vi.useFakeTimers({ now: Date.now() - 3 * DAY, toFake: ["Date"] });
+      let said: string;
+      try {
+        model.replies(...done("好"));
+        said = await group.says(`我们最近在看 ${PRIVATE}`);
+      } finally {
+        vi.useRealTimers();
+      }
+      await group.stub.revise(`feishu:message:${said!.replace("om_", "om_oc_hist_recalled_")}`, Number.MAX_SAFE_INTEGER, true, "");
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), ...done("要确认"));
+      await group.says("总结下今天的 issue");
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("write it as owner/name");
+    });
+
+    it("lends work a repository written out in the message she replied to, as it reads one (review of 94f2ada, also)", async () => {
+      const { ann } = await member("oc_hist_replied");
+      world.messages.set("om_vault_said", { chat: "oc_hist_replied", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
+      await ann.at("oc_hist_replied").replies("om_vault_said", "帮我看看这个仓库");
+      const task = (await rowsOf(ann.at("oc_hist_replied").stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+      const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+      expect(starts.at(-1)?.args.lend).toMatchObject({ kind: "github-person", repo: VAULT });
     });
 
     it("says, once, in fixed words, that a reminder reads only what it was set to read, where it is asked to read something else", async () => {

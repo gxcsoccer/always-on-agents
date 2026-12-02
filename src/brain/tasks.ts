@@ -376,7 +376,7 @@ export class Tasks implements Wakes {
    * beside the brief (see Attached). They are looked at for something new only: work already
    * written is given what was kept with it then, however the call is made again.
    */
-  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>, attach: string[] = []): Promise<unknown> {
+  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[]; anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>, attach: string[] = []): Promise<unknown> {
     const scope = this.#s.scope();
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
