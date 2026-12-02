@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { syncHolders, timersGone } from "./delegation";
+import { sayLapsed, syncHolders, timersGone } from "./delegation";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
@@ -115,6 +115,10 @@ export class BrainAgent extends DurableObject<Env> {
       },
       aside,
       direct,
+      lapsed: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
       workerNamed,
       workers,
       firstWorker,
@@ -798,11 +802,6 @@ export class BrainAgent extends DurableObject<Env> {
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
   async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
     return this.#tasks.delegationLive(taskId, expected);
-  }
-
-  /** That a person's authorisation lent under a delegation was used (see Tasks.delegationUsed). */
-  async delegationUsed(taskId: string, expected: { timer: string; made: number }): Promise<void> {
-    this.#tasks.delegationUsed(taskId, expected);
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */

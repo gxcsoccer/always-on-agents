@@ -5,6 +5,7 @@
  * still stands is asked each time, from what is kept: the timer not called off, and what it was made from not taken back
  * or changed, as the connector said (by the identifiers of each message's revision, kept with it: never the words).
  */
+import type { Outbox } from "./outbox";
 import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 
@@ -143,4 +144,16 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
 export function timersGone(store: BrainStore, gone: { delegation: string | null }[]): void {
   toSync(store, [...new Set(gone.flatMap((each) => (each.delegation ? (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject) : [])))]);
   store.sql.exec("DELETE FROM delegation_told WHERE timer_id NOT IN (SELECT id FROM timers)");
+}
+
+/**
+ * The authorisation of whoever set a timer lapsed: said where the timer was set, in fixed words, once for that timer
+ * until it is used well again (see tellOnce, usedWell). In the same step as it is kept as said.
+ */
+export function sayLapsed(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string): void {
+  const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+  store.transaction(() => {
+    const idem = tellOnce(store, timer, "lapse", "delegationLapsed");
+    if (idem) outbox.notify(idem, session, null, outbox.notice("delegationLapsed", session), undefined, place ? { target: place } : undefined);
+  });
 }

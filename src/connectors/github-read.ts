@@ -275,6 +275,9 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (delegationOver()) return refuse("delegation over");
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
+  // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
+  // the lapse it is, said as one. No access to this repository, or not reached just now, is not.)
+  if (done === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   if (done === "no_access" || done === "unauthorised") return refuse(done);
   // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
   context.delegated?.used?.();

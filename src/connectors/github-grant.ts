@@ -870,7 +870,15 @@ export class GithubGrant extends DurableObject<Env> {
     const held = await this.#token();
     if (!held || held === "later") return undefined;
     // Renewing takes time: taken away meanwhile, nothing is handed out. And the work is still noted as lent it.
-    return this.#stands(await this.#load(), of) && (await this.ctx.storage.get(key)) !== undefined ? held.token : undefined;
+    if (!this.#stands(await this.#load(), of) || (await this.ctx.storage.get(key)) === undefined) return undefined;
+    // (Kept: that a token was taken for this work, for whoever the work reports to; see lendUse.)
+    if ((await this.ctx.storage.get(`took:${of.task}`)) === undefined) await this.ctx.storage.put(`took:${of.task}`, Date.now());
+    return held.token;
+  }
+
+  /** Whether a token was ever taken for this piece of work (see lendToken). */
+  async took(task: string): Promise<boolean> {
+    return (await this.ctx.storage.get(`took:${task}`)) !== undefined;
   }
 
   /** Whether the authorisation something was lent under is the one that stands now. */

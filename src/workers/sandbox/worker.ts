@@ -1,7 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
-import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
 import type { Published } from "./task";
 import type { Started, Worker } from "../types";
@@ -59,6 +59,7 @@ export const sandboxWorker: Worker = {
   },
   // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
   // files came to be under, which the task itself keeps.)
+  lendUse: (env, record, work) => (record !== undefined ? lendUse(env, record, work.id) : Promise.resolve(undefined)),
   holds: (env, record, work) => {
     const chat = readChatLend(record);
     if (chat) return chatLendHolds(env, chat);

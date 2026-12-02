@@ -319,6 +319,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     if (each === "open") continue;
     if (typeof each !== "object" || !authorised) return refused(unsure ? LATER : UNREADABLE);
     const sees = await grant.sees(each.repo, each.id).catch(() => "unreachable" as const);
+    // (By what a timer was given to do: a lapse found only now, as GitHub refused the authorisation itself. See above.)
+    if (sees === "unauthorised" && actor.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
     if (typeof sees !== "object" || (as && (sees.account !== as.account || sees.mark !== as.mark || sees.generation !== as.generation))) return refused(unsure ? LATER : UNREADABLE);
     as = sees;
     lent.push({ repo: each.repo, repo_id: each.id, installation: each.installation, ref: named[at]!.ref });
@@ -546,10 +548,21 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
   if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
-  const token = await env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
-  // (Under a delegation, a token taken is the person's authorisation used: a lapse after it is said again.)
-  if (token !== undefined && lend.delegation !== undefined) await env.BRAIN.getByName(task.brain).delegationUsed(task.id, lend.delegation).catch(() => undefined);
-  return token;
+  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+}
+
+/**
+ * How a person's authorisation lent to a piece of work was used, as the grant keeps it: whether a token was taken for the
+ * work, and whether the authorisation stands as lapsed now. Asked when the work reports how it ended. Throws where that
+ * cannot be asked (the report then comes again).
+ */
+export async function lendUse(env: Env, record: unknown, task: string): Promise<{ used: boolean; lapsed: boolean } | undefined> {
+  const lend = readLend(record);
+  if (!lend) return undefined;
+  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
+  const used = await grant.took(task);
+  const { authorised } = await grant.standing();
+  return { used, lapsed: authorised === false };
 }
 
 /**

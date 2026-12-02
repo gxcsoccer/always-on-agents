@@ -6572,6 +6572,79 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(group.heard().join("\\n")).not.toMatch(/暂时无法确认|could not be confirmed just now/);
   });
 
+  for (const direct of [true,false]) {
+    it("review h: explains a confirmed stale credential on the only firing, "+(direct ? "direct" : "handoff"), async () => {
+      const {ann,group}=await member(direct ? "oc_review_last_r" : "oc_review_last_h");
+      model.replies([sets("一次",null)],[say("")]);
+      await group.says(`一分钟后帮我看看 ${PRIVATE} 没有关闭的 issue`);
+      for (const [key,value] of world.tokens) if(value.account===ann.account) world.tokens.set(key,{...value,good:false});
+      const task=direct ? reads({repo:PRIVATE,what:"search",query:"第七"}) : call("hand_over",{worker:"sandbox",title:"检查",brief:"看一下仓库",continue_from:null,repository:`https://github.com/${PRIVATE}`,then:null});
+      model.replies([task],[say("")]);
+      await fire(group.stub);
+      expect(await (await ann.grant()).standing()).toMatchObject({authorised:false});
+      expect(await rowsOf(group.stub,"SELECT status FROM timers")).toEqual([{status:"done"}]);
+      expect.soft(group.heard().filter(each=>/授权已经失效|has lapsed/.test(each))).toHaveLength(1);
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/already been told/);
+    });
+  }
+  it("review h: receiving an issued credential rearms the notice through a temporary accounting outage", async () => {
+    const { ann, group } = await member("oc_review_work_outage");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const hand = () => model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    const notices = () => group.heard().filter(each => /授权已经失效|has lapsed/.test(each)).length;
+    await (await ann.grant()).drop(ann.account);
+    hand(); await fire(group.stub);
+    expect(notices()).toBe(1);
+    await authorised(ann);
+    hand(); await fire(group.stub);
+    const started = await rowsOf(group.stub, "SELECT t.id, b.record FROM tasks t JOIN task_lends b ON t.id=b.task_id");
+    expect(started).toHaveLength(1);
+    expect(JSON.parse(started[0].record).kind).toBe("github-person");
+    // The work uses what was lent it: a token taken with her authorisation (as the sandbox does). Kept where it was lent.
+    expect(await lentToken(env as any, JSON.parse(started[0].record), { id: started[0].id, brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_review_work_outage" }), repo: PRIVATE })).toMatch(/^ghu_/);
+    // Asking how it was used fails once as the work reports: the report is not taken, and comes again (as a worker's does).
+    const get=(env as any).GITHUB_GRANTS.getByName.bind((env as any).GITHUB_GRANTS);
+    let missed=0;
+    const spy=vi.spyOn((env as any).GITHUB_GRANTS,"getByName").mockImplementation((name:unknown)=>{
+      const stub=get(name);
+      return new Proxy(stub,{get:(target,key)=>key==="took" ? async (...args:unknown[])=>{
+        if(++missed===1) throw Error("transient outage");
+        return target.took(...args);
+      } : (target as any)[key]});
+    });
+    model.replies(...done("好"));
+    try {
+      await expect(runInDurableObject(group.stub, (brain: any) => brain.taskEvent(started[0].id, 1, "result", { text: "检查完成" }))).rejects.toThrow(/transient outage/);
+      await group.stub.taskEvent(started[0].id, 1, "result", { text: "检查完成" });
+    } finally {spy.mockRestore();}
+    expect(missed).toBe(2);
+    await rest(group.stub);
+    expect(await rowsOf(group.stub, "SELECT status FROM tasks WHERE id = ?", started[0].id)).toEqual([{status:"succeeded"}]);
+    await (await ann.grant()).drop(ann.account);
+    hand(); await fire(group.stub);
+    expect(notices()).toBe(2);
+  });
+
+  it("review h: work a timer handed over that finds the authorisation lapsed says so once, in fixed words, as it reports", async () => {
+    const { ann, group } = await member("oc_review_work_lapse");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    await fire(group.stub);
+    const started = await rowsOf(group.stub, "SELECT t.id, b.record FROM tasks t JOIN task_lends b ON t.id=b.task_id");
+    expect(started).toHaveLength(1);
+    const lend = JSON.parse(started[0].record);
+    const work = { id: started[0].id, brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_review_work_lapse" }), repo: PRIVATE };
+    expect(await lentToken(env as any, lend, work)).toMatch(/^ghu_/);
+    await (await ann.grant()).drop(ann.account);
+    expect(await lentToken(env as any, lend, work)).toBeUndefined();
+    model.replies([say("")]);
+    await group.stub.taskEvent(started[0].id, 1, "failed", { error: "could not read the repository" });
+    await rest(group.stub);
+    expect(group.heard().filter(each => /授权已经失效|has lapsed/.test(each))).toHaveLength(1);
+  });
+
   it("review g: a successful personally bound handoff rearms the next lapse notice", async () => {
     const { ann, group } = await member("oc_review_work_cycle");
     model.replies([sets()], [say("")]);

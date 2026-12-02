@@ -171,6 +171,12 @@ export interface Worker {
    */
   holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
   /**
+   * How a person's authorisation lent by the record kept with a piece of work was used: whether it was (a token taken),
+   * and whether it stands as lapsed now. Asked as work handed over by what a timer was given to do reports how it ended
+   * (RFC #228). Throwing means it could not be asked: the report is not taken yet, and comes again.
+   */
+  lendUse?(env: Env, record: unknown, work: { id: string }): Promise<{ used: boolean; lapsed: boolean } | undefined>;
+  /**
    * Under what, as a condition one of the connectors answers for, what a piece of work says may be
    * read and said: by the record kept with it, or, where it was bound to nothing, by whatever the
    * worker itself keeps of the work. What such work says is then not told to a run as it comes

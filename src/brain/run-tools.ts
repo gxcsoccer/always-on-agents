@@ -9,7 +9,7 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks, tellOnce, toSync, usedWell } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markOf, noteMarks, sayLapsed, toSync, usedWell } from "./delegation";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 
@@ -210,12 +210,7 @@ export class RunTools {
 
   /** The authorisation of whoever set a timer lapsed: said where the timer was set, once for that timer (see delegation.ts). */
   #lapsed(run: RunRow, timer: string): void {
-    const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
-    // (Said once, in the same step as it is kept as said: see tellOnce.)
-    this.#s.transaction(() => {
-      const idem = tellOnce(this.#s, timer, "lapse", "delegationLapsed");
-      if (idem) this.#b.outbox.notify(idem, run.session_id, null, this.#b.outbox.notice("delegationLapsed", run.session_id), undefined, place ? { target: place } : undefined);
-    });
+    sayLapsed(this.#s, this.#b.outbox, run.session_id, timer);
   }
 
   #pointed(events: InboxRow[]): { text: string; from: number }[] {
