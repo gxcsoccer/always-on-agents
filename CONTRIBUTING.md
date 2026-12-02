@@ -13,6 +13,12 @@ pnpm check        # typecheck, then the whole suite
 
 The suite runs inside the Workers runtime with the model and the sandbox container replaced by stand-ins, so it needs no Docker, keys or network. To run the agent locally you also need a Docker-compatible runtime and a model API key; see the [README](README.md).
 
+### Optional local test cache
+
+With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks ci-test` runs the Workers suite and caches successful results. The first invocation downloads the pinned Vite+ task runner. Use `pnpm --silent tasks --dry-run --json ci-test` to inspect the cache decision, or `pnpm test` for a fresh run. Type checking remains part of `pnpm check`.
+
+GitHub Actions records the predicted cache status in the check job summary and executes the full suite each time. Failed cases include a local reproduction command. The restore and save steps show the cost of transporting the cache.
+
 ## Before you open a pull request
 
 - `pnpm check` passes, and exits with status 0. A run in which every test passes can still fail (an unhandled error does that); look at the exit status, not only the count.
