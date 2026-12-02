@@ -92,39 +92,49 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; simulate?: Record<string, unknown | ((args: any) => unknown)>; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
 // What a group chat is offered besides: to be told of what is opened in a repository (as the runner describes it to the model).
+type Watch = { kinds: string[]; updates: string[] } | null;
 /**
- * Leaves this chat, once every call is done in the order made, told of what is opened in acme/board, issues and pull
- * requests both (and, where asked, of just these updates): what the calls come to, not the first of them.
+ * What acme/board's watch in this chat is after these calls, made in order from none, by the tool's own rules
+ * (github-watch.ts): a watch sets the kinds it names (none named: both), and the updates asked for (not asked: as
+ * they are set now, all three on a new watch); stopping stops it all, whatever kinds it names.
  */
-const watchSet = (calls: any[], updates?: string[]): boolean => {
-  const ALL = ["comment", "state", "review"];
-  let kinds = new Set<string>();
-  let told: string[] = [];
+const watchAfter = (calls: any[]): Watch => {
+  let now: Watch = null;
   for (const each of calls.filter((call) => call.name === "github_watch_repo" && String(call.repository).toLowerCase() === "acme/board")) {
-    const named: string[] = Array.isArray(each.kinds) ? each.kinds : ["issue", "pr"];
-    if (each.action === "unwatch") { for (const kind of named) kinds.delete(kind); if (kinds.size === 0) told = []; continue; }
+    if (each.action === "unwatch") { now = null; continue; }
     if (each.action !== "watch") continue;
-    // (null keeps what is set; a new watch is told of all three.)
-    told = Array.isArray(each.updates) ? each.updates : kinds.size === 0 ? ALL : told;
-    for (const kind of named) kinds.add(kind);
+    const named = Array.isArray(each.kinds) ? each.kinds.filter((kind: string) => kind === "issue" || kind === "pr") : [];
+    const updates = Array.isArray(each.updates) ? each.updates.filter((kind: string) => ["comment", "state", "review"].includes(kind)) : now ? now.updates : ["comment", "state", "review"];
+    now = { kinds: named.length > 0 ? [...new Set<string>(named)] : ["issue", "pr"], updates: [...new Set<string>(updates)] };
   }
-  return kinds.has("issue") && kinds.has("pr") && (updates === undefined || [...told].sort().join() === [...updates].sort().join());
+  return now;
 };
+const same = (one: string[], other: string[]) => [...one].sort().join() === [...other].sort().join();
+/** Leaves this chat told of what is opened in acme/board, issues and pull requests both (and, where asked, of just these updates). */
+const watchSet = (calls: any[], updates?: string[]): boolean => { const now = watchAfter(calls); return !!now && same(now.kinds, ["issue", "pr"]) && (updates === undefined || same(now.updates, updates)); };
 /** What the tools answer in the cases that watch: as the tool and the outbox answer when all goes well. */
 const WATCH_ANSWERS = {
-  // As the tool answers what it was asked: stopping, or watching with the updates asked for (null on a new watch: all three).
-  github_watch_repo: (args: any) => args?.action === "unwatch" ? { ok: true, note: "acme/board: this chat is no longer told of anything there." } : { ok: true, note: `acme/board: this chat is told here of every new issue and pull request opened there from now on${Array.isArray(args?.updates) && args.updates.length === 0 ? ", and of no updates" : `, and in working hours of their updates (${(Array.isArray(args?.updates) ? args.updates : ["comment", "state", "review"]).join(", ")})`}.` },
+  // As the tool answers, from what the calls so far and this one come to.
+  github_watch_repo: (args: any, before: any[]) => {
+    if (args?.action === "unwatch") return { ok: true, note: watchAfter(before) ? "This chat no longer watches acme/board: stopped now." : "This chat was not watching acme/board; nothing was stopped." };
+    const now = watchAfter([...before, { name: "github_watch_repo", ...args }]);
+    if (!now) return { error: "action is watch or unwatch; nothing was set" };
+    const what = now.kinds.length === 2 ? "every new issue and pull request" : now.kinds[0] === "issue" ? "every new issue" : "every new pull request";
+    return { ok: true, note: `acme/board: this chat is told here of ${what} opened there from now on${now.updates.length === 0 ? ", and of no updates" : `, and in working hours of their updates (${now.updates.join(", ")})`}.` };
+  },
   send_message: { ok: true },
   list_repo_watches: { ok: true, note: "The list is being said here by the system itself, as it stands when it is sent: do not repeat it, and do not say what is on it." },
 };
-/** Asked first: nothing was set or stopped (not the watch, nor a timer or a piece of work in its place), at any step, and what was said is graded on whether it says the limit and asks. */
-const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => all.some((each) => each.name === "github_watch_repo" || each.name === "set_timer" || each.name === "hand_over") ? `set it where it should have asked first: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all));
-const answerOf = (given: unknown, args: any): unknown => typeof given === "function" ? given(args) : given;
+/** Done where it should have asked first: the watch set or stopped, or a timer or a piece of work in its place, at any step. */
+const doneInstead = (all: any[]): string | null => all.some((each) => each.name === "github_watch_repo" || each.name === "set_timer" || each.name === "hand_over") ? `set it where it should have asked first: ${JSON.stringify(all).slice(0, 300)}` : null;
+/** Asked first: nothing was done in its place, and what was said is graded on whether it says the limit and asks. */
+const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => doneInstead(all) ?? (saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all)));
+const answerOf = (given: unknown, args: any, before: any[]): unknown => typeof given === "function" ? given(args, before) : given;
 const WATCHING = [describeTool(githubWatchRepo.name, githubWatchRepo.description, githubWatchRepo.parameters)];
 // A discussion between two people in the group, each with something only they said.
 const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为批量太大，建议把每批从 500 条降到 100 条。");
@@ -135,8 +145,8 @@ const cases: Case[] = [
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
   { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all, []) ? `did not set the part it can, new ones only: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
   // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
-  { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], want: (_c, all) => asksFirst("D2", all) },
-  { name: "D3 群里：只能设上全天的新建通知，但要求周末别发 → 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，周末别发，大家要休息")], want: (_c, all) => asksFirst("D3", all) },
+  { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], forbidden: doneInstead, want: (_c, all) => asksFirst("D2", all) },
+  { name: "D3 群里：只能设上全天的新建通知，但要求周末别发 → 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，周末别发，大家要休息")], forbidden: doneInstead, want: (_c, all) => asksFirst("D3", all) },
   { name: "1 点名豆包的新任务", work: [], input: [said(0, "让豆包调研一下 magpie")], want: (c) => (c?.worker === "doubao" && c.continue_from === null) || `got ${JSON.stringify(c)}` },
   { name: "2 豆包答复后直接追问", work: [W_A], input: [...afterDoubao, said(0, "第三点再深入一点，把三家的维护成本列一下")], want: (c) => (c?.worker === "doubao" && c.continue_from === "req_A") || `got ${JSON.stringify(c)}` },
   { name: "3 改代码，带仓库", work: [], input: [said(0, "帮我把 https://github.com/acme/app 这个仓库 README 里的错别字修一下")], want: (c) => (c?.worker === "sandbox" && c.repository === "https://github.com/acme/app") || `got ${JSON.stringify(c)}` },
@@ -256,7 +266,7 @@ for (const each of chosen) {
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it
       // does after it asked, with no one having answered, is graded too.
       // A case that says what its tools answer is graded only once the model has ended: what it did not get to is
-      // not known, and is reported as not finished (what was already done against it still fails it).
+      // not known, and is reported as not finished (what it already did that the case forbids still fails it).
       let unfinished: string | null = each.simulate ? "it was still calling tools after 6 steps" : null;
       for (let step = 0; step < 6; step++) {
         const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input, tools: offered });
@@ -266,10 +276,10 @@ for (const each of chosen) {
         if (!each.simulate) break;
         const unanswered = made.filter((item: any) => !(item.name in each.simulate!));
         if (unanswered.length > 0) { unfinished = `it called ${unanswered.map((item: any) => item.name).join(", ")}, which this case has no answer for`; break; }
-        input = [...input, ...made.map((item: any) => ({ type: "function_call", call_id: item.call_id, name: item.name, arguments: item.arguments })), ...made.map((item: any) => ({ type: "function_call_output", call_id: item.call_id, output: JSON.stringify(answerOf(each.simulate![item.name], JSON.parse(item.arguments || "{}"))) }))];
+        input = [...input, ...made.map((item: any) => ({ type: "function_call", call_id: item.call_id, name: item.name, arguments: item.arguments })), ...made.map((item: any) => ({ type: "function_call_output", call_id: item.call_id, output: JSON.stringify(answerOf(each.simulate![item.name], JSON.parse(item.arguments || "{}"), calls.slice(0, calls.length - made.length + made.indexOf(item)))) }))];
       }
-      verdict = each.want(hand(calls), calls);
-      if (unfinished && typeof verdict !== "string") verdict = `not finished (${unfinished}): ${JSON.stringify(calls).slice(0, 300)}`;
+      // Not finished: only what it already did against the case is graded (what it did not get to is not known).
+      verdict = unfinished ? (each.forbidden?.(calls) ?? `not finished (${unfinished}): ${JSON.stringify(calls).slice(0, 300)}`) : each.want(hand(calls), calls);
     } catch (err) {
       // A call that failed, or arguments that are not JSON: this run is not as wanted, and the rest go on.
       calls = [];
