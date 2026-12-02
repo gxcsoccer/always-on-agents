@@ -6344,6 +6344,59 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await sandboxWorker.start!(env as any, { ...(work(false) as object), id: "never_taken" } as never)).toMatchObject({ state: "refused" });
   });
 
+  it("ends the same whichever comes first, her recall or where it is told her conversation holds what was made from it; and borrows nothing until that is known (Codex's review of 468107c, 1)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "第七个");
+    const alone = await authorised(ann);
+    // The registry cannot be told yet that her conversation holds it.
+    const realRegistry = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    let down = true;
+    const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const stub = realRegistry(name);
+      return new Proxy(stub, { get: (target, key) => (key === "noteHolders" && down ? async () => { throw new Error("not reached"); } : (target as any)[key]) });
+    });
+    try {
+      model.replies([sets()], [say("")]);
+      const said = await alone.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      // Until it is known, a firing borrows nothing, and says once that it could not be confirmed.
+      model.replies(...done("好"));
+      await fire(alone.stub);
+      expect(offered(modelCalls.at(-2))).not.toContain("github_read");
+      expect(alone.heard().filter((each) => /暂时无法确认|could not be confirmed just now/.test(each))).toHaveLength(1);
+      // Her recall comes first: nothing was told yet of where it is held, and it is answered.
+      await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: said, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+      // Then it is told where it is held: the recall is found, and the delegation ends.
+      down = false;
+      await wake(alone.stub);
+      model.replies(...done("好"));
+      await fire(alone.stub);
+      expect(offered(modelCalls.at(-2))).not.toContain("github_read");
+      expect(await rowsOf(alone.stub, "SELECT deleted FROM revisions WHERE subject = ?", `feishu:message:${said}`)).toEqual([{ deleted: 1 }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps owed what the registry did not write down of a long list, and tells it the rest after (Codex's review of 468107c, 2)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_long" });
+    const subjects = Array.from({ length: 60 }, (_, at) => `feishu:message:om_long_${at}`);
+    const noted = await registry().noteHolders(scope, subjects);
+    expect(noted.recorded.length).toBeLessThan(60);
+    expect(noted.recorded).toEqual(subjects.slice(0, noted.recorded.length));
+    // A Brain owed all of them: what was not written down stays owed, and is told at the next wake-up.
+    const stub = (env as any).BRAIN.getByName(scope);
+    await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('holders_owed', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(subjects));
+      await state.storage.setAlarm(Date.now());
+    });
+    await wake(stub);
+    expect(JSON.parse((await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_owed'"))[0].value)).toEqual(subjects.slice(noted.recorded.length));
+    await wake(stub);
+    expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_owed'")).toEqual([]);
+    expect(await registry().holdersOf(subjects[59])).toEqual([scope]);
+  });
+
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
     const { group } = await member("oc_timer_old");
     // A timer from before this (no delegation): its run acts for nobody.

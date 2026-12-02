@@ -314,6 +314,8 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   // one written to the agent alone): each written down before this is answered, or it is not answered, and comes again.
   if (type === "im.message.recalled_v1" && typeof event.message_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(event.message_id) && app.tenant) {
     const subject = `feishu:message:${event.message_id}`;
+    // (Kept first: a conversation told only later that it holds something made from it finds out then.)
+    await registry(env).noteRecalled(subject);
     const holders = new Set([scopeName({ tenant: app.tenant, kind: "chat", id: chat }), ...(await registry(env).holdersOf(subject))]);
     for (const holder of holders) await env.BRAIN.getByName(holder).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
   }

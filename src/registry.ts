@@ -153,6 +153,9 @@ export class Registry extends DurableObject<Env> {
       -- Which conversations hold something made from a message (what a timer was given to do, RFC #228), by the message's
       -- name: where word of that message being taken back is to be told, wherever it was written.
       CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
+      -- Messages taken back, by name, kept so that a conversation told of later as holding something made from one finds
+      -- out then (see noteHolders): which comes first, the recall or the telling, ends the same.
+      CREATE TABLE IF NOT EXISTS message_recalled (subject TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -1843,12 +1846,23 @@ export class Registry extends DurableObject<Env> {
    */
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
-  /** Notes that a conversation holds something made from these messages (by their names): see holdersOf. */
-  async noteHolders(scope: string, subjects: string[]): Promise<void> {
+  /**
+   * Notes that a conversation holds something made from these messages (by their names): see holdersOf. At most so many
+   * at a time: says which were written down (the rest are to be told again), and which of those were taken back already.
+   */
+  async noteHolders(scope: string, subjects: string[]): Promise<{ recorded: string[]; recalled: string[] }> {
     const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      for (const subject of subjects.slice(0, 50)) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_holders (subject, scope, at) VALUES (?, ?, ?)", subject, scope, now);
+    const recorded = subjects.slice(0, HOLDERS_AT_ONCE);
+    return this.ctx.storage.transactionSync(() => {
+      for (const subject of recorded) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_holders (subject, scope, at) VALUES (?, ?, ?)", subject, scope, now);
+      const recalled = recorded.filter((subject) => this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", subject).toArray().length > 0);
+      return { recorded, recalled };
     });
+  }
+
+  /** A message was taken back where it was written (by name): kept, for whoever is told later that they hold something made from it. */
+  async noteRecalled(subject: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_recalled (subject, at) VALUES (?, ?)", subject, Date.now());
   }
 
   /** The conversations that hold something made from a message, by its name. */
@@ -2023,6 +2037,8 @@ export const MAX_CHAT_LINK_VISITS = 20;
 /** An open invitation: which chat (verified through which app, of which organisation), which repository, to link or to unlink, and until when. */
 export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string; link_version: string | null; press: string | null; repo_id: number | null };
 
+/** How many messages a conversation is noted as holding something made from, at a time (see noteHolders). */
+const HOLDERS_AT_ONCE = 50;
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;
 /** How many repositories a chat may watch at once (RFC #201). */

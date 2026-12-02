@@ -792,11 +792,16 @@ export class BrainAgent extends DurableObject<Env> {
     const owed = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
     if (owed.length === 0) return;
     try {
-      await registry(this.env).noteHolders(this.#store.scopeName(), owed);
-      const now = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
-      const left = now.filter((each) => !owed.includes(each));
-      if (left.length > 0) this.#store.setMeta("holders_owed", JSON.stringify(left));
-      else this.#store.sql.exec("DELETE FROM meta WHERE key = 'holders_owed'");
+      const noted = await registry(this.env).noteHolders(this.#store.scopeName(), owed);
+      this.#store.transaction(() => {
+        // Taken back already, before the registry knew this conversation held anything made from it: as if told now.
+        for (const subject of noted.recalled) this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        // Only what the registry wrote down is no longer owed; the rest is told at the next wake-up.
+        const now = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
+        const left = now.filter((each) => !noted.recorded.includes(each));
+        if (left.length > 0) this.#store.setMeta("holders_owed", JSON.stringify(left));
+        else this.#store.sql.exec("DELETE FROM meta WHERE key = 'holders_owed'");
+      });
     } catch {
       // Told again at the next wake-up.
     }

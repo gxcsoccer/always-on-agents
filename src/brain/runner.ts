@@ -1121,6 +1121,10 @@ export class Runner {
     if (!timer || !d) return;
     const kept = delegationStands(this.#s, timer);
     let why: "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled" = kept === "live" ? "ok" : kept === "withdrawn" ? "delegationWithdrawn" : "cancelled";
+    // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
+    // reach it before that. Not known, then.)
+    const owed = JSON.parse(this.#s.meta("holders_owed") ?? "[]") as string[];
+    if (why === "ok" && d.made_from.some((mark) => owed.includes(mark.subject))) why = "delegationUnknown";
     if (why === "ok" && this.#s.scope().kind === "chat") {
       const now = await this.#b.standsFor(d.connector, d.origin, d.person).catch(() => "unknown" as const);
       why = now === "yes" ? "ok" : now === "gone" ? "delegationGone" : now === "outside" ? "delegationOutside" : "delegationUnknown";
