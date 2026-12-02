@@ -156,7 +156,7 @@ export const TOOLS: ToolDefinition[] = [
   tool("memory_delete", "Delete a memory file that is no longer true or useful.", { path: string }),
   tool(
     "set_timer",
-    "Wake yourself up later. When the timer fires you get an event containing the note, in this same conversation. Use it for follow-ups and recurring work. A repeating timer costs a run every time it fires: cancel it as soon as what it is for is done or no longer wanted. It ends by itself fifty rounds after its first; set it again if it is still needed then.",
+    "Wake yourself up later. When the timer fires you get an event containing the note, in this same conversation. Use it for follow-ups and recurring work, at a time: a summary every morning, a check at five. Not to be told of each new issue, pull request or update in a GitHub repository as it comes: github_watch_repo does that, from GitHub's own events. A repeating timer costs a run every time it fires: cancel it as soon as what it is for is done or no longer wanted. It ends by itself fifty rounds after its first; set it again if it is still needed then.",
     {
       delay_seconds: { type: "integer", description: "Seconds from now until it first fires." },
       note: { type: "string", description: "What you should do when it fires. Write it for a future you with no other context." },
@@ -207,7 +207,7 @@ export function workTools(workers: { name: string; description: string; acts_as:
   return [
     tool(
       "hand_over",
-      `Hand a piece of work to a worker: something that takes more than a moment, or that a worker can do and you cannot. You are told when it is done, fails or needs something; do not wait for it. Choose the worker by what each can do:\n${listed}\nWork that goes on with an earlier piece (more depth, a correction, the next part) goes to the worker that did that piece, with its id in continue_from.`,
+      `Hand a piece of work to a worker: something that takes more than a moment, or that a worker can do and you cannot (work on code: changing it, running it). To read a repository's issues or pull requests, use github_read where you have it, not a worker. You are told when it is done, fails or needs something; do not wait for it. Choose the worker by what each can do:\n${listed}\nWork that goes on with an earlier piece (more depth, a correction, the next part) goes to the worker that did that piece, with its id in continue_from.`,
       {
         worker: { type: "string", enum: workers.map((each) => each.name) },
         title: { type: "string", description: "A few words, shown to people." },

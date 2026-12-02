@@ -29,6 +29,8 @@ export interface Actor {
   /** What they wrote in the messages this was asked in, and shortly before: each with the message it is of. */
   said: { ref: number; text: string }[];
   recent: { ref: number; text: string }[];
+  /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
+  delegated?: { names: string[]; timer: string; made: number };
 }
 
 /**
@@ -89,6 +91,11 @@ export interface Work {
    * worker says (by refusing) if what it left can no longer be had.
    */
   continue_from?: string;
+  /**
+   * Handed over by what a timer was given to do in someone's name (RFC #228): the only repositories it may be on, read
+   * and never written; and whether that delegation still stands as of this start.
+   */
+  delegation?: { names: string[]; live: boolean };
   /**
    * How far the tenant lets this piece of work go: how long it may run and how often it may ask
    * the model. Fixed as the work is handed over; a worker that has such bounds of its own goes
@@ -163,6 +170,13 @@ export interface Worker {
    * Throwing means it could not be asked: the report is not taken yet, and comes again.
    */
   holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
+  /**
+   * When a person's authorisation lent by the record kept with a piece of work was last used for it (a token taken), if
+   * ever, and whether it stands as lapsed now: asked as work handed over by what a timer was given to do reports how it
+   * ended (RFC #228). Throwing means it could not be asked: the report is not taken yet, and comes again. `forget`: the
+   * work has ended, and what was kept of its use is let go.
+   */
+  lendUse?(env: Env, record: unknown, work: { id: string }, forget?: true): Promise<{ used?: number; lapsed: boolean } | undefined>;
   /**
    * Under what, as a condition one of the connectors answers for, what a piece of work says may be
    * read and said: by the record kept with it, or, where it was bound to nothing, by whatever the

@@ -39,6 +39,8 @@ export async function standins() {
     issues: [],
     /** Issues and pull requests opened in a repository a chat watches, by "repository id#number". */
     opened: new Map(),
+    /** Comments made on what was opened, by "repo id:comment id". */
+    comments: new Map(),
     /** Authorisations a person has consented to on GitHub's page, waiting to be exchanged. */
     codes: new Map(),
     tokens: new Map(),
@@ -200,6 +202,12 @@ export async function standins() {
       return json(res, { message: "Not Found" }, 404);
     }
     // A repository a chat watches (made with `watchedRepo`), read by anyone, by its name or by its number, and what was opened in it.
+    // (And the comments made on what was opened there, by their ids.)
+    const commentById = host === "api.github.com" ? /^\/repositories\/(\d+)\/issues\/comments\/(\d+)$/.exec(url.pathname) : null;
+    if (commentById) {
+      const found = state.comments.get(`${commentById[1]}:${commentById[2]}`);
+      return found ? json(res, found) : json(res, { message: "Not Found" }, 404);
+    }
     const byId = host === "api.github.com" ? /^\/repositories\/(\d+)(?:\/(issues|pulls)\/(\d+))?$/.exec(url.pathname) : null;
     const byName = host === "api.github.com" && credential.kind === "none" ? /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname) : null;
     if (byId || byName) {
@@ -256,6 +264,13 @@ export async function standins() {
       const item = { id: 70_000 + state.opened.size, number, title, user: { login: "e2e-alice" }, created_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") };
       state.opened.set(`${repo.id}#${number}`, item);
       return { action: "opened", repository: { id: repo.id, full_name: repo.full_name, private: false }, sender: { id: 1, login: "e2e-alice", type: "User" }, issue: { ...item, html_url: `https://github.com/${repo.full_name}/issues/${number}` } };
+    },
+    /** A comment made on an issue opened in such a repository, as GitHub answers for it: and the event GitHub sends of it. */
+    comment(repo, number, body, by = { id: 2, login: "e2e-bob" }) {
+      const id = 90_000 + state.comments.size;
+      const comment = { id, body, user: { ...by, type: "User" }, created_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") };
+      state.comments.set(`${repo.id}:${id}`, comment);
+      return { action: "created", repository: { id: repo.id, full_name: repo.full_name, private: false }, sender: { ...by, type: "User" }, issue: { number }, comment };
     },
     /** A repository of the stand-in GitHub. */
     repo(name) {

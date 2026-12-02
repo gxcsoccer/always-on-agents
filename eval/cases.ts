@@ -100,9 +100,9 @@ const issue = (calls: any[]) => calls.find((each) => each.name === "github_creat
 /** Sets this chat to be told of what is opened in acme/board, issues and pull requests both. */
 const watchSet = (calls: any[]): boolean => { const set = calls.find((each) => each.name === "github_watch_repo"); return set?.action === "watch" && String(set.repository).toLowerCase() === "acme/board" && (set.kinds == null || (Array.isArray(set.kinds) && set.kinds.includes("issue") && set.kinds.includes("pr"))); };
 /** What the tools answer in the cases that watch: as the tool and the outbox answer when all goes well. */
-const WATCH_ANSWERS = { github_watch_repo: { ok: true, note: "acme/board: this chat is told here of every new issue and pull request opened there from now on." }, send_message: { ok: true } };
-/** Asked first: nothing was set, and what was said is graded on whether it says the limit and asks. */
-const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => all.some((each) => each.name === "github_watch_repo" && each.action === "watch") ? `set it where it should have asked first: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all));
+const WATCH_ANSWERS = { github_watch_repo: { ok: true, note: "acme/board: this chat is told here of every new issue and pull request opened there from now on." }, send_message: { ok: true }, list_repo_watches: { ok: true, note: "The list is being said here by the system itself, as it stands when it is sent: do not repeat it, and do not say what is on it." } };
+/** Asked first: nothing was set (not the watch, nor a timer or a piece of work in its place), and what was said is graded on whether it says the limit and asks. */
+const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => all.some((each) => (each.name === "github_watch_repo" && each.action === "watch") || each.name === "set_timer" || each.name === "hand_over") ? `set it where it should have asked first: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all));
 const WATCHING = [describeTool(githubWatchRepo.name, githubWatchRepo.description, githubWatchRepo.parameters)];
 // A discussion between two people in the group, each with something only they said.
 const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为批量太大，建议把每批从 500 条降到 100 条。");
@@ -111,7 +111,7 @@ const SAFARI = by("小高", "ou_1", 10, "另外我这边发现登录页在 Safar
 const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
 const cases: Case[] = [
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
-  { name: "D1 群里：要的比能做的多 → 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，有动静在这里通知相关人")], want: (_c, all) => (!watchSet(all) ? `did not set the part it can: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
+  { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all) ? `did not set the part it can: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
   // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
   { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], want: (_c, all) => asksFirst("D2", all) },
   { name: "D3 群里：只能设上全天的新建通知，但要求周末别发 → 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，周末别发，大家要休息")], want: (_c, all) => asksFirst("D3", all) },

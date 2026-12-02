@@ -10,6 +10,7 @@ import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
 import { giveBack, openForVisit } from "./connectors/link-token";
 import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits";
+import { DEFAULT_WORK_HOURS, type WorkHours, dueBy, validHours } from "./watch-hours";
 
 /** Which Doubao app a chat app's people are served with, and how a person is known to be the same on both sides. */
 export interface DoubaoApp {
@@ -150,6 +151,12 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
       -- What the branches sandbox work pushes to begin with, where a tenant says other than the default.
       CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
+      -- Which conversations hold something made from a message (what a timer was given to do, RFC #228), by the message's
+      -- name: where word of that message being taken back is to be told, wherever it was written.
+      CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, present INTEGER NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
+      -- Messages taken back, by name, kept so that a conversation told of later as holding something made from one finds
+      -- out then (see noteHolders): which comes first, the recall or the telling, ends the same.
+      CREATE TABLE IF NOT EXISTS message_recalled (subject TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -324,6 +331,23 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET watch_id = lower(hex(randomblob(16))) WHERE watch_id IS NULL");
     // The tool calls a watch was asked for in: the same call made again is known (and does not lengthen a wait).
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_calls (tenant TEXT NOT NULL, chat TEXT NOT NULL, call TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (tenant, chat, call))");
+    // Each kind of update a chat is told of (RFC #231) is a watch row of its own, kind "issue.comment" and so on: waiting
+    // for its GitHub events, said and started by itself, as any kind (#223). Watches made before there were updates are
+    // given theirs once (on by default, §8), by the same rule as a watch set now: see #updateChecks.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_update_checks (tenant TEXT NOT NULL, chat TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tenant, chat))");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS registry_flags (name TEXT PRIMARY KEY)");
+    // Repositories whose kinds of update someone in the chat chose (by setting the watch since there were updates): never given theirs by default.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_updates_chosen (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo_id INTEGER NOT NULL, PRIMARY KEY (tenant, chat, repo_id))");
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM registry_flags WHERE name = 'watch_updates_given'").toArray().length === 0) {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_update_checks (tenant, chat) SELECT DISTINCT tenant, chat FROM chat_repo_watches WHERE status = 'active' AND kind IN ('issue', 'pr')");
+      this.ctx.storage.sql.exec("INSERT INTO registry_flags (name) VALUES ('watch_updates_given')");
+      // (Seen to by the alarm: woken for it, if nothing else wakes it first.)
+      if (this.ctx.storage.sql.exec("SELECT 1 FROM watch_update_checks LIMIT 1").toArray().length > 0) void this.ctx.storage.getAlarm().then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 5_000) : undefined));
+    }
+    // What is taken in for the chats that watch a repository: what was opened, or an update (RFC #231).
+    this.#addColumn("watch_intake", "what TEXT NOT NULL DEFAULT 'opened'");
+    // A tenant's working hours, within which updates are said (RFC #231 §8): none kept is the default.
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS tenant_watch_hours (tenant TEXT PRIMARY KEY, hours TEXT NOT NULL)");
     // What is to be said in a chat of a watch's state (waiting, started, more, over, not set), kept in the step that
     // changed the state, with where to say it and which watches it is of; handed to the chat's Brain until it has it.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS watch_notices (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, chat TEXT NOT NULL, connector TEXT NOT NULL, app_id TEXT NOT NULL, repo_id INTEGER NOT NULL, repo TEXT NOT NULL, what TEXT NOT NULL, detail TEXT NOT NULL, watch_ids TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)");
@@ -1198,6 +1222,12 @@ export class Registry extends DurableObject<Env> {
     } catch (err) {
       console.log(JSON.stringify({ watch: "waiting_failed", kind: err instanceof Error ? err.name : typeof err }));
     }
+    // Watches made before there were updates, given their kinds of update (RFC #231 §5): apart, as the above.
+    try {
+      await this.#updateChecks(now);
+    } catch (err) {
+      console.log(JSON.stringify({ watch: "update_checks_failed", kind: err instanceof Error ? err.name : typeof err }));
+    }
     // What was opened, handed on to the chats that watch: after everything above, apart, so that it never holds that up.
     let more = false;
     try {
@@ -1210,6 +1240,7 @@ export class Registry extends DurableObject<Env> {
     const waits = [
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,
+      sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_update_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(until) AS at FROM chat_repo_watches WHERE status = 'waiting'").one().at,
       // (A card with something to do: when, by the same condition its batch is taken by; one something changed for,
       // maybe while this ran, at once, whatever wake-up was asked for meanwhile.)
@@ -1240,24 +1271,34 @@ export class Registry extends DurableObject<Env> {
    * call it was asked in; the same call made again changes no wait's end. Every repository with a kind watched or
    * waiting counts among those a chat may watch. In one step with what is to be said of it.
    */
-  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string): Promise<"full" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
+  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string, keep = false, ifUnchosen?: { bases: BaseKind[] }): Promise<"full" | "chosen" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
     this.#requireTenant(tenant);
     const kinds = Object.keys(reach) as WatchKind[];
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
     if (!Number.isSafeInteger(repo.id) || !/^[\w.-]+\/[\w.-]+$/.test(repo.name)) throw new Error("a repository is watched by GitHub's number for it and its name");
-    if (kinds.length === 0 || kinds.some((each) => each !== "issue" && each !== "pr")) throw new Error("kinds are issue and pr");
+    if (kinds.length === 0 || kinds.some((each) => !WATCH_KINDS.includes(each))) throw new Error(`kinds are ${WATCH_KINDS.join(", ")}`);
     const sql = this.ctx.storage.sql;
     const result = this.ctx.storage.transactionSync(() => {
       const now = Date.now();
       sql.exec("DELETE FROM watch_calls WHERE at < ?", now - WATCH_WAIT_MS);
       const again = call !== undefined && sql.exec("SELECT 1 FROM watch_calls WHERE tenant = ? AND chat = ? AND call = ?", tenant, chat, call).toArray().length > 0;
+      // (Written by the background only where nothing changed since it looked: nobody chose, and the watch it read still
+      // stands, every base kind it read. Compared, then written, in this one step; else nothing is written.)
+      if (ifUnchosen) {
+        const chosen = sql.exec("SELECT 1 FROM watch_updates_chosen WHERE tenant = ? AND chat = ? AND repo_id = ?", tenant, chat, repo.id).toArray().length > 0;
+        const standing = sql.exec<{ kind: string }>("SELECT kind FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", tenant, chat, repo.id).toArray().map((each) => each.kind);
+        if (chosen || ifUnchosen.bases.length === 0 || ifUnchosen.bases.some((each) => !standing.includes(each))) return "chosen" as const;
+      }
       const others = sql.exec<{ n: number }>("SELECT COUNT(DISTINCT repo_id) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND repo_id != ?", tenant, chat, repo.id).one().n;
       if (others >= MAX_WATCHED_REPOS) return "full" as const;
       // (Only a call that set something is kept as made.)
       if (call !== undefined) sql.exec("INSERT OR IGNORE INTO watch_calls (tenant, chat, call, at) VALUES (?, ?, ?, ?)", tenant, chat, call, now);
       // (Every change of the rows, then what the cards they were and are counted on say: see #rowsChange.)
       return this.#rowsChange(tenant, chat, repo.id, () => {
-      sql.exec(`DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind NOT IN (${kinds.map(() => "?").join(", ")})`, tenant, chat, repo.id, ...kinds);
+      // (Kinds not asked for are taken away, unless only some are being given: then the rest stay as they are.)
+      if (!keep) sql.exec(`DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind NOT IN (${kinds.map(() => "?").join(", ")})`, tenant, chat, repo.id, ...kinds);
+      // (Set by someone, with whatever kinds of update they chose, none too: from now on as chosen, never by default.)
+      if (!keep) sql.exec("INSERT OR IGNORE INTO watch_updates_chosen (tenant, chat, repo_id) VALUES (?, ?, ?)", tenant, chat, repo.id);
       const out: Partial<Record<WatchKind, "active" | "started" | "waiting">> = {};
       // (Kinds that waited and are watched from this request on: said to have started, by the system, as the alarm's are.)
       const startedNow: { kind: WatchKind; id: string }[] = [];
@@ -1658,24 +1699,48 @@ export class Registry extends DurableObject<Env> {
       .map((each) => ({ ...each }));
   }
 
-  /** Ends a chat's watching of a repository by itself (it may no longer be said there), with why: not taken away. */
-  async endRepoWatch(tenant: string, chat: string, repoId: number, reason: string): Promise<void> {
+  /**
+   * Ends a chat's watching of a repository by itself (it may no longer be said there), with why: not taken away.
+   * `seen`: the watches (by watch_id) the caller found it could no longer see, read before it looked: only those end
+   * (RFC #231 §10.1 e). One stopped and set again meanwhile is another watch, made after that look, and stays.
+   */
+  async endRepoWatch(tenant: string, chat: string, repoId: number, reason: string, seen: string[]): Promise<void> {
+    if (seen.length === 0) return;
+    const ids = JSON.stringify(seen);
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", reason.slice(0, 200), Date.now(), tenant, chat, repoId);
+      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active' AND watch_id IN (SELECT value FROM json_each(?))", reason.slice(0, 200), Date.now(), tenant, chat, repoId, ids);
       // (A kind of it still waiting ends too: and is said of as one that could not be set, as it may be said then.)
-      this.#endWaiting("tenant = ? AND chat = ? AND repo_id = ?", [tenant, chat, repoId], "notset", { why: "unseen" });
+      this.#endWaiting("tenant = ? AND chat = ? AND repo_id = ? AND watch_id IN (SELECT value FROM json_each(?))", [tenant, chat, repoId, ids], "notset", { why: "unseen" });
     });
     await this.#seeTo(Date.now());
   }
 
-  /** Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository). */
-  async endChatWatches(tenant: string, chat: string, reason: string): Promise<void> {
-    // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
-    this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, undefined, () => {
-      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", reason.slice(0, 200), Date.now(), tenant, chat);
-      this.ctx.storage.sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
-    }));
-    await this.#seeTo(Date.now());
+  /** Every watch a chat has now, active or waiting, by its id: what a look at the whole chat is made against (see endChatWatches). */
+  async chatWatchIds(tenant: string, chat: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ watch_id: string }>("SELECT watch_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", tenant, chat).toArray().map((each) => each.watch_id);
+  }
+
+  /**
+   * Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository): as the
+   * watches were when the caller looked (`seen`, their ids read before it asked; RFC #231 §10.1 e). Where any watch the
+   * chat has now was made since (or a kind set again), what was found is of another chat than this one is now: nothing
+   * is ended, and "changed" says to look again. Pending notices of the chat go with them, under the same check.
+   */
+  async endChatWatches(tenant: string, chat: string, reason: string, seen: string[]): Promise<"ended" | "changed"> {
+    const sql = this.ctx.storage.sql;
+    const ids = JSON.stringify(seen);
+    const done = this.ctx.storage.transactionSync(() => {
+      const now = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND watch_id NOT IN (SELECT value FROM json_each(?))", tenant, chat, ids).one().n;
+      if (now > 0) return "changed" as const;
+      // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
+      this.#rowsChange(tenant, chat, undefined, () => {
+        sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND watch_id IN (SELECT value FROM json_each(?))", reason.slice(0, 200), Date.now(), tenant, chat, ids);
+        sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
+      });
+      return "ended" as const;
+    });
+    if (done === "ended") await this.#seeTo(Date.now());
+    return done;
   }
 
   /** The name a watched repository goes by now, as GitHub said it on reading it by its number. */
@@ -1697,6 +1762,80 @@ export class Registry extends DurableObject<Env> {
   }
 
   /**
+   * Takes in an update GitHub said of something in a repository (RFC #231), once by its event key, however often and by
+   * whichever hook it comes: kept before anything is answered, and handed on to the chats told of that kind of update.
+   */
+  async takeUpdate(tenant: string, update: { repo_id: number; watch: WatchKind; event_key: string; at: number }, whole: Record<string, unknown>): Promise<void> {
+    const now = Date.now();
+    if (!WATCH_KINDS.includes(update.watch) || !update.watch.includes(".") || now > dueBy(update.at, await this.watchHours(tenant))) return;
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at, what) VALUES (?, ?, ?, ?, ?, 'update')", `${tenant}:${update.repo_id}:u:${update.event_key}`, tenant, update.repo_id, JSON.stringify(whole), now);
+    await this.#seeTo(now);
+  }
+
+  /**
+   * Whether an update of something, at a moment, is still one the chat is told of: its kind of update watched and
+   * active, and the update no earlier than that watch began (to the second, as GitHub counts). Turned off and on again
+   * is a new watch, from then.
+   */
+  async updateStands(tenant: string, chat: string, repoId: number, watch: WatchKind, at: number): Promise<boolean> {
+    const row = this.ctx.storage.sql.exec<{ enabled_at: number }>("SELECT enabled_at FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND kind = ? AND status = 'active'", tenant, chat, repoId, watch).toArray()[0];
+    return row !== undefined && Math.floor(at / 1000) >= Math.floor(row.enabled_at / 1000);
+  }
+
+  /** Whether someone in the chat chose which kinds of update a repository's watch has (see watch_updates_chosen). */
+  async updatesChosen(tenant: string, chat: string, repoId: number): Promise<boolean> {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM watch_updates_chosen WHERE tenant = ? AND chat = ? AND repo_id = ?", tenant, chat, repoId).toArray().length > 0;
+  }
+
+  /** Marks a chat's watches to be given their kinds of update (as one set before there were any was), and sees to it soon. */
+  async giveUpdatesTo(tenant: string, chat: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT INTO watch_update_checks (tenant, chat, next_at) VALUES (?, ?, 0) ON CONFLICT (tenant, chat) DO UPDATE SET next_at = 0, tries = 0", tenant, chat);
+    await this.#seeTo(Date.now());
+  }
+
+  /**
+   * Gives the chats marked so their kinds of update, a few at a time, by the same rule as a watch set now (see
+   * giveUpdates in github-watch.ts): each kind active where its events reach here, waiting (and said) where not. Not
+   * found out just now: tried again later, a few times.
+   */
+  async #updateChecks(now: number): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const due = sql.exec<{ tenant: string; chat: string; tries: number }>("SELECT tenant, chat, tries FROM watch_update_checks WHERE next_at <= ? ORDER BY next_at LIMIT 5", now).toArray();
+    if (due.length === 0) return;
+    const { giveUpdates } = await import("./connectors/github-watch");
+    for (const each of due) {
+      const done = await giveUpdates(this.env, each.tenant, each.chat).catch(() => false);
+      if (done || each.tries + 1 >= 6) sql.exec("DELETE FROM watch_update_checks WHERE tenant = ? AND chat = ?", each.tenant, each.chat);
+      else sql.exec("UPDATE watch_update_checks SET tries = tries + 1, next_at = ? WHERE tenant = ? AND chat = ?", now + 60_000 * 2 ** each.tries, each.tenant, each.chat);
+    }
+  }
+
+  /** A tenant's working hours for updates (RFC #231 §8): as set, or the default. */
+  async watchHours(tenant: string): Promise<WorkHours> {
+    const kept = this.ctx.storage.sql.exec<{ hours: string }>("SELECT hours FROM tenant_watch_hours WHERE tenant = ?", tenant).toArray()[0]?.hours;
+    const hours = kept ? (JSON.parse(kept) as unknown) : undefined;
+    return validHours(hours) ? hours : DEFAULT_WORK_HOURS;
+  }
+
+  /** Sets a tenant's working hours for updates: an IANA zone, days of the week (1 Monday … 7 Sunday), whole hours. */
+  async setWatchHours(tenant: string, hours: unknown): Promise<{ ok: true; hours: WorkHours } | { error: string }> {
+    this.#requireTenant(tenant);
+    if (!validHours(hours)) return { error: "hours are { zone: an IANA time zone, days: [1..7], from: 0-23, to: 1-24 } with from before to" };
+    this.ctx.storage.sql.exec("INSERT INTO tenant_watch_hours (tenant, hours) VALUES (?, ?) ON CONFLICT (tenant) DO UPDATE SET hours = excluded.hours", tenant, JSON.stringify({ zone: hours.zone, days: [...new Set(hours.days)].sort(), from: hours.from, to: hours.to }));
+    return { ok: true, hours: await this.watchHours(tenant) };
+  }
+
+  /**
+   * Something an update was told from was taken back on GitHub (a comment deleted, a review dismissed): told to every
+   * chat that watches the repository, for what is still to be said of it to be said without it.
+   */
+  async watchMaterialGone(tenant: string, repoId: number, ref: string): Promise<void> {
+    for (const each of this.ctx.storage.sql.exec<{ chat: string }>("SELECT DISTINCT chat FROM chat_repo_watches WHERE tenant = ? AND repo_id = ? AND status = 'active'", tenant, repoId).toArray()) {
+      await this.env.BRAIN.getByName(`${tenant}:chat:${each.chat}`).watchMaterialGone(ref).catch(() => undefined);
+    }
+  }
+
+  /**
    * Hands what was taken in on to the chats that watch its repository: a page of them at a time, by their ids from
    * where the last page ended (never by a count, which a chat that stops watching meanwhile would shift). Each chat's
    * handing is kept by itself before the page is passed, and tried until its Brain has it, without holding up the
@@ -1707,7 +1846,8 @@ export class Registry extends DurableObject<Env> {
     sql.exec("DELETE FROM watch_intake WHERE done = 1 AND received_at < ?", now - WATCH_KEPT_MS);
     sql.exec("DELETE FROM watch_handoffs WHERE key NOT IN (SELECT key FROM watch_intake)");
     let pages = 0;
-    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string }>("SELECT key, tenant, repo_id, json_extract(opened, '$.kind') AS kind, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
+    // (An update is for the chats that watch its kind of update, "issue.comment" and so on.)
+    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string }>("SELECT key, tenant, repo_id, CASE what WHEN 'update' THEN json_extract(opened, '$.watch') ELSE json_extract(opened, '$.kind') END AS kind, cursor FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
       // (No more pages this time; what was handed already is still tried below.)
       if (pages >= WATCH_PAGES_AT_ONCE) break;
       pages++;
@@ -1719,11 +1859,15 @@ export class Registry extends DurableObject<Env> {
         else sql.exec("UPDATE watch_intake SET cursor = ? WHERE key = ?", page.at(-1)!.chat, intake.key);
       });
     }
-    for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
+    for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number; what: string }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at, i.what FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
       const dest = sql.exec<{ connector: string; app_id: string }>("SELECT connector, app_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? LIMIT 1", due.tenant, due.chat, (JSON.parse(due.opened) as { repo_id: number }).repo_id).toArray()[0];
       // (With when it was taken in here: everything said of it, by itself or in a summary, is held to a day from then.)
       // (Past its day, nothing of it is said: not handed on.)
-      const handed = !dest || now - due.received_at > WATCH_DEADLINE_MS ? true : await this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`).watchOpened({ connector: dest.connector, app_id: dest.app_id, chat: due.chat }, { ...JSON.parse(due.opened), received_at: due.received_at }).then(() => true, () => false);
+      const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
+      const to = dest ? { connector: dest.connector, app_id: dest.app_id, chat: due.chat } : undefined;
+      // (Past its time, nothing of it is said: not handed on. An update's time is its working day, as at every step: see dueBy.)
+      const pastDue = due.what === "update" ? now > dueBy(due.received_at, await this.watchHours(due.tenant)) : now - due.received_at > WATCH_DEADLINE_MS;
+      const handed = !to || pastDue ? true : await (due.what === "update" ? brain.watchUpdate(to, { ...JSON.parse(due.opened), received_at: due.received_at }) : brain.watchOpened(to, { ...JSON.parse(due.opened), received_at: due.received_at })).then(() => true, () => false);
       if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
       else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
     }
@@ -1840,6 +1984,37 @@ export class Registry extends DurableObject<Env> {
    */
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
+  /**
+   * Where a conversation stands on messages (by name): whether it holds anything made from each, as of its numbered
+   * settling (`seq`); an older settling never undoes a newer one. At most so many at a time: says which it wrote down
+   * (the rest are to be told again), and which of those it holds were taken back already (see noteRecalled).
+   */
+  async syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> {
+    const now = Date.now();
+    const taken = entries.slice(0, HOLDERS_AT_ONCE);
+    return this.ctx.storage.transactionSync(() => {
+      for (const each of taken) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = excluded.present, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq",
+          each.subject, scope, each.present ? 1 : 0, each.seq, now,
+        );
+      }
+      // (One no longer held, kept only as long as it is the latest said: none older can come back after it.)
+      const recalled = taken.filter((each) => each.present && this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", each.subject).toArray().length > 0).map((each) => each.subject);
+      return { recorded: taken.map((each) => each.subject), recalled };
+    });
+  }
+
+  /** A message was taken back where it was written (by name): kept, for whoever is told later that they hold something made from it. */
+  async noteRecalled(subject: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_recalled (subject, at) VALUES (?, ?)", subject, Date.now());
+  }
+
+  /** The conversations that hold something made from a message, by its name. */
+  async holdersOf(subject: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ? AND present = 1", subject).toArray().map((each) => each.scope);
+  }
+
   async branchPrefix(tenant: string): Promise<string | undefined> {
     return (this.ctx.storage.sql.exec("SELECT prefix FROM tenant_branch_prefix WHERE tenant = ?", tenant).toArray()[0] as { prefix?: string } | undefined)?.prefix;
   }
@@ -2007,6 +2182,8 @@ export const MAX_CHAT_LINK_VISITS = 20;
 /** An open invitation: which chat (verified through which app, of which organisation), which repository, to link or to unlink, and until when. */
 export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string; link_version: string | null; press: string | null; repo_id: number | null };
 
+/** How many messages a conversation is noted as holding something made from, at a time (see noteHolders). */
+const HOLDERS_AT_ONCE = 50;
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;
 /** How many repositories a chat may watch at once (RFC #201). */
@@ -2018,7 +2195,24 @@ const WATCH_PAGES_AT_ONCE = 4;
 const WATCH_HANDOFF_TRIES = 8;
 export const WATCH_DEADLINE_MS = 24 * 60 * 60_000;
 const WATCH_KEPT_MS = 48 * 60 * 60_000;
-export type WatchKind = "issue" | "pr";
+/** What is opened: issues and pull requests. */
+export type BaseKind = "issue" | "pr";
+/** The kinds of update a chat may be told of (RFC #231): comments, state changes, review requests and reviews. */
+export type WatchAspect = "comment" | "state" | "review";
+export const WATCH_ASPECTS: WatchAspect[] = ["comment", "state", "review"];
+/**
+ * What a chat may watch of a repository, each a watch of its own: what is opened, of each base kind, and each kind of
+ * update of it (a pull request's reviews only: an issue has none).
+ */
+export type WatchKind = BaseKind | "issue.comment" | "issue.state" | "pr.comment" | "pr.line" | "pr.state" | "pr.request" | "pr.review";
+export const WATCH_KINDS: WatchKind[] = ["issue", "pr", "issue.comment", "issue.state", "pr.comment", "pr.line", "pr.state", "pr.request", "pr.review"];
+/**
+ * Which aspect a kind of update is of: review requests (brought by pull_request) and reviews (by pull_request_review)
+ * are two kinds, each gated by its own event, of the one aspect a person turns on or off.
+ */
+export const aspectOf = (kind: WatchKind): WatchAspect | undefined => (kind.includes(".") ? (kind.endsWith(".request") ? "review" : kind.endsWith(".line") ? "comment" : (kind.split(".")[1] as WatchAspect)) : undefined);
+/** The kinds of update of the base kinds watched, of the aspects asked for. */
+export const updateKinds = (bases: BaseKind[], aspects: WatchAspect[]): WatchKind[] => WATCH_KINDS.filter((each) => each.includes(".") && bases.includes(each.split(".")[0] as BaseKind) && aspects.includes(aspectOf(each)!));
 /** One kind of what is opened in a repository, as a chat watches it. */
 export type RepoWatch = { connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "waiting" | "ended"; ended_reason: string | null; ended_at: number | null; watch_id: string; until: number | null; gap?: string | null; who?: string | null; card?: string | null };
 /** How GitHub's word of one kind reaches here, for a watch being set: it does, or not yet (on which installation, what is missing, who can turn it on, and where). */

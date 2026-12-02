@@ -7,6 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { delegationOf, delegationStands, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -88,6 +89,8 @@ export interface TasksHost {
   workers(): Worker[];
   /** The worker the tool from before there were several was for, if the deployment says which and still offers it. */
   firstWorker(): Worker | undefined;
+  /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
+  lapsed(sessionKey: string, timer: string): void;
   /** Where the tenant's places for tasks and its usage are kept. */
   registry(): Pick<ReturnType<typeof registry>, "acquireTaskSlot" | "releaseTaskSlot" | "recordUsage">;
   /** The people whose word counts in this run. */
@@ -298,6 +301,22 @@ export class Tasks implements Wakes {
    * Nothing for work that needs no such thing. Throws where the worker cannot say just now.
    */
   async guardOf(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
+    return (await this.guardsOf(taskId))[0];
+  }
+
+  /**
+   * Everything a piece of work's words may be read and said only under: its worker's (see guardOf), and, for work handed
+   * over by what a timer was given to do in someone's name, that delegation (a guard the Brain answers itself: see
+   * Requests.over). Held to all of them, as the words are read and each time they go out.
+   */
+  async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
+    const own = await this.#workerGuard(taskId);
+    return [...(own ? [own] : []), ...delegated];
+  }
+
+  async #workerGuard(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
     const name = this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker;
     if (name === undefined) return undefined;
     let worker: Worker;
@@ -311,6 +330,8 @@ export class Tasks implements Wakes {
 
   /** Whether what a piece of work was allowed under stands now, as its worker says. Throws where that cannot be found out, or the worker is not known. */
   async stands(taskId: string): Promise<"holds" | "gone"> {
+    // (And the delegation it was handed over by, where it was.)
+    if (!this.delegationLive(taskId)) return "gone";
     const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
@@ -326,9 +347,24 @@ export class Tasks implements Wakes {
   }
 
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
-  #lendOf(taskId: string): { lend?: unknown } {
+  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
-    return kept === undefined ? {} : { lend: JSON.parse(kept) as unknown };
+    // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    const d = by ? delegationOf(this.#s, by.timer_id) : undefined;
+    const delegation = by ? { names: d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" } : undefined;
+    return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+  }
+
+  /**
+   * Whether the delegation work was handed over by (see delegation.ts) still stands: true for work that goes by none.
+   * Asked by what was lent under a delegation it names (`expected`): only that very one, and nothing where the work goes
+   * by none, or by another.
+   */
+  delegationLive(taskId: string, expected?: { timer: string; made: number }): boolean {
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
+    return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
   /**
@@ -345,7 +381,8 @@ export class Tasks implements Wakes {
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
     // as whoever makes it again established from what they wrote.
-    const asked = () => (asker !== undefined ? [asker] : [...new Set(this.#b.deciders(run.id).map((p) => p.id))]);
+    // (By what a timer was given to do in someone's name: that person, as the delegation has it; see delegation.ts.)
+    const asked = () => (asker !== undefined ? [asker] : actor?.delegated ? [actor.person] : [...new Set(this.#b.deciders(run.id).map((p) => p.id))]);
 
     // The row is written before anything is started. A retry of this tool call finds it by op_id
     // and continues with the same task id, so a lost response can never start a second task.
@@ -547,6 +584,9 @@ export class Tasks implements Wakes {
         this.#a.write(id, looked, from);
         this.#s.sql.exec("INSERT OR IGNORE INTO task_bounds (task_id, bounds) VALUES (?, ?)", id, JSON.stringify({ lifetime_ms: this.#limits().task_minutes * 60_000, model_calls: this.#limits().task_model_calls }));
         workIs(this.#s, { id, worker: WORKER, sessionKey, person: requestedBy }, "open");
+        // Handed over by what a timer was given to do: which delegation it goes by, asked of at every start of it and at
+        // every use of what was lent it (see #lendOf, delegationLive).
+        if (actor?.delegated) this.#s.sql.exec("INSERT OR IGNORE INTO task_delegation (task_id, timer_id, made) VALUES (?, ?, ?)", id, actor.delegated.timer, actor.delegated.made);
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.
         // (Kept apart from who the task is credited to. Handed over in a run a person's words started, it is that
         // person's or nobody's. Handed over in a run that a timer's firing or a task's end started, nobody wrote and it is
@@ -1512,13 +1552,14 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     let gone = false;
+    let letGo: (() => void) | undefined;
     const bound = this.#lendOf(taskId).lend;
     // What work says that goes on into the conversation (its end, good or bad, and a question it
     // asks) is taken in only while what the work was allowed under still stands, as its worker says
     // now: asked before anything is written, and only of a report not taken before. Gone, it is
     // taken as failed, with nothing of what it said, so that nothing follows it.
     if (kind === "result" || kind === "failed" || kind === "needs_input") {
-      const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
+      const task = this.#s.rows<{ worker: string; status: string; session_key: string }>("SELECT worker, status, session_key FROM tasks WHERE id = ?", taskId)[0];
       // (Of work that has ended here already nothing is taken in whatever is said: nobody is asked.)
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
@@ -1531,7 +1572,8 @@ export class Tasks implements Wakes {
         }
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
-        if ((bound !== undefined && !worker) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+        // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
+        if ((bound !== undefined && !worker) || !this.delegationLive(taskId) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
@@ -1539,13 +1581,28 @@ export class Tasks implements Wakes {
           report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
         }
+        // (Work handed over by what a timer was given to do in someone's name, ending: where their own authorisation was
+        // used for it after a lapse was last said, and that delegation still stands, a lapse after it may be said again.
+        // A lapse is said by a firing; by a report only where the timer has ended as it was to (done, not cancelled), so
+        // that no firing is left to say it, the delegation still stands, and it was not said yet.)
+        const by = this.#s.rows<{ timer_id: string; status: string | null }>("SELECT d.timer_id, t.status FROM task_delegation d LEFT JOIN timers t ON t.id = d.timer_id WHERE d.task_id = ?", taskId)[0];
+        if (by && kind !== "needs_input" && worker?.lendUse && bound !== undefined) {
+          const use = await worker.lendUse(this.#b.env, bound, { id: taskId });
+          const told = this.#s.rows<{ at: number }>("SELECT at FROM delegation_told WHERE timer_id = ? AND kind = 'lapse'", by.timer_id)[0]?.at;
+          if (use?.used !== undefined && told !== undefined && use.used > told && this.delegationLive(taskId)) usedWell(this.#s, by.timer_id, "lapse");
+          if (use?.lapsed && by.status === "done" && this.delegationLive(taskId)) this.#b.lapsed(task.session_key, by.timer_id);
+          // (What was kept of its use is let go once the work has ended here: see below.)
+          const ending = worker;
+          letGo = () => this.#b.waitUntil(ending.lendUse!(this.#b.env, bound, { id: taskId }, true).then(() => undefined, () => undefined));
+        }
       }
     }
     // Work whose words may be read and said only under a condition: what it reports is kept with the
     // work, and what goes into the conversation of it is only that it reported, in fixed words. A run
     // reads it by asking how the work stands, as text from outside read under that condition is.
     // (Found out before anything is written; where it cannot be, the report is not taken yet, and comes again.)
-    const guard = gone ? undefined : await this.guardOf(taskId);
+    const guards = gone ? [] : await this.guardsOf(taskId);
+    const guard = guards[0];
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
     if (Array.isArray(body.notes_not_read)) body = { ...body, notes_not_read: (body.notes_not_read as { id?: unknown; at?: unknown }[]).map((note) => ({ id: String(note?.id ?? ""), ...(typeof note?.at === "number" ? { at: note.at } : {}) })) };
     /** A push that could be put before nobody alone: refused at once, once this is written (see below). */
@@ -1650,7 +1707,7 @@ export class Tasks implements Wakes {
           }
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
-          if (guard && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
+          if (guards.length > 0 && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify(guards.map((each) => ({ connector: each.connector, condition: each.condition, generation: 0 }))), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
           ask = undefined;
@@ -1663,6 +1720,7 @@ export class Tasks implements Wakes {
         // question is closed where it is shown, so nobody presses a button that does nothing.
         applied = kind === "result" ? this.#set(taskId, "succeeded", { result: JSON.stringify(body) }) : this.#set(taskId, kind, { result: JSON.stringify(body) });
         if (applied) this.#setAside(task);
+        if (applied) letGo?.();
       }
       else return { known: true, wake: false, terminal: false };
       // Not applied: the task had ended already. Where the worker says it has ended too, nothing

@@ -1,7 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
-import { chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
 import type { Published } from "./task";
 import type { Started, Worker } from "../types";
@@ -59,6 +59,7 @@ export const sandboxWorker: Worker = {
   },
   // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
   // files came to be under, which the task itself keeps.)
+  lendUse: (env, record, work, forget) => (record !== undefined ? lendUse(env, record, work.id, forget) : Promise.resolve(undefined)),
   holds: (env, record, work) => {
     const chat = readChatLend(record);
     if (chat) return chatLendHolds(env, chat);
@@ -82,6 +83,15 @@ export const sandboxWorker: Worker = {
     const child = env.TASKS.getByName(work.id);
     const told = (state: { phase: string; error?: string }): Started => (state.phase === "failed" || state.phase === "lost" ? { state: "refused", error: state.error ?? "unknown error" } : { state: "started" });
     const person = readLend(work.lend);
+    // Said not to have started only where it truly was not: a start already taken (by an earlier call of this very start,
+    // or one on its way meanwhile) answers with what it was; one that never was has its id closed first (see claimed).
+    const notStarted = async (error: string): Promise<Started> => {
+      if ((await child.claimed()) === "there") {
+        const now = await child.status();
+        if ("phase" in now) return told(now as { phase: string; error?: string });
+      }
+      return { state: "refused", error };
+    };
     // What it is on (the first first) and how each is read (see plan.ts): decided here, once.
     let repos = asked;
     const publish = Array.isArray(work.options.publish) ? (work.options.publish as string[]) : [];
@@ -151,6 +161,29 @@ export const sandboxWorker: Worker = {
         // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
         seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}) };
       }
+    }
+    // Handed over by what a timer was given to do in someone's name (RFC #228): only while that stands, only on what they
+    // named, read and never written; and what earlier work left is not brought into it where it holds anything else.
+    if (work.delegation) {
+      if (!work.delegation.live) return notStarted("the reminder this was handed over from was called off, or what it was set with was taken back or changed; nothing was started");
+      const names = work.delegation.names.map((each) => each.toLowerCase());
+      const beyond = Object.keys(plan.repos).filter((each) => !names.includes(each));
+      if (beyond.length > 0) return notStarted(`whoever set this reminder did not name ${beyond.join(", ")} in setting it, so nothing is read there in their name; nothing was started`);
+      const kept = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map((each) => repositoryNamed(each)).filter(Boolean) : [];
+      if (kept.some((each) => !names.includes(each))) return notStarted("what that earlier piece of work left holds repositories whoever set this reminder did not name in setting it, so it is not gone on from in their name; hand this over as something new on what they named");
+      plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, source.by === "person" ? { by: "person" as const } : source])), push: false };
+    }
+    // What is to be read with nobody's credential lent with it, anew (not what earlier work left): only where anyone can read it now. Where that cannot
+    // be found out just now, not known: started as before; where it cannot, nothing is started, and nothing more is said
+    // of why than that (whether it is there, or not public, is not this chat's to learn from this).
+    // (A start already taken answers for itself: what was started is never undone by a look made after it.)
+    const fresh = Object.entries(plan.repos).filter(([repo, source]) => source.by === "anyone" && !(seed ? [seed.repository ?? "", ...(seed.others ?? [])].map(repositoryNamed).includes(repo) : false)).map(([repo]) => repo);
+    const taken = fresh.length > 0 ? await child.status().catch(() => undefined) : undefined;
+    if (taken && "phase" in taken) return told(taken as { phase: string; error?: string });
+    for (const repo of fresh) {
+      // (Only a plain no stops it here: a limit, a move, anything else not known, and it is started as ever.)
+      if ((await strangerCannotRead(repo)) !== true) continue;
+      return notStarted("这次未能读取，工作没有开始。(It could not be read as anyone, and nothing here lends it anyone's authorisation.)");
     }
     if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };
     const others = seed ? added : repos.slice(1);

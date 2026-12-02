@@ -87,3 +87,16 @@ export function brain(kind: "user" | "chat" | "repo" = "user") {
 export const wake = (stub: any) => runDurableObjectAlarm(stub);
 
 export const task = (id: string) => (env as any).TASKS.getByName(id) as any;
+
+/**
+ * Git asked as a stranger answers that every repository is one anyone may read: for tests that start sandbox work and
+ * stand in for nothing else of GitHub (work read as anyone is started only where anyone can read it, see the worker).
+ */
+export function openGit() {
+  const real = globalThis.fetch;
+  return vi.spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (/^https:\/\/github\.com\/[^/]+\/[^/]+\.git\/info\/refs/.test(url)) return Promise.resolve(new Response("", { status: 200 }));
+    return real(input as RequestInfo, init);
+  }) as typeof fetch);
+}

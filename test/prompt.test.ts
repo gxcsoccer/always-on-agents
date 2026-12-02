@@ -43,10 +43,14 @@ describe("a request only part of which can be done", () => {
     expect(waiting).toMatch(/what you did not do and why/);
     // Asking first only where the part alone would go against what they want.
     expect(waiting).toMatch(/Ask first instead only where doing that part alone would go against what they want/);
+    // Whatever the tool: a condition they set that the part would break, past taking back, is asked first too.
+    expect(waiting).toMatch(/would break a condition they set[^\n]*stopping it afterwards does not take back/);
     // A tool's description does not keep it to requests that are exactly what it does.
     expect(githubWatchRepo.description).not.toMatch(/exactly that/);
     expect(githubWatchRepo.description).toMatch(/part of a larger request/);
     // And keeps the exception: a condition the part alone cannot keep, where a notice once sent cannot be taken back, is asked first.
     expect(githubWatchRepo.description).toMatch(/condition they set[^"]*ask first, saying that limit/);
+    // And says what it leaves undone now that updates are told: a newly opened one at any hour, even where already raised.
+    expect(githubWatchRepo.description).toMatch(/newly opened one is told as it is opened, at any hour[^"]*already raised it/);
   });
 });

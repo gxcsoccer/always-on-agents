@@ -21,6 +21,8 @@ import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRev
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
+import { standsInChat } from "../connectors/feishu-docs";
+import { sayLapsed, syncHolders, timersGone } from "./delegation";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
@@ -35,7 +37,7 @@ import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { Watch } from "./watch";
-import type { Dest, Opened } from "../connectors/github-watch";
+import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
 import { Runner } from "./runner";
@@ -113,6 +115,10 @@ export class BrainAgent extends DurableObject<Env> {
       },
       aside,
       direct,
+      lapsed: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
       workerNamed,
       workers,
       firstWorker,
@@ -147,6 +153,9 @@ export class BrainAgent extends DurableObject<Env> {
       listening: () => this.#side.listening(),
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
+      // (Through the chat connector a person was verified in: only Feishu's chats are places several people talk here.)
+      settleHolders: () => this.#holdersOwed(),
+      standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       reminders: this.#reminders,
       toolsOf,
       toolsOn: (connector: string) => toolsOn(this.env, connector),
@@ -211,6 +220,8 @@ export class BrainAgent extends DurableObject<Env> {
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
+      watchSent: (row, receipt) => this.#watch.sent(row, receipt),
+      watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
         return brain.#requests;
@@ -546,6 +557,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
+      await this.#watch.updatesDue(Date.now());
+      await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
       // A few runs per wake-up at most, so one busy scope cannot hold an invocation forever.
@@ -596,6 +609,8 @@ export class BrainAgent extends DurableObject<Env> {
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
+    // (What is owed the registry of the messages this conversation holds something made from: soon.)
+    if (this.#store.meta("holders_sync") !== undefined || this.#store.meta("holders_owed") !== undefined || this.#store.meta("holders_gone") !== undefined) candidates.push(Date.now() + 1_000);
     if (candidates.length === 0) return;
     // After wake-ups that failed, not sooner than a time that doubles with each, up to a minute.
     const failures = Number(this.#store.meta("wake_failures") ?? 0);
@@ -670,13 +685,16 @@ export class BrainAgent extends DurableObject<Env> {
       // (By when it last was due, not by when it was set: one set long ago that has only now fired
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
       // And not while a firing of it is still to be taken up, however late it fired.
-      this.#store.sql.exec("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed'))", old, old);
+      // (Nor one whose delegation work handed over by it still goes by, while that work is unfinished: see delegation.ts.)
+      const gone = this.#store.rows<{ delegation: string | null }>("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT d.timer_id FROM task_delegation d JOIN tasks t ON t.id = d.task_id WHERE t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')) AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed')) RETURNING delegation", old, old);
+      timersGone(this.#store, gone);
       this.#store.sql.exec("DELETE FROM task_events WHERE at < ?", old);
       this.#store.sql.exec("DELETE FROM tasks WHERE status IN ('succeeded', 'failed', 'lost', 'cancelled') AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM task_bounds WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_follows WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_handed WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_refusals WHERE task_id NOT IN (SELECT id FROM tasks)");
+      this.#store.sql.exec("DELETE FROM task_delegation WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_queued WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_releases WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
@@ -777,6 +795,30 @@ export class BrainAgent extends DurableObject<Env> {
     this.#watch.opened(dest, item);
     await this.#wakeBy(Date.now());
     return { ok: true };
+  }
+
+  /** Called by the registry: an update of something in a repository this chat watches (see Watch.update, RFC #231). */
+  async watchUpdate(dest: Dest, item: Update): Promise<{ ok: true }> {
+    this.#watch.update(dest, item);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  /** Called by the registry: words an update was told from were taken back on GitHub (see Watch.materialGone). */
+  async watchMaterialGone(ref: string): Promise<{ ok: true }> {
+    this.#watch.materialGone(ref);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  /** Where this conversation stands on the messages its timers were made from, told to the registry until it has it (see syncHolders). */
+  async #holdersOwed(): Promise<void> {
+    await syncHolders(this.#store, this.#store.scopeName(), registry(this.env), (subject) => this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "")).catch(() => undefined);
+  }
+
+  /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
+  async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
+    return this.#tasks.delegationLive(taskId, expected);
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */
@@ -967,6 +1009,17 @@ export class BrainAgent extends DurableObject<Env> {
       // (`timer`: for what a timer put in line, the timer's name: what it is cancelled or let go of by.)
       waiting: this.#store.rows("SELECT session_key, source, kind, COUNT(*) AS events, SUM(COALESCE(json_extract(principal, '$.explicit'), 0) != 1) AS not_addressed, MAX(id) AS up_to, CASE WHEN source = 'timer' THEN json_extract(principal, '$.id') END AS timer FROM inbox WHERE status = 'pending' GROUP BY session_key, source, kind, timer ORDER BY events DESC LIMIT 500"),
       recent_events: this.#store.rows("SELECT id, source, kind, session_key, status, substr(text, 1, 160) AS text FROM inbox ORDER BY id DESC LIMIT 15"),
+      // Updates of watched repositories (RFC #231): how many wait, are being judged, are queued, and were judged (told by
+      // a message, or needing none); what judging spent today; and what was let go unjudged, by why. Counts only, never words.
+      watch_updates: {
+        waiting: count("watch_events", "status = 'pending'"),
+        judging: count("watch_events", "status = 'judging'"),
+        queued: count("watch_events", "status = 'queued'"),
+        told: count("watch_told", "message_ref IS NOT NULL"),
+        judged_without: count("watch_told", "message_ref IS NULL"),
+        spent: this.#watch.spent(),
+        let_go: Object.fromEntries(this.#store.rows<{ name: string; n: number }>("SELECT name, n FROM watch_counts").map((each) => [each.name, each.n])),
+      },
       // What was heard where listening is on: whether it is, and how much is kept. Counts only, never words.
       listening: this.#side.state() ? { on: this.#side.state()!.on, gen: this.#side.state()!.gen, retention_ms: this.#side.state()!.retention_ms } : null,
       heard: this.#side.counts(),
