@@ -338,7 +338,11 @@ export function presentOf(body: unknown): Targets | undefined {
   // (An answer whose lists cannot be read says nothing of who is listed: that is not known, never an empty list.)
   const b = body as { requested_reviewers?: unknown; requested_teams?: unknown } | null;
   if (!b || typeof b !== "object" || !Array.isArray(b.requested_reviewers) || !Array.isArray(b.requested_teams)) return undefined;
-  return { users: (b.requested_reviewers as any[]).map((each) => lower(each?.login)).filter(Boolean), teams: (b.requested_teams as any[]).map((each) => lower(each?.slug)).filter(Boolean) };
+  // (Nor is one entry not read dropped, as if it were not there: the whole list is then not read.)
+  const names = (list: any[], field: "login" | "slug") => (list.every((each) => typeof each?.[field] === "string" && each[field] !== "") ? list.map((each) => lower(each[field])) : undefined);
+  const users = names(b.requested_reviewers, "login");
+  const teams = names(b.requested_teams, "slug");
+  return users && teams ? { users, teams } : undefined;
 }
 
 /**

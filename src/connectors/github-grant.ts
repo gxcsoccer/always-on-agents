@@ -2673,7 +2673,7 @@ function reviewersSaid(answer: ReviewersAnswer, repo: string, number: number): R
     case "done": {
       if (answer.nothing === "condition") return { done: true, asked: [], url, note: `${url} already has a reviewer, and they asked only for pull requests with none: nobody was asked.` };
       const parts = [
-        answer.ours.length > 0 ? `Asked to review, in their name: ${answer.ours.map(name).join(", ")}.` : answer.unknown.length > 0 ? "无法确认这次新请求了谁 (who this newly asked could not be confirmed)." : "Nobody was newly asked to review by this.",
+        answer.ours.length > 0 ? `Asked to review, in their name: ${answer.ours.map(name).join(", ")}.` : answer.unknown.length > 0 || answer.others.some((each) => each.why === "not_listed") ? "无法确认这次新请求了谁 (who this newly asked could not be confirmed)." : "Nobody was newly asked to review by this.",
         ...[...answer.skipped, ...answer.others].map((each) => `${name(each.target)} ${whyOf[each.why] ?? each.why}.`),
         ...(answer.unknown.length > 0 ? [`Whether this asked ${answer.unknown.map(name).join(", ")} could not be told apart from what else happened then: they are not said to be asked by this, and are never taken back by it.`] : []),
         ...(answer.ours.length > 0 ? [`To take it back they can say \"撤销\" with ${url}. What GitHub already notified cannot be taken back.`] : []),

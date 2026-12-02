@@ -9077,9 +9077,20 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
   });
 
   describe("Codex's review of 3d22f72: an answer not read is not an empty list", () => {
-    for (const [what, body] of [["null", "null"], ["without its lists", "{}"], ["not JSON", "<html>"]] as const) {
+    it("a team asked for and not in the list GitHub answered with: the receipt does not open by saying nobody was asked", async () => {
+      const { group } = await member("oc_rv_listed_empty");
+      world.reviewerAnswerBody = '{"requested_reviewers":[],"requested_teams":[]}';
+      model.replies([requests({ reviewers: [], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: [], teams: ["acme/platform"] } }), ...done("不确定"));
+      await group.says(`给 ${PRIVATE}#5 请 @acme/platform review`);
+      const said = toolOutputs(modelCalls.at(-2))[0];
+      expect(said).toMatchObject({ done: true, asked: [] });
+      expect(said.note).not.toContain("Nobody was newly asked");
+      expect(said.note).toContain("无法确认这次新请求了谁");
+      expect(said.note).toContain("@platform (team) was asked for, and is no longer listed on it");
+    });
+    for (const [what, body] of [["null", "null"], ["without its lists", "{}"], ["not JSON", "<html>"], ["with a team it lists not read", '{"requested_reviewers":[],"requested_teams":[{}]}']] as const) {
       it(`a 201 ${what}: who it asked is not known; nobody is said to be gone, and nothing is taken back`, async () => {
-        const { group } = await member(`oc_rv_unread_${body.length}`);
+        const { group } = await member(`oc_rv_unread_${what.length}`);
         world.reviewerAnswerBody = body;
         model.replies([requests({ reviewers: ["bob"], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: ["bob"], teams: ["acme/platform"] } }), ...done("不确定"));
         await group.says(`给 ${PRIVATE}#5 请 bob 和 @acme/platform review`);

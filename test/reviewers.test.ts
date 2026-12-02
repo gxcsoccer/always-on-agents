@@ -331,6 +331,12 @@ describe("Codex on 3d22f72: an answer not read is not an empty list", () => {
     expect(presentOf(null)).toBeUndefined();
     expect(presentOf({})).toBeUndefined();
     expect(presentOf({ requested_reviewers: [], requested_teams: [] })).toEqual({ users: [], teams: [] });
+    // (One entry not read leaves the whole list not read: it is never dropped, as if it were not there.)
+    expect(presentOf({ requested_reviewers: [], requested_teams: [{}] })).toBeUndefined();
+    expect(presentOf({ requested_reviewers: [{ login: "" }], requested_teams: [] })).toBeUndefined();
+    expect(presentOf({ requested_reviewers: [{ login: 5 }], requested_teams: [] })).toBeUndefined();
+    expect(presentOf({ requested_reviewers: [null], requested_teams: [] })).toBeUndefined();
+    expect(presentOf({ requested_reviewers: [{ login: "Bob" }], requested_teams: [{ slug: "web" }] })).toEqual({ users: ["bob"], teams: ["web"] });
     const read = { events: [{ id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" }], complete: true };
     for (const body of [null, {}]) {
       const got = attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, presentOf(body), read, 7, { from: 1000, to: 1000 });
