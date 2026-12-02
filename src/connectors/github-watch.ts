@@ -362,6 +362,15 @@ export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: nu
   return { say: `${plainLine(stand.repo.full_name, 100)} 在 ${minuteOf(first)} 到 ${minuteOf(last)}（UTC）之间另有 ${counted.length} 个新 issue / PR\nhttps://github.com/${stand.repo.full_name}/issues` };
 }
 
+/**
+ * Whether an update is still one to be told in a chat, by the one rule judging, a single message and a summary all ask
+ * (RFC #231 §10.1): its kind of update watched and active there, from no later than the update, and the chat allowed to
+ * see the repository from no later than it (its link's start, where it is not public).
+ */
+async function updateStandsHere(env: Env, tenant: string, chat: string, repoId: number, stand: Extract<Standing, { state: "open" }>, update: { watch: WatchKind; at: number }): Promise<boolean> {
+  return Math.floor(update.at / 1000) >= Math.floor(stand.since / 1000) && (await registry(env).updateStands(tenant, chat, repoId, update.watch, update.at));
+}
+
 /** What an update was of, as it is said to whoever judges it and in what is sent: its words are material, never orders. */
 export type UpdateEvent = { ref: string; aspect: WatchAspect; action: string; actor: string; target?: string; at: number; words?: string };
 /** Someone who might be reminded of an update: by role, with their GitHub login and, where they are known here and in the chat, their person. */
@@ -426,7 +435,7 @@ export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: 
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   const still: Update[] = [];
-  for (const each of updates) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at) && Math.floor(each.at / 1000) >= Math.floor(stand.since / 1000)) still.push(each);
+  for (const each of updates) if (await updateStandsHere(env, tenant, dest.chat, repoId, stand, each)) still.push(each);
   if (still.length === 0) return { drop: true };
   const thing = await thingNow(env, stand, kind, number);
   if (thing === "unknown") return { hold: true };
@@ -506,7 +515,7 @@ export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoI
   for (const [i, each] of kept.updates.entries()) {
     const ref = `e${i + 1}`;
     if (!decision.covers.includes(ref) || now.excluded.has(each.event_key)) continue;
-    if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at)) still.push(ref);
+    if (await updateStandsHere(env, tenant, dest.chat, repoId, stand, each)) still.push(ref);
   }
   if (still.length === 0) return { drop: true };
   let changed = still.length < decision.covers.length || now.root !== decision.root;
@@ -541,7 +550,7 @@ export async function updateSummaryOf(env: Env, tenant: string, dest: Dest, repo
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   const counted: typeof items = [];
-  for (const each of items) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at)) counted.push(each);
+  for (const each of items) if (await updateStandsHere(env, tenant, dest.chat, repoId, stand, each)) counted.push(each);
   if (counted.length === 0) return { drop: true };
   const n = (aspect: WatchAspect) => counted.filter((each) => each.aspect === aspect).length;
   const parts = [["评论", n("comment")], ["状态变化", n("state")], ["review", n("review")]].filter(([, k]) => (k as number) > 0).map(([w, k]) => `${w} ${k}`);
@@ -741,7 +750,7 @@ export async function giveUpdates(env: Env, tenant: string, chat: string): Promi
     }
     if (Object.keys(reach.by).length === 0) continue;
     // (Compared with the user's choice in the very step that writes: one made while this looked keeps.)
-    await registry(env).watchRepo(tenant, chat, { connector: dest.connector, app_id: dest.app_id, tenant_key: of[0].tenant_key }, { id, name: stand.repo.full_name }, reach.by, "(system)", undefined, true, true);
+    await registry(env).watchRepo(tenant, chat, { connector: dest.connector, app_id: dest.app_id, tenant_key: of[0].tenant_key }, { id, name: stand.repo.full_name }, reach.by, "(system)", undefined, true, { bases });
   }
   return done;
 }

@@ -878,3 +878,97 @@ describe("a decision is kept whole and never mended (§10.1 c)", () => {
     expect(world.sent.filter((each) => each.text.includes("模型的措辞"))).toHaveLength(0);
   });
 });
+
+// Codex's third round on f1f0e8d (its review 6145189006), as it wrote them.
+describe("Codex's third review: a removed watch, the attempted cover set, the window re-checked before sending", () => {
+  it("keeps a legacy repository unfollowed when migration commits after unwatch", async () => {
+    const chat = newChat();
+    await watch(chat, []);
+    await runInDurableObject(registry(), async(_o,state) => state.storage.sql.exec("DELETE FROM watch_updates_chosen WHERE chat=?", chat));
+    const { giveUpdates }=await import("../src/connectors/github-watch");
+    const original=globalThis.fetch;
+    let pause!:()=>void, release!:()=>void;
+    const atNetwork=new Promise<void>(r=>pause=r);
+    const resumed=new Promise<void>(r=>release=r);
+    let once=true;
+    vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+      if(once){ once=false; pause(); await resumed; }
+      return original(...args);
+    });
+    const running=giveUpdates(env as any,TENANT,chat);
+    await atNetwork;
+    try { expect(await registry().unwatchRepo(TENANT,chat,REPO.id)).toBe(2); }
+    finally { release(); }
+    await running;
+    expect(await registry().repoWatches(TENANT,chat)).toHaveLength(0);
+  });
+
+  it("limits uncertain summary accounting to the keys actually attempted",async()=>{
+    const chat=newChat();
+    await watch(chat);
+    const {made}=thing("pr");
+    await runInDurableObject(brainOf(chat),async(o,state)=>{
+      await o.inspect();
+      for(let i=0;i<WATCH_UPDATE_SINGLES;i++)
+        state.storage.sql.exec("INSERT INTO watch_sent (idem,hour,repo_id,kind) VALUES (?,?,701,'update')","prior"+i,Math.floor(Date.now()/HOUR));
+    });
+    world.decisions.push({send:true,text:"评论和请求",remind:[],covers:["e1","e2"]});
+    await signed("issue_comment",commented(made).payload);
+    await signed("pull_request",reviewRequested(made,{id:21,login:"carol"}));
+    await settle(chat);
+    await watch(chat,["comment"]);
+    let attempted="";
+    const mock=globalThis.fetch;
+    vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+      const [input,init]=args;
+      if(new URL(typeof input==="string"?input:input instanceof URL?input.href:input.url).pathname.endsWith("/im/v1/messages") && init?.method==="POST") {
+        attempted=String(init.body);
+        throw new Error("delivery receipt unavailable");
+      }
+      return mock(...args);
+    });
+    await runInDurableObject(brainOf(chat),async(o,state)=>{
+      state.storage.sql.exec("UPDATE watch_update_pending SET aside_at=aside_at-3600000");
+      await o.alarm();
+      const p=state.storage.sql.exec("SELECT o.uncertain AS uncertain,json_array_length(w.item,'$.counted') AS counted FROM outbox o JOIN watch_out w ON w.idem=o.idem WHERE w.kind='update-summary'").one();
+      expect(p).toEqual({uncertain:1,counted:1});
+      state.storage.sql.exec("UPDATE outbox SET next_at=0,first_attempt_at=first_attempt_at-3700000 WHERE idem LIKE 'watch-updates:%'");
+      await o.alarm();
+    });
+    expect(attempted).toContain("评论 1");
+    expect((await told(chat)).filter(row=>row.message_ref)).toHaveLength(1);
+  });
+
+  it("holds an update if a repository check crosses the end of working hours",async()=>{
+    const clock=vi.spyOn(Date,"now");
+    try{
+      clock.mockReturnValue(Date.parse("2026-12-02T10:58:00Z"));
+      const chat=newChat();
+      await registry().setWatchHours(TENANT,{zone:"Asia/Shanghai",days:[1,2,3,4,5],from:9,to:19});
+      await watch(chat);
+      const {made}=thing("issue");
+      world.busy=true;
+      world.decisions.push({send:true,text:"一条更新",remind:[],covers:["e1"]});
+      await signed("issue_comment",commented(made).payload);
+      await settle(chat);
+      expect(decisions()).toHaveLength(1);
+      expect(world.sent).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-02T10:59:59Z"));
+      world.busy=false;
+      const mock=globalThis.fetch;
+      let advanced=false;
+      vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+        if(String(args[0]).endsWith("/repositories/701")) {
+          clock.mockReturnValue(Date.parse("2026-12-02T11:00:01Z")); advanced=true;
+        }
+        return mock(...args);
+      });
+      await runInDurableObject(brainOf(chat),async(o,state)=>{
+        state.storage.sql.exec("UPDATE outbox SET next_at=0 WHERE status='pending'");
+        await o.alarm();
+      });
+      expect(advanced).toBe(true);
+      expect(world.sent).toHaveLength(0);
+    } finally {clock.mockRestore();}
+  });
+});

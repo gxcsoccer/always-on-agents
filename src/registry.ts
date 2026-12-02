@@ -1271,7 +1271,7 @@ export class Registry extends DurableObject<Env> {
    * call it was asked in; the same call made again changes no wait's end. Every repository with a kind watched or
    * waiting counts among those a chat may watch. In one step with what is to be said of it.
    */
-  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string, keep = false, ifUnchosen = false): Promise<"full" | "chosen" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
+  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string, keep = false, ifUnchosen?: { bases: BaseKind[] }): Promise<"full" | "chosen" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
     this.#requireTenant(tenant);
     const kinds = Object.keys(reach) as WatchKind[];
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
@@ -1282,8 +1282,13 @@ export class Registry extends DurableObject<Env> {
       const now = Date.now();
       sql.exec("DELETE FROM watch_calls WHERE at < ?", now - WATCH_WAIT_MS);
       const again = call !== undefined && sql.exec("SELECT 1 FROM watch_calls WHERE tenant = ? AND chat = ? AND call = ?", tenant, chat, call).toArray().length > 0;
-      // (Written by the background only where nobody chose since it looked: compared, then written, in this one step.)
-      if (ifUnchosen && sql.exec("SELECT 1 FROM watch_updates_chosen WHERE tenant = ? AND chat = ? AND repo_id = ?", tenant, chat, repo.id).toArray().length > 0) return "chosen" as const;
+      // (Written by the background only where nothing changed since it looked: nobody chose, and the watch it read still
+      // stands, every base kind it read. Compared, then written, in this one step; else nothing is written.)
+      if (ifUnchosen) {
+        const chosen = sql.exec("SELECT 1 FROM watch_updates_chosen WHERE tenant = ? AND chat = ? AND repo_id = ?", tenant, chat, repo.id).toArray().length > 0;
+        const standing = sql.exec<{ kind: string }>("SELECT kind FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", tenant, chat, repo.id).toArray().map((each) => each.kind);
+        if (chosen || ifUnchosen.bases.length === 0 || ifUnchosen.bases.some((each) => !standing.includes(each))) return "chosen" as const;
+      }
       const others = sql.exec<{ n: number }>("SELECT COUNT(DISTINCT repo_id) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND repo_id != ?", tenant, chat, repo.id).one().n;
       if (others >= MAX_WATCHED_REPOS) return "full" as const;
       // (Only a call that set something is kept as made.)

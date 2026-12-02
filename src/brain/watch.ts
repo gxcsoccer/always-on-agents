@@ -337,7 +337,10 @@ export class Watch implements Wakes {
     if (!out) return;
     this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
     const ref = how === "unverified" ? String(row.idem) : null;
-    if (out.kind === "update-summary") return void ((JSON.parse(out.item) as { items?: { key?: string }[] }).items ?? []).forEach((each) => each.key && this.#judged(each.key, ref));
+    if (out.kind === "update-summary") {
+      const summary = JSON.parse(out.item) as { items?: { key?: string }[]; counted?: string[] };
+      return void (summary.items ?? []).forEach((each) => each.key && this.#judged(each.key, ref && (summary.counted ?? []).includes(each.key) ? ref : null));
+    }
     if (out.kind !== "update") return;
     const kept = JSON.parse(out.item) as { repo_id: number; number: number; facts: UpdateFacts; updates: Update[]; decision: Decision };
     const root = (JSON.parse(String(row.target)) as { address?: { message_id?: string } }).address?.message_id;
@@ -500,6 +503,8 @@ export class Watch implements Wakes {
       const now = Date.now();
       return this.#s.transaction(() => {
         if (late(now)) return (judge(String(row.idem), of(kept.decision)), drop());
+        // (The window, with the clock read after everything was asked: one that closed meanwhile holds it to the next.)
+        if (!withinHours(now, hours)) return { hold: nextWithin(now, hours) };
         const made = notice.decision;
         // (A new decision, kept whole in place of the old; what the old told of and the new does not is judged, not told by it.)
         if (made.version !== kept.decision.version) {
@@ -523,8 +528,10 @@ export class Watch implements Wakes {
     }
     if (out.kind === "update-summary") {
       const kept = JSON.parse(out.item) as { repo_id: number; items: { key?: string; kind: BaseKind; aspect: WatchAspect; watch: WatchKind; at: number; received_at?: number }[] };
-      // (A summary let go without arriving: what it would have counted is judged, never told by it.)
-      const dropSummary = () => (kept.items.forEach((each) => each.key && this.#judged(each.key, late(Date.now()) ? String(row.idem) : null)), drop());
+      // (A summary let go: what it would have counted is judged, never told by it; one that may have arrived, of what it
+      // was attempted with alone, kept with that attempt, told by it.)
+      const attempted = (kept as { counted?: string[] }).counted ?? [];
+      const dropSummary = () => (kept.items.forEach((each) => each.key && this.#judged(each.key, late(Date.now()) && attempted.includes(each.key) ? String(row.idem) : null)), drop());
       if (late(Date.now())) return this.#s.transaction(dropSummary);
       if (!withinHours(Date.now(), await this.#hours())) return { hold: nextWithin(Date.now(), await this.#hours()) };
       if (sent("update-summary", kept.repo_id, Math.floor(Date.now() / HOUR)) > 0) return { hold: (Math.floor(Date.now() / HOUR) + 1) * HOUR };
@@ -537,7 +544,8 @@ export class Watch implements Wakes {
       const words = notice.say;
       const now = Date.now();
       return this.#s.transaction(() => {
-        if (late(now)) return drop();
+        if (late(now)) return dropSummary();
+        if (!withinHours(now, hoursNow)) return { hold: nextWithin(now, hoursNow) };
         const hour = Math.floor(now / HOUR);
         if (sent("update-summary", kept.repo_id, hour) > 0) return { hold: (hour + 1) * HOUR };
         // (What it counts as it is let go: those alone are told by it as it arrives.)
