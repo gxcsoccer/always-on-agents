@@ -346,3 +346,31 @@ describe("Codex on 3d22f72: an answer not read is not an empty list", () => {
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, read, 7, { from: 1000, to: 1000 }).teams.web).toEqual({ as: "unknown", why: "not_listed" });
   });
 });
+
+describe("a request for reviews stopped here, said as far as it reaches (#249)", () => {
+  it("what it rested on taken back: this call and those not yet sent stop, what was done stands, nothing is tried again", async () => {
+    const { reachOf, stoppedHere } = await import("../src/connectors/github-grant");
+    const why = "a message this rests on was taken back or changed";
+    expect(reachOf(why)).toBe("withdrawn");
+    const said = stoppedHere(why, reachOf(why), false);
+    expect(said).toContain("Not sent to GitHub");
+    expect(said).toContain("no longer stands");
+    expect(said).toContain("not to be tried again");
+    expect(said).toContain("what was already done stands");
+    expect(said).toContain("by this call");
+    expect(said).not.toContain("whole request");
+    expect(said).not.toContain("choose again");
+    expect(said).not.toContain("ask again");
+  });
+
+  it("not judged just now: try again later; their words not asking at all: the whole request, once", async () => {
+    const { reachOf, stoppedHere } = await import("../src/connectors/github-grant");
+    expect(reachOf("it could not be judged just now what they asked to be written; nothing is written in their name")).toBe("now");
+    expect(stoppedHere("x", "now", false)).toContain("ask again in a little while");
+    expect(reachOf("their own words do not ask for this to be done in their name")).toBe("request");
+    const whole = stoppedHere("their own words do not ask for this to be done in their name", "request", false);
+    expect(whole).toContain("whole request");
+    expect(whole).toContain("所有开放的 PR");
+    expect(stoppedHere("x", "item", false)).toContain("Only this call was not sent");
+  });
+});

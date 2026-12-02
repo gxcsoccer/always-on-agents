@@ -2590,6 +2590,27 @@ export const githubRequestReviewers: ConnectorTool = {
 };
 
 const NOTHING_ASKED = "nobody was asked to review";
+/**
+ * Why a request for reviews was stopped here, by this service's own check, before anything reached GitHub: said so, with
+ * the cause as it is, so that it is not told as GitHub refusing it. How far it goes is said as it is: the whole request
+ * (their words do not ask for it at all), only this call (one pull request, or the people, not as they asked: what else
+ * was done stands), or not now (it could not be judged just now). (GitHub's own answers are said as GitHub's.)
+ */
+/** How far a refusal of what their words bind reaches: not now, what it rests on gone, or the whole request. */
+export function reachOf(why: string): "request" | "now" | "withdrawn" {
+  return /could not be (judged|confirmed) just now/.test(why) ? "now" : /taken back or changed/.test(why) ? "withdrawn" : "request";
+}
+
+export function stoppedHere(why: string, reach: "request" | "item" | "now" | "withdrawn", delegated: boolean): string {
+  const head = `Not sent to GitHub: this was stopped here, before anything reached GitHub, because ${why}. GitHub did not refuse anything: say that it was not sent and why, in plain words, never that GitHub refused or did not accept it`;
+  if (reach === "withdrawn") return `${head}. What this request rested on no longer stands: this call and any not yet sent are stopped, and are not to be tried again; what was already done stands, and is said each as it came out. ${NOTHING_ASKED} by this call`;
+  if (reach === "now") return `${head}. It may go through if they ask again in a little while. ${NOTHING_ASKED} by this call`;
+  if (reach === "item") return `${head}. Only this call was not sent: what else was done in this request stands, and is said as it is. If you chose whom or how many, choose again within what they asked; do not ask them to allow more. ${NOTHING_ASKED} by this call`;
+  const how = delegated
+    ? "To have it done when the reminder fires, whoever set it sets it again, writing in their own words the action, the repository as owner/name and which pull requests (their numbers, or all open ones)"
+    : "To have it done, the person says in one message of their own the action, the repository as owner/name and which pull requests (their numbers, or \"所有开放的 PR\"), and whom if they want particular people, e.g. \"用我的身份给 acme/site 的 #12 #15 请 alice review\" or \"给 acme/site 所有没有 reviewer 的开放 PR 安排 reviewer\"; a reply that only says 确认, or only names the repository, does not";
+  return `${head}. This holds for the whole request: say it once, without trying the pull requests one by one. ${how}. ${NOTHING_ASKED}`;
+}
 
 async function reviewersAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope } = context;
@@ -2613,11 +2634,11 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   const condition = args.condition === "no_reviewer" ? ("no_reviewer" as const) : ("none" as const);
   // Within what their own words bound (§2 I1): the repository, the pull request, who, how many, the condition.
   const tuples = await context.writeTuples?.("request_reviewers");
-  if (tuples === undefined) return { error: `this cannot be done in anyone's name here; ${NOTHING_ASKED}` };
-  if (tuples === "later") return { error: `it could not be confirmed just now what they asked for; ${NOTHING_ASKED}. They can ask again in a little while` };
-  if (!Array.isArray(tuples)) return { error: `${tuples.why}; ${NOTHING_ASKED}` };
+  if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
+  if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
+  if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, reachOf(tuples.why), !!context.delegated) };
   const tuple = within(tuples, { repo, number, users, teams, condition });
-  if ("why" in tuple) return { error: `${tuple.why}; ${NOTHING_ASKED}`, ...(context.delegated ? { scope: "outside" } : {}) };
+  if ("why" in tuple) return { error: stoppedHere(tuple.why, "item", !!context.delegated), ...(context.delegated ? { scope: "outside" } : {}) };
   // (By what a timer was given to do: why it was not done this time is said by the system, once, where it was set (§4.4).)
   const told = (why: string) => (context.delegated ? { told: why } : {});
   const here = await personHere(context, NOTHING_ASKED);
@@ -2683,7 +2704,7 @@ function reviewersSaid(answer: ReviewersAnswer, repo: string, number: number): R
     case "pending":
       return { done: true, pending: true, url, note: `GitHub took the request for reviews of ${url}; who it added is not told apart yet. Say it was asked, and that the reviewers show on the pull request.` };
     case "refused":
-      return { error: `GitHub did not take it${answer.detail ? ` (${answer.detail})` : ""}; ${NOTHING_ASKED}. It is not tried again by itself` };
+      return { error: `GitHub itself answered that it did not take it${answer.detail ? ` (${answer.detail})` : ""}: the request reached GitHub and GitHub refused it; ${NOTHING_ASKED}. It is not tried again by itself` };
     case "batch":
       return { error: `reviews of this pull request were already asked for once in this request; ${NOTHING_ASKED} again` };
     case "full":

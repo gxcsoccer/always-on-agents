@@ -623,7 +623,7 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     const mine = (each: { to: string }) => each.to === to || each.to.startsWith(`reply:om_${chatId ? `${chatId}_` : `${openId}_`}`);
     const heard = () => world.sent.filter((each) => mine(each) && each.type === "text").map((each) => String(each.content.text));
     const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive").map((each) => each.content);
-    return { stub, says, replies, settle, later, heard, cards };
+    return { stub, event, says, replies, settle, later, heard, cards };
   };
   /** What they were sent directly, outside any chat they asked in. */
   const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
@@ -8516,6 +8516,89 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     await group.says(`给 ${PRIVATE} 里标了 backend 的 PR 安排 reviewer`);
     expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("cannot be kept here");
     expect(posts()).toHaveLength(1);
+  });
+
+  it("stopped by this service's own check: said as not sent, never as GitHub refusing it; GitHub's own refusal said as GitHub's", async () => {
+    const { group } = await member("oc_rv_honest");
+    // 只说「确认」: their own words this time do not ask for it, so it is stopped here, and nothing reaches GitHub.
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ asked: "no" }), ...done("没有发出"));
+    await group.says("确认");
+    const stopped = String(toolOutputs(modelCalls.at(-2))[0].error);
+    expect(stopped).toContain("Not sent to GitHub");
+    expect(stopped).toContain("GitHub did not refuse anything");
+    expect(stopped).toContain("their own words do not ask for this");
+    expect(stopped).toContain("owner/name");
+    expect(stopped).toContain("所有开放的 PR");
+    expect(stopped).not.toMatch(/GitHub (itself answered|did not take)/);
+    expect(posts()).toHaveLength(0);
+    // GitHub's own answer, refusing what reached it: said as GitHub's.
+    world.duringReviewers = () => {
+      world.duringReviewers = undefined;
+      world.assignable.delete(`${PRIVATE}:bob`);
+    };
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("GitHub 拒绝了"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    const refused = String(toolOutputs(modelCalls.at(-2))[0].error);
+    expect(refused).toContain("GitHub itself answered");
+    expect(refused).not.toContain("Not sent to GitHub");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("keeps the first invitation when the original request is withdrawn before the second call", async () => {
+    const chat = "oc_rv_withdraw_between";
+    const { group } = await member(chat);
+    world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    const input = group.event(`给 ${PRIVATE} 的 #5 #6 只请 bob review`);
+    const subject = `feishu:message:${input.source_id}`;
+    const brain = scopeName({ tenant: TENANT, kind: "chat", id: chat });
+    world.duringReviewers = async () => {
+      world.duringReviewers = undefined;
+      // The first POST has reached GitHub. Resolve the stub in this hook's own I/O context.
+      await (env as any).BRAIN.getByName(brain).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+    };
+
+    model.replies(
+      [requests({ number: 5, reviewers: ["bob"] }, "rv_five"), requests({ number: 6, reviewers: ["bob"] }, "rv_six")],
+      writesJudged({ prs: [5, 6], people: { users: ["bob"], teams: [] } }),
+      ...done("已处理"),
+    );
+    await group.stub.ingest(input);
+    await rest(group.stub);
+
+    const [five, six] = toolOutputs(modelCalls.at(-2));
+    expect(five).toMatchObject({ done: true, asked: ["bob"] });
+    expect(posts().map((post) => post.path)).toEqual([`/repos/${PRIVATE}/pulls/5/requested_reviewers`]);
+    expect(six.error).toContain("taken back or changed");
+    expect(six.error).toContain("what was already done stands");
+    expect(six.error).toContain("not to be tried again");
+    expect(six.error).not.toContain("whole request");
+  });
+
+  it("one call out of what she asked is stopped alone: what else was done stands, and is not said as not sent", async () => {
+    const { group } = await member("oc_rv_item");
+    world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    model.replies([requests({ reviewers: ["bob"] }, "rv_five"), requests({ number: 6, reviewers: ["carol"] }, "rv_six")], writesJudged({ prs: [5, 6], people: { users: ["bob"], teams: [] } }), ...done("5 请了 bob"));
+    await group.says(`给 ${PRIVATE} 的 #5 #6 只请 bob review`);
+    const [five, six] = toolOutputs(modelCalls.at(-2));
+    expect(five).toMatchObject({ done: true, asked: ["bob"] });
+    const stopped = String(six.error);
+    expect(stopped).toContain("Not sent to GitHub");
+    expect(stopped).toContain("Only this call was not sent");
+    expect(stopped).toContain("do not ask them to allow more");
+    expect(stopped).not.toContain("whole request");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("all open pull requests, numbers not written, is a scope she may give: the wording asks for no numbers then", async () => {
+    const { group } = await member("oc_rv_all");
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: "all_open", condition: "no_reviewer" }), ...done("请了"));
+    await group.says(`给 ${PRIVATE} 所有没有 reviewer 的开放 PR 安排 reviewer`);
+    // (The tool is called with condition "none" here, wider than hers: stopped as this call, and the scope is not what is asked for.)
+    const out = toolOutputs(modelCalls.at(-2))[0];
+    expect(String(out.error)).toContain("Only this call was not sent");
+    model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], writesJudged({ prs: "all_open", condition: "no_reviewer" }), ...done("请了"));
+    await group.says(`给 ${PRIVATE} 所有没有 reviewer 的开放 PR 安排 reviewer`);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ done: true, asked: ["bob"] });
   });
 
   it("a request never answered is not said to be asked, and is never taken back", async () => {
