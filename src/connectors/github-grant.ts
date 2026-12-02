@@ -1174,10 +1174,10 @@ export class GithubGrant extends DurableObject<Env> {
     if (op.accepted) {
       if (read === "unreachable") {
         if (op.log === "maybe_sent") await this.#advance(key, { log: "unconfirmed" });
-        if (old) await this.#advance(key, { log: "differs", rv: { ...op.rv, attributed: attribute(op.rv.targets, { users: op.rv.before?.users ?? [], teams: op.rv.before?.teams ?? [] }, op.rv.present ?? { users: [], teams: [] }, { events: [], complete: false }, op.account ?? -1, { from: op.sent_at, to: op.rv.answered_at ?? op.sent_at }) } });
+        if (old) await this.#advance(key, { log: "differs", rv: { ...op.rv, attributed: attribute(op.rv.targets, { users: op.rv.before?.users ?? [], teams: op.rv.before?.teams ?? [] }, op.rv.present, { events: [], complete: false }, op.account ?? -1, { from: op.sent_at, to: op.rv.answered_at ?? op.sent_at }) } });
         return;
       }
-      const attributed = attribute(op.rv.targets, { users: op.rv.before?.users ?? [], teams: op.rv.before?.teams ?? [] }, op.rv.present ?? { users: [], teams: [] }, read, op.account ?? -1, { from: op.sent_at, to: op.rv.answered_at ?? op.sent_at });
+      const attributed = attribute(op.rv.targets, { users: op.rv.before?.users ?? [], teams: op.rv.before?.teams ?? [] }, op.rv.present, read, op.account ?? -1, { from: op.sent_at, to: op.rv.answered_at ?? op.sent_at });
       const all = [...Object.values(attributed.users), ...Object.values(attributed.teams)];
       // GitHub's events can come a little after its answer: one not there yet is waited for, until it could no longer be.
       const waiting = all.some((each) => each.as === "unknown" && (each.why === "no_event" || each.why === "incomplete"));
@@ -2673,7 +2673,7 @@ function reviewersSaid(answer: ReviewersAnswer, repo: string, number: number): R
     case "done": {
       if (answer.nothing === "condition") return { done: true, asked: [], url, note: `${url} already has a reviewer, and they asked only for pull requests with none: nobody was asked.` };
       const parts = [
-        answer.ours.length > 0 ? `Asked to review, in their name: ${answer.ours.map(name).join(", ")}.` : "Nobody was newly asked to review by this.",
+        answer.ours.length > 0 ? `Asked to review, in their name: ${answer.ours.map(name).join(", ")}.` : answer.unknown.length > 0 ? "无法确认这次新请求了谁 (who this newly asked could not be confirmed)." : "Nobody was newly asked to review by this.",
         ...[...answer.skipped, ...answer.others].map((each) => `${name(each.target)} ${whyOf[each.why] ?? each.why}.`),
         ...(answer.unknown.length > 0 ? [`Whether this asked ${answer.unknown.map(name).join(", ")} could not be told apart from what else happened then: they are not said to be asked by this, and are never taken back by it.`] : []),
         ...(answer.ours.length > 0 ? [`To take it back they can say \"撤销\" with ${url}. What GitHub already notified cannot be taken back.`] : []),

@@ -145,6 +145,8 @@ const world = {
   duringReviewers: undefined as undefined | (() => unknown),
   /** How many of the next requests for reviews GitHub takes without the answer coming back. */
   dropReviewerAnswers: 0,
+  /** What GitHub's 201 to a request for reviews says, where it is not the pull request (a raw body). */
+  reviewerAnswerBody: undefined as undefined | string,
   /** Who may triage (and so ask for reviews) but not push, as "owner/name:account". */
   triagers: new Set<string>(),
   /** GitHub does not list a pull request's events yet (they come a little after). */
@@ -230,6 +232,7 @@ function installWorld() {
   world.reviewerWrites = [];
   world.duringReviewers = undefined;
   world.dropReviewerAnswers = 0;
+  world.reviewerAnswerBody = undefined;
   world.triagers.clear();
   world.eventsHidden = false;
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
@@ -377,6 +380,7 @@ function installWorld() {
           for (const login of body.reviewers as string[]) if (!pr.users.includes(login)) (pr.users.push(login), pr.events.push({ id: nextEvent++, event: "review_requested", actor: { id: by }, review_requester: { id: by }, requested_reviewer: { login }, created_at: new Date().toISOString() }));
           for (const slug of body.team_reviewers as string[]) if (!pr.teams.includes(slug)) (pr.teams.push(slug), pr.events.push({ id: nextEvent++, event: "review_requested", actor: { id: by }, review_requester: { id: by }, requested_team: { slug }, created_at: new Date().toISOString() }));
           if (world.dropReviewerAnswers > 0) return (world.dropReviewerAnswers--, Promise.reject(new Error("network")));
+          if (world.reviewerAnswerBody !== undefined) return new Response(world.reviewerAnswerBody, { status: 201, headers: { "content-type": "application/json" } });
           return Response.json(shown(), { status: 201 });
         }
         for (const login of body.reviewers as string[]) if (pr.users.includes(login)) (pr.users.splice(pr.users.indexOf(login), 1), pr.events.push({ id: nextEvent++, event: "review_request_removed", actor: { id: by }, review_requester: { id: by }, requested_reviewer: { login }, created_at: new Date().toISOString() }));
@@ -9070,5 +9074,29 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(await grant.undo("https://github.com/acme/core/pull/98", brain, "chat", false, "undo_planned", async () => "yes")).toMatchObject({ state: "none" });
     expect(await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get("op:undo_planned"))).toBeUndefined();
     expect(await grant.undo("https://github.com/acme/core/pull/98", brain, "chat", false, "undo_planned", async () => "yes")).toMatchObject({ state: "none" });
+  });
+
+  describe("Codex's review of 3d22f72: an answer not read is not an empty list", () => {
+    for (const [what, body] of [["null", "null"], ["without its lists", "{}"], ["not JSON", "<html>"]] as const) {
+      it(`a 201 ${what}: who it asked is not known; nobody is said to be gone, and nothing is taken back`, async () => {
+        const { group } = await member(`oc_rv_unread_${body.length}`);
+        world.reviewerAnswerBody = body;
+        model.replies([requests({ reviewers: ["bob"], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: ["bob"], teams: ["acme/platform"] } }), ...done("不确定"));
+        await group.says(`给 ${PRIVATE}#5 请 bob 和 @acme/platform review`);
+        const said = toolOutputs(modelCalls.at(-2))[0];
+        expect(said).toMatchObject({ done: true, asked: [] });
+        expect(said.note).toContain("无法确认这次新请求了谁");
+        expect(said.note).not.toContain("Nobody was newly asked");
+        expect(said.note).not.toContain("no longer listed");
+        expect(said.note).not.toContain("GitHub did not add them");
+        expect(said.note).toContain("@bob, @platform (team)");
+        expect(posts()).toHaveLength(1);
+        // (GitHub did add them.) Nothing is the request's own, so taking it back sends nothing.
+        model.replies([undoes()], ...done("没有可撤的"));
+        await group.says(`撤销 ${URL_}`);
+        expect(deletes()).toHaveLength(0);
+        expect(world.rpulls.get(KEY)!).toMatchObject({ users: ["bob"], teams: ["platform"] });
+      });
+    }
   });
 });

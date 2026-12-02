@@ -302,9 +302,11 @@ export type Attributed = { as: "ours"; event: number; at: number } | { as: "sati
  * where the one such event for it there is the person's own and no one else asked for it then. `present`: who is
  * requested as GitHub answered the request (a target not there was not added at all).
  */
-export function attribute(targets: Targets, before: Targets, present: Targets, read: { events: ReviewEvent[]; complete: boolean }, account: number, window: { from: number; to: number }): { users: Record<string, Attributed>; teams: Record<string, Attributed> } {
-  const one = (kind: "user" | "team", target: string, was: string[], now: string[]): Attributed => {
+export function attribute(targets: Targets, before: Targets, present: Targets | undefined, read: { events: ReviewEvent[]; complete: boolean }, account: number, window: { from: number; to: number }): { users: Record<string, Attributed>; teams: Record<string, Attributed> } {
+  const one = (kind: "user" | "team", target: string, was: string[], now: string[] | undefined): Attributed => {
     if (was.includes(target)) return { as: "satisfied", why: "before" };
+    // (GitHub's answer not read: who it lists is not known, so nothing is said to be ours, or to be gone.)
+    if (!now) return { as: "unknown", why: "no_answer" };
     const about = read.events.filter((each) => each[kind] === target);
     const inWindow = about.filter((each) => each.event === "review_requested" && each.at >= window.from - SKEW_MS && each.at <= window.to + SKEW_MS);
     const mine = inWindow.filter((each) => each.by === account);
@@ -326,15 +328,17 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     return mine.length === 0 ? { as: "unknown", why: "no_event" } : { as: "unknown", why: "unclear" };
   };
   return {
-    users: Object.fromEntries(targets.users.map((each) => [each, one("user", each, before.users, present.users)])),
-    teams: Object.fromEntries(targets.teams.map((each) => [each, one("team", each, before.teams, present.teams)])),
+    users: Object.fromEntries(targets.users.map((each) => [each, one("user", each, before.users, present?.users)])),
+    teams: Object.fromEntries(targets.teams.map((each) => [each, one("team", each, before.teams, present?.teams)])),
   };
 }
 
 /** Who is requested, as a pull request GitHub answered with says. */
-export function presentOf(body: unknown): Targets {
-  const b = body as { requested_reviewers?: any[]; requested_teams?: any[] } | null;
-  return { users: (b?.requested_reviewers ?? []).map((each) => lower(each?.login)).filter(Boolean), teams: (b?.requested_teams ?? []).map((each) => lower(each?.slug)).filter(Boolean) };
+export function presentOf(body: unknown): Targets | undefined {
+  // (An answer whose lists cannot be read says nothing of who is listed: that is not known, never an empty list.)
+  const b = body as { requested_reviewers?: unknown; requested_teams?: unknown } | null;
+  if (!b || typeof b !== "object" || !Array.isArray(b.requested_reviewers) || !Array.isArray(b.requested_teams)) return undefined;
+  return { users: (b.requested_reviewers as any[]).map((each) => lower(each?.login)).filter(Boolean), teams: (b.requested_teams as any[]).map((each) => lower(each?.slug)).filter(Boolean) };
 }
 
 /**

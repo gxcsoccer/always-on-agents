@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { bindWrites, type WriteJudgement, within } from "../src/brain/repo-intent";
 import { reposIn } from "../src/connectors/repos-in";
-import { attribute, codeowners, eventsSince, getWith, matcher, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
+import { attribute, codeowners, eventsSince, getWith, matcher, presentOf, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -323,5 +323,20 @@ describe("Codex on d58d444: assignment within this request's own window, tied to
       { id: 12, event: "review_request_removed" as const, by: 8, at: 1000 + 240_000, team: "web" },
     ];
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, { events, complete: true }, 7, { from: 1000, to: 1000 }).teams.web.as).toBe("unknown");
+  });
+});
+
+describe("Codex on 3d22f72: an answer not read is not an empty list", () => {
+  it("a 201 whose body is null, or without its lists, leaves who is listed not known, never 'not listed'", () => {
+    expect(presentOf(null)).toBeUndefined();
+    expect(presentOf({})).toBeUndefined();
+    expect(presentOf({ requested_reviewers: [], requested_teams: [] })).toEqual({ users: [], teams: [] });
+    const read = { events: [{ id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" }], complete: true };
+    for (const body of [null, {}]) {
+      const got = attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, presentOf(body), read, 7, { from: 1000, to: 1000 });
+      expect(got.teams.web).toEqual({ as: "unknown", why: "no_answer" });
+    }
+    // Read, and empty: no longer listed.
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, read, 7, { from: 1000, to: 1000 }).teams.web).toEqual({ as: "unknown", why: "not_listed" });
   });
 });
