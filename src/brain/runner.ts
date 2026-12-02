@@ -43,6 +43,8 @@ const SET_ASIDE = "set_aside:";
 const RUN_OWES = "run_owes:";
 const RUN_OWES_FOR_MS = 60 * 60_000;
 const RUN_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 300_000];
+/** How long a run that waits for the day's budget goes before it is looked at again (a limit may have been raised). */
+export const BUDGET_RECHECK_MS = 10 * 60_000;
 /** The model sees at most this many transcript items; older ones are dropped from the front. */
 const MAX_TRANSCRIPT_ITEMS = 80;
 /** One run takes at most this much of a conversation's backlog; the rest waits for the next run. */
@@ -576,6 +578,8 @@ export class Runner {
   async execute(runId: string): Promise<void> {
     const entered = this.#s.rows<RunRow>("UPDATE runs SET entries = entries + 1, retry_at = NULL WHERE id = ? RETURNING *", runId)[0];
     if (!entered) return;
+    // Taken up again: whatever it was waiting for is no longer what it waits for.
+    this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `parked:${runId}`);
     // Entered far more often than a run is ever tried: whatever keeps it from ending (something of its record that
     // cannot be read, say, which everything below reads first) is not gone into again. It is ended by the least that
     // ends a run. Before anything else, so that nothing can stand in the way of it.
@@ -730,9 +734,13 @@ export class Runner {
         // not a failure, so it does not count towards the run's entry limit.
         this.#b.outbox.notify(`budget:${runId}:${today()}`, run.session_id, runId, this.#b.outbox.notice("tomorrow", run.session_id));
         this.#s.log("budget_exhausted", { run: runId, tokens_today: this.tokensToday() });
+        // Looked at again before long, not only after midnight: a limit raised meanwhile, or a day's
+        // count that has turned over, lets it go on (the notice above is said once a day, by its key).
         const midnight = new Date();
         midnight.setUTCHours(24, 0, 30, 0);
-        this.#s.sql.exec("UPDATE runs SET retry_at = ?, entries = entries - 1 WHERE id = ?", midnight.getTime(), runId);
+        this.#s.sql.exec("UPDATE runs SET retry_at = ?, entries = entries - 1 WHERE id = ?", Math.min(midnight.getTime(), Date.now() + BUDGET_RECHECK_MS), runId);
+        // Why it waits, so that what is said here meanwhile can have it looked at again at once (see unparkForBudget).
+        this.#s.setMeta(`parked:${runId}`, "budget");
         return;
       }
 
@@ -931,6 +939,7 @@ export class Runner {
       this.#s.sql.exec("UPDATE inbox SET status = ? WHERE run_id = ? AND status = 'claimed'", as === "done" ? "done" : "dead", runId);
       // (Why is the system's own word for it: never what was thrown, which may quote what was read.)
       this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", as, now, as === "failed" ? reason.slice(0, 1_000) : null, runId);
+      this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `parked:${runId}`);
       if (this.#s.meta("active_run") === runId) this.#s.sql.exec("DELETE FROM meta WHERE key = 'active_run'");
       this.#s.setMeta(`${SET_ASIDE}${runId}`, String(now));
       // (Work it left half handed over is owed a look too, until that has been done in one piece below. Which work
@@ -1055,6 +1064,7 @@ export class Runner {
       // An error can quote what the model was sent. From a run that read outside text, only the fact is kept.
       const said = error === undefined ? null : this.sawOutside(runId) ? ERROR_WITHHELD : error.slice(0, 1_000);
       this.#s.sql.exec("UPDATE runs SET status = ?, ended_at = ?, retry_at = NULL, error = ? WHERE id = ?", status, now, said, runId);
+      this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `parked:${runId}`);
       this.#s.sql.exec("UPDATE sessions SET updated_at = ? WHERE id = ?", now, run.session_id);
       // The run that carried a request on ends together with the request's fate, in this one
       // step: its one answer becomes a message to deliver, and the request one that is being
@@ -1910,6 +1920,18 @@ export class Runner {
     this.spend(done.tokens);
     await adjust(done.tokens - MODEL_CALL_RESERVE);
     return done.value;
+  }
+
+  /**
+   * The active run, where it waits only because the day's budget was used up, is looked at again now: by something said
+   * here meanwhile, say, which may come after the limit was raised. Whether it may go on is decided as always, when it is
+   * taken up. A run backing off after an error keeps its own delay. True where one was brought forward.
+   */
+  unparkForBudget(): boolean {
+    const active = this.activeRun();
+    if (!active || active.retry_at === null || active.retry_at <= Date.now() || this.#s.meta(`parked:${active.id}`) !== "budget") return false;
+    this.#s.sql.exec("UPDATE runs SET retry_at = ? WHERE id = ?", Date.now(), active.id);
+    return true;
   }
 
   spend(tokens: number): void {

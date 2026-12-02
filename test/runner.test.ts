@@ -7,7 +7,7 @@ import type { ConnectorTool } from "../src/connectors";
 import type { Env } from "../src/env";
 import { type Item, ModelError, type ModelResponse } from "../src/model/openai";
 import type { Continuation } from "../src/brain/requests";
-import { QUOTED_WAIT_MS, Runner, type RunnerHost } from "../src/brain/runner";
+import { BUDGET_RECHECK_MS, QUOTED_WAIT_MS, Runner, type RunnerHost } from "../src/brain/runner";
 import { BrainStore, type InboxRow, type RunRow } from "../src/brain/store";
 import type { ToolHost } from "../src/brain/tools";
 
@@ -1050,9 +1050,11 @@ describe("the run loop, by itself", () => {
         await runner.execute(id);
         expect(asked).toEqual([]);
         expect(run(id)).toMatchObject({ status: "running", entries: 0 });
+        // Looked at again within minutes (a limit may be raised), and by midnight at the latest.
         const midnight = new Date();
         midnight.setUTCHours(24, 0, 30, 0);
-        expect(run(id).retry_at).toBe(midnight.getTime());
+        expect(run(id).retry_at).toBeGreaterThan(Date.now());
+        expect(run(id).retry_at).toBeLessThanOrEqual(Math.min(midnight.getTime(), Date.now() + BUDGET_RECHECK_MS));
         expect(of("notify")).toEqual([[`budget:${id}:${new Date().toISOString().slice(0, 10)}`, run(id).session_id, id, "notice:tomorrow"]]);
         expect(of("adjustUsage")).toEqual([[tenant, -20_000, "2026-11-23"]]);
         void model;
