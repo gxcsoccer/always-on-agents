@@ -6,6 +6,16 @@ on:
     paths:
       - '.github/workflows/rystic-github.yml'
       - 'e2e/rystic-github.mjs'
+      - 'src/connectors/github*.ts'
+      - 'src/connectors/index.ts'
+      - 'src/index.ts'
+      - 'src/events.ts'
+      - 'src/registry.ts'
+      - 'src/brain/agent.ts'
+      - 'src/brain/store.ts'
+      - 'src/brain/schema.ts'
+      - 'test/entry.ts'
+      - 'test/wrangler.jsonc'
 
 permissions:
   contents: read
