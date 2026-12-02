@@ -165,8 +165,8 @@ export function reviewersAnswerFrom(op: Op): ReviewersAnswer {
   if ((op.log === "confirmed" || op.log === "differs") && op.pull && rv) {
     const at = { ...(rv.attributed?.users ?? {}), ...Object.fromEntries(Object.entries(rv.attributed?.teams ?? {}).map(([t, a]) => [`team:${t}`, a])) };
     const ours = Object.entries(at).flatMap(([t, a]) => (a.as === "ours" ? [t] : []));
-    const others = Object.entries(at).flatMap(([t, a]) => (a.as === "satisfied" ? [{ target: t, why: a.why }] : a.as === "not_there" ? [{ target: t, why: "not_there" }] : []));
-    const unknown = Object.entries(at).flatMap(([t, a]) => (a.as === "unknown" ? [t] : []));
+    const others = Object.entries(at).flatMap(([t, a]) => (a.as === "satisfied" ? [{ target: t, why: a.why as string }] : a.as === "not_there" ? [{ target: t, why: "not_there" }] : a.as === "unknown" && a.why === "not_listed" ? [{ target: t, why: "not_listed" }] : []));
+    const unknown = Object.entries(at).flatMap(([t, a]) => (a.as === "unknown" && a.why !== "not_listed" ? [t] : []));
     return { state: "done", number: op.pull.number, url: op.pull.url, check: op.log, ours, others, unknown, skipped: rv.skipped ?? [], ...(rv.nothing ? { nothing: rv.nothing } : {}) };
   }
   if (op.log === "uncertain") return { state: "uncertain" };
@@ -2668,7 +2668,7 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
 function reviewersSaid(answer: ReviewersAnswer, repo: string, number: number): Record<string, unknown> {
   const url = `https://github.com/${repo}/pull/${number}`;
   const name = (each: string) => (each.startsWith("team:") ? `@${each.slice(5)} (team)` : `@${each}`);
-  const whyOf: Record<string, string> = { author: "is its author", already: "was already asked", not_collaborator: "cannot be asked there (not a collaborator)", before: "was already asked", someone_else: "was asked by someone else just then", team_assigned: "the team was put in its members' place by GitHub", not_there: "GitHub did not add them" };
+  const whyOf: Record<string, string> = { author: "is its author", already: "was already asked", not_collaborator: "cannot be asked there (not a collaborator)", before: "was already asked", someone_else: "was asked by someone else just then", not_listed: "was asked for, and is no longer listed on it (whether GitHub put its members in its place is not known)", not_there: "GitHub did not add them" };
   switch (answer.state) {
     case "done": {
       if (answer.nothing === "condition") return { done: true, asked: [], url, note: `${url} already has a reviewer, and they asked only for pull requests with none: nobody was asked.` };

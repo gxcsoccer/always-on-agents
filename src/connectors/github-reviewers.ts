@@ -295,7 +295,7 @@ export async function eventsSince(get: Get, repo: string, number: number, since:
 }
 
 /** How one target of a request stands (§2 I6): this request's own, there by other means, or not known. */
-export type Attributed = { as: "ours"; event: number; at: number } | { as: "satisfied"; why: "before" | "someone_else" | "team_assigned" } | { as: "unknown"; why: "no_event" | "unclear" | "incomplete" | "no_answer" } | { as: "not_there" };
+export type Attributed = { as: "ours"; event: number; at: number } | { as: "satisfied"; why: "before" | "someone_else" } | { as: "unknown"; why: "no_event" | "unclear" | "incomplete" | "no_answer" | "not_listed" } | { as: "not_there" };
 
 /**
  * Attributes each target of one accepted request, by the review_requested events in the window it was sent in: ours only
@@ -316,14 +316,9 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
     // (Only where members were seen put in its place by the one who took the team off, just then: otherwise it was taken off,
     // and that is not known to be assignment.)
-    // Taken off within this request's own window, by someone said, the team no longer in what GitHub answered with, and
-    // members put in its place by that same one then, after ours: assigned. A removal otherwise is only a removal seen.
-    const inOwn = (at: number) => at >= window.from - SKEW_MS && at <= window.to + SKEW_MS;
-    const removed = mine.length === 1 ? about.find((each) => each.event === "review_request_removed" && each.at >= mine[0].at && inOwn(each.at) && each.by !== account && each.by !== -1) : undefined;
-    if (kind === "team" && mine.length === 1 && others.length === 0 && removed) {
-      const members = !now.includes(target) && read.events.some((each) => each.event === "review_requested" && each.user !== undefined && each.by === removed.by && each.at >= mine[0].at && Math.abs(each.at - removed.at) <= SKEW_MS && inOwn(each.at));
-      return members ? { as: "satisfied", why: "team_assigned" } : { as: "unknown", why: "unclear" };
-    }
+    // A team not in what GitHub answered with, though asked: only that, seen (whether GitHub put its members in its place is
+    // not told in v1): not known to be anyone's, never taken back.
+    if (kind === "team" && !now.includes(target) && (mine.length > 0 || others.length > 0)) return { as: "unknown", why: "not_listed" };
     // (Not in what GitHub answered the request with: not added by it, whatever events say.)
     if (!now.includes(target)) return mine.length === 0 && others.length === 0 ? { as: "not_there" } : { as: "unknown", why: "unclear" };
     if (mine.length === 1 && others.length === 0) return { as: "ours", event: mine[0].id, at: mine[0].at };

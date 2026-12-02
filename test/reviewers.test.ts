@@ -106,10 +106,22 @@ describe("whose request a reviewer is (§2 I6)", () => {
     expect(short.users.a).toMatchObject({ as: "unknown", why: "incomplete" });
   });
 
-  it("a team put in its members' place by GitHub is satisfied, never ours", () => {
+  it("a team no longer listed is only that, seen: not known to be anyone's, never taken back (assignment is not told in v1)", () => {
     const read = { events: [ev(1, ME, 0, { team: "web" }), { id: 2, event: "review_request_removed" as const, by: 99, at: at(1), team: "web" }, ev(3, 99, 1, { user: "m1" })], complete: true };
     const got = attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, read, ME, window);
-    expect(got.teams.web).toEqual({ as: "satisfied", why: "team_assigned" });
+    expect(got.teams.web).toEqual({ as: "unknown", why: "not_listed" });
+  });
+
+  it("a team still listed, asked by this request alone, is its own", () => {
+    const read = { events: [ev(1, ME, 0, { team: "web" })], complete: true };
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: ["web"] }, read, ME, window).teams.web).toEqual({ as: "ours", event: 1, at: at(0) });
+  });
+
+  it("Codex's two on a1729f7: a member event in the same second, before ours; and an unrelated request in the window after an empty answer", () => {
+    const same = { events: [{ id: 9, event: "review_requested" as const, by: 8, at: at(0), user: "m1" }, ev(10, ME, 0, { team: "web" }), { id: 11, event: "review_request_removed" as const, by: 8, at: at(0), team: "web" }], complete: true };
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, same, ME, window).teams.web.as).toBe("unknown");
+    const empty = { events: [ev(10, ME, 0, { team: "web" }), { id: 11, event: "review_request_removed" as const, by: 8, at: at(1), team: "web" }, { id: 12, event: "review_requested" as const, by: 8, at: at(1), user: "other" }], complete: true };
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, empty, ME, window).teams.web.as).toBe("unknown");
   });
 
   it("what is taken back: only ours, still asked, not reviewed, nothing about them since our event", () => {
@@ -285,9 +297,9 @@ describe("Codex's round on ecc69de: a team removed by hand", () => {
   it("a team removed by someone, with nobody put in its place, is not GitHub assigning its members", () => {
     const events = [{ id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" }, { id: 11, event: "review_request_removed" as const, by: 8, at: 1500, team: "web" }];
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, { events, complete: true }, 7, { from: 1000, to: 2000 }).teams.web.as).toBe("unknown");
-    // With members put in its place by that same one just then: assigned.
+    // With members put in its place by that same one just then: still only a team no longer listed (not told in v1).
     const assigned = [...events, { id: 12, event: "review_requested" as const, by: 8, at: 1500, user: "m1" }];
-    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, { events: assigned, complete: true }, 7, { from: 1000, to: 2000 }).teams.web).toEqual({ as: "satisfied", why: "team_assigned" });
+    expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, { events: assigned, complete: true }, 7, { from: 1000, to: 2000 }).teams.web.as).toBe("unknown");
   });
 });
 
