@@ -180,7 +180,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const paths = readPaths(repo, asked);
   // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
   // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
-  if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };
+
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
 
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
@@ -220,6 +220,9 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   // Otherwise as the person who asked, with their own authorisation: in their private chat, or in a chat that is the
   // organisation's own now; for a repository they named themselves (and that message is what this rests on).
+  // (By what a timer was given to do in someone's name: their own authorisation only for what was confirmed in setting it
+  // (RFC #236). What anyone may read, or what this chat is linked to, is read as above, within the place it was set.)
+  if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };
   if (scope.kind !== "user" && scope.kind !== "chat") return refuse("place");
   if (!setUp(env) || !redirectUri(env)) return refuse("not set up");
   const app = await registry(env).feishuApp(origin.app_id ?? "");
@@ -235,7 +238,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
     if (inSaid >= 0) context.relied?.("said", inSaid);
     else if (pointedAt) context.relied?.("said", pointedAt.from);
-    else if (!(await context.history?.(repo))) return { error: UNCONFIRMED, [ENDED]: "unreadable: not named" };
+    else {
+      const found = await context.history?.(repo);
+      if (found === "later") return later("basis");
+      if (!found) return { error: UNCONFIRMED, [ENDED]: "unreadable: not named" };
+    }
   }
   // Where several people talk, before anything is done with their own authorisation, whoever calls for it: the chat the
   // organisation's own, and they still in it, as the chat service says now (and asked again before what was read is said).

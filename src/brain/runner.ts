@@ -1312,6 +1312,10 @@ export class Runner {
       const since = first.received_at - CANDIDATE_MS;
       for (const row of this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE session_key = ? AND source = ? AND json_extract(principal, '$.id') = ? AND id < ? AND received_at >= ? AND text IS NOT NULL AND kind = 'message' ORDER BY id DESC LIMIT ?", conversation, source, person, first.id, since, MAX_CANDIDATE_MESSAGES)) {
         if (!own(row)) continue;
+        // (Not one taken back, or known to say something else now than it said.)
+        const subject = (JSON.parse(row.data ?? "{}") as { subject?: unknown }).subject ?? `${row.source}:message:${row.source_id}`;
+        const known = this.#s.rows<{ deleted: number }>("SELECT deleted FROM revisions WHERE subject = ?", subject)[0];
+        if (known?.deleted) continue;
         for (const repo of reposIn(row.text ?? "")) {
           const found = candidates.find((each) => each.repo === repo);
           if (found) found.ids.push(row.id);

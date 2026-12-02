@@ -112,6 +112,9 @@ export async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
 }
 
 /** Every repository a piece of work is handed: the first, and any others, as lower-case owner/name, once each. */
+/** What a piece of work is to write to (`publish`), as lower-case owner/name. */
+const changesOf = (options: Record<string, unknown> | undefined): string[] => (Array.isArray(options?.publish) ? options.publish.map(nameOf) : []);
+
 export function reposOf(options: Record<string, unknown>): string[] {
   const first = nameOf(options.repository);
   const others = Array.isArray(options.repositories) ? options.repositories.map(nameOf) : [];
@@ -241,7 +244,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
   // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
   // (By what a timer was given to do in their name: what they named in setting it, and that alone; ref 0 stands for it.)
-  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? actor.anchors?.find((each) => each.repo === repo) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
+  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (changesOf(about.options).includes(repo) ? undefined : actor.anchors?.find((each) => each.repo === repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
@@ -419,7 +422,8 @@ async function linkForStart(env: Env, about: { scope: Scope; sessionKey: string;
   const app = await registry(env).feishuApp(actor.origin.app_id);
   if (!app || app.tenant !== scope.tenant) return ORDINARY;
   // Which repository is for someone there to say: named whole in their own words.
-  if (![...actor.said, ...(actor.pointed ?? [])].some((each) => reposIn(each.text).includes(repo)) && !actor.anchors?.some((each) => each.repo === repo)) return ORDINARY;
+  // (Written out by them: a repository taken as theirs only to read links no chat (RFC #236, I4).)
+  if (![...actor.said, ...(actor.pointed ?? [])].some((each) => reposIn(each.text).includes(repo))) return ORDINARY;
   // One anyone may read needs no setting up.
   const open = await anyoneReads(repo);
   if (open === true) return ORDINARY;
@@ -545,7 +549,8 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // In a group: still the organisation's own, and the person still in it, asked now.
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
   // Lent by what a timer was given to do: only while that stands, as the conversation it was lent in says now.
-  if (lend.delegation !== undefined && (await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation).catch(() => false)) !== true) return undefined;
+  // (And, whatever it was lent by, what it goes by of repositories taken as the person's (RFC #236): asked the same way.)
+  if ((await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation).catch(() => false)) !== true) return undefined;
   // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)

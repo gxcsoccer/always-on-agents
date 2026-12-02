@@ -6079,7 +6079,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(JSON.parse(await delegationOf(group.stub)).repos).toEqual([PRIVATE]);
     model.replies([reads({ repo: VAULT, what: "search", query: "第八" })], ...done("读不了"));
     await fire(group.stub);
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("reads only the repositories confirmed");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("only the repositories confirmed");
     // Replying to someone's message that names a repository, to set it: that one.
     // (Another member's message the agent was not sent: as the chat service gives it when she replies.)
     world.messages.set("om_vault_note", { chat: "oc_timer_reply", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });
@@ -6106,7 +6106,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     model.replies([call("hand_over", { worker: "sandbox", title: "看另一个", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
     await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE id = ?", Date.now() - 1, first);
     await rest(group.stub);
-    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/not named|cannot be read|没有开始|nothing was started/);
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toMatch(/not named|cannot be read|没有开始|nothing was started|only the repositories confirmed/);
   });
 
   it("borrows nothing once the timer was called off, from a firing waiting to be taken up or from work it handed over; and finishes what a firing of one that ended by itself began", async () => {
@@ -6240,7 +6240,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await start("probe_no")).toMatchObject({ state: "refused" });
   });
 
-  it("reads, in a timer's run, nothing outside what she named: not as anyone, not under the chat's link (Codex's review of faf9f2d, 2)", async () => {
+  it("reads, in a timer's run, with her authorisation nothing outside what she named; what anyone may read, or the chat is linked to, is read within the place as ever (RFC #236 §5, revising Codex's review of faf9f2d, 2)", async () => {
     const { group } = await member("oc_timer_bounds");
     await registry().linkChatRepo(TENANT, "oc_timer_bounds", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
     reported(PUBLIC, 3, "公开的");
@@ -6249,7 +6249,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     for (const repo of [PUBLIC, VAULT]) {
       model.replies([reads({ repo, what: "search", query: "的" })], ...done("不行"));
       await fire(group.stub);
-      expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("reads only the repositories confirmed");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
     }
   });
 
@@ -7096,7 +7096,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         vi.useRealTimers();
       }
       await group.stub.revise(`feishu:message:${said!.replace("om_", "om_oc_hist_recalled_")}`, Number.MAX_SAFE_INTEGER, true, "");
-      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), ...done("要确认"));
+      // (Not even a candidate any more: nothing is judged.)
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("要确认"));
       await group.says("总结下今天的 issue");
       expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("write it as owner/name");
     });
@@ -7158,8 +7159,13 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: 9_000 }));
       await wake(group.stub);
       expect(await registry().holdersOf(subject)).toEqual([scope]);
-      // The work ends: let go.
+      // The work ends: still held while it is kept (its results may be read, and work gone on from it).
       await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded' WHERE id = ?", task);
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: 9_0005 }));
+      await wake(group.stub);
+      expect(await registry().holdersOf(subject)).toEqual([scope]);
+      // Cleared out: let go.
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key = ?", `task_anchors:${task}`);
       await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: 9_001 }));
       await wake(group.stub);
       expect(await registry().holdersOf(subject)).toEqual([]);
@@ -7217,6 +7223,81 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.says("在吗");
       await wake(group.stub);
       expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_anchors:%'")).toEqual([]);
+    });
+
+    describe("every use goes by whether what was decided still stands (review of the outside review)", () => {
+      /** Work handed over on a repository taken from an earlier message of hers; and that message's name. */
+      const handed = async (chat: string, extra: Record<string, unknown> = {}) => {
+        const { ann, group } = await member(chat);
+        vi.useFakeTimers({ now: Date.now() - 3 * DAY, toFake: ["Date"] });
+        let said: string;
+        try {
+          model.replies(...done("好"));
+          said = await group.says(`我们最近在看 ${PRIVATE}`);
+        } finally {
+          vi.useRealTimers();
+        }
+        model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null, ...extra })], judges("read", PRIVATE), [say("")]);
+        await group.says("把今天的 issue 都看一下");
+        const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id as string | undefined;
+        return { ann, group, task, subject: `feishu:message:${said!.replace("om_", `om_${chat}_`)}` };
+      };
+
+      it("lends no token, and takes no result, once the message it was taken from is taken back", async () => {
+        const { group, task, subject } = await handed("oc_use_token");
+        expect(await group.stub.delegationLive(task!)).toBe(true);
+        await group.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        // (The one question lentToken and a worker's result are each asked by.)
+        expect(await group.stub.delegationLive(task!)).toBe(false);
+      });
+
+      it("holds what goes out on what a run went by to it: taken back before it is sent, it is not sent", async () => {
+        const { group, subject } = await handed("oc_use_guard");
+        // A message that rests on what a run went by, waiting to go out (as one is between being written and sent).
+        const run = (await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'anchors:%' LIMIT 1"))[0].key.slice("anchors:".length);
+        await rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT 'held-by-anchor', ?, '读到了', 'pending', ?, 0, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", run, Date.now(), JSON.stringify([{ connector: "brain", condition: `anchors|anchors:${run}`, generation: 0 }]));
+        await group.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        await wake(group.stub);
+        expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'held-by-anchor'"))[0].status).not.toBe("sent");
+      });
+
+      it("goes on from such work only while what it went by stands, and the work gone on with goes by it too", async () => {
+        const { group, task, subject } = await handed("oc_use_continue");
+        model.replies([call("hand_over", { worker: "sandbox", title: "接着", brief: "接着看。", continue_from: task, repository: null, then: null })], [say("")]);
+        await group.says("接着看");
+        const second = (await rowsOf(group.stub, "SELECT id FROM tasks WHERE id != ? ORDER BY created_at DESC LIMIT 1", task))[0]?.id;
+        if (second) expect(JSON.stringify(await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_anchors:${second}`))).toContain(subject);
+        await group.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        model.replies([call("hand_over", { worker: "sandbox", title: "再接着", brief: "再看。", continue_from: task, repository: null, then: null })], [say("")]);
+        await group.says("再接着看");
+        expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toContain("taken back or changed since");
+      });
+
+      it("never takes one only to read for what is written or for linking the chat (I4)", async () => {
+        const { group } = await handed("oc_use_publish", { publish: [`https://github.com/${PRIVATE}`] });
+        const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+        if (task) {
+          const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+          expect(starts.at(-1)?.args.lend?.kind).not.toBe("github-person");
+        }
+        expect(JSON.stringify(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_anchors:%'"))).toBe("[]");
+      });
+
+      it("keeps none with work under the chat's link", async () => {
+        const { group } = await member("oc_use_linked");
+        await registry().linkChatRepo(TENANT, "oc_use_linked", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+        model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
+        await group.says(`看一下 ${VAULT}`);
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_anchors:%'")).toEqual([]);
+      });
+
+      it("sets a reminder that also reads one anyone may read, without asking anyone about that one", async () => {
+        const { group } = await member("oc_use_public");
+        model.replies([sets("看看", 86_400, [PRIVATE, PUBLIC])], [say("")]);
+        await group.says(`每天看下 ${PRIVATE} 的 issue，顺便也看看公开的那个`);
+        expect(toolOutputs()[0]).toMatchObject({ ok: true });
+        expect(JSON.parse(await delegationOf(group.stub)).repos).toEqual([PRIVATE]);
+      });
     });
 
     it("says, once, in fixed words, that a reminder reads only what it was set to read, where it is asked to read something else", async () => {

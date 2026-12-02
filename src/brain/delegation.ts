@@ -9,6 +9,7 @@ import { HOLDERS_AT_ONCE } from "../registry";
 import type { Outbox } from "./outbox";
 import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
+import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
@@ -90,6 +91,8 @@ export function markNowOf(store: BrainStore, mark: Mark): Mark | undefined {
   const known = store.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
   if (known?.deleted) return undefined;
   if (!known) return (noteMarks(store, [mark]), mark);
+  // (One known only as not to be gone by, or by no holder, is no basis.)
+  if (known.holder === "" || known.holder === NOT_FOR_THE_AGENT) return undefined;
   if (mark.holder === AS_HEARD) return { subject: mark.subject, revision: known.revision, holder: known.holder };
   return known.revision === mark.revision && known.holder === mark.holder ? mark : undefined;
 }
@@ -102,7 +105,9 @@ export function markNowOf(store: BrainStore, mark: Mark): Mark | undefined {
 export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
   const held = new Set<string>();
   for (const subject of subjects) {
-    const rows = store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND (json_extract(data, '$.subject') = ?1 OR source || ':message:' || source_id = ?1) LIMIT 5", subject);
+    // (By the message's own name where the subject is that (the inbox's index); by the connector's subject otherwise.)
+    const at = subject.indexOf(":message:");
+    const rows = at > 0 ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND text IS NOT NULL", subject.slice(0, at), subject.slice(at + ":message:".length)) : store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND source = 'notes' AND json_extract(data, '$.subject') = ? LIMIT 5", subject);
     if (rows.some((row) => markOf(row)?.subject === subject && reposIn(row.text ?? "").length > 0)) held.add(subject);
   }
   return held;
@@ -110,6 +115,16 @@ export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
 
 /** How long after work succeeded what is to follow it may still be taken up (FOLLOWS_WITHIN_MS), with room for a late wake-up. */
 const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
+
+/**
+ * Whether what something goes by, by repositories taken as someone's (RFC #236), still stands: every message each of
+ * those rests on, as it was taken. Kept under `key` (`anchors:<run>`, `task_anchors:<task>`); nothing kept: nothing to
+ * go by, and so it stands. The one test for every use of an anchor (see docs/design/repo-resolved-by-model.zh-CN.md).
+ */
+export function anchorsStand(store: BrainStore, key: string): boolean {
+  const kept = JSON.parse(store.meta(key) ?? "[]") as { marks: Mark[] }[];
+  return kept.every((each) => each.marks.every((mark) => standingOfMark(store, mark) === "stands"));
+}
 
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
 export function heldNow(store: BrainStore, subject: string): boolean {
@@ -127,8 +142,11 @@ export function anchorsInUse(store: BrainStore): string[] {
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)
   const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => of(row.events));
-  const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%' AND t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
-  return [...new Set([...running, ...waiting, ...following, ...handed])];
+  // (Work handed over: for as long as it is kept, since its results may be read, and work gone on from it, until then.)
+  const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
+  // (And one being tried by a run, before it is gone by: see historyFor.)
+  const trying = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchor_try:' || r.id WHERE m.key LIKE 'anchor_try:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: [JSON.parse(row.value)] })));
+  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */

@@ -8,7 +8,7 @@
  * from the systems outside it, it is handed (TasksHost).
  */
 import { standingOfMark } from "./revisions";
-import { delegationOf, delegationStands, usedWell } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -313,8 +313,10 @@ export class Tasks implements Wakes {
   async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
+    // (And what it goes by, by repositories taken as the person's (RFC #236): a guard the Brain answers itself too.)
+    const anchored = this.#s.meta(`task_anchors:${taskId}`) !== undefined ? [{ connector: "brain", condition: `anchors|task_anchors:${taskId}` }] : [];
     const own = await this.#workerGuard(taskId);
-    return [...(own ? [own] : []), ...delegated];
+    return [...(own ? [own] : []), ...delegated, ...anchored];
   }
 
   async #workerGuard(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
@@ -333,9 +335,6 @@ export class Tasks implements Wakes {
   async stands(taskId: string): Promise<"holds" | "gone"> {
     // (And the delegation it was handed over by, where it was.)
     if (!this.delegationLive(taskId)) return "gone";
-    // (And the messages a repository taken as the person's rests on, where it does (RFC #236): each as it was taken.)
-    const anchors = JSON.parse(this.#s.meta(`task_anchors:${taskId}`) ?? "[]") as { marks: { subject: string; revision: number; holder: string }[] }[];
-    if (anchors.some((each) => each.marks.some((mark) => standingOfMark(this.#s, mark) !== "stands"))) return "gone";
     const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
@@ -368,6 +367,8 @@ export class Tasks implements Wakes {
   delegationLive(taskId: string, expected?: { timer: string; made: number }): boolean {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
+    // (And what it goes by, by repositories taken as the person's (RFC #236): every message that rests on, as taken.)
+    if (!anchorsStand(this.#s, `task_anchors:${taskId}`)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
@@ -439,6 +440,9 @@ export class Tasks implements Wakes {
       // word of it reaches the worker. (Both are looked at again as the task is written.)
       if (this.#limits().scope_active_tasks === 0) throw new Error(NONE_HERE);
       if (from !== null) this.#goesOnFrom(run, sessionKey, offered, name, from, asked());
+      // (Going on from work that went by repositories taken as the person's (RFC #236): only while that stands; and what
+      // is gone on with goes by it too, kept with the new work below.)
+      if (from !== null && !anchorsStand(this.#s, `task_anchors:${from}`)) throw new Error("what the earlier work rested on was taken back or changed since; nothing was handed over. Ask them to say which repository again");
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
@@ -608,9 +612,12 @@ export class Tasks implements Wakes {
           if (!bound.shared && bound.by !== requestedBy) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
           this.#s.sql.exec("INSERT INTO task_lends (task_id, record, options) VALUES (?, ?, ?)", id, bound.record, JSON.stringify(bound.options));
           if (bound.shared) this.#s.sql.exec("INSERT OR IGNORE INTO task_lends_shared (task_id) VALUES (?)", id);
-          // (What it rests on by repositories taken as the person's (RFC #236): kept with it, gone by only while it stands.)
-          const anchors = (actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? [];
-          if (anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
+          // (What it rests on by repositories taken as the person's (RFC #236): kept with it, gone by only while it stands;
+          // and what the work it goes on from went by. Only for what is lent the person's own: work under a chat's link,
+          // or as anyone, goes by none of it.)
+          const own = (JSON.parse(bound.record) as { kind?: unknown }).kind === "github-person";
+          const anchors = [...((actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? []), ...(from !== null ? (JSON.parse(this.#s.meta(`task_anchors:${from}`) ?? "[]") as unknown[]) : [])];
+          if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
       });
