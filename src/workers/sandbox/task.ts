@@ -1133,7 +1133,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const plan = this.#plan();
     const first = plan.repos[await this.repository()];
     if (!this.#state()?.brain) return this.#tenant("write");
-    return plan.push && first?.by === "tenant" ? this.#tenant("write", first.right) : undefined;
+    return first?.by === "tenant" && first.publish ? this.#tenant("write", first.right) : undefined;
   }
 
   /**

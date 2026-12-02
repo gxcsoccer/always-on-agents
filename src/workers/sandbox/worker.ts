@@ -2,7 +2,7 @@
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
 import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
-import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
+import { handedOver, merge, narrow, planFor, readPlan, unpublished } from "./plan";
 import type { Published } from "./task";
 import type { Started, Worker } from "../types";
 
@@ -171,7 +171,7 @@ export const sandboxWorker: Worker = {
       if (beyond.length > 0) return notStarted(`whoever set this reminder did not name ${beyond.join(", ")} in setting it, so nothing is read there in their name; nothing was started`);
       const kept = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map((each) => repositoryNamed(each)).filter(Boolean) : [];
       if (kept.some((each) => !names.includes(each))) return notStarted("what that earlier piece of work left holds repositories whoever set this reminder did not name in setting it, so it is not gone on from in their name; hand this over as something new on what they named");
-      plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, source.by === "person" ? { by: "person" as const } : source])), push: false };
+      plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, unpublished(source)])) };
     }
     // What is to be read with nobody's credential lent with it, anew (not what earlier work left): only where anyone can read it now. Where that cannot
     // be found out just now, not known: started as before; where it cannot, nothing is started, and nothing more is said
