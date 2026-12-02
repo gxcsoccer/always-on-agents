@@ -89,6 +89,8 @@ export interface TasksHost {
   workers(): Worker[];
   /** The worker the tool from before there were several was for, if the deployment says which and still offers it. */
   firstWorker(): Worker | undefined;
+  /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
+  lapsed(sessionKey: string, timer: string): void;
   /** Where the tenant's places for tasks and its usage are kept. */
   registry(): Pick<ReturnType<typeof registry>, "acquireTaskSlot" | "releaseTaskSlot" | "recordUsage">;
   /** The people whose word counts in this run. */
@@ -1557,7 +1559,7 @@ export class Tasks implements Wakes {
     // now: asked before anything is written, and only of a report not taken before. Gone, it is
     // taken as failed, with nothing of what it said, so that nothing follows it.
     if (kind === "result" || kind === "failed" || kind === "needs_input") {
-      const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
+      const task = this.#s.rows<{ worker: string; status: string; session_key: string }>("SELECT worker, status, session_key FROM tasks WHERE id = ?", taskId)[0];
       // (Of work that has ended here already nothing is taken in whatever is said: nobody is asked.)
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
@@ -1581,12 +1583,14 @@ export class Tasks implements Wakes {
         }
         // (Work handed over by what a timer was given to do in someone's name, ending: where their own authorisation was
         // used for it after a lapse was last said, and that delegation still stands, a lapse after it may be said again.
-        // Only a firing says a lapse: never a report.)
-        const by = this.#s.rows<{ timer_id: string }>("SELECT timer_id FROM task_delegation WHERE task_id = ?", taskId)[0];
+        // A lapse is said by a firing; by a report only where the timer has ended as it was to (done, not cancelled), so
+        // that no firing is left to say it, the delegation still stands, and it was not said yet.)
+        const by = this.#s.rows<{ timer_id: string; status: string | null }>("SELECT d.timer_id, t.status FROM task_delegation d LEFT JOIN timers t ON t.id = d.timer_id WHERE d.task_id = ?", taskId)[0];
         if (by && kind !== "needs_input" && worker?.lendUse && bound !== undefined) {
-          const usedAt = await worker.lendUse(this.#b.env, bound, { id: taskId });
+          const use = await worker.lendUse(this.#b.env, bound, { id: taskId });
           const told = this.#s.rows<{ at: number }>("SELECT at FROM delegation_told WHERE timer_id = ? AND kind = 'lapse'", by.timer_id)[0]?.at;
-          if (usedAt !== undefined && told !== undefined && usedAt > told && this.delegationLive(taskId)) usedWell(this.#s, by.timer_id, "lapse");
+          if (use?.used !== undefined && told !== undefined && use.used > told && this.delegationLive(taskId)) usedWell(this.#s, by.timer_id, "lapse");
+          if (use?.lapsed && by.status === "done" && this.delegationLive(taskId)) this.#b.lapsed(task.session_key, by.timer_id);
           // (What was kept of its use is let go once the work has ended here: see below.)
           const ending = worker;
           letGo = () => this.#b.waitUntil(ending.lendUse!(this.#b.env, bound, { id: taskId }, true).then(() => undefined, () => undefined));

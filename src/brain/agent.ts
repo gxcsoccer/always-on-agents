@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { syncHolders, timersGone } from "./delegation";
+import { sayLapsed, syncHolders, timersGone } from "./delegation";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
@@ -115,6 +115,10 @@ export class BrainAgent extends DurableObject<Env> {
       },
       aside,
       direct,
+      lapsed: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
       workerNamed,
       workers,
       firstWorker,

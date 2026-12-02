@@ -172,11 +172,11 @@ export interface Worker {
   holds?(env: Env, record: unknown, work?: { id: string }): Promise<"holds" | "gone">;
   /**
    * When a person's authorisation lent by the record kept with a piece of work was last used for it (a token taken), if
-   * ever: asked as work handed over by what a timer was given to do reports how it ended (RFC #228). Throwing means it
-   * could not be asked: the report is not taken yet, and comes again. `forget`: the work has ended, and what was kept of
-   * its use is let go.
+   * ever, and whether it stands as lapsed now: asked as work handed over by what a timer was given to do reports how it
+   * ended (RFC #228). Throwing means it could not be asked: the report is not taken yet, and comes again. `forget`: the
+   * work has ended, and what was kept of its use is let go.
    */
-  lendUse?(env: Env, record: unknown, work: { id: string }, forget?: true): Promise<number | undefined>;
+  lendUse?(env: Env, record: unknown, work: { id: string }, forget?: true): Promise<{ used?: number; lapsed: boolean } | undefined>;
   /**
    * Under what, as a condition one of the connectors answers for, what a piece of work says may be
    * read and said: by the record kept with it, or, where it was bound to nothing, by whatever the

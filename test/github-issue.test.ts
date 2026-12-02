@@ -6698,6 +6698,48 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(notices()).toBe(1);
   });
 
+  it("review j: the only firing accounts for a confirmed lapse when its live child ends", async () => {
+    const { ann, group } = await member("oc_review_j_last");
+    model.replies([sets("一次",null)], [say("")]);
+    await group.says(`一分钟后帮我看看 ${PRIVATE} 没有关闭的 issue`);
+    model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    await fire(group.stub);
+    const started = await rowsOf(group.stub, "SELECT t.id, b.record FROM tasks t JOIN task_lends b ON t.id=b.task_id");
+    expect(started).toHaveLength(1);
+    const lend = JSON.parse(started[0].record);
+    const work = { id: started[0].id, brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_review_j_last" }), repo: PRIVATE };
+    expect(await lentToken(env as any, lend, work)).toMatch(/^ghu_/);
+    await (await ann.grant()).drop(ann.account);
+    expect(await lentToken(env as any, lend, work)).toBeUndefined();
+    model.replies([say("")]);
+    await group.stub.taskEvent(started[0].id, 1, "failed", { error: "could not read the repository" });
+    await rest(group.stub);
+    const notices = () => group.heard().filter(each => /授权已经失效|has lapsed/.test(each)).length;
+    const timer=(await rowsOf(group.stub,"SELECT ti.status FROM timers ti JOIN task_delegation d ON d.timer_id=ti.id WHERE d.task_id=?",started[0].id))[0];
+    expect(timer.status).toBe("done");
+    expect(await group.stub.delegationLive(started[0].id)).toBe(true);
+    expect(notices()).toBe(1);
+  });
+
+  it("review storage: a normal personally bound task leaves no use marker after withdrawal and completion", async () => {
+    const { ann, group } = await member("oc_review_personal_cleanup");
+    model.replies([call("hand_over", { worker:"sandbox", title:"检查 issue", brief:"检查仓库。", continue_from:null, repository:`https://github.com/${PRIVATE}`, then:null })], [say("")]);
+    await group.says(`帮我检查 ${PRIVATE} 没关闭的 issue`);
+    const started = await rowsOf(group.stub, "SELECT t.id, b.record FROM tasks t JOIN task_lends b ON t.id=b.task_id");
+    expect(started).toHaveLength(1);
+    const lend = JSON.parse(started[0].record);
+    const work = { id: started[0].id, brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_review_personal_cleanup" }), repo: PRIVATE };
+    expect(await lentToken(env as any, lend, work)).toMatch(/^ghu_/);
+    await (await ann.grant()).drop(ann.account);
+    expect(await lentToken(env as any, lend, work)).toBeUndefined();
+    model.replies([say("")]);
+    await group.stub.taskEvent(started[0].id, 1, "failed", { error: "could not read the repository" });
+    await rest(group.stub);
+    expect(await rowsOf(group.stub,"SELECT status FROM tasks WHERE id = ?",started[0].id)).toEqual([{status:"failed"}]);
+    expect(await rowsOf(group.stub,"SELECT * FROM task_delegation WHERE task_id = ?",started[0].id)).toHaveLength(0);
+    expect(await runInDurableObject((env as any).GITHUB_GRANTS.getByName(lend.grant), (grant: any) => grant.ctx.storage.get(`took:${started[0].id}`))).toBeUndefined();
+  });
+
   it("review g: a successful personally bound handoff rearms the next lapse notice", async () => {
     const { ann, group } = await member("oc_review_work_cycle");
     model.replies([sets()], [say("")]);

@@ -548,18 +548,21 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
   if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
-  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id, ...(lend.delegation !== undefined ? { delegated: true as const } : {}) });
 }
 
 /**
  * When a person's authorisation lent to a piece of work was last used for it, as the grant keeps it (a token taken), if
- * ever. Asked when the work reports how it ended; throws where that cannot be asked (the report then comes again).
- * `forget`: the work has ended, and that is let go.
+ * ever; and whether it stands as lapsed now. Asked when the work reports how it ended; throws where that cannot be asked
+ * (the report then comes again). `forget`: the work has ended, and what was kept of its use is let go.
  */
-export async function lendUse(env: Env, record: unknown, task: string, forget?: true): Promise<number | undefined> {
+export async function lendUse(env: Env, record: unknown, task: string, forget?: true): Promise<{ used?: number; lapsed: boolean } | undefined> {
   const lend = readLend(record);
   if (!lend) return undefined;
-  return env.GITHUB_GRANTS.getByName(lend.grant).took(task, forget);
+  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
+  if (forget) return void (await grant.took(task, true));
+  const used = await grant.took(task);
+  return { ...(used !== undefined ? { used } : {}), lapsed: (await grant.standing()).authorised === false };
 }
 
 /**

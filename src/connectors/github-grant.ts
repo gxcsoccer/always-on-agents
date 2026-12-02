@@ -842,7 +842,7 @@ export class GithubGrant extends DurableObject<Env> {
    * was lent it is noted before it is handed out, so that the work can be stopped when the
    * authorisation goes. Never kept by whoever asks: asked for again each time.
    */
-  async lendToken(of: { generation: number; mark: string; account: number; task: string }): Promise<string | undefined> {
+  async lendToken(of: { generation: number; mark: string; account: number; task: string; delegated?: true }): Promise<string | undefined> {
     if (!of.task || !(await this.#standsNow(of))) return undefined;
     const key = `lent:${of.task}`;
     if ((await this.ctx.storage.get(key)) === undefined) {
@@ -871,8 +871,9 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held || held === "later") return undefined;
     // Renewing takes time: taken away meanwhile, nothing is handed out. And the work is still noted as lent it.
     if (!this.#stands(await this.#load(), of) || (await this.ctx.storage.get(key)) === undefined) return undefined;
-    // (Kept: when a token was last taken for this work, for whoever the work reports to; see lendUse.)
-    await this.ctx.storage.put(`took:${of.task}`, Date.now());
+    // (Kept, for work lent it by what a timer was given to do: when a token was last taken for it, for whoever the work
+    // reports to; see lendUse. Nothing of the kind for any other.)
+    if (of.delegated) await this.ctx.storage.put(`took:${of.task}`, Date.now());
     return held.token;
   }
 
