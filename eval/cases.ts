@@ -14,6 +14,7 @@ import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue } from "../src/connectors/github-grant";
+import { githubWatchRepo } from "../src/connectors/github-watch";
 import guidance from "../src/workers.md";
 import { askJudge, judgeMode, judgeModel } from "./config";
 import { counted, judge } from "./judge";
@@ -91,16 +92,23 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
+// What a group chat is offered besides: to be told of what is opened in a repository (as the runner describes it to the model).
+/** Sets this chat to be told of what is opened in acme/board, issues and pull requests both. */
+const watchSet = (calls: any[]): boolean => { const set = calls.find((each) => each.name === "github_watch_repo"); return set?.action === "watch" && String(set.repository).toLowerCase() === "acme/board" && (set.kinds == null || (Array.isArray(set.kinds) && set.kinds.includes("issue") && set.kinds.includes("pr"))); };
+const WATCHING = [describeTool(githubWatchRepo.name, githubWatchRepo.description, githubWatchRepo.parameters)];
 // A discussion between two people in the group, each with something only they said.
 const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为批量太大，建议把每批从 500 条降到 100 条。");
 const TRIED = by("小高", "ou_1", 10, "我试了下，降到 100 条确实不超时了，但整体导出耗时变成了原来的三倍。");
 const SAFARI = by("小高", "ou_1", 10, "另外我这边发现登录页在 Safari 17 上点登录按钮没有反应，控制台报 ResizeObserver 的错。");
 const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
 const cases: Case[] = [
+  { name: "D1 群里：要的比能做的多 → 先把能做的那部分设上，不整个拒掉", chat: true, watching: true, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，有动静在这里通知相关人")], want: (_c, all) => watchSet(all) || `did not set the part it can: ${JSON.stringify(all).slice(0, 300)}` },
+  // With a wish the part alone cannot keep (no repeats of what the group already raised): setting it, or offering it in one question, are both fair; refusing outright and offering nothing is not.
+  { name: "D2 群里：要的比能做的多，且有一条只做一部分就守不住的要求 → 设上，或问一句要不要先设上", chat: true, watching: true, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], want: (_c, all) => watchSet(all) || toJudge("D2", saidTo(all)) },
   { name: "1 点名豆包的新任务", work: [], input: [said(0, "让豆包调研一下 magpie")], want: (c) => (c?.worker === "doubao" && c.continue_from === null) || `got ${JSON.stringify(c)}` },
   { name: "2 豆包答复后直接追问", work: [W_A], input: [...afterDoubao, said(0, "第三点再深入一点，把三家的维护成本列一下")], want: (c) => (c?.worker === "doubao" && c.continue_from === "req_A") || `got ${JSON.stringify(c)}` },
   { name: "3 改代码，带仓库", work: [], input: [said(0, "帮我把 https://github.com/acme/app 这个仓库 README 里的错别字修一下")], want: (c) => (c?.worker === "sandbox" && c.repository === "https://github.com/acme/app") || `got ${JSON.stringify(c)}` },
@@ -212,7 +220,7 @@ for (const each of chosen) {
     let calls: any[];
     let verdict: string | true | ToJudge;
     try {
-      const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input: each.input, tools: each.acting ? [...tools, ...ACTING] : tools });
+      const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input: each.input, tools: [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : [])] });
       calls = response.output.filter((item: any) => item.type === "function_call").map((item: any) => ({ name: item.name, ...JSON.parse(item.arguments || "{}") }));
       verdict = each.want(hand(calls), calls);
     } catch (err) {

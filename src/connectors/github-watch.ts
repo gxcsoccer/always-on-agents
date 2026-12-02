@@ -546,7 +546,7 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
 export const githubWatchRepo: ConnectorTool = {
   name: "github_watch_repo",
   description:
-    "For a group chat: when someone here asks for exactly that, naming the repository (owner/name), sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), or stops it (\"别再提醒了\"). The system says each one here itself, in its own words, as it is opened: you do not, and you set no timer for it. kinds: which of the two, null for both. To say what this chat watches, use list_repo_watches.",
+    "For a group chat: when someone here asks to be told of new issues or pull requests in a repository (owner/name), also as part of a larger request, sets this chat to be told by the system whenever a new issue or pull request is opened there (\"有新的 issue 或 PR 在这里提醒一下\"), or stops it (\"别再提醒了\"). The system says each one here itself, in its own words, as it is opened: you do not, and you set no timer for it. kinds: which of the two, null for both. To say what this chat watches, use list_repo_watches. It tells only of what is opened, in the system's own words: it does not tell of updates or comments, remind particular people, or leave out what was already said here. Where they asked for more than that, set this part and say what it does not do.",
   effect: "act",
   optional: true,
   shared: true,

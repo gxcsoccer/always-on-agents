@@ -33,3 +33,18 @@ describe("what the model is told of the place its messages are shown in", () => 
     expect(shows(chat, at({}, "no-such"))).toBeUndefined();
   });
 });
+
+describe("a request only part of which can be done", () => {
+  it("is told to do that part and say what was left, both in the guidance and in a tool's own words", async () => {
+    const { githubWatchRepo } = await import("../src/connectors/github-watch");
+    // The guidance for someone waiting: the part that can be done is done, and what was not is said, with why.
+    const waiting = buildInstructions(parts());
+    expect(waiting).toMatch(/only part of what they ask can be done[^\n]*do that part/);
+    expect(waiting).toMatch(/what you did not do and why/);
+    // Asking first only where the part alone would go against what they want.
+    expect(waiting).toMatch(/Ask first instead only where doing that part alone would go against what they want/);
+    // A tool's description does not keep it to requests that are exactly what it does.
+    expect(githubWatchRepo.description).not.toMatch(/exactly that/);
+    expect(githubWatchRepo.description).toMatch(/part of a larger request/);
+  });
+});
