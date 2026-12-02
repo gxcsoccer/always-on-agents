@@ -6404,6 +6404,63 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().holdersOf(subjects[59])).toEqual([scope]);
   });
 
+  it("sends the registry at most fifty at a time, oldest owed first, and the rest at the next wake-up (#229 follow-up)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_cap" });
+    const subjects = Array.from({ length: 120 }, (_, at) => `feishu:message:om_cap_${at}`);
+    const stub = (env as any).BRAIN.getByName(scope);
+    await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+      // Owed in the order they became so (the numbers each was owed under), not as the keys fall.
+      const owed = Object.fromEntries([...subjects].reverse().map((subject, at) => [subject, 1000 + at]));
+      state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('holders_sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(owed));
+      await state.storage.setAlarm(Date.now());
+    });
+    const real = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    const sent: string[][] = [];
+    const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const target = real(name);
+      return new Proxy(target, { get: (t, key) => (key === "syncHolders" ? async (at: string, entries: { subject: string }[]) => (sent.push(entries.map((each) => each.subject)), t.syncHolders(at, entries)) : (t as any)[key]) });
+    });
+    try {
+      await wake(stub);
+      expect(sent[0]).toEqual([...subjects].reverse().slice(0, 50));
+      await wake(stub);
+      await wake(stub);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sent.every((each) => each.length <= 50)).toBe(true);
+    expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_sync'")).toEqual([]);
+  });
+
+  it("forgets, in time, the conversations that hold nothing of a message any more and what was taken back long ago, and nothing else (#229 follow-up)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_kept" });
+    const name = (what: string) => `feishu:message:om_kept_${what}`;
+    await registry().syncHolders(scope, [
+      { subject: name("gone_old"), present: false, seq: 1 },
+      { subject: name("gone_new"), present: false, seq: 1 },
+      { subject: name("held_old"), present: true, seq: 1 },
+    ]);
+    for (const what of ["recalled_old", "recalled_new"]) await registry().noteRecalled(name(what));
+    const day = 86_400_000;
+    await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE message_holders SET at = ? WHERE subject IN (?, ?)", Date.now() - 8 * day, name("gone_old"), name("held_old"));
+      state.storage.sql.exec("UPDATE message_holders SET at = ? WHERE subject = ?", Date.now() - 6 * day, name("gone_new"));
+      state.storage.sql.exec("UPDATE message_recalled SET at = ? WHERE subject = ?", Date.now() - 36 * day, name("recalled_old"));
+      state.storage.sql.exec("UPDATE message_recalled SET at = ? WHERE subject = ?", Date.now() - 34 * day, name("recalled_new"));
+    });
+    // Whatever is written next clears what is past its time.
+    await registry().syncHolders(scope, [{ subject: name("other"), present: true, seq: 2 }]);
+    await registry().noteRecalled(name("recalled_now"));
+    const left = await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => ({
+      holders: state.storage.sql.exec<{ subject: string }>("SELECT subject FROM message_holders WHERE subject LIKE 'feishu:message:om_kept_%' ORDER BY subject").toArray().map((each) => each.subject),
+      recalled: state.storage.sql.exec<{ subject: string }>("SELECT subject FROM message_recalled WHERE subject LIKE 'feishu:message:om_kept_%' ORDER BY subject").toArray().map((each) => each.subject),
+    }));
+    // A conversation that still holds something made from a message is never forgotten, however long ago it said so.
+    expect(left.holders).toEqual([name("gone_new"), name("held_old"), name("other")].sort());
+    expect(left.recalled).toEqual([name("recalled_new"), name("recalled_now")].sort());
+    expect(await registry().holdersOf(name("held_old"))).toEqual([scope]);
+  });
+
   it("links no chat from a timer's run, puts no card for it, and does not take that for a lapse (outside review of #229, 3)", async () => {
     const { group } = await member("oc_timer_nolink");
     model.replies([sets()], [say("")]);

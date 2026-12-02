@@ -5,6 +5,7 @@
  * still stands is asked each time, from what is kept: the timer not called off, and what it was made from not taken back
  * or changed, as the connector said (by the identifiers of each message's revision, kept with it: never the words).
  */
+import { HOLDERS_AT_ONCE } from "../registry";
 import type { Outbox } from "./outbox";
 import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
@@ -125,7 +126,8 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
     store.sql.exec("DELETE FROM meta WHERE key IN ('holders_owed', 'holders_gone')");
   }
   const queue = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
-  const subjects = Object.keys(queue);
+  // (At most as many as the registry writes down at once, those owed longest first: the rest at the next wake-up.)
+  const subjects = Object.keys(queue).sort((a, b) => queue[a]! - queue[b]!).slice(0, HOLDERS_AT_ONCE);
   if (subjects.length === 0) return;
   const held = new Set(store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)));
   const seq = Number(store.meta("holders_seq") ?? 0) + 1;
