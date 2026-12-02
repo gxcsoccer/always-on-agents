@@ -8518,6 +8518,31 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(posts()).toHaveLength(1);
   });
 
+  it("stopped by this service's own check: said as not sent, never as GitHub refusing it; GitHub's own refusal said as GitHub's", async () => {
+    const { group } = await member("oc_rv_honest");
+    // 只说「确认」: their own words this time do not ask for it, so it is stopped here, and nothing reaches GitHub.
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ asked: "no" }), ...done("没有发出"));
+    await group.says("确认");
+    const stopped = String(toolOutputs(modelCalls.at(-2))[0].error);
+    expect(stopped).toContain("Not sent to GitHub");
+    expect(stopped).toContain("GitHub did not refuse anything");
+    expect(stopped).toContain("their own words do not ask for this");
+    expect(stopped).toContain("owner/name");
+    expect(stopped).not.toMatch(/GitHub (itself answered|did not take)/);
+    expect(posts()).toHaveLength(0);
+    // GitHub's own answer, refusing what reached it: said as GitHub's.
+    world.duringReviewers = () => {
+      world.duringReviewers = undefined;
+      world.assignable.delete(`${PRIVATE}:bob`);
+    };
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("GitHub 拒绝了"));
+    await group.says(`给 ${PRIVATE}#5 请 bob review`);
+    const refused = String(toolOutputs(modelCalls.at(-2))[0].error);
+    expect(refused).toContain("GitHub itself answered");
+    expect(refused).not.toContain("Not sent to GitHub");
+    expect(posts()).toHaveLength(1);
+  });
+
   it("a request never answered is not said to be asked, and is never taken back", async () => {
     const { group } = await member("oc_rv_lost");
     world.dropReviewerAnswers = 1;
