@@ -1420,3 +1420,57 @@ it("review lease: a fresh subscription survives a delayed old reply even without
   expect(after.map((r:any)=>r.status),"new watch after old reply").toContain("active");
 });
 
+
+it("review group: a fresh internal watch survives a delayed earlier external classification", async () => {
+  const chat = newChat();
+  await watch(chat);
+  const { made } = thing("pr");
+  const one = updateOf("issue_comment", commented(made).payload)!;
+  await brainOf(chat).watchUpdate({connector:"feishu", app_id:APP, chat}, { ...one, received_at: Date.now()-61_000 });
+  const original = globalThis.fetch;
+  let started!: () => void, release!: () => void;
+  const hasStarted = new Promise<void>(resolve => {started=resolve});
+  const resume = new Promise<void>(resolve => {release=resolve});
+  let first = true;
+  vi.stubGlobal("fetch",async (...args:Parameters<typeof fetch>)=>{
+    const p = new URL(String(args[0] instanceof Request ? args[0].url : args[0])).pathname;
+    if (first && p.endsWith("/chats/"+chat)) {
+      first=false;
+      started();
+      await resume;
+      return Response.json({code:0, data:{external:true,tenant_key:ORG,chat_mode:"group",chat_status:"normal",name:"team"}});
+    }
+    return original(...args);
+  });
+  const running=runDurableObjectAlarm(brainOf(chat));
+  await hasStarted;
+  try {
+    const changed=await runInDurableObject(brainOf(chat),(_brain,state)=>state.storage.sql.exec("SELECT event_key FROM watch_events WHERE status='judging'").toArray());
+    expect(changed.length).toBe(1);
+    await registry().unwatchRepo(TENANT,chat,REPO.id);
+    await watch(chat);
+    expect((await registry().repoWatches(TENANT,chat)).some((r:any)=>r.kind==="pr" && r.status==="active"),"new watch is active before old reply").toBe(true);
+  } finally { release(); }
+  await running;
+  const after=await registry().repoWatches(TENANT,chat);
+  expect(after.map((r:any)=>r.status),"new watch after old reply").toContain("active");
+});
+
+describe("ending a whole chat's watches is made against the watches it was looked at with (§10.1 e)", () => {
+  it("ends nothing and says to look again where a watch was set since the look; ends all of them where none was", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const seen = await registry().chatWatchIds(TENANT, chat);
+    await registry().unwatchRepo(TENANT, chat, REPO.id);
+    await watch(chat);
+    await runInDurableObject(registry(), async (_o, state) => void state.storage.sql.exec("INSERT INTO watch_notices (id, tenant, chat, connector, app_id, repo_id, repo, what, detail, watch_ids, next_at) VALUES ('n1', ?, ?, 'feishu', ?, 701, 'acme/site', 'started', '{}', '[]', 0)", TENANT, chat, APP));
+    expect(await registry().endChatWatches(TENANT, chat, "outside", seen)).toBe("changed");
+    expect((await registry().repoWatches(TENANT, chat)).filter((each: any) => each.status === "active").length).toBe(9);
+    const notices = () => runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT id FROM watch_notices WHERE chat = ?", chat).toArray().length);
+    expect(await notices()).toBe(1);
+    // Looked at again, as the chat is now: all of it ends, and what was to be said of it goes.
+    expect(await registry().endChatWatches(TENANT, chat, "outside", await registry().chatWatchIds(TENANT, chat))).toBe("ended");
+    expect((await registry().repoWatches(TENANT, chat)).every((each: any) => each.status === "ended")).toBe(true);
+    expect(await notices()).toBe(0);
+  });
+});

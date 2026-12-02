@@ -186,16 +186,25 @@ async function repositoryAs(path: string, token?: string): Promise<Repository | 
  */
 async function present(env: Env, tenant: string, dest: Dest, tenantKey: string | null): Promise<"yes" | "no" | "outside" | "unknown"> {
   if ((await registry(env).feishuApp(dest.app_id))?.tenant !== tenant) return "no";
-  try {
-    const facts = await chatFactsFor(env, dest.app_id, dest.chat);
-    const answered = facts.member.status === 200 && facts.member.code === 0;
-    if (answered && facts.member.is_in_chat === false) return "no";
-    if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean" || !tenantKey || facts.info.tenant_key !== tenantKey) return "unknown";
-    if (facts.info.external) return (await registry(env).endChatWatches(tenant, dest.chat, OUTSIDE_REASON), "outside");
-    return answered && facts.member.is_in_chat === true ? "yes" : "unknown";
-  } catch {
-    return "unknown";
+  // (Looked at again where the chat's watches changed while it was asked: what was found is of the chat as it was.)
+  for (let look = 0; look < 3; look++) {
+    try {
+      // The watches as they are before asking: only these are ended on what is found (RFC #231 §10.1 e).
+      const seen = await registry(env).chatWatchIds(tenant, dest.chat);
+      const facts = await chatFactsFor(env, dest.app_id, dest.chat);
+      const answered = facts.member.status === 200 && facts.member.code === 0;
+      if (answered && facts.member.is_in_chat === false) return "no";
+      if (facts.info.status !== 200 || facts.info.code !== 0 || typeof facts.info.external !== "boolean" || !tenantKey || facts.info.tenant_key !== tenantKey) return "unknown";
+      if (facts.info.external) {
+        if ((await registry(env).endChatWatches(tenant, dest.chat, OUTSIDE_REASON, seen)) === "changed") continue;
+        return "outside";
+      }
+      return answered && facts.member.is_in_chat === true ? "yes" : "unknown";
+    } catch {
+      return "unknown";
+    }
   }
+  return "unknown";
 }
 
 /**

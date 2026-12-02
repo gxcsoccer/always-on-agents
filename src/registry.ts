@@ -1715,14 +1715,32 @@ export class Registry extends DurableObject<Env> {
     await this.#seeTo(Date.now());
   }
 
-  /** Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository). */
-  async endChatWatches(tenant: string, chat: string, reason: string): Promise<void> {
-    // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
-    this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, undefined, () => {
-      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", reason.slice(0, 200), Date.now(), tenant, chat);
-      this.ctx.storage.sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
-    }));
-    await this.#seeTo(Date.now());
+  /** Every watch a chat has now, active or waiting, by its id: what a look at the whole chat is made against (see endChatWatches). */
+  async chatWatchIds(tenant: string, chat: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ watch_id: string }>("SELECT watch_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting')", tenant, chat).toArray().map((each) => each.watch_id);
+  }
+
+  /**
+   * Ends every watch a chat has, at once, with why (it may no longer be told anything of any repository): as the
+   * watches were when the caller looked (`seen`, their ids read before it asked; RFC #231 §10.1 e). Where any watch the
+   * chat has now was made since (or a kind set again), what was found is of another chat than this one is now: nothing
+   * is ended, and "changed" says to look again. Pending notices of the chat go with them, under the same check.
+   */
+  async endChatWatches(tenant: string, chat: string, reason: string, seen: string[]): Promise<"ended" | "changed"> {
+    const sql = this.ctx.storage.sql;
+    const ids = JSON.stringify(seen);
+    const done = this.ctx.storage.transactionSync(() => {
+      const now = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND watch_id NOT IN (SELECT value FROM json_each(?))", tenant, chat, ids).one().n;
+      if (now > 0) return "changed" as const;
+      // (Waiting ones too, in the same step, and nothing more said of any of them here: see stateNoticeOf.)
+      this.#rowsChange(tenant, chat, undefined, () => {
+        sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ?, installation = NULL, gap = NULL, who = NULL, told = NULL, card = NULL, until = NULL WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND watch_id IN (SELECT value FROM json_each(?))", reason.slice(0, 200), Date.now(), tenant, chat, ids);
+        sql.exec("DELETE FROM watch_notices WHERE tenant = ? AND chat = ?", tenant, chat);
+      });
+      return "ended" as const;
+    });
+    if (done === "ended") await this.#seeTo(Date.now());
+    return done;
   }
 
   /** The name a watched repository goes by now, as GitHub said it on reading it by its number. */
