@@ -191,7 +191,7 @@ export function anchorsInUse(store: BrainStore): string[] {
   const trying = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchor_try:' || r.id WHERE m.key LIKE 'anchor_try:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: [JSON.parse(row.value)] })));
   // (And what a write a run may make rests on (RFC #243): the person's own messages it was judged from, while it runs;
   // and those a reminder being set is to write by, held as it is judged, before it is set.)
-  const writing = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON (m.key = 'writes:' || r.id OR m.key = 'write_try:' || r.id) WHERE (m.key LIKE 'writes:%' OR m.key LIKE 'write_try:%') AND r.status = 'running'").flatMap((row) => ((JSON.parse(row.value) as { marks?: Mark[] }).marks ?? []).map((mark) => mark.subject));
+  const writing = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON (m.key = 'writes:' || r.id OR m.key LIKE 'writes:' || r.id || ':%' OR m.key = 'write_try:' || r.id) WHERE (m.key LIKE 'writes:%' OR m.key LIKE 'write_try:%') AND r.status = 'running'").flatMap((row) => ((JSON.parse(row.value) as { marks?: Mark[] }).marks ?? []).map((mark) => mark.subject));
   // (And what is still to go out on what a run or work went by: held until it has gone, or is given up.)
   const going = store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) =>
     (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => {

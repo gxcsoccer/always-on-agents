@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { bindWrites, type WriteJudgement, within } from "../src/brain/repo-intent";
 import { reposIn } from "../src/connectors/repos-in";
-import { attribute, codeowners, matcher, type ReviewEvent, reviewerFacts, takeBack } from "../src/connectors/github-reviewers";
+import { attribute, codeowners, getWith, matcher, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -37,7 +37,7 @@ describe("the facts a choice of reviewers is made from", () => {
       "/repos/acme/core/pulls/5/files?per_page=100": [{ filename: "src/a.ts", changes: 50 }, { filename: "docs/b.md", changes: 3 }],
       "/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha": { content: btoa("*.ts @bob\n/docs/ @carol @author\n"), encoding: "base64" },
       "/repos/acme/core/pulls/5/requested_reviewers": { users: [{ login: "dave" }], teams: [] },
-      "/repos/acme/core/pulls/5/reviews?per_page=100": [{ user: { login: "erin" }, state: "COMMENTED" }],
+      "/repos/acme/core/pulls/5/reviews?per_page=100&page=1": [{ user: { login: "erin" }, state: "COMMENTED" }],
       ...more,
     };
     return base;
@@ -128,7 +128,7 @@ describe("whose request a reviewer is (§2 I6)", () => {
 });
 
 describe("the tuples a person's own words bind (§2 I1)", () => {
-  const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, ...more });
+  const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
 
   it("每天总结 A 和 B，只给 A 中没有 reviewer 的 PR 安排评审: a tuple for A alone, with its condition", () => {
     const own = ["每天总结 acme/a 和 acme/b，只给 acme/a 中没有 reviewer 的 PR 安排评审"];
@@ -166,5 +166,44 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     const two = bindWrites([j({ per_pr_max: 2 })], ["给 acme/a 的 PR 找两个 reviewer"], reposIn) as any;
     expect(within(two, { repo: "acme/a", number: 3, users: ["a", "b", "c"], teams: [], condition: "none" })).toHaveProperty("why");
     expect(within(two, { repo: "acme/a", number: 3, users: ["a", "b"], teams: [], condition: "none" })).not.toHaveProperty("why");
+  });
+});
+
+describe("who has reviewed, read whole (§2 I7)", () => {
+  it("reads every page of reviews; one that cannot be read whole is not taken as nobody", async () => {
+    const page = (n: number) => Array.from({ length: n }, (_, i) => ({ user: { login: `r${i}` }, state: "COMMENTED" }));
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname.endsWith("/requested_reviewers")) return Response.json({ users: [{ login: "late" }], teams: [] });
+      const p = Number(url.searchParams.get("page") ?? 1);
+      return Response.json(p === 1 ? page(100) : p === 2 ? [{ user: { login: "late" }, state: "APPROVED" }] : []);
+    });
+    const now = await standingOf(getWith("t"), "acme/core", 5);
+    expect(typeof now === "object" && now.reviewed.includes("late")).toBe(true);
+    // Taking back goes by it: one who reviewed on the second page is not taken back.
+    const read = { events: [{ id: 1, event: "review_requested" as const, by: 7, at: 1, user: "late" }], complete: true };
+    expect(takeBack({ users: { late: 1 }, teams: {} }, now as any, read).remove.users).toEqual([]);
+    // Not of the expected shape: not known.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      return url.pathname.endsWith("/requested_reviewers") ? Response.json({ users: [], teams: [] }) : Response.json({ not: "a list" });
+    });
+    expect(await standingOf(getWith("t"), "acme/core", 5)).toBe("unreachable");
+  });
+});
+
+describe("what is too loose to bind (§2 I1)", () => {
+  it("an explicit empty set of people, or a bound of none, is turned down, never taken as anyone or as ten", () => {
+    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
+    expect(bindWrites([j({ people: { users: [], teams: [] } })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ per_pr_max: 0 })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+  });
+
+  it("a team is kept whole (org/team) and must be of the repository's own organisation", () => {
+    const j: WriteJudgement = { asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: { users: [], teams: ["acme/platform"] }, per_pr_max: null, when: "now" };
+    const bound = bindWrites([j], ["给 acme/a 的 PR 请 @acme/platform review"], reposIn) as any;
+    expect(bound[0].people.teams).toEqual(["acme/platform"]);
+    expect(within(bound, { repo: "acme/a", number: 1, users: [], teams: ["acme/platform"], condition: "none" })).not.toHaveProperty("why");
+    expect(within(bound, { repo: "acme/a", number: 1, users: [], teams: ["other/platform"], condition: "none" })).toHaveProperty("why");
   });
 });

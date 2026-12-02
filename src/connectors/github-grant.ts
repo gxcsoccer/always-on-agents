@@ -723,7 +723,8 @@ export class GithubGrant extends DurableObject<Env> {
     const known = await this.#openingOf(what.repo, what.number);
     if (!known?.[1].line) return { state: "refused", why: "mark" };
     if (!sameGiving(known[1], of)) return { state: "changed" };
-    return this.#onLine(known[1].line, { state: "unknown" }, async () => {
+    // (The pull request's lock first, then its line's: one order, shared with requests for reviews of it (RFC #243).)
+    return this.#onLine(`pr:${what.repo_id}#${what.number}`, { state: "unknown" } as PullAnswer, () => this.#onLine(known[1].line!, { state: "unknown" } as PullAnswer, async () => {
       const key = `op:${call}`;
       const kept = await this.ctx.storage.get<Op>(key);
       // Let go long ago: its receipt, and nothing done.
@@ -739,7 +740,7 @@ export class GithubGrant extends DurableObject<Env> {
       const ours = await this.#oursOf(known[0]);
       if (!ours) return { state: "refused", why: "mark" };
       return this.#change(key, kept, of, acting, ours, { kind: "pull_edit", opened: known[0], line: known[1].line, what, plan: (before) => ({ ...before, title: what.title, body: bodyWith(what.text, ours.mark) }), write: (pull, after) => patchPull(acting, what.repo, pull.number, { ...(after.title !== pull.title ? { title: after.title } : {}), ...(after.body.trimEnd() !== pull.body.trimEnd() ? { body: after.body } : {}) }) });
-    });
+    }));
   }
 
   /**
@@ -758,7 +759,8 @@ export class GithubGrant extends DurableObject<Env> {
     const known = (await this.#steps()).find(([, each]) => identity(each) && each.pull?.url === url && inReach(each, brain, session, anywhere));
     if (!known?.[1].line || known[1].mark === undefined || known[1].account === undefined) return { state: "none" };
     const of = { generation: known[1].generation, mark: known[1].mark, account: known[1].account };
-    return this.#onLine(known[1].line, { state: "unknown" }, async () => {
+    // (The pull request's lock first, then its line's: one order, shared with requests for reviews of it (RFC #243).)
+    return this.#onLine(`pr:${known[1].repo_id}#${known[1].pull!.number}`, { state: "unknown" } as PullAnswer, () => this.#onLine(known[1].line!, { state: "unknown" } as PullAnswer, async () => {
       const key = `op:${call}`;
       const kept = await this.ctx.storage.get<Op>(key);
       // Let go long ago: its receipt, and nothing done.
@@ -773,7 +775,7 @@ export class GithubGrant extends DurableObject<Env> {
       const ours = await this.#oursOf(known[0]);
       if (!ours) return { state: "none" };
       return this.#change(key, kept, of, acting, ours, { kind: "pull_ready", opened: known[0], line: known[1].line, what: { repo: opening.repo, repo_id: opening.repo_id, number: opening.pull!.number, title: opening.title, text: "", brain, session }, plan: (before) => ({ ...before, draft: false }), write: (pull) => draftPull(acting, pull.node_id, false) });
-    });
+    }));
   }
 
   /**
@@ -1018,7 +1020,8 @@ export class GithubGrant extends DurableObject<Env> {
     const sent = await sendReviewers(acting.token, op.repo, op.number!, "POST", targets);
     if (sent.state === "refused") return await this.#advance(key, { log: "refused", ended: "refused", why: `github_${sent.status}`, ...(sent.detail ? { detail: sent.detail } : {}) }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     if (sent.state === "unauthorised") return await this.#refused(acting.version), await this.#advance(key, { log: "refused", ended: "changed" }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
-    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed" }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
+    // (Not answered: looked at again by this object's own wake-up, by reading only, until it is settled.)
+    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed" }), await this.#wakeIn(LAND_MS), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     const kept = (await this.ctx.storage.get<Op>(key))!;
     await this.#advance(key, { accepted: true, rv: { ...kept.rv!, present: presentOf(sent.body), answered_at: sent.at } });
     await this.#settleReviewers(key);
@@ -1033,6 +1036,50 @@ export class GithubGrant extends DurableObject<Env> {
    * uncertain whatever.
    */
   async #settleReviewers(key: string): Promise<void> {
+    await this.#settleOne(key);
+    // (One still not settled is looked at again by this object's own wake-up, until it is: see alarm.)
+    const after = await this.ctx.storage.get<Op>(key);
+    if (after && unsettled(after)) await this.#wakeIn(LAND_MS);
+  }
+
+  /** Wakes this object again within so long, unless it is to wake sooner already. */
+  async #wakeIn(ms: number): Promise<void> {
+    const at = Date.now() + ms;
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || set > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * Requests for reviews not settled yet, settled now by reading only (§2 I5): each that comes out GitHub's taking it, and
+   * this request's own, is said where it was asked (the person may have been told only that it was not known yet).
+   * Says how long until it is to be looked at again, where some are still not settled.
+   */
+  async #settleDueReviewers(): Promise<number | undefined> {
+    let left = false;
+    for (const [key, op] of (await this.#steps()).filter(([, each]) => each.kind === "reviewers" && unsettled(each))) {
+      if (await this.#held(`pr:${op.repo_id}#${op.number}`)) {
+        left = true;
+        continue;
+      }
+      await this.#onLine(`pr:${op.repo_id}#${op.number}`, undefined, () => this.#settleOne(key));
+      const now = await this.ctx.storage.get<Op>(key);
+      if (!now || unsettled(now)) {
+        left = true;
+        continue;
+      }
+      const answer = reviewersAnswerFrom(now);
+      if (answer.state === "done" && answer.ours.length > 0 && now.brain && now.session !== undefined) {
+        try {
+          await this.env.BRAIN.getByName(now.brain).reviewersSettled(now.session, key.slice("op:".length), answer.url, answer.ours);
+        } catch {
+          // Said only where it can be: not told, it is not tried again (the outcome is kept, and asked again it is said).
+        }
+      }
+    }
+    return left ? LAND_MS : undefined;
+  }
+
+  async #settleOne(key: string): Promise<void> {
     const op = await this.ctx.storage.get<Op>(key);
     if (!op || !unsettled(op) || op.kind !== "reviewers" || !op.rv?.targets || op.sent_at === undefined) return;
     const held = await this.#token();
@@ -1154,7 +1201,8 @@ export class GithubGrant extends DurableObject<Env> {
     if (all.length < MAX_OPS) return;
     const now = Date.now();
     for (const [key, each] of all.sort(([, a], [, b]) => a.created_at - b.created_at)) {
-      if (now < each.deadline + KEPT_AFTER_MS || unsettled(each) || undoable(each) || each.log === "planned") continue;
+      // (One never sent, long past, is let go too: settled as never done in letGo, unless its pull request is held now.)
+      if (now < each.deadline + KEPT_AFTER_MS || unsettled(each) || undoable(each)) continue;
       if (await this.#held(`pr:${each.repo_id}#${each.number}`)) continue;
       if (await this.#letGo(key)) return;
     }
@@ -1949,7 +1997,8 @@ export class GithubGrant extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const left = await this.#halt();
     const next = await this.#tell();
-    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next])];
+    const settling = await this.#settleDueReviewers().catch(() => LAND_MS);
+    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling])];
     if (waits.length > 0) void this.ctx.storage.setAlarm(Date.now() + Math.min(...waits));
   }
 
@@ -2433,7 +2482,10 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
   if (!Number.isSafeInteger(number) || number < 1) return { error: "say which pull request, by its number" };
   const users = [...new Set((Array.isArray(args.reviewers) ? args.reviewers : []).map(lower).filter((each) => /^[a-z0-9-]+$/.test(each)))];
-  const teams = [...new Set((Array.isArray(args.team_reviewers) ? args.team_reviewers : []).map(lower).map((each) => each.split("/").pop()!).filter((each) => /^[a-z0-9._-]+$/.test(each)))];
+  // A team by its whole name (org/team), its organisation the repository's own: one given by its slug alone is of that organisation.
+  const owner = repo.split("/")[0];
+  const teams = [...new Set((Array.isArray(args.team_reviewers) ? args.team_reviewers : []).map(lower).map((each) => (each.includes("/") ? each : `${owner}/${each}`)).filter((each) => /^[a-z0-9._-]+\/[a-z0-9._-]+$/.test(each)))];
+  if (teams.some((each) => each.split("/")[0] !== owner)) return { error: `a team asked for review has to be of the repository's own organisation (${owner}); ${NOTHING_ASKED}` };
   if (users.length + teams.length === 0 || users.length + teams.length > MAX_TARGETS) return { error: `name between 1 and ${MAX_TARGETS} reviewers in all` };
   const condition = args.condition === "no_reviewer" ? ("no_reviewer" as const) : ("none" as const);
   // Within what their own words bound (§2 I1): the repository, the pull request, who, how many, the condition.
@@ -2443,13 +2495,15 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   if (!Array.isArray(tuples)) return { error: `${tuples.why}; ${NOTHING_ASKED}` };
   const tuple = within(tuples, { repo, number, users, teams, condition });
   if ("why" in tuple) return { error: `${tuple.why}; ${NOTHING_ASKED}`, ...(context.delegated ? { scope: "outside" } : {}) };
+  // (By what a timer was given to do: why it was not done this time is said by the system, once, where it was set (§4.4).)
+  const told = (why: string) => (context.delegated ? { told: why } : {});
   const here = await personHere(context, NOTHING_ASKED);
-  if ("error" in here) return here;
+  if ("error" in here) return { ...here, ...told(/outside the organisation/.test(here.error) ? "delegationOutside" : /no longer in this chat/.test(here.error) ? "delegationGone" : "delegationUnknown") };
   const { who } = here;
   const name = await grantName(who);
   const grant = env.GITHUB_GRANTS.getByName(name);
   const standing = await grant.standing().catch(() => undefined);
-  if (!standing || standing.authorised === "later") return { error: `GitHub could not be asked just now whether the person's authorisation still stands; ${NOTHING_ASKED}` };
+  if (!standing || standing.authorised === "later") return { error: `GitHub could not be asked just now whether the person's authorisation still stands; ${NOTHING_ASKED}`, ...told("delegationUnknown") };
   if (context.resuming && standing.generation !== context.resuming.generation) return { error: `the person's GitHub authorisation changed while this was under way; ${NOTHING_ASKED}. They can ask again` };
   if (standing.authorised === false) {
     // From a reminder nobody is asked to authorise (#229): it lapsed, said once.
@@ -2466,12 +2520,13 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; ${NOTHING_ASKED}` };
   // Asked again just before it is sent (§2 I3a): the reminder still standing to do this; the place, and the person still there.
   const recheck = async (): Promise<"yes" | "no" | "later"> => {
-    if (context.writesStand && !context.writesStand()) return "no";
+    if (context.writesStand && !context.writesStand(tuple)) return "no";
     const again = await personHere(context, NOTHING_ASKED).catch(() => ({ error: "later" }));
     return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
   };
-  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams, condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}) }, recheck)) as ReviewersAnswer;
-  return reviewersSaid(answer, repository.name, number);
+  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams: teams.map((each) => each.split("/")[1]!), condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}) }, recheck)) as ReviewersAnswer;
+  const said = reviewersSaid(answer, repository.name, number);
+  return answer.state === "no_access" ? { ...said, ...told("timerNoAccess") } : answer.state === "later" || answer.state === "busy" ? { ...said, ...told("delegationUnknown") } : answer.state === "withdrawn" ? { ...said, ...told("delegationGone") } : said;
 }
 
 /** What a request for reviews is said to have come to, for the model to tell the person. */

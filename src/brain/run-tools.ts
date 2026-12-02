@@ -13,7 +13,7 @@ import { type Anchor, type Judgement, bindWrites, judgeIntent, judgeWrites, mean
 import { reposIn } from "../connectors/repos-in";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity } from "../connectors/github-read";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell, writesStand } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
@@ -21,7 +21,7 @@ import type { WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
 import type { Worker } from "../workers";
-import { chainLevels, type Target } from "../events";
+import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
@@ -435,8 +435,10 @@ export class RunTools {
     // apart from anything read, once a run (`writes:<run>`). What they rest on (their own messages, each as it stands) is
     // held while it is judged and while the run goes by it, so that word of one being taken back reaches here.
     type Writes = { tuples?: WriteTuple[]; why?: string; marks: Mark[] };
-    const writesOf = async (acting: Acting): Promise<Writes | "later"> => {
-      const kept = this.#s.meta(`writes:${run.id}`);
+    const writesOf = async (acting: Acting, reminder?: { call: string; note: string; repeats: boolean }): Promise<Writes | "later"> => {
+      // (Judged apart for what is asked now, and for each reminder being set, against what it is for: never one for all.)
+      const at = reminder ? `writes:${run.id}:${reminder.call}` : `writes:${run.id}`;
+      const kept = this.#s.meta(at);
       if (kept !== undefined) return JSON.parse(kept) as Writes;
       const basis = this.#b.requests.basis(run.id);
       const marks: Mark[] = [];
@@ -453,22 +455,22 @@ export class RunTools {
         this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
         return now === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
       }
-      const judged = await judgeWrites(this.#b.env, acting.said.map((each) => each.text), this.#pointed(basis)[0]?.text);
-      const bound = bindWrites(judged, acting.said.map((each) => each.text), reposIn);
+      const judged = await judgeWrites(this.#b.env, acting.said.map((each) => each.text), this.#pointed(basis)[0]?.text, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined);
+      const bound = bindWrites(judged, acting.said.map((each) => each.text), reposIn, reminder ? "when_it_fires" : "now");
       const made: Writes = Array.isArray(bound) ? { tuples: bound, marks } : { why: bound.why, marks };
       this.#s.transaction(() => {
-        this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `writes:${run.id}`, JSON.stringify(made));
+        this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", at, JSON.stringify(made));
         this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}`);
       });
-      return JSON.parse(this.#s.meta(`writes:${run.id}`)!) as Writes;
+      return JSON.parse(this.#s.meta(at)!) as Writes;
     };
     const marksStand = (marks: Mark[]) => marks.every((mark) => standingOfMark(this.#s, mark) === "stands");
     // What a reminder being set is to write in the person's name (RFC #243 §4.1): every repository the model declared,
     // bound whole by their own words; the model's own may be narrower, never wider. Each with what it rests on.
-    const writesForTimer = async (acts: { action: "request_reviewers"; repo: string }[]): Promise<{ writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }> => {
+    const writesForTimer = async (acts: { action: "request_reviewers"; repo: string }[], reminder: { call: string; note: string; repeats: boolean }): Promise<{ writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }> => {
       const acting = this.#b.actingFor(run.id);
       if (!acting || acting.delegated) return { writesWhy: "this run acts for nobody, so a reminder set here does nothing in anyone's name" };
-      const got = await writesOf(acting);
+      const got = await writesOf(acting, reminder);
       if (got === "later") return { writesLater: true };
       if (!got.tuples) return { writesWhy: got.why ?? "their own words do not ask for this" };
       const writes: (WriteTuple & { marks: Mark[] })[] = [];
@@ -552,8 +554,9 @@ export class RunTools {
             const now = writesStand(this.#s, d.timer, d.made);
             return now.length > 0 ? now : { why: "this reminder was not set to do that in anyone's name" };
           },
-          batch: `firing:${firing?.id ?? run.id}`,
-          writesStand: () => writesStand(this.#s, d.timer, d.made).length > 0,
+          batch: `firing:${scopeName(this.#s.scope())}:${firing?.id ?? run.id}`,
+          // (The very tuple the call went by, still among those it may make: asked again just before it is sent.)
+          writesStand: (tuple?: WriteTuple) => writesStand(this.#s, d.timer, d.made).some((each) => tuple === undefined || JSON.stringify(each) === JSON.stringify(tuple)),
         };
       }
       return {
@@ -563,10 +566,12 @@ export class RunTools {
           if (!marksStand(got.marks)) return { why: "a message this rests on was taken back or changed" };
           return got.tuples ?? { why: got.why ?? "their own words do not ask for this" };
         },
-        batch: `request:${firing?.id ?? run.id}`,
-        writesStand: () => {
+        batch: `request:${scopeName(this.#s.scope())}:${firing?.id ?? run.id}`,
+        writesStand: (tuple?: WriteTuple) => {
           const kept = this.#s.meta(`writes:${run.id}`);
-          return kept !== undefined && marksStand((JSON.parse(kept) as Writes).marks);
+          if (kept === undefined) return false;
+          const writes = JSON.parse(kept) as Writes;
+          return marksStand(writes.marks) && (tuple === undefined || (writes.tuples ?? []).some((each) => JSON.stringify(each) === JSON.stringify(tuple)));
         },
       };
     };
@@ -722,12 +727,29 @@ export class RunTools {
             const { lapsed: _, ...rest } = result as Record<string, unknown>;
             result = { ...rest, error: `${typeof rest.error === "string" ? rest.error : "the authorisation of whoever set this reminder has lapsed"}. ${LAPSE_TOLD}` };
           }
+          // Why a write by what a timer was given to do was not done this time (RFC #243 §4.4): said where it was set, by
+          // the system, once for that timer and reason until it is used well again.
+          if (typeof result === "object" && result !== null && "told" in result) {
+            const { told: why, ...rest } = result as Record<string, unknown> & { told?: string };
+            result = rest;
+            if (acting.delegated && typeof why === "string" && this.#b.outbox.isNotice(why)) {
+              const timer = acting.delegated.timer;
+              const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+              this.#s.transaction(() => {
+                const idem = tellOnce(this.#s, timer, "scope", why);
+                if (idem) this.#b.outbox.notify(idem, run.session_id, null, this.#b.outbox.notice(why as never, run.session_id), undefined, place ? { target: place } : undefined);
+              });
+              result = { ...rest, note: `${String(rest.note ?? "")} The system has said why where the reminder was set: do not repeat it.`.trim() };
+            }
+          }
           // Reviews asked for by what a timer was given to do (RFC #243 §4.4): said where it was set, by the system, in fixed
           // words, once for that request; the model is told it was said.
           if (typeof result === "object" && result !== null && "reviewers_done" in result) {
             const { reviewers_done: asked, ...rest } = result as Record<string, unknown> & { reviewers_done?: string[]; url?: string };
             result = rest;
             if (acting.delegated && Array.isArray(asked) && asked.length > 0) {
+              // (Used well: a reason it was not done may be said once again, later.)
+              usedWell(this.#s, acting.delegated.timer, "scope");
               const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", acting.delegated.timer)[0]?.target;
               const line = this.#b.outbox.notice("timerReviewers", run.session_id);
               const zh = /[\u4e00-\u9fff]/.test(line);
@@ -979,7 +1001,7 @@ export class RunTools {
         // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
         // (One that reads none, or a replayed call, is set at once, as ever.)
         if (fresh && (reads.length > 0 || acts.length > 0))
-          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads, historyFor) : { names: [], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts) : {}]).then(([settled, writes]) => setIt(id, fresh, { ...settled, ...writes }, delaySeconds, note, repeat, stopAfterReminding));
+          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads, historyFor) : { names: [], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts, { call: callId, note, repeats: repeat !== null }) : {}]).then(([settled, writes]) => setIt(id, fresh, { ...settled, ...writes }, delaySeconds, note, repeat, stopAfterReminding));
         return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
       },
       listTimers: () => ({

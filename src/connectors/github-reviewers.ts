@@ -81,16 +81,27 @@ export function pullOf(body: unknown): PullOf | undefined {
 /** Who is requested now, and who has reviewed. */
 export type Standing = { users: string[]; teams: string[]; reviewed: string[] };
 
+/** How many pages of a pull request's reviews are read; one with more than that is not known whole. */
+const REVIEW_PAGES = 10;
+
+/** Who is requested, and who has reviewed: read whole, every page; one not of the expected shape, or not read whole, is not known. */
 export async function standingOf(get: Get, repo: string, number: number): Promise<Standing | "unreachable" | number> {
   const asked = await get(`/repos/${repo}/pulls/${number}/requested_reviewers`);
   if (asked === "unreachable") return "unreachable";
   if (!ok(asked.status)) return asked.status;
-  const reviews = await get(`/repos/${repo}/pulls/${number}/reviews?per_page=100`);
-  if (reviews === "unreachable") return "unreachable";
-  if (!ok(reviews.status)) return reviews.status;
-  const a = asked.body as { users?: any[]; teams?: any[] } | null;
-  const r = Array.isArray(reviews.body) ? (reviews.body as any[]) : [];
-  return { users: (a?.users ?? []).map((each) => lower(each?.login)).filter(Boolean), teams: (a?.teams ?? []).map((each) => lower(each?.slug)).filter(Boolean), reviewed: [...new Set(r.map((each) => lower(each?.user?.login)).filter(Boolean))] };
+  const a = asked.body as { users?: unknown; teams?: unknown } | null;
+  if (!a || !Array.isArray(a.users) || !Array.isArray(a.teams)) return "unreachable";
+  const reviewed = new Set<string>();
+  for (let page = 1; ; page++) {
+    if (page > REVIEW_PAGES) return "unreachable";
+    const reviews = await get(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`);
+    if (reviews === "unreachable") return "unreachable";
+    if (!ok(reviews.status)) return reviews.status;
+    if (!Array.isArray(reviews.body)) return "unreachable";
+    for (const each of reviews.body as any[]) if (lower(each?.user?.login)) reviewed.add(lower(each.user.login));
+    if (reviews.body.length < 100) break;
+  }
+  return { users: (a.users as any[]).map((each) => lower(each?.login)).filter(Boolean), teams: (a.teams as any[]).map((each) => lower(each?.slug)).filter(Boolean), reviewed: [...reviewed] };
 }
 
 /** The facts a choice of reviewers is made from (§3.1): read with whatever reads this repository here. */

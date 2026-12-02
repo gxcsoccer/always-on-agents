@@ -680,6 +680,8 @@ export class BrainAgent extends DurableObject<Env> {
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
         for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        // (What each reminder it set was to write by was judged under, by the run and the call: with the run.)
+        this.#store.sql.exec("DELETE FROM meta WHERE key LIKE ?", `writes:${gone.id}:%`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is
         // there: taken out now, and only then is the mark let go (both, or neither).
         if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
@@ -851,6 +853,20 @@ export class BrainAgent extends DurableObject<Env> {
 
   async conditionReported(connector: string, subject: string, event: string): Promise<{ ok: true }> {
     return this.#requests.conditionReported(connector, subject, event);
+  }
+
+  /**
+   * A request for reviews made from here, settled only after it was answered (RFC #243 §4.4): who it asked, said where it
+   * was asked, by the system, in fixed words, once for that call.
+   */
+  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[]): Promise<{ ok: true }> {
+    const session = this.#store.rows<{ id: string; target: string | null }>("SELECT id, target FROM sessions WHERE session_key = ?", sessionKey)[0];
+    if (!session || who.length === 0) return { ok: true };
+    const line = this.#outbox.notice("reviewersSettled", session.id);
+    const zh = /[\u4e00-\u9fff]/.test(line);
+    this.#outbox.notify(`reviewers-settled:${call}`, session.id, null, line.replace("{who}", who.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ")).replace(/\{url\}/g, url));
+    await this.#wakeBy(Date.now());
+    return { ok: true };
   }
 
   // ------------------------------------------------------------------ tasks

@@ -414,7 +414,7 @@ export interface ToolContext {
    */
   delegated?: { names: string[]; timer: string; stands: () => boolean; /** The person's own authorisation was just used, and well (see usedWell). */ used?: () => void };
   /** Whether what the writes this call may make rest on still stands (RFC #243 §2 I3a): asked again just before each is sent. */
-  writesStand?: () => boolean;
+  writesStand?: (tuple?: WriteTuple) => boolean;
   /**
    * The writes this call may make in the person's name (RFC #243 §2 I1): the tuples their own words bound, judged apart
    * from anything read. "later": not to be found out just now; `why`: none may be made, and why (to be said).
