@@ -15,7 +15,7 @@ import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
-import { delegationOf, delegationStands, firingOf, tellOnce, usedWell } from "./delegation";
+import { delegationOf, delegationStands, firingOf, syncing, tellOnce, usedWell } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -1123,8 +1123,7 @@ export class Runner {
     let why: "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled" = kept === "live" ? "ok" : kept === "withdrawn" ? "delegationWithdrawn" : "cancelled";
     // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
     // reach it before that. Not known, then.)
-    const owed = JSON.parse(this.#s.meta("holders_owed") ?? "[]") as string[];
-    if (why === "ok" && d.made_from.some((mark) => owed.includes(mark.subject))) why = "delegationUnknown";
+    if (why === "ok" && d.made_from.some((mark) => syncing(this.#s, mark.subject))) why = "delegationUnknown";
     if (why === "ok" && this.#s.scope().kind === "chat") {
       const now = await this.#b.standsFor(d.connector, d.origin, d.person).catch(() => "unknown" as const);
       why = now === "yes" ? "ok" : now === "gone" ? "delegationGone" : now === "outside" ? "delegationOutside" : "delegationUnknown";
@@ -1133,7 +1132,11 @@ export class Runner {
     if (why === "ok") return usedWell(this.#s, timer, "start");
     if (why === "cancelled") return;
     const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", runId)[0]?.session_id;
-    if (session) this.#b.outbox.notify(tellOnce(this.#s, timer, "start", why), session, null, this.#b.outbox.notice(why, session), undefined, d.place ? { target: d.place } : undefined);
+    // (Said once, in the same step as it is kept as said: see tellOnce.)
+    if (session) this.#s.transaction(() => {
+      const idem = tellOnce(this.#s, timer, "start", why);
+      if (idem) this.#b.outbox.notify(idem, session, null, this.#b.outbox.notice(why, session), undefined, d.place ? { target: d.place } : undefined);
+    });
   }
 
   /**

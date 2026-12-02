@@ -78,19 +78,69 @@ export function noteMarks(store: BrainStore, marks: Mark[]): void {
 }
 
 /**
- * The name a reason given about a timer's delegation is said under, once (see Outbox.notify): kept, and said once again
- * only after the delegation was used well since it was last said (see usedWell). `kind`: reasons found as a run starts,
- * or the setter's authorisation lapsing as it is used.
+ * Whether a reason about a timer's delegation may be said now: once for each timer, kind and reason, kept with the timer
+ * (delegation_told, gone with it), within the caller's step with what says it. The name to say it under where it may;
+ * nothing where it was said already and nothing was used well on the delegation since (see usedWell).
  */
-export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string {
-  const epoch = Number(store.meta(`delegation_epoch:${timer}:${kind}`) ?? 0);
-  store.setMeta(`delegation_told:${timer}:${kind}`, "1");
-  return `delegation:${timer}:${why}:${kind}:${epoch}`;
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string | undefined {
+  const fresh = store.rows("INSERT OR IGNORE INTO delegation_told (timer_id, kind, reason, at) VALUES (?, ?, ?, ?) RETURNING timer_id", timer, kind, why, Date.now()).length > 0;
+  return fresh ? `delegation:${timer}:${kind}:${why}:${crypto.randomUUID()}` : undefined;
 }
 
-/** The delegation was used well (a run started on it; something read on it): a reason said before may be said once again. */
+/** The delegation was used well (a run started on it; something read on it): a reason of that kind may be said once again. */
 export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse"): void {
-  if (store.meta(`delegation_told:${timer}:${kind}`) === undefined) return;
-  store.setMeta(`delegation_epoch:${timer}:${kind}`, String(Number(store.meta(`delegation_epoch:${timer}:${kind}`) ?? 0) + 1));
-  store.sql.exec("DELETE FROM meta WHERE key = ?", `delegation_told:${timer}:${kind}`);
+  store.sql.exec("DELETE FROM delegation_told WHERE timer_id = ? AND kind = ?", timer, kind);
+}
+
+/**
+ * Where word of a message being taken back is to reach this conversation (see Registry.holdersOf): one thing to settle
+ * for each message, whatever changed it (a delegation made from it, or the last one gone). Each settling is numbered;
+ * the registry keeps only the latest it was told, so an older one never undoes a newer.
+ */
+export function toSync(store: BrainStore, subjects: string[]): void {
+  if (subjects.length === 0) return;
+  const queue = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+  let gen = Number(store.meta("holders_gen") ?? 0);
+  for (const subject of subjects) queue[subject] = ++gen;
+  store.setMeta("holders_gen", String(gen));
+  store.setMeta("holders_sync", JSON.stringify(queue));
+}
+
+/** Whether this conversation is still to tell the registry where it stands on a message. */
+export function syncing(store: BrainStore, subject: string): boolean {
+  return subject in (JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>);
+}
+
+/**
+ * Tells the registry, for each message still to settle, whether this conversation holds anything made from it now (a
+ * timer of it was made from it), numbered so the registry keeps only the latest. What it wrote down is settled, unless
+ * it changed again meanwhile; what was taken back already is taken as taken back here at once (`recalled`).
+ */
+export async function syncHolders(store: BrainStore, scope: string, registry: { syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> }, recalled: (subject: string) => void): Promise<void> {
+  // (From before these were one thing to settle: taken up as such.)
+  const legacy = [...(JSON.parse(store.meta("holders_owed") ?? "[]") as string[]), ...(JSON.parse(store.meta("holders_gone") ?? "[]") as string[])];
+  if (legacy.length > 0) {
+    toSync(store, legacy);
+    store.sql.exec("DELETE FROM meta WHERE key IN ('holders_owed', 'holders_gone')");
+  }
+  const queue = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+  const subjects = Object.keys(queue);
+  if (subjects.length === 0) return;
+  const held = new Set(store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)));
+  const seq = Number(store.meta("holders_seq") ?? 0) + 1;
+  store.setMeta("holders_seq", String(seq));
+  const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));
+  store.transaction(() => {
+    for (const subject of noted.recalled) recalled(subject);
+    const now = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+    for (const subject of noted.recorded) if (now[subject] === queue[subject]) delete now[subject];
+    if (Object.keys(now).length > 0) store.setMeta("holders_sync", JSON.stringify(now));
+    else store.sql.exec("DELETE FROM meta WHERE key = 'holders_sync'");
+  });
+}
+
+/** Timers taken away (housekeeping): what was made from their messages is settled again, and what was kept of them goes. */
+export function timersGone(store: BrainStore, gone: { delegation: string | null }[]): void {
+  toSync(store, [...new Set(gone.flatMap((each) => (each.delegation ? (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject) : [])))]);
+  store.sql.exec("DELETE FROM delegation_told WHERE timer_id NOT IN (SELECT id FROM timers)");
 }

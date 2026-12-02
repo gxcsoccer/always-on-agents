@@ -153,7 +153,7 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
       -- Which conversations hold something made from a message (what a timer was given to do, RFC #228), by the message's
       -- name: where word of that message being taken back is to be told, wherever it was written.
-      CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
+      CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, present INTEGER NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
       -- Messages taken back, by name, kept so that a conversation told of later as holding something made from one finds
       -- out then (see noteHolders): which comes first, the recall or the telling, ends the same.
       CREATE TABLE IF NOT EXISTS message_recalled (subject TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -1961,26 +1961,24 @@ export class Registry extends DurableObject<Env> {
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
   /**
-   * Notes that a conversation holds something made from these messages (by their names): see holdersOf. At most so many
-   * at a time: says which were written down (the rest are to be told again), and which of those were taken back already.
+   * Where a conversation stands on messages (by name): whether it holds anything made from each, as of its numbered
+   * settling (`seq`); an older settling never undoes a newer one. At most so many at a time: says which it wrote down
+   * (the rest are to be told again), and which of those it holds were taken back already (see noteRecalled).
    */
-  async noteHolders(scope: string, subjects: string[]): Promise<{ recorded: string[]; recalled: string[] }> {
+  async syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> {
     const now = Date.now();
-    const recorded = subjects.slice(0, HOLDERS_AT_ONCE);
+    const taken = entries.slice(0, HOLDERS_AT_ONCE);
     return this.ctx.storage.transactionSync(() => {
-      for (const subject of recorded) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_holders (subject, scope, at) VALUES (?, ?, ?)", subject, scope, now);
-      const recalled = recorded.filter((subject) => this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", subject).toArray().length > 0);
-      return { recorded, recalled };
+      for (const each of taken) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = excluded.present, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq",
+          each.subject, scope, each.present ? 1 : 0, each.seq, now,
+        );
+      }
+      // (One no longer held, kept only as long as it is the latest said: none older can come back after it.)
+      const recalled = taken.filter((each) => each.present && this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", each.subject).toArray().length > 0).map((each) => each.subject);
+      return { recorded: taken.map((each) => each.subject), recalled };
     });
-  }
-
-  /** A conversation no longer holds anything made from these messages: at most so many at a time; says which it forgot. */
-  async dropHolders(scope: string, subjects: string[]): Promise<string[]> {
-    const dropped = subjects.slice(0, HOLDERS_AT_ONCE);
-    this.ctx.storage.transactionSync(() => {
-      for (const subject of dropped) this.ctx.storage.sql.exec("DELETE FROM message_holders WHERE subject = ? AND scope = ?", subject, scope);
-    });
-    return dropped;
   }
 
   /** A message was taken back where it was written (by name): kept, for whoever is told later that they hold something made from it. */
@@ -1990,7 +1988,7 @@ export class Registry extends DurableObject<Env> {
 
   /** The conversations that hold something made from a message, by its name. */
   async holdersOf(subject: string): Promise<string[]> {
-    return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ?", subject).toArray().map((each) => each.scope);
+    return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ? AND present = 1", subject).toArray().map((each) => each.scope);
   }
 
   async branchPrefix(tenant: string): Promise<string | undefined> {

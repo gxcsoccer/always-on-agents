@@ -6354,7 +6354,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     let down = true;
     const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
       const stub = realRegistry(name);
-      return new Proxy(stub, { get: (target, key) => (key === "noteHolders" && down ? async () => { throw new Error("not reached"); } : (target as any)[key]) });
+      return new Proxy(stub, { get: (target, key) => (key === "syncHolders" && down ? async () => { throw new Error("not reached"); } : (target as any)[key]) });
     });
     try {
       model.replies([sets()], [say("")]);
@@ -6381,19 +6381,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
   it("keeps owed what the registry did not write down of a long list, and tells it the rest after (Codex's review of 468107c, 2)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_long" });
     const subjects = Array.from({ length: 60 }, (_, at) => `feishu:message:om_long_${at}`);
-    const noted = await registry().noteHolders(scope, subjects);
+    const noted = await registry().syncHolders(scope, subjects.map((subject) => ({ subject, present: true, seq: 1 })));
     expect(noted.recorded.length).toBeLessThan(60);
     expect(noted.recorded).toEqual(subjects.slice(0, noted.recorded.length));
-    // A Brain owed all of them: what was not written down stays owed, and is told at the next wake-up.
+    // An older word of the same never undoes a newer; a newer one does.
+    await registry().syncHolders(scope, [{ subject: subjects[0], present: false, seq: 0 }]);
+    expect(await registry().holdersOf(subjects[0])).toEqual([scope]);
+    await registry().syncHolders(scope, [{ subject: subjects[0], present: false, seq: 2 }]);
+    expect(await registry().holdersOf(subjects[0])).toEqual([]);
+    // A Brain with a timer made from all of them, all to be settled: what was not written down stays to be, and is told at the next wake-up.
     const stub = (env as any).BRAIN.getByName(scope);
     await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
+      const delegation = { connector: "feishu", person: "ou_x", origin: {}, place: null, repos: [PRIVATE], tools: ["github_read"], actions: ["read", "say"], made_from: subjects.map((subject) => ({ subject, revision: 0, holder: "as-heard" })), created_at: 1 };
+      state.storage.sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, created_at, delegation) VALUES ('tmr_long', ?, 86400, 'x', 'n', 1, ?)", Date.now() + 86_400_000, JSON.stringify(delegation));
       state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('holders_owed', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(subjects));
       await state.storage.setAlarm(Date.now());
     });
     await wake(stub);
-    expect(JSON.parse((await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_owed'"))[0].value)).toEqual(subjects.slice(noted.recorded.length));
+    expect(Object.keys(JSON.parse((await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_sync'"))[0].value))).toEqual(subjects.slice(noted.recorded.length));
     await wake(stub);
-    expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_owed'")).toEqual([]);
+    expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_sync'")).toEqual([]);
     expect(await registry().holdersOf(subjects[59])).toEqual([scope]);
   });
 
@@ -6451,6 +6458,57 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await wake(group.stub);
     expect(await rowsOf(group.stub, "SELECT id FROM timers WHERE delegation IS NOT NULL")).toEqual([]);
     expect(await registry().holdersOf(subject)).toEqual([]);
+  });
+
+  it("review retention: a stale registration request is discarded with the final timer", async () => {
+    const { group } = await member("oc_timer_forget");
+    model.replies([sets("一次", null)], [say("")]);
+    const said = await group.says(`一分钟后帮我看下 ${PRIVATE} 的 issue`);
+    await wake(group.stub);
+    const subject = `feishu:message:${said.replace("om_", "om_oc_timer_forget_")}`;
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_timer_forget" });
+    expect(await registry().holdersOf(subject)).toEqual([scope]);
+    model.replies(...done("好"));
+    await fire(group.stub);
+    await rowsOf(group.stub, "UPDATE timers SET created_at = ?, due_at = ?", Date.now() - 40 * DAY, Date.now() - 40 * DAY);
+    await rowsOf(group.stub, "INSERT OR REPLACE INTO meta(key,value) VALUES('holders_owed',?)", JSON.stringify([subject]));
+    await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+    model.replies(...done("好"));
+    await group.says("在吗");
+    await wake(group.stub);
+    expect(await rowsOf(group.stub, "SELECT id FROM timers WHERE delegation IS NOT NULL")).toEqual([]);
+    expect(await registry().holdersOf(subject)).toEqual([]);
+  });
+
+
+  it("settles a message again when a new timer is made from it after the last one went, whatever order the settlings reach the registry in", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_reuse" });
+    const subject = "feishu:message:om_reuse";
+    // A later settling (held again) reaches the registry before an earlier one (gone): the later stands.
+    await registry().syncHolders(scope, [{ subject, present: true, seq: 5 }]);
+    await registry().syncHolders(scope, [{ subject, present: false, seq: 4 }]);
+    expect(await registry().holdersOf(subject)).toEqual([scope]);
+  });
+
+  it("review retention: unchanged lapse stays quiet after routine outbox cleanup", async () => {
+    const { ann, group } = await member("oc_repeat_notice");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const read = () => model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("好"));
+    const notices = () => group.heard().filter(each => /授权已经失效|has lapsed/.test(each)).length;
+    await (await ann.grant()).drop(ann.account);
+    read();
+    await fire(group.stub);
+    expect(notices()).toBe(1);
+    await rowsOf(group.stub, "UPDATE outbox SET created_at = ? WHERE idem LIKE 'delegation:%' AND status='sent'", Date.now() - 31 * DAY);
+    await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+    model.replies(...done("好"));
+    await group.says("在吗");
+    await wake(group.stub);
+    expect(await rowsOf(group.stub, "SELECT idem FROM outbox WHERE idem LIKE 'delegation:%'")).toEqual([]);
+    read();
+    await fire(group.stub);
+    expect(notices()).toBe(1);
   });
 
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
