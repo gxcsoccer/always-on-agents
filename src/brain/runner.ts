@@ -15,6 +15,8 @@ import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
+import { delegationOf, delegationStands, firingOf } from "./delegation";
+import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
 import { MODEL_CALL_RESERVE, limitsFrom } from "../limits";
@@ -87,6 +89,11 @@ export interface RunnerHost {
   wanted(source: string, kind: string): boolean;
   /** Whether a message still says what it said when it came (see Revisions). */
   stillStands(event: InboxRow): boolean;
+  /**
+   * Whether a person still stands where several people talk, as their connector says now: in the chat, and the chat
+   * the organisation's own (see delegation.ts). "unknown" where that cannot be found out just now.
+   */
+  standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Every worker this deployment lists. */
   workers(): Worker[];
   /** Finished work the person this run is for can go on from: see Tasks. */
@@ -585,6 +592,9 @@ export class Runner {
         return;
       }
     }
+    // A timer's firing, by what the timer was given to do in someone's name: whether that stands here, found out once,
+    // as the run starts (and asked again at every use by whatever uses it).
+    if (entered.steps === 0 && entered.status === "running") await this.#delegationAtStart(runId);
     // Taken up again after an interruption: what it had read of the conversation's record is not
     // given to the model a second time as it stood then. It reads again, and is given what stands now.
     // (Whatever it read, it read in an earlier entry: nothing of this one has happened yet.)
@@ -1099,6 +1109,33 @@ export class Runner {
   }
 
   /**
+   * Whether what a timer whose firing started this run was given to do in someone's name stands, as the run starts: the
+   * timer not called off, what it was made from not taken back, and, where several people talk, the person still in the
+   * chat and the chat the organisation's own. Kept for the run; where it does not stand, the place it was set is told
+   * why, once for each timer and reason, in fixed words.
+   */
+  async #delegationAtStart(runId: string): Promise<void> {
+    if (this.#s.meta(`delegated:${runId}`) !== undefined) return;
+    const timer = firingOf(this.#b.requests.basis(runId));
+    const d = timer ? delegationOf(this.#s, timer) : undefined;
+    if (!timer || !d) return;
+    const kept = delegationStands(this.#s, timer);
+    let why: "ok" | "delegationGone" | "delegationOutside" | "delegationWithdrawn" | "delegationUnknown" | "cancelled" = kept === "live" ? "ok" : kept === "withdrawn" ? "delegationWithdrawn" : "cancelled";
+    // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
+    // reach it before that. Not known, then.)
+    const owed = JSON.parse(this.#s.meta("holders_owed") ?? "[]") as string[];
+    if (why === "ok" && d.made_from.some((mark) => owed.includes(mark.subject))) why = "delegationUnknown";
+    if (why === "ok" && this.#s.scope().kind === "chat") {
+      const now = await this.#b.standsFor(d.connector, d.origin, d.person).catch(() => "unknown" as const);
+      why = now === "yes" ? "ok" : now === "gone" ? "delegationGone" : now === "outside" ? "delegationOutside" : "delegationUnknown";
+    }
+    this.#s.setMeta(`delegated:${runId}`, why);
+    if (why === "ok" || why === "cancelled") return;
+    const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", runId)[0]?.session_id;
+    if (session) this.#b.outbox.notify(`delegation:${timer}:${why}`, session, null, this.#b.outbox.notice(why, session), undefined, d.place ? { target: d.place } : undefined);
+  }
+
+  /**
    * Whose authority a connector's tools would carry in this run, if anyone's. There is such a
    * person only when it is beyond doubt. This is that person's own scope and their private
    * conversation through one connector. Everything that started the run is an ordinary message
@@ -1108,7 +1145,15 @@ export class Runner {
    * empty. Anything else and there is no such person. Worked out from the stored events each
    * time it is needed, never remembered.
    */
-  actingFor(runId: string): { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[] } | undefined {
+  actingFor(runId: string): Acting | undefined {
+    // A run a timer's firing started, and nothing else: by what that timer was given to do in the name of whoever set
+    // it, where that still stands and was found at the run's start to stand where it was set (see #delegationAtStart).
+    const timer = firingOf(this.#b.requests.basis(runId));
+    if (timer) {
+      const d = delegationOf(this.#s, timer);
+      if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || delegationStands(this.#s, timer) !== "live") return undefined;
+      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: d.repos, tools: d.tools } };
+    }
     return this.actingOn(this.#b.requests.basis(runId), this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[] }).recent : undefined);
   }
 

@@ -283,6 +283,11 @@ export interface ConnectorTool {
   name: string;
   description: string;
   /**
+   * That a timer may be given it to use in the name of whoever set the timer (RFC #228): a tool that only reads, and of
+   * what the person named in setting the timer alone. `names` says which things (repositories, say) the words name.
+   */
+  delegable?: { names: (texts: string[]) => string[] };
+  /**
    * The only words this tool may say of how a call ended (see ToolContext.outcome), whole: anything else it says is
    * not kept. A tool that has none says nothing of it.
    */
@@ -391,6 +396,11 @@ export interface ToolContext {
    * `said` points at it, to be told as `relied("said", from)` where something rests on it.
    */
   pointed?: { text: string; from: number }[];
+  /**
+   * Set where the run acts by what a timer was given to do in the name of whoever set it (RFC #228): what the person
+   * named in setting it, the only things that count as named by them; and nobody is asked to authorise anything.
+   */
+  delegated?: { names: string[]; timer: string; stands: () => boolean };
   /**
    * Set when the person's message replies to one of the agent's own answers in this conversation,
    * as it reached them. `source`: the one thing that answer (or every answer replied to) was

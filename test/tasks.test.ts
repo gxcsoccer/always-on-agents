@@ -1,6 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openGit } from "./helpers";
 
 import type { Standing } from "../src/connectors";
 import { NOT_FOR_THE_AGENT, type Principal } from "../src/events";
@@ -26,6 +27,7 @@ function within<T>(use: (bench: ReturnType<typeof bench>) => T | Promise<T>, sco
   return runInDurableObject(env.BRAIN.getByName(`acme:${scope}-${++scopes}`), (_instance: unknown, state: DurableObjectState) => use(bench(state)));
 }
 
+beforeEach(() => void openGit());
 afterEach(() => vi.restoreAllMocks());
 
 function bench(state: DurableObjectState) {

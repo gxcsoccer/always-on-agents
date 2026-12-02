@@ -10,6 +10,10 @@ import type { Item } from "../model/openai";
 import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
+import { delegationOf, delegationStands, firingOf } from "./delegation";
+
+/** The guards the Brain answers for itself (see Requests.over). */
+const BRAIN_GUARD = "brain";
 import type { BrainStore, InboxRow, Row, RunRow, Wakes } from "./store";
 
 /**
@@ -125,7 +129,17 @@ export interface RequestsHost {
 
 /** The one person a run acts for, and their own messages it rests on. */
 /** `shared` is set where the conversation is one several people share: only tools that say they may be used there are. */
-export type Acting = { connector: string; person: string; origin: Record<string, string>; shared?: true; said: Said[]; recent: Said[]; recentIds: number[] };
+export type Acting = {
+  connector: string;
+  person: string;
+  origin: Record<string, string>;
+  shared?: true;
+  said: Said[];
+  recent: Said[];
+  recentIds: number[];
+  /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
+  delegated?: { timer: string; made: number; names: string[]; tools: string[] };
+};
 
 /** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
 export const HAND_OVER = "hand_over";
@@ -1073,7 +1087,11 @@ export class Requests implements Wakes {
     const noted = JSON.parse(this.#s.meta(`sources:${runId}`) ?? "[]") as (Source & { until?: unknown })[];
     // A read noted by an earlier version, to reopen an answer kept for follow-ups (it carried
     // until when that answer was kept), rests on something that is retired: what it read goes no further.
-    const guards: Guard[] = noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []));
+    // (A run that acts by what a timer was given to do in someone's name: everything it says goes out only while that stands.)
+    const timer = firingOf(this.basis(runId));
+    const delegated = timer && this.#s.meta(`delegated:${runId}`) === "ok" ? delegationOf(this.#s, timer) : undefined;
+    const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `delegation|${timer}|${delegated.created_at}`, generation: 0 }] : [];
+    const guards: Guard[] = [...by, ...noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []))];
     return [...new Map(guards.map((each) => [JSON.stringify(each), each])).values()];
   }
 
@@ -1087,6 +1105,12 @@ export class Requests implements Wakes {
   async over(guards: Guard[]): Promise<string | undefined> {
     if (guards.some((each) => each.retired)) return "it rested on an answer kept for follow-ups, which are retired";
     for (const each of guards) {
+      // (The Brain's own: what a timer was given to do in someone's name, asked here, of what is kept.)
+      if (each.connector === BRAIN_GUARD) {
+        const named = /^delegation\|(.+)\|(\d+)$/.exec(each.condition);
+        if (!named || delegationStands(this.#s, named[1], Number(named[2])) !== "live") return "what it was done by, in the name of whoever set a reminder, no longer stands";
+        continue;
+      }
       if ((await holds(this.#b.env, each.connector, this.#s.scope(), each.condition, each.generation)).state !== "holds") return "what it was read under no longer holds";
     }
     return undefined;
