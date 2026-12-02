@@ -1341,6 +1341,7 @@ export class TaskSandbox extends DurableObject<Env> {
       return { status: asked.act === "open" && !answer.already ? 201 : 200, body: { number: answer.number, html_url: answer.url, ...(asked.act === "open" ? { draft: true } : {}), note } };
     }
     if (answer.state === "refused") return no(answer.why === "not_accepted" ? 422 : 409, `${pullWhy(answer.why, answer.detail)}${answer.url ? ` (${answer.url})` : ""}; nothing was done`);
+    if (answer.state === "abandoned") return no(409, "it was never done (it could not be gone on with at the time); nothing was changed. Ask again if it is still wanted");
     if (answer.state === "presumed_unwritten") return no(409, "it was never confirmed, and long after it was sent the pull request was still as before, so it is taken as not done (GitHub cannot be asked about one write; one landing very late is not ruled out); nothing more is done for it. Ask again if it is still wanted");
     if (answer.state === "unknown" || answer.state === "later") return no(503, "it could not be confirmed just now whether it was done (GitHub did not answer whole); it is looked for, and never done twice, if you ask again in a little while");
     if (answer.state === "no_access") return no(403, `the person who asked cannot write to ${repo} any more; nothing was done`);

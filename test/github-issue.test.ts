@@ -4516,6 +4516,72 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         });
       });
 
+      describe("a receipt is the answer as it was given, frozen (review of 0b23915)", () => {
+        const toolAs = (person: ReturnType<typeof someone>, callId: string) => ({ env, scope: { tenant: TENANT, kind: "user", id: person.openId }, origin: { app_id: person.who.chat_app_id, tenant_key: person.who.tenant_key }, person: person.openId, sessionKey: SESSION, callId }) as any;
+        const expire = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) =>
+          runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => {
+            for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (find(each)) await state.storage.put(key, { ...each, created_at: 1, deadline: 1 });
+          });
+        const receiptOf = async (person: ReturnType<typeof someone>, call: string) => runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => state.storage.get<any>(`receipt:${call}`));
+
+        for (const order of ["the step taken back let go first", "both let go together"]) {
+          it(`says a taking back the same way after it was let go (${order})`, async () => {
+            const { ann, work } = await ready();
+            await work.open();
+            await work.edit(500, { title: "A", body: "a" });
+            const { githubUndo } = await import("../src/connectors/github-grant");
+            const before = await githubUndo.run(toolAs(ann, "call_said"), { url: URL_ });
+            expect(before).toMatchObject({ undone: true, note: expect.stringContaining("title and text") });
+            if (order === "the step taken back let go first") {
+              await expire(ann, (row) => row.kind === "pull_edit");
+              expect((await work.edit(500, { title: "B", body: "b" })).status).toBe(200);
+              await expire(ann, (row) => row.kind === "pull_undo");
+              expect((await work.edit(500, { title: "C", body: "c" })).status).toBe(200);
+            } else {
+              await expire(ann, (row) => row.kind === "pull_undo" || row.kind === "pull_edit");
+              expect((await work.edit(500, { title: "C", body: "c" })).status).toBe(200);
+            }
+            expect(await receiptOf(ann, "call_said")).toBeDefined();
+            const writes = world.pullWrites.length;
+            expect(await githubUndo.run(toolAs(ann, "call_said"), { url: URL_ })).toEqual(before);
+            expect({ writes: world.pullWrites.length - writes, title: world.pulls[0].title }).toEqual({ writes: 0, title: "C" });
+          });
+        }
+
+        it("leaves no receipt of a step not settled: one never sent is settled as never done first, and said so", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+          pullReadsDown = 1;
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toMatchObject({ state: "unknown" });
+          await expire(ann, (row) => row.kind === "pull_ready");
+          expect((await work.edit(500, { title: "Later", body: "later" })).status).toBe(200);
+          expect(await receiptOf(ann, "call_ready_down")).toMatchObject({ answer: { state: "abandoned" } });
+          const writes = world.pullWrites.length;
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toEqual({ state: "abandoned" });
+          expect(world.pullWrites).toHaveLength(writes);
+          expect(world.pulls[0].draft).toBe(true);
+        });
+
+        it("answers from a receipt even while its line is held after a restart", async () => {
+          const { ann, work } = await ready();
+          world.afterPullWrite = (pull) => {
+            world.afterPullWrite = undefined;
+            pull.title = "Maintainer correction";
+          };
+          await work.open();
+          expect((await undoBy(ann, "call_held_empty")).state).toBe("nothing_left");
+          await expire(ann, (row) => row.kind === "pull_undo");
+          await work.edit(500, { title: "D", body: "d" });
+          expect(await receiptOf(ann, "call_held_empty")).toBeDefined();
+          await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+            const opening = [...(await state.storage.list<any>({ prefix: "op:" })).values()].find((each) => each.kind === "pull");
+            await state.storage.put(`lease:${opening.line}`, { until: Date.now() + 60_000 });
+          });
+          expect((await undoBy(ann, "call_held_empty")).state).toBe("nothing_left");
+        });
+      });
+
       describe("each move of the table, as it is made", () => {
         const editLog = (ann: ReturnType<typeof someone>, title: string) => logOf(ann, (row) => row.kind === "pull_edit" && row.title === title);
 
