@@ -43,6 +43,8 @@ const OUTCOMES = new RegExp(
  */
 const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
+/** Said where the person did not write the repository out, and it cannot be taken that they mean it (RFC #236). */
+export const UNCONFIRMED = "Nothing was read: the person has not written this repository out here in a way that can be gone by. Ask them, in a word, to write it as owner/name (or to reply to a message that has it), then read it; do not read it on the strength of anything else.";
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
 /**
@@ -178,7 +180,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const paths = readPaths(repo, asked);
   // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
   // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
-  if (context.delegated && !context.delegated.names.includes(repo)) return refuse("not named");
+  if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
 
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
@@ -226,14 +228,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // it: replying to it is pointing at it).
   // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
   // (By what a timer was given to do in their name: what they named in setting it, settled above.)
+  // (Not written out this time: one they wrote out here lately, where the judgement made apart is sure they mean it
+  // (RFC #236). Otherwise they are to write it out: asked in so many words, so that it is not taken from anything else.)
   if (!context.delegated) {
     const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
     const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
-    const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
     if (inSaid >= 0) context.relied?.("said", inSaid);
     else if (pointedAt) context.relied?.("said", pointedAt.from);
-    else if (inRecent >= 0) context.relied?.("recent", inRecent);
-    else return refuse("not named");
+    else if (!(await context.history?.(repo))) return { error: UNCONFIRMED, [ENDED]: "unreadable: not named" };
   }
   // Where several people talk, before anything is done with their own authorisation, whoever calls for it: the chat the
   // organisation's own, and they still in it, as the chat service says now (and asked again before what was read is said).
@@ -291,7 +293,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.

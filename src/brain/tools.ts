@@ -23,7 +23,7 @@ export interface ToolHost {
   memoryRead(path: string): unknown;
   memoryWrite(path: string, content: string): unknown;
   memoryDelete(path: string): unknown;
-  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean): unknown;
+  setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[]): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** Hands a piece of work to one of the workers this run has. */
@@ -162,6 +162,11 @@ export const TOOLS: ToolDefinition[] = [
       note: { type: "string", description: "What you should do when it fires. Write it for a future you with no other context." },
       repeat_every_seconds: { ...nullable("integer"), description: "Null for a one-off; otherwise the interval, at least 60." },
       stop_after_reminding: { ...nullable("boolean"), description: "For a repeating timer that checks for something and is to tell someone once, when it is so (\"check every ten minutes and tell me when it passes\"): true. It ends by itself with the first message from it that reminds someone, so they are told once. Null or false where each time it fires is to be told (\"remind me every hour\")." },
+      reads: {
+        type: "array",
+        items: { type: "string" },
+        description: "The GitHub repositories (owner/name) it is to read when it fires, as the person who sets it means them, whether or not they wrote them out (\"总结今天的 PR\" in a group that talks about one repository: that one); [] for a reminder that reads none. Only these are read when it fires, with the authorisation of whoever set it; the result says which could be taken as theirs to read.",
+      },
     },
   ),
   tool("list_timers", "List your active timers.", {}),
@@ -293,7 +298,10 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
     case "memory_delete":
       return host.memoryDelete(text(a.path, "path", 200));
     case "set_timer":
-      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true);
+      // (A call made before reads was asked for, carried out again as it was made: it reads none.)
+      if (a.reads === undefined) a.reads = [];
+      if (!Array.isArray(a.reads) || a.reads.length > 10 || a.reads.some((each) => typeof each !== "string")) throw new Error("reads is a list of the repositories (owner/name) it is to read when it fires, [] for none; nothing was set");
+      return host.setTimer(call.call_id, integer(a.delay_seconds, "delay_seconds"), text(a.note, "note", 2_000), a.repeat_every_seconds == null ? null : integer(a.repeat_every_seconds, "repeat_every_seconds"), a.stop_after_reminding === true, [...new Set((a.reads as string[]).map((each) => each.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase()))]);
     case "list_timers":
       return host.listTimers();
     case "cancel_timer":

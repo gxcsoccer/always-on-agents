@@ -84,13 +84,13 @@ export function noteMarks(store: BrainStore, marks: Mark[]): void {
  * (delegation_told, gone with it), within the caller's step with what says it. The name to say it under where it may;
  * nothing where it was said already and nothing was used well on the delegation since (see usedWell).
  */
-export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string | undefined {
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope", why: string): string | undefined {
   const fresh = store.rows("INSERT OR IGNORE INTO delegation_told (timer_id, kind, reason, at) VALUES (?, ?, ?, ?) RETURNING timer_id", timer, kind, why, Date.now()).length > 0;
   return fresh ? `delegation:${timer}:${kind}:${why}:${crypto.randomUUID()}` : undefined;
 }
 
 /** The delegation was used well (a run started on it; something read on it): a reason of that kind may be said once again. */
-export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse"): void {
+export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope"): void {
   store.sql.exec("DELETE FROM delegation_told WHERE timer_id = ? AND kind = ?", timer, kind);
 }
 
@@ -152,6 +152,18 @@ export function timersGone(store: BrainStore, gone: { delegation: string | null 
  * The authorisation of whoever set a timer lapsed: said where the timer was set, in fixed words, once for that timer
  * until it is used well again (see tellOnce, usedWell). In the same step as it is kept as said.
  */
+/**
+ * What a reminder could not read when it fired, and why (RFC #236): said where it was set, in fixed words, once for that
+ * timer and reason until it is used well again (see tellOnce). In the same step as it is kept as said.
+ */
+export function sayOnScope(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string, why: "timerNoScope" | "timerOutOfScope"): void {
+  const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+  store.transaction(() => {
+    const idem = tellOnce(store, timer, "scope", why);
+    if (idem) outbox.notify(idem, session, null, outbox.notice(why, session), undefined, place ? { target: place } : undefined);
+  });
+}
+
 export function sayLapsed(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string): void {
   const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
   store.transaction(() => {

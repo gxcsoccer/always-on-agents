@@ -99,7 +99,7 @@ export async function strangerCannotRead(repo: string): Promise<boolean | "unkno
   }
 }
 
-async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
+export async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   try {
     const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
     await answer.body?.cancel();
@@ -112,7 +112,7 @@ async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
 }
 
 /** Every repository a piece of work is handed: the first, and any others, as lower-case owner/name, once each. */
-function reposOf(options: Record<string, unknown>): string[] {
+export function reposOf(options: Record<string, unknown>): string[] {
   const first = nameOf(options.repository);
   const others = Array.isArray(options.repositories) ? options.repositories.map(nameOf) : [];
   return [...new Set([first, ...others].filter((each) => each !== ""))];

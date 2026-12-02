@@ -452,6 +452,14 @@ export interface ToolContext {
    */
   relied?(from: "said" | "recent", index: number): void;
   /**
+   * Whether the person may be taken to mean a repository they did not write out in what they said this time (RFC #236):
+   * one they wrote out here themselves lately, which a judgement made apart, from their own words this time alone, is
+   * sure they mean to read. The messages of theirs that wrote it out where so (kept by the Brain as part of what the
+   * request rests on), nothing where not: then the person is to write it out. Not given where the run acts by what a
+   * timer was given to do (that names its repositories itself).
+   */
+  history?(repo: string): Promise<number[] | undefined>;
+  /**
    * Whether a request of this conversation's Brain waits, now, on one of this connector's ways in
    * (a `Waiting.interaction` it returned before), or is being carried on from it. For a tool that
    * keeps something of its own about a way in: what it keeps is before the person only while this

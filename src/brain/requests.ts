@@ -137,6 +137,12 @@ export type Acting = {
   said: Said[];
   recent: Said[];
   recentIds: number[];
+  /**
+   * The repositories the person wrote out here themselves within the last thirty days, each with the messages that did
+   * (RFC #236): only candidates, taken as meant this time only by the judgement made apart (see repo-intent.ts). None
+   * for a request carried on from what was kept, or one acting by a timer's delegation.
+   */
+  candidates?: { repo: string; ids: number[] }[];
   /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
   delegated?: { timer: string; made: number; names: string[]; tools: string[] };
 };
