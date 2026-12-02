@@ -1,6 +1,7 @@
 // Local, opt-in, real-model evaluation against a disposable github-pulls_open_queue.
 import assert from "node:assert/strict";
 import { randomInt, randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
 const repo = "tb-owner/tb-repo";
@@ -12,9 +13,22 @@ const openDeliveries = new Set(["pending", "draft", "reconciling"]);
 function simulator(port) {
   assert.ok(Number.isInteger(port) && port > 0 && port < 65536, "RYSTIC_PORT must name a local simulator");
   const origin = "http://127.0.0.1:" + port;
-  const request = (path, method, token, body) => fetch(origin + path, {
-    method, redirect: "error", signal: AbortSignal.timeout(8000),
-    headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body,
+  // Rystic builds links from the request's Host and scheme. Keep the actual TCP destination on
+  // loopback while presenting the same Actions detail URLs that the connector sees on GitHub.
+  const request = (path, method, token, body) => new Promise((resolve, reject) => {
+    const req = httpRequest(origin + path, {
+      method, signal: AbortSignal.timeout(8000),
+      headers: { host: "github.com", "x-forwarded-proto": "https", authorization: "Bearer " + token, "content-type": "application/json" },
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        const bytes = Buffer.concat(chunks);
+        resolve(new Response(bytes.length ? bytes : null, { status: res.statusCode, headers: res.headers }));
+      } catch (error) { reject(error); }
+    });
+    req.on("error", reject);
+    req.end(body);
   });
   async function api(path, seed) {
     const res = await request(path, seed ? "POST" : "GET", actor, seed && JSON.stringify(seed));

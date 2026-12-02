@@ -26,6 +26,7 @@ import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWi
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
+import { ciFacts } from "./github-ci";
 import { type Attributed, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
 import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting } from "./types";
 
@@ -1305,13 +1306,13 @@ export class GithubGrant extends DurableObject<Env> {
     }
   }
 
-  /** The facts a choice of reviewers is made from, read as this person (see github-read.ts). */
-  async readReviewers(repo: string, repoId: number, number: number): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  /** Pull request facts read as this person (see github-read.ts). */
+  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const sees = await this.sees(repo, repoId);
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
-    const facts = await reviewerFacts(getWith(held.token), repo, number);
+    const facts = await (asked.what === "ci" ? ciFacts : reviewerFacts)(getWith(held.token), repo, asked.number);
     if (facts === "unreachable") return "unreachable";
     const stored = await this.#load();
     if (!stored?.grant || stored.grant.version !== held.version || stored.grant.account !== sees.account || stored.generation !== sees.generation) return "later";
@@ -2370,7 +2371,7 @@ function unsearched(reads: unknown, repo: string): string | undefined {
 }
 
 /** One thing read of a repository (see github-read.ts). */
-export type ReadAsked = { what: "search"; query: string } | { what: "issue"; number: number } | { what: "file"; path: string; ref?: string } | { what: "reviewers"; number: number };
+export type ReadAsked = { what: "search"; query: string } | { what: "issue"; number: number } | { what: "file"; path: string; ref?: string } | { what: "reviewers"; number: number } | { what: "ci"; number: number };
 export const READ_COMMENTS = 30;
 
 /** The GET paths of GitHub's API one such reading is made with: of that repository, and nothing else. */
@@ -2397,7 +2398,7 @@ export function readPaths(repo: string, asked: ReadAsked, as: { person?: boolean
   }
   if (asked.what === "issue") return [`/repos/${repo}/issues/${asked.number}`, `/repos/${repo}/issues/${asked.number}/comments?per_page=${READ_COMMENTS}`];
   // (Read step by step, each after the one before: see reviewerFacts.)
-  if (asked.what === "reviewers") return [];
+  if (asked.what === "reviewers" || asked.what === "ci") return [];
   return [`/repos/${repo}/contents/${asked.path.split("/").map(encodeURIComponent).join("/")}${asked.ref ? `?${new URLSearchParams({ ref: asked.ref })}` : ""}`];
 }
 

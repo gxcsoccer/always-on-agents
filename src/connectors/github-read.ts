@@ -13,7 +13,8 @@ import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
-import { getWith, reviewerFacts } from "./github-reviewers";
+import { ciFacts } from "./github-ci";
+import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { searchOf } from "./github-search";
 import { type GithubGrant, grantName, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
@@ -159,7 +160,7 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
     const query = String(args.query ?? "").trim();
     return query.length > 200 ? "the search is too long" : { what, query };
   }
-  if (what === "reviewers") {
+  if (what === "reviewers" || what === "ci") {
     const number = Number(args.number);
     return Number.isSafeInteger(number) && number > 0 ? { what, number } : "say which pull request, by its number";
   }
@@ -173,7 +174,7 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
     const ref = typeof args.ref === "string" && args.ref.trim() ? args.ref.trim() : undefined;
     return { what, path, ...(ref ? { ref } : {}) };
   }
-  return "say what to read: search, issue, file or reviewers";
+  return "say what to read: search, issue, file, ci or reviewers";
 }
 
 /**
@@ -216,6 +217,17 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
   return { kind: "personal", repository };
 }
 
+// A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
+// token once, and only if a failed check points to a job. Missing access keeps the check visible.
+function installationJobs(env: Env, tenant: string, repo: string): Get {
+  let reader: Promise<Get | undefined> | undefined;
+  return async (path) => {
+    reader ??= githubTokenFor(env, tenant, repo, "actions").then((t) => t && getWith(t.token)).catch(() => undefined);
+    const get = await reader;
+    return get ? get(path) : "unreachable";
+  };
+}
+
 async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope, origin } = context;
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
@@ -224,6 +236,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (typeof asked === "string") return { error: asked };
   if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
   const paths = readPaths(repo, asked);
+  const pullFacts = asked.what === "ci" ? ciFacts : reviewerFacts;
   // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
   // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
 
@@ -236,8 +249,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (identity.kind === "undetermined") return later(identity.step);
   if (identity.kind === "public") {
     if (reminderOver()) return refuse("delegation over");
-    if (asked.what === "reviewers") {
-      const facts = await reviewerFacts(getWith(undefined), repo, asked.number);
+    if (asked.what === "reviewers" || asked.what === "ci") {
+      const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
     const answers = await readWith(undefined, paths);
@@ -247,11 +260,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (identity.kind === "chat-bound") {
     const { link, repository } = identity;
     if (typeof link === "object") {
-      const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
+      const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read").catch(() => undefined);
       if (!token) return later("installation token");
       if (reminderOver()) return refuse("delegation over");
-      if (asked.what === "reviewers") {
-        const facts = await reviewerFacts(getWith(token.token), repo, asked.number);
+      if (asked.what === "reviewers" || asked.what === "ci") {
+        const get = getWith(token.token);
+        const facts = asked.what === "ci"
+          ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo))
+          : await reviewerFacts(get, repo, asked.number);
         if (facts === "unreachable") return later("installation read");
         context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
         return bounded(facts);
@@ -327,8 +343,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (repository === "not_connected") return refuse("not the organisation's");
   // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   if (delegationOver()) return refuse("delegation over");
-  if (asked.what === "reviewers") {
-    const got = (await grant.readReviewers(repo, repository.id, asked.number).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["readReviewers"]>> | "unreachable";
+  if (asked.what === "reviewers" || asked.what === "ci") {
+    const got = (await grant.readPullFacts(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["readPullFacts"]>> | "unreachable";
     if (got === "later" || got === "unreachable") return later(`grant ${got}`);
     if (got === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
     if (got === "no_access" || got === "unauthorised") return refuse(got);
@@ -354,7 +370,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; an empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.
@@ -363,7 +379,7 @@ export const githubRead: ConnectorTool = {
   delegable: { names: (texts) => [...new Set(texts.flatMap((each) => reposIn(each)))] },
   parameters: {
     repo: { type: "string" },
-    what: { type: "string", enum: ["search", "issue", "file", "reviewers"] },
+    what: { type: "string", enum: ["search", "issue", "file", "reviewers", "ci"] },
     query: { type: "string" },
     number: { type: "number" },
     path: { type: "string" },
