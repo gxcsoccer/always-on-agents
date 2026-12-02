@@ -859,12 +859,18 @@ export class BrainAgent extends DurableObject<Env> {
    * A request for reviews made from here, settled only after it was answered (RFC #243 §4.4): who it asked, said where it
    * was asked, by the system, in fixed words, once for that call.
    */
-  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[]): Promise<{ ok: true }> {
-    const session = this.#store.rows<{ id: string; target: string | null }>("SELECT id, target FROM sessions WHERE session_key = ?", sessionKey)[0];
-    if (!session || who.length === 0) return { ok: true };
+  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[], target?: string): Promise<{ ok: boolean }> {
+    const idem = `reviewers-settled:${call}`;
+    // (Said already: that is the answer, however often asked.)
+    if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return { ok: true };
+    const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
+    if (!session) return { ok: false };
+    if (who.length === 0) return { ok: true };
     const line = this.#outbox.notice("reviewersSettled", session.id);
     const zh = /[\u4e00-\u9fff]/.test(line);
-    this.#outbox.notify(`reviewers-settled:${call}`, session.id, null, line.replace("{who}", who.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ")).replace(/\{url\}/g, url));
+    // (To the place it was asked, as frozen then; queued, not merely tried: answered done only once it is there.)
+    this.#outbox.enqueue(idem, session.id, null, line.replace("{who}", who.map((each) => (each.startsWith("team:") ? `@${each.slice(5)}` : `@${each}`)).join(zh ? "、" : ", ")).replace(/\{url\}/g, url), undefined, undefined, target ? { target } : undefined);
+    if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length === 0) return { ok: false };
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

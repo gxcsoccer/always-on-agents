@@ -79,7 +79,7 @@ export function pullOf(body: unknown): PullOf | undefined {
 }
 
 /** Who is requested now, and who has reviewed. */
-export type Standing = { users: string[]; teams: string[]; reviewed: string[] };
+export type Standing = { users: string[]; teams: string[]; reviewed: string[]; /** A review was given whose author GitHub did not say: someone reviewed, it is not known who. */ reviewed_unknown?: true };
 
 /** How many pages of a pull request's reviews are read; one with more than that is not known whole. */
 const REVIEW_PAGES = 10;
@@ -91,17 +91,33 @@ export async function standingOf(get: Get, repo: string, number: number): Promis
   if (!ok(asked.status)) return asked.status;
   const a = asked.body as { users?: unknown; teams?: unknown } | null;
   if (!a || !Array.isArray(a.users) || !Array.isArray(a.teams)) return "unreachable";
+  // (Each one asked for, by who it is: one GitHub gives without saying who is not known, and nothing is taken of it.)
+  const users = (a.users as any[]).map((each) => lower(each?.login));
+  const teams = (a.teams as any[]).map((each) => lower(each?.slug));
+  if (users.some((each) => !each) || teams.some((each) => !each)) return "unreachable";
   const reviewed = new Set<string>();
+  let unknown = false;
+  // (Whether GitHub pages these with a Link at all: once it has, a page without a next is the last.)
+  let linked = false;
   for (let page = 1; ; page++) {
-    if (page > REVIEW_PAGES) return "unreachable";
     const reviews = await get(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`);
     if (reviews === "unreachable") return "unreachable";
     if (!ok(reviews.status)) return reviews.status;
     if (!Array.isArray(reviews.body)) return "unreachable";
-    for (const each of reviews.body as any[]) if (lower(each?.user?.login)) reviewed.add(lower(each.user.login));
-    if (reviews.body.length < 100) break;
+    // (A review whose author GitHub does not say is a review all the same: by someone not known.)
+    for (const each of reviews.body as any[]) {
+      const login = lower(each?.user?.login);
+      if (login) reviewed.add(login);
+      else unknown = true;
+    }
+    // Whole where GitHub says there is no next page; more than so many pages, not known whole.
+    // Whole where GitHub says there is no next page (by its Link, where it gives one; by a page not full, where not).
+    if (reviews.link) linked = true;
+    const more = linked ? /<[^>]*>;\s*rel="next"/.test(reviews.link ?? "") : reviews.body.length === 100;
+    if (!more) break;
+    if (page >= REVIEW_PAGES) return "unreachable";
   }
-  return { users: (a.users as any[]).map((each) => lower(each?.login)).filter(Boolean), teams: (a.teams as any[]).map((each) => lower(each?.slug)).filter(Boolean), reviewed: [...reviewed] };
+  return { users, teams, reviewed: [...reviewed], ...(unknown ? { reviewed_unknown: true as const } : {}) };
 }
 
 /** The facts a choice of reviewers is made from (§3.1): read with whatever reads this repository here. */
@@ -299,7 +315,7 @@ export function takeBack(ours: { users: Record<string, number>; teams: Record<st
   const check = (kind: "user" | "team", target: string, event: number, list: string[], into: string[]) => {
     const ownAt = read.events.find((each) => each.id === event)?.at;
     if (!read.complete || ownAt === undefined) return kept.push({ target, why: "incomplete" });
-    if (kind === "user" && now.reviewed.includes(target)) return kept.push({ target, why: "reviewed" });
+    if (kind === "user" && (now.reviewed.includes(target) || now.reviewed_unknown)) return kept.push({ target, why: "reviewed" });
     if (!list.includes(target)) return kept.push({ target, why: "not_requested" });
     if (read.events.some((each) => each[kind] === target && each.id !== event && (each.at > ownAt || (each.at === ownAt && each.id > event)))) return kept.push({ target, why: "changed_since" });
     into.push(target);

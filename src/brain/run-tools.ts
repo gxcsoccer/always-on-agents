@@ -555,6 +555,7 @@ export class RunTools {
             return now.length > 0 ? now : { why: "this reminder was not set to do that in anyone's name" };
           },
           batch: `firing:${scopeName(this.#s.scope())}:${firing?.id ?? run.id}`,
+          place: this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", d.timer)[0]?.target ?? undefined,
           // (The very tuple the call went by, still among those it may make: asked again just before it is sent.)
           writesStand: (tuple?: WriteTuple) => writesStand(this.#s, d.timer, d.made).some((each) => tuple === undefined || JSON.stringify(each) === JSON.stringify(tuple)),
         };
@@ -567,6 +568,7 @@ export class RunTools {
           return got.tuples ?? { why: got.why ?? "their own words do not ask for this" };
         },
         batch: `request:${scopeName(this.#s.scope())}:${firing?.id ?? run.id}`,
+        place: this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? undefined,
         writesStand: (tuple?: WriteTuple) => {
           const kept = this.#s.meta(`writes:${run.id}`);
           if (kept === undefined) return false;
@@ -736,7 +738,8 @@ export class RunTools {
               const timer = acting.delegated.timer;
               const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
               this.#s.transaction(() => {
-                const idem = tellOnce(this.#s, timer, "scope", why);
+                // (Its own kind, apart from what was read: a read done well since does not make it said again (RFC #243).)
+                const idem = tellOnce(this.#s, timer, "write", why);
                 if (idem) this.#b.outbox.notify(idem, run.session_id, null, this.#b.outbox.notice(why as never, run.session_id), undefined, place ? { target: place } : undefined);
               });
               result = { ...rest, note: `${String(rest.note ?? "")} The system has said why where the reminder was set: do not repeat it.`.trim() };
@@ -749,7 +752,7 @@ export class RunTools {
             result = rest;
             if (acting.delegated && Array.isArray(asked) && asked.length > 0) {
               // (Used well: a reason it was not done may be said once again, later.)
-              usedWell(this.#s, acting.delegated.timer, "scope");
+              usedWell(this.#s, acting.delegated.timer, "write");
               const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", acting.delegated.timer)[0]?.target;
               const line = this.#b.outbox.notice("timerReviewers", run.session_id);
               const zh = /[\u4e00-\u9fff]/.test(line);

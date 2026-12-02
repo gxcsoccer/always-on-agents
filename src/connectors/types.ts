@@ -422,6 +422,8 @@ export interface ToolContext {
   writeTuples?: (action: WriteTuple["action"]) => Promise<WriteTuple[] | "later" | { why: string }>;
   /** The one request, or firing, this call is part of: what is asked once per pull request goes by it. */
   batch?: string;
+  /** Where what a write comes to is said, frozen as it is asked (a reminder's own place, or the run's): for a late word of it. */
+  place?: string;
   /**
    * Set when the person's message replies to one of the agent's own answers in this conversation,
    * as it reached them. `source`: the one thing that answer (or every answer replied to) was

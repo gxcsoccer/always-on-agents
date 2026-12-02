@@ -207,3 +207,28 @@ describe("what is too loose to bind (§2 I1)", () => {
     expect(within(bound, { repo: "acme/a", number: 1, users: [], teams: ["other/platform"], condition: "none" })).toHaveProperty("why");
   });
 });
+
+describe("who has reviewed, when GitHub does not say who", () => {
+  it("a review whose author is not given is a review all the same, of someone not known; and ten whole pages with no next is whole", async () => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname.endsWith("/requested_reviewers")) return Response.json({ users: [], teams: [] });
+      return Response.json([{ user: null, state: "APPROVED" }]);
+    });
+    const now = await standingOf(getWith("t"), "acme/core", 5);
+    expect(now).toMatchObject({ reviewed: [], reviewed_unknown: true });
+    // Taking back: one whose review may be that one is not taken back.
+    const read = { events: [{ id: 1, event: "review_requested" as const, by: 7, at: 1, user: "x" }], complete: true };
+    expect(takeBack({ users: { x: 1 }, teams: {} }, { ...(now as any), users: ["x"] }, read).remove.users).toEqual([]);
+    // Exactly ten full pages, and GitHub says there is no next: read whole.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname.endsWith("/requested_reviewers")) return Response.json({ users: [], teams: [] });
+      const p = Number(url.searchParams.get("page") ?? 1);
+      const body = Array.from({ length: 100 }, (_, i) => ({ user: { login: `p${p}u${i}` }, state: "COMMENTED" }));
+      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json", ...(p < 10 ? { link: `<https://api.github.com/x?page=${p + 1}>; rel="next"` } : {}) } });
+    });
+    const whole = await standingOf(getWith("t"), "acme/core", 5);
+    expect(typeof whole === "object" && whole.reviewed.length).toBe(1000);
+  });
+});

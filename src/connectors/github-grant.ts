@@ -136,6 +136,13 @@ export interface ReviewersRecord {
   attributed?: { users: Record<string, Attributed>; teams: Record<string, Attributed> };
   /** Why nothing was sent, where it ended so with nothing to do (the condition did not hold, say). */
   nothing?: string;
+  /** Where what came of it is said, frozen as it was asked: the conversation, and the place in it. */
+  say?: { session: string; target?: string };
+  /** Answered while not settled yet (the person was told it was not known), so what it comes to is owed them. */
+  pending?: true;
+  /** What it came to is owed where it was asked (and not yet told there); told, once it is there. */
+  owed?: true;
+  told?: true;
 }
 
 /** What a request for reviews is answered. */
@@ -911,7 +918,7 @@ export class GithubGrant extends DurableObject<Env> {
    * for the same pull request is turned down. `recheck`: what the caller checks again just before anything is sent
    * (§2 I3a): the place, the person there, and what a timer was given to do; "later" leaves it to be gone on with.
    */
-  async requestReviewers(call: string, batch: string, what: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer"; brain: string; session?: string }, recheck: () => Promise<"yes" | "no" | "later">): Promise<ReviewersAnswer> {
+  async requestReviewers(call: string, batch: string, what: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer"; brain: string; session?: string; place?: string }, recheck: () => Promise<"yes" | "no" | "later">): Promise<ReviewersAnswer> {
     const key = `op:${call}`;
     let kept = await this.ctx.storage.get<Op>(key);
     if (!kept) {
@@ -939,7 +946,7 @@ export class GithubGrant extends DurableObject<Env> {
         const count = [...(await txn.list<Op>({ prefix: "op:" })).values()].filter((each) => each.kind === "reviewers").length;
         if (count >= MAX_OPS) return "full" as const;
         await txn.put(batchKey, call);
-        await txn.put(key, { seq, kind: "reviewers", repo: what.repo, repo_id: what.repo_id, private: false, title: "", body: "", number: what.number, pull: { number: what.number, url: `https://github.com/${what.repo}/pull/${what.number}` }, rv: { asked: { users: [...new Set(what.users.map(lower))], teams: [...new Set(what.teams.map(lower))] }, condition: what.condition, batch }, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain: what.brain, ...(what.session ? { session: what.session } : {}), v: 2 } satisfies Op);
+        await txn.put(key, { seq, kind: "reviewers", repo: what.repo, repo_id: what.repo_id, private: false, title: "", body: "", number: what.number, pull: { number: what.number, url: `https://github.com/${what.repo}/pull/${what.number}` }, rv: { asked: { users: [...new Set(what.users.map(lower))], teams: [...new Set(what.teams.map(lower))] }, condition: what.condition, batch, ...(what.session !== undefined ? { say: { session: what.session, ...(what.place ? { target: what.place } : {}) } } : {}) }, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain: what.brain, ...(what.session ? { session: what.session } : {}), v: 2 } satisfies Op);
         return "made" as const;
       });
       if (made === "batch" || made === "full") return { state: made };
@@ -981,7 +988,7 @@ export class GithubGrant extends DurableObject<Env> {
     const before = await standingOf(get, op.repo, op.number!);
     if (typeof before !== "object") return { state: "later" };
     // The condition it was asked under, read again now (§2 I2): where it does not hold, nothing is sent.
-    if (rv.condition === "no_reviewer" && (before.users.length > 0 || before.teams.length > 0 || before.reviewed.length > 0)) {
+    if (rv.condition === "no_reviewer" && (before.users.length > 0 || before.teams.length > 0 || before.reviewed.length > 0 || before.reviewed_unknown)) {
       await this.#advance(key, { rv: { ...rv, before, author: pull.author, node_id: pull.node_id, nothing: "condition", attributed: { users: {}, teams: {} } }, pull: { number: pull.number, url: pull.url }, log: "confirmed" });
       return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     }
@@ -1010,10 +1017,14 @@ export class GithubGrant extends DurableObject<Env> {
     if (still === "no") return this.#endReviewers(key, "withdrawn");
     if (!(await this.#stillActing(of))) return this.#endReviewers(key, "changed");
     // Claimed by this call, at once: planned → maybe_sent, or nothing (let go meanwhile, or moved on): never sent twice.
+    // The wake-up that settles it is set in the same step, so that whatever becomes of the sending, it is settled.
     const claimed = await this.ctx.storage.transaction(async (txn) => {
       const now = await txn.get<Op>(key);
       if (!now || now.log !== "planned") return false;
       await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+      const at = Date.now() + LAND_MS;
+      const set = await txn.getAlarm();
+      if (set === null || set > at) await txn.setAlarm(at);
       return true;
     });
     if (!claimed) return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
@@ -1021,11 +1032,14 @@ export class GithubGrant extends DurableObject<Env> {
     if (sent.state === "refused") return await this.#advance(key, { log: "refused", ended: "refused", why: `github_${sent.status}`, ...(sent.detail ? { detail: sent.detail } : {}) }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     if (sent.state === "unauthorised") return await this.#refused(acting.version), await this.#advance(key, { log: "refused", ended: "changed" }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     // (Not answered: looked at again by this object's own wake-up, by reading only, until it is settled.)
-    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed" }), await this.#wakeIn(LAND_MS), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
+    if (sent.state === "unknown") return await this.#advance(key, { log: "unconfirmed", rv: { ...(await this.ctx.storage.get<Op>(key))!.rv!, pending: true } }), await this.#wakeIn(LAND_MS), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     const kept = (await this.ctx.storage.get<Op>(key))!;
     await this.#advance(key, { accepted: true, rv: { ...kept.rv!, present: presentOf(sent.body), answered_at: sent.at } });
     await this.#settleReviewers(key);
-    return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
+    const answered = (await this.ctx.storage.get<Op>(key))!;
+    // (Answered not settled: what it comes to is owed where it was asked, once it is known.)
+    if (unsettled(answered)) await this.#advance(key, { rv: { ...answered.rv!, pending: true } });
+    return reviewersAnswerFrom(answered);
   }
 
   /**
@@ -1040,6 +1054,28 @@ export class GithubGrant extends DurableObject<Env> {
     // (One still not settled is looked at again by this object's own wake-up, until it is: see alarm.)
     const after = await this.ctx.storage.get<Op>(key);
     if (after && unsettled(after)) await this.#wakeIn(LAND_MS);
+    // One the person was told was not known yet, settled now as asking someone in their name: owed where it was asked,
+    // written down with its settling, whichever way in this was (see #tellOwed).
+    if (after && !unsettled(after) && after.rv?.pending && !after.rv.owed && !after.rv.told && reviewersAnswerFrom(after).state === "done" && (reviewersAnswerFrom(after) as { ours: string[] }).ours.length > 0) {
+      await this.#advance(key, { rv: { ...after.rv, owed: true } });
+      await this.#wakeIn(0);
+    }
+  }
+
+  /** Tells, where it was asked, what each owed came to; kept owed until the conversation says it has it, tried again until then. */
+  async #tellOwed(): Promise<boolean> {
+    let left = false;
+    for (const [key, op] of (await this.#steps()).filter(([, each]) => each.kind === "reviewers" && each.rv?.owed)) {
+      const answer = reviewersAnswerFrom(op);
+      if (answer.state !== "done" || !op.brain || !op.rv?.say) {
+        await this.#advance(key, { rv: { ...op.rv!, owed: undefined, told: true } });
+        continue;
+      }
+      const heard = await this.env.BRAIN.getByName(op.brain).reviewersSettled(op.rv.say.session, key.slice("op:".length), answer.url, answer.ours, op.rv.say.target).then((each) => each.ok, () => false);
+      if (heard) await this.#advance(key, { rv: { ...op.rv, owed: undefined, told: true } });
+      else left = true;
+    }
+    return left;
   }
 
   /** Wakes this object again within so long, unless it is to wake sooner already. */
@@ -1061,22 +1097,17 @@ export class GithubGrant extends DurableObject<Env> {
         left = true;
         continue;
       }
-      await this.#onLine(`pr:${op.repo_id}#${op.number}`, undefined, () => this.#settleOne(key));
+      await this.#onLine(`pr:${op.repo_id}#${op.number}`, undefined, () => this.#settleReviewers(key));
       const now = await this.ctx.storage.get<Op>(key);
-      if (!now || unsettled(now)) {
-        left = true;
-        continue;
-      }
-      const answer = reviewersAnswerFrom(now);
-      if (answer.state === "done" && answer.ours.length > 0 && now.brain && now.session !== undefined) {
-        try {
-          await this.env.BRAIN.getByName(now.brain).reviewersSettled(now.session, key.slice("op:".length), answer.url, answer.ours);
-        } catch {
-          // Said only where it can be: not told, it is not tried again (the outcome is kept, and asked again it is said).
-        }
-      }
+      if (!now || unsettled(now)) left = true;
     }
-    return left ? LAND_MS : undefined;
+    // (Takings back not settled yet: the same, by reading who is asked now.)
+    for (const [key, op] of (await this.#steps()).filter(([, each]) => each.kind === "pull_undo" && each.target_kind === "reviewers" && unsettled(each))) {
+      await this.#settleTakeBack(key);
+      if (unsettled((await this.ctx.storage.get<Op>(key)) ?? op)) left = true;
+    }
+    const owed = await this.#tellOwed();
+    return left ? LAND_MS : owed ? 15_000 : undefined;
   }
 
   async #settleOne(key: string): Promise<void> {
@@ -1166,6 +1197,10 @@ export class GithubGrant extends DurableObject<Env> {
       const at = await txn.get<Op>(key);
       if (!at || at.log !== "planned") return false;
       await txn.put(key, { ...at, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+      // (Settled by this object's own wake-up, whatever becomes of the sending: set in the same step.)
+      const wake = Date.now() + LAND_MS;
+      const set = await txn.getAlarm();
+      if (set === null || set > wake) await txn.setAlarm(wake);
       return true;
     });
     if (!claimed) return this.#undoAnswerOf(key);
@@ -2524,7 +2559,7 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
     const again = await personHere(context, NOTHING_ASKED).catch(() => ({ error: "later" }));
     return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
   };
-  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams: teams.map((each) => each.split("/")[1]!), condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}) }, recheck)) as ReviewersAnswer;
+  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams: teams.map((each) => each.split("/")[1]!), condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}), ...(context.place ? { place: context.place } : {}) }, recheck)) as ReviewersAnswer;
   const said = reviewersSaid(answer, repository.name, number);
   return answer.state === "no_access" ? { ...said, ...told("timerNoAccess") } : answer.state === "later" || answer.state === "busy" ? { ...said, ...told("delegationUnknown") } : answer.state === "withdrawn" ? { ...said, ...told("delegationGone") } : said;
 }

@@ -212,13 +212,13 @@ export function noteMarks(store: BrainStore, marks: Mark[]): void {
  * (delegation_told, gone with it), within the caller's step with what says it. The name to say it under where it may;
  * nothing where it was said already and nothing was used well on the delegation since (see usedWell).
  */
-export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope", why: string): string | undefined {
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope" | "write", why: string): string | undefined {
   const fresh = store.rows("INSERT OR IGNORE INTO delegation_told (timer_id, kind, reason, at) VALUES (?, ?, ?, ?) RETURNING timer_id", timer, kind, why, Date.now()).length > 0;
   return fresh ? `delegation:${timer}:${kind}:${why}:${crypto.randomUUID()}` : undefined;
 }
 
 /** The delegation was used well (a run started on it; something read on it): a reason of that kind may be said once again. */
-export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope"): void {
+export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse" | "scope" | "write"): void {
   store.sql.exec("DELETE FROM delegation_told WHERE timer_id = ? AND kind = ?", timer, kind);
 }
 
