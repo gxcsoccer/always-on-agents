@@ -1,0 +1,61 @@
+name: Rystic GitHub webhook
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/rystic-github.yml'
+      - 'e2e/rystic-github.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  webhook:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Start the GitHub simulator
+        env:
+          RYSTIC_TOKEN: ${{ secrets.RYSTIC_TOKEN }}
+          DOCKER_CONFIG: ${{ runner.temp }}/rystic-docker
+        run: |
+          set -euo pipefail
+          : "${RYSTIC_TOKEN:?Set the repository secret RYSTIC_TOKEN}"
+          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+          printf '%s' "$RYSTIC_TOKEN" | docker login registry.rystic.ai -u token --password-stdin
+          # Linux host networking lets the simulator deliver to the loopback-only Worker.
+          docker run --detach --name rystic-github --network host \
+            -e RYSTIC_TOKEN -e RYSTIC_SCENARIO=github-pulls_open_queue -e RYSTIC_PACE=0 \
+            -e RYSTIC_WEBHOOK_DELIVERY=on -e RYSTIC_WEBHOOK_ALLOW=127.0.0.1 \
+            registry.rystic.ai/github-pulls-twin:0.0.32
+
+      - name: Verify signed delivery, PR routing and redelivery
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          pnpm exec wrangler dev --config test/wrangler.jsonc --local --ip 127.0.0.1 \
+            --port 8787 --inspector-port 0 --persist-to "$RUNNER_TEMP/rystic-worker" \
+            --var OPENAI_API_KEY: --var GITHUB_TOKEN: >"$RUNNER_TEMP/rystic-worker.log" 2>&1 &
+          worker_pid=$!
+          trap 'kill "$worker_pid" 2>/dev/null || true' EXIT
+          for url in http://127.0.0.1:8080/_rystic/version http://127.0.0.1:8787/healthz; do
+            curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 3 "$url" >/dev/null
+          done
+          node e2e/rystic-github.mjs
+
+      - name: Stop the simulator
+        if: always()
+        run: docker rm -f rystic-github
