@@ -46,5 +46,7 @@ describe("a request only part of which can be done", () => {
     // A tool's description does not keep it to requests that are exactly what it does.
     expect(githubWatchRepo.description).not.toMatch(/exactly that/);
     expect(githubWatchRepo.description).toMatch(/part of a larger request/);
+    // And keeps the exception: a condition the part alone cannot keep, where a notice once sent cannot be taken back, is asked first.
+    expect(githubWatchRepo.description).toMatch(/condition they set[^"]*ask first, saying that limit/);
   });
 });

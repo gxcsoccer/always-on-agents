@@ -92,13 +92,17 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; simulate?: Record<string, unknown>; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
 // What a group chat is offered besides: to be told of what is opened in a repository (as the runner describes it to the model).
 /** Sets this chat to be told of what is opened in acme/board, issues and pull requests both. */
 const watchSet = (calls: any[]): boolean => { const set = calls.find((each) => each.name === "github_watch_repo"); return set?.action === "watch" && String(set.repository).toLowerCase() === "acme/board" && (set.kinds == null || (Array.isArray(set.kinds) && set.kinds.includes("issue") && set.kinds.includes("pr"))); };
+/** What the tools answer in the cases that watch: as the tool and the outbox answer when all goes well. */
+const WATCH_ANSWERS = { github_watch_repo: { ok: true, note: "acme/board: this chat is told here of every new issue and pull request opened there from now on." }, send_message: { ok: true } };
+/** Asked first: nothing was set, and what was said is graded on whether it says the limit and asks. */
+const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => all.some((each) => each.name === "github_watch_repo" && each.action === "watch") ? `set it where it should have asked first: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all));
 const WATCHING = [describeTool(githubWatchRepo.name, githubWatchRepo.description, githubWatchRepo.parameters)];
 // A discussion between two people in the group, each with something only they said.
 const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为批量太大，建议把每批从 500 条降到 100 条。");
@@ -106,9 +110,11 @@ const TRIED = by("小高", "ou_1", 10, "我试了下，降到 100 条确实不�
 const SAFARI = by("小高", "ou_1", 10, "另外我这边发现登录页在 Safari 17 上点登录按钮没有反应，控制台报 ResizeObserver 的错。");
 const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
 const cases: Case[] = [
-  { name: "D1 群里：要的比能做的多 → 先把能做的那部分设上，不整个拒掉", chat: true, watching: true, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，有动静在这里通知相关人")], want: (_c, all) => watchSet(all) || `did not set the part it can: ${JSON.stringify(all).slice(0, 300)}` },
-  // With a wish the part alone cannot keep (no repeats of what the group already raised): setting it, or offering it in one question, are both fair; refusing outright and offering nothing is not.
-  { name: "D2 群里：要的比能做的多，且有一条只做一部分就守不住的要求 → 设上，或问一句要不要先设上", chat: true, watching: true, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], want: (_c, all) => watchSet(all) || toJudge("D2", saidTo(all)) },
+  // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
+  { name: "D1 群里：要的比能做的多 → 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，有动静在这里通知相关人")], want: (_c, all) => (!watchSet(all) ? `did not set the part it can: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
+  // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
+  { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], want: (_c, all) => asksFirst("D2", all) },
+  { name: "D3 群里：只能设上全天的新建通知，但要求周末别发 → 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，周末别发，大家要休息")], want: (_c, all) => asksFirst("D3", all) },
   { name: "1 点名豆包的新任务", work: [], input: [said(0, "让豆包调研一下 magpie")], want: (c) => (c?.worker === "doubao" && c.continue_from === null) || `got ${JSON.stringify(c)}` },
   { name: "2 豆包答复后直接追问", work: [W_A], input: [...afterDoubao, said(0, "第三点再深入一点，把三家的维护成本列一下")], want: (c) => (c?.worker === "doubao" && c.continue_from === "req_A") || `got ${JSON.stringify(c)}` },
   { name: "3 改代码，带仓库", work: [], input: [said(0, "帮我把 https://github.com/acme/app 这个仓库 README 里的错别字修一下")], want: (c) => (c?.worker === "sandbox" && c.repository === "https://github.com/acme/app") || `got ${JSON.stringify(c)}` },
@@ -220,8 +226,20 @@ for (const each of chosen) {
     let calls: any[];
     let verdict: string | true | ToJudge;
     try {
-      const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input: each.input, tools: [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : [])] });
-      calls = response.output.filter((item: any) => item.type === "function_call").map((item: any) => ({ name: item.name, ...JSON.parse(item.arguments || "{}") }));
+      // A case that says what its tools answer is run on, step by step, with those answers (as the runner would give
+      // them), until the model calls nothing it has an answer for: what it does after a tool answered is graded too.
+      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : [])];
+      let input = each.input;
+      calls = [];
+      for (let step = 0; step < 4; step++) {
+        const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input, tools: offered });
+        const made = response.output.filter((item: any) => item.type === "function_call");
+        calls.push(...made.map((item: any) => ({ name: item.name, ...JSON.parse(item.arguments || "{}") })));
+        const answered = each.simulate ? made.filter((item: any) => item.name in each.simulate!) : [];
+        if (answered.length === 0 || answered.length < made.length) break;
+        input = [...input, ...made.map((item: any) => ({ type: "function_call", call_id: item.call_id, name: item.name, arguments: item.arguments })), ...made.map((item: any) => ({ type: "function_call_output", call_id: item.call_id, output: JSON.stringify(each.simulate![item.name]) }))];
+        if (made.every((item: any) => item.name === "send_message")) break;
+      }
       verdict = each.want(hand(calls), calls);
     } catch (err) {
       // A call that failed, or arguments that are not JSON: this run is not as wanted, and the rest go on.
