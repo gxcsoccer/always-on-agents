@@ -5,7 +5,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/rystic-github.yml'
-      - 'e2e/rystic-github.mjs'
+      - 'e2e/rystic-*.mjs'
+      - 'e2e/standins.mjs'
       - 'src/connectors/github*.ts'
       - 'src/connectors/index.ts'
       - 'src/index.ts'
@@ -35,6 +36,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+
+      - name: Verify pagination through the local GitHub adapter
+        run: node --test e2e/rystic-proxy.test.mjs
 
       - name: Start the GitHub simulator
         env:
@@ -66,6 +70,12 @@ jobs:
           done
           node e2e/rystic-github.mjs
 
+      - name: Show recent runtime logs on failure
+        if: failure()
+        run: |
+          if test -f "$RUNNER_TEMP/rystic-worker.log"; then tail -n 80 "$RUNNER_TEMP/rystic-worker.log"; fi
+          if docker container inspect rystic-github >/dev/null 2>&1; then docker logs --tail 80 rystic-github; fi
+
       - name: Stop the simulator
         if: always()
-        run: docker rm -f rystic-github
+        run: docker rm -f rystic-github 2>/dev/null || true

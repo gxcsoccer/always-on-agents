@@ -10,7 +10,7 @@ const actor = "ghp_tb_maintainer"; // Built-in simulator identity.
 const terminalTasks = new Set(["succeeded", "failed", "cancelled", "canceled"]);
 const openDeliveries = new Set(["pending", "draft", "reconciling"]);
 
-function simulator(port) {
+export function simulator(port) {
   assert.ok(Number.isInteger(port) && port > 0 && port < 65536, "RYSTIC_PORT must name a local simulator");
   const origin = "http://127.0.0.1:" + port;
   // Rystic builds links from the request's Host and scheme. Keep the actual TCP destination on
@@ -24,7 +24,9 @@ function simulator(port) {
         const chunks = [];
         for await (const chunk of res) chunks.push(chunk);
         const bytes = Buffer.concat(chunks);
-        resolve(new Response(bytes.length ? bytes : null, { status: res.statusCode, headers: res.headers }));
+        const headers = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+        resolve(new Response(bytes.length ? bytes : null, { status: res.statusCode, headers }));
       } catch (error) { reject(error); }
     });
     req.on("error", reject);

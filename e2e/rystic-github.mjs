@@ -75,7 +75,8 @@ assert.equal(JSON.parse(replay.response.payload).duplicate, true);
 const invalid = await fetch(worker + callback.pathname, {
   method: "POST",
   headers: { "content-type": "application/json", "x-github-event": "check_run", "x-hub-signature-256": "sha256=" + "0".repeat(64) },
-  body: JSON.stringify(payload),
+  body: JSON.stringify({ ...payload, check_run: { ...payload.check_run, id: check.id + 1 } }),
+  signal: AbortSignal.timeout(5000),
 });
 assert.equal(invalid.status, 401);
 

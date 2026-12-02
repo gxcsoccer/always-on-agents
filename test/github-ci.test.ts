@@ -69,6 +69,56 @@ describe("CI for the current pull request head", () => {
     expect(calls.some((path) => path.includes("/actions/"))).toBe(false);
   });
 
+  it("shares run and jobs requests across matrix checks, re-reading the current head outside the cache", async () => {
+    const { get, calls } = fixture();
+    const matrix: Get = async (path) => {
+      if (path.endsWith("/jobs/9")) return { status: 200, body: { ...job, id: 9, head_sha: sha.toUpperCase() } };
+      if (!path.includes("/check-runs")) return get(path);
+      const checks = [run, run, run + "/job/8", run + "/job/9"].map((details_url, i) => ({
+        head_sha: sha.toUpperCase(), status: "completed", name: "matrix-" + i, conclusion: "failure", details_url,
+      }));
+      return { status: 200, body: { total_count: checks.length, check_runs: checks } };
+    };
+    const requested: string[] = [];
+    const actions: Get = (path) => { requested.push(path); return matrix(path); };
+    const result = await ciFacts(matrix, repo, 3, actions);
+    expect(result).toMatchObject({ head_sha: sha, checks: Array.from({ length: 4 }, () => ({ failed_jobs: [{ failed_steps: ["contract"] }] })) });
+    expect(requested).toEqual([root + "/actions/runs/7", root + "/actions/runs/7/jobs?filter=latest&per_page=100", root + "/actions/jobs/8", root + "/actions/jobs/9"]);
+    expect(calls.filter((path) => path === root + "/pulls/3")).toHaveLength(2);
+  });
+
+  it("compares check, run and revalidated head SHAs case-insensitively", async () => {
+    const { get } = fixture({ checkHead: sha.toUpperCase(), runHead: sha.toUpperCase(), nextHead: sha.toUpperCase() });
+    expect(await ciFacts(get, repo, 3)).toMatchObject({ head_sha: sha, checks: [{ failed_jobs: [{ failed_steps: ["contract"] }] }] });
+  });
+
+  it.each([404, 410])("reports a missing PR for %i", async (status) => {
+    expect(await ciFacts(async () => ({ status, body: {} }), repo, 3)).toEqual({ error: "there is no pull request of that number there" });
+  });
+
+  it.each([429, 503, 403])("reports a retryable GitHub response at every read stage (%i)", async (status) => {
+    for (const stage of ["pull", "checks", "run", "jobs", "recheck"]) {
+      const { get } = fixture();
+      let first = true;
+      const sometimesDown: Get = async (path) => {
+        const part = path.includes("/check-runs") ? "checks" : path.includes("/jobs") ? "jobs" : path.includes("/actions/") ? "run" : first ? "pull" : "recheck";
+        first = false;
+        return part === stage ? { status, body: { message: "API rate limit exceeded" } } : get(path);
+      };
+      expect(await ciFacts(sometimesDown, repo, 3), stage).toBe("unreachable");
+    }
+  });
+
+  it("respects a next-page Link even when the reported count fits on this page", async () => {
+    const { get } = fixture();
+    const paged: Get = async (path) => {
+      const result = await get(path);
+      if (result === "unreachable" || !(path.includes("/check-runs") || path.includes("/jobs?"))) return result;
+      return { ...result, link: '<https://api.github.com/page/2>; rel="next"' };
+    };
+    expect(await ciFacts(paged, repo, 3)).toMatchObject({ complete_check_list: false, checks: [{ steps_unavailable: true, failed_jobs: [{ failed_steps: ["contract"] }] }] });
+  });
+
   it("discards evidence when the PR moves during the read", async () => {
     const { get } = fixture({ nextHead: other });
     expect(await ciFacts(get, repo, 3)).toEqual({ error: expect.stringContaining("head changed") });

@@ -11,7 +11,7 @@ import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
 import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
-import { githubTokenFor, linkedNow } from "./github-app";
+import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
@@ -220,11 +220,12 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
 // A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
 // token once, and only if a failed check points to a job. Missing access keeps the check visible.
 function installationJobs(env: Env, tenant: string, repo: string): Get {
-  let reader: Promise<Get | undefined> | undefined;
+  let credential: ReturnType<typeof githubTokenFor> | undefined;
   return async (path) => {
-    reader ??= githubTokenFor(env, tenant, repo, "actions").then((t) => t && getWith(t.token)).catch(() => undefined);
-    const get = await reader;
-    return get ? get(path) : "unreachable";
+    credential ??= githubTokenFor(env, tenant, repo, "actions");
+    const token = await credential.catch(() => "unreachable" as const);
+    if (token === "unreachable") return token;
+    return token ? getWith(token.token)(path) : { status: 403, body: null };
   };
 }
 
@@ -260,8 +261,17 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (identity.kind === "chat-bound") {
     const { link, repository } = identity;
     if (typeof link === "object") {
-      const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read").catch(() => undefined);
-      if (!token) return later("installation token");
+      const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read").catch(() => "unreachable" as const);
+      if (token === "unreachable") return later("installation token");
+      if (!token) {
+        if (asked.what === "ci" && repository.installation) {
+          const allowed = await installationAllows(env, repository.installation);
+          if (allowed && !["read", "write"].includes(allowed.permissions.checks)) {
+            return { error: "This installation needs Checks (read) to list check runs. Ask the installation owner to grant it." };
+          }
+        }
+        return later("installation token");
+      }
       if (reminderOver()) return refuse("delegation over");
       if (asked.what === "reviewers" || asked.what === "ci") {
         const get = getWith(token.token);
@@ -370,7 +380,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; an empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; an empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.

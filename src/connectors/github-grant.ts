@@ -27,7 +27,7 @@ import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-g
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
 import { ciFacts } from "./github-ci";
-import { type Attributed, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
+import { type Attributed, type Get, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
 import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
@@ -1312,7 +1312,20 @@ export class GithubGrant extends DurableObject<Env> {
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
-    const facts = await (asked.what === "ci" ? ciFacts : reviewerFacts)(getWith(held.token), repo, asked.number);
+    const fetchWithToken = getWith(held.token);
+    let refused = false;
+    const get: Get = async (path) => {
+      if (refused) return "unreachable";
+      const answer = await fetchWithToken(path);
+      if (answer !== "unreachable" && answer.status === 401) {
+        refused = true;
+        await this.#refused(held.version);
+        return "unreachable";
+      }
+      return answer;
+    };
+    const facts = await (asked.what === "ci" ? ciFacts : reviewerFacts)(get, repo, asked.number);
+    if (refused) return "unauthorised";
     if (facts === "unreachable") return "unreachable";
     const stored = await this.#load();
     if (!stored?.grant || stored.grant.version !== held.version || stored.grant.account !== sees.account || stored.generation !== sees.generation) return "later";

@@ -20,7 +20,7 @@ const APP_ID = "424242";
 /** The secret the App's deliveries are signed with, in runs through the App. */
 export const APP_WEBHOOK_SECRET = "e2e-app-webhook-secret";
 const ALL_EVENTS = ["issues", "pull_request", "issue_comment"];
-const ALL_PERMISSIONS = { issues: "write", pull_requests: "write", contents: "write", metadata: "read" };
+const ALL_PERMISSIONS = { checks: "read", actions: "read", issues: "write", pull_requests: "write", contents: "write", metadata: "read" };
 /** Where git's own server program is: what serves clones of the stand-in repositories. */
 const GIT_HTTP_BACKEND = join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
 /** The API paths sandbox work may read with a person's own authorisation (as src/workers/sandbox/outbound.ts allows), and the Worker's own checks with it. */
@@ -145,7 +145,8 @@ export async function standins() {
       try {
         const response = await githubTwin.answer(req.method, url, credential, raw_);
         const body = await response.text();
-        res.writeHead(response.status, { "content-type": response.headers.get("content-type") ?? "application/json" });
+        const link = response.headers.get("link");
+        res.writeHead(response.status, { "content-type": response.headers.get("content-type") ?? "application/json", ...(link ? { link } : {}) });
         res.end(body);
       } catch {
         return json(res, { message: "Local GitHub simulator unavailable" }, 502);
