@@ -257,6 +257,8 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只要 #29"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], people: { users: ["bing"], teams: [] } })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只请 @jia"], reposIn, "now", { proposal, handles: ["jia"] })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["只要 #99"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // An item emptied by the handles is not held to the condition: only what is kept is.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "no_reviewer" })], ["只请 @bing，只在还没有 reviewer 时请"], reposIn, "now", { proposal, handles: ["bing"] })).toEqual([expect.objectContaining({ prs: [29], people: { users: ["bing"], teams: [] }, condition: "no_reviewer", item: 2 })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["好"], reposIn, "now", { proposal })).toHaveLength(2);
     // Nothing kept: nothing done.
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: [], teams: [] }] })], ["都不要了"], reposIn, "now", { proposal })).toHaveProperty("why");

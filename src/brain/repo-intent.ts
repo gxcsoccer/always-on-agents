@@ -251,7 +251,9 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
       const capped = keep
         .filter((k) => items.prs.length === 0 || items.prs.includes(proposal[k.item - 1]?.number ?? -1))
         .map((k) => (items.people.length === 0 ? k : { item: k.item, users: k.users.filter((u) => items.people.some((p) => !p.team && p.name === u)), teams: k.teams.filter((t) => items.people.some((p) => p.team && p.name === t)) }));
-      keep.splice(0, keep.length, ...capped);
+      // (An item left with no one is no longer kept: it is not held to anything, and nothing of it is done.)
+      keep.splice(0, keep.length, ...capped.filter((k) => k.users.length + k.teams.length > 0));
+      if (keep.length === 0) return { why: "they kept nothing of the proposal: nothing is to be done" };
       // The one condition that can be kept, written in their reply: held to, item by item; a proposal not under it is redrawn.
       if (items.noReviewer && (each.condition !== "no_reviewer" || keep.some((k) => proposal[k.item - 1]?.condition !== "no_reviewer"))) return { why: "they accept it only for pull requests with no reviewer yet, and the proposal is not so: propose it again under that condition" };
       for (const k of keep) {
