@@ -9,8 +9,9 @@ import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
-import { type Anchor, type Judgement, bindWrites, judgeIntent, judgeWrites, meant } from "./repo-intent";
+import { type Anchor, type Bound, type Judgement, type ProposalItem, bindWrites, judgeIntent, judgeWrites, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
+import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity } from "../connectors/github-read";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
@@ -443,6 +444,17 @@ export class RunTools {
       const at = reminder ? `writes:${run.id}:${reminder.call}` : `writes:${run.id}`;
       const kept = this.#s.meta(at);
       if (kept !== undefined) return JSON.parse(kept) as Writes;
+      const keep = (made: Writes): Writes => {
+        this.#s.transaction(() => {
+          this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", at, JSON.stringify(made));
+          this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `write_try:${run.id}${reminder ? `:${reminder.call}` : ""}`);
+        });
+        return JSON.parse(this.#s.meta(at)!) as Writes;
+      };
+      // A request carried on (after they authorised) goes by what was bound when it was kept, as it was: never judged again,
+      // never wider (design §2 R5). One kept before that was kept with it does nothing in their name: they ask again.
+      const carried = reminder ? undefined : this.#b.requests.continuationOf(run.id);
+      if (carried) return keep((JSON.parse(carried.events) as { writes?: Writes }).writes ?? { why: "what this was to do in their name was not kept with it; ask them to say it again", marks: [] });
       const basis = this.#b.requests.basis(run.id);
       const marks: Mark[] = [];
       for (const event of basis) {
@@ -452,21 +464,49 @@ export class RunTools {
       }
       // (Held as it is judged: the registry told first, so that a message seen here for the first time can be held too.)
       const trying = `write_try:${run.id}${reminder ? `:${reminder.call}` : ""}`;
-      this.#s.setMeta(trying, JSON.stringify({ marks }));
-      toSync(this.#s, marks.map((each) => each.subject));
-      const now = await usable({ repo: "", ref: 0, marks });
-      if (now !== "yes") {
-        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", trying);
-        return now === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
+      const hold = async (all: Mark[]): Promise<"yes" | "no" | "later"> => {
+        this.#s.setMeta(trying, JSON.stringify({ marks: all }));
+        toSync(this.#s, all.map((each) => each.subject));
+        const now = await usable({ repo: "", ref: 0, marks: all });
+        if (now !== "yes") this.#s.sql.exec("DELETE FROM meta WHERE key = ?", trying);
+        return now;
+      };
+      const first = await hold(marks);
+      if (first !== "yes") return first === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
+      // What they replied to directly: to understand them by, and to tie a repository to them by; and a proposal of the
+      // agent's, where the system bound one to that very message for this very person (design §2 R2, R3).
+      const pointed = this.#pointed(basis)[0];
+      const replied = basis.map((each) => JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown }).find((each) => each.replied_directly === true && typeof each.replies_to === "string")?.replies_to as string | undefined;
+      const rows = replied ? this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE said_subject = ? AND session_id = ? AND person = ? ORDER BY seq", replied, run.session_id, acting.person) : [];
+      const proposal = rows.length > 0 ? proposalItems(rows) : undefined;
+      const candidates = (acting.candidates ?? []).map((each) => each.repo);
+      const handles = basis.flatMap((event) => ((JSON.parse(event.data ?? "{}") as { handles?: unknown }).handles as unknown[] | undefined) ?? []).map(String);
+      const own = acting.said.map((each) => each.text);
+      const judged = await judgeWrites(this.#b.env, own, pointed?.text, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined, { candidates, proposal });
+      const bound = bindWrites(judged, own, reposIn, reminder ? "when_it_fires" : "now", { ...(pointed ? { parent: pointed.text } : {}), candidates, ...(proposal ? { proposal } : {}), handles });
+      if (!Array.isArray(bound)) return keep({ why: bound.why, marks });
+      // What else it rests on, as it stands: the message replied to, where a repository or a proposal was taken from it;
+      // and, for a repository taken from their history, the latest of their own messages that wrote it out and still
+      // stands, made good for this write apart from anything read (design §2 R2). Held, and gone by only once the
+      // registry has it.
+      const more: Mark[] = [];
+      if (bound.some((each) => each.by === "parent" || each.by === "proposal")) {
+        const mark = replied ? markNowOf(this.#s, { subject: replied, revision: 0, holder: AS_HEARD }) : undefined;
+        if (!mark) return keep({ why: "the message they replied to was taken back or changed", marks });
+        more.push(mark);
       }
-      const judged = await judgeWrites(this.#b.env, acting.said.map((each) => each.text), this.#pointed(basis)[0]?.text, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined);
-      const bound = bindWrites(judged, acting.said.map((each) => each.text), reposIn, reminder ? "when_it_fires" : "now");
-      const made: Writes = Array.isArray(bound) ? { tuples: bound, marks } : { why: bound.why, marks };
-      this.#s.transaction(() => {
-        this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", at, JSON.stringify(made));
-        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", trying);
-      });
-      return JSON.parse(this.#s.meta(at)!) as Writes;
+      for (const repo of new Set(bound.filter((each) => each.by === "history").map((each) => each.repo))) {
+        const found = acting.candidates?.find((each) => each.repo === repo);
+        const latest = found ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${found.ids.map(() => "?").join(",")}) ORDER BY id DESC`, ...found.ids).map((row) => markNow(this.#s, row)).find((mark): mark is Mark => mark !== undefined) : undefined;
+        if (!latest) return keep({ why: `the message of theirs that wrote out ${repo} was taken back or changed; ask them to write it`, marks });
+        more.push(latest);
+      }
+      if (more.length > 0) {
+        const now = await hold([...marks, ...more]);
+        if (now === "later") return "later";
+        if (now === "no") return keep({ why: "a message this rests on was taken back or changed", marks });
+      }
+      return keep({ tuples: bound.map(({ by: _by, ...tuple }) => tuple), marks: [...marks, ...more] });
     };
     const marksStand = (marks: Mark[]) => marks.every((mark) => standingOfMark(this.#s, mark) === "stands");
     // What a reminder being set is to write in the person's name (RFC #243 §4.1): every repository the model declared,
@@ -481,7 +521,12 @@ export class RunTools {
       for (const act of acts) {
         const bound = got.tuples.filter((each) => each.action === act.action && each.repo === act.repo);
         if (bound.length === 0) return { writesWhy: `their own words do not ask for this on ${act.repo}` };
-        for (const each of bound) writes.push({ ...each, marks: got.marks });
+        // Its GitHub id, frozen as it is set (design §2 R6, of writes only): a name that comes to go to another repository
+        // writes nothing there. One this organisation has not connected: not set.
+        const repository = await repositoryOf(this.#b.env, this.#s.scope().tenant, act.repo);
+        if (repository === "unknown") return { writesLater: true };
+        if (repository === "not_connected") return { writesWhy: `${act.repo} is not a repository this organisation has connected here` };
+        for (const each of bound) writes.push({ ...each, repo_id: each.repo_id ?? repository.id, marks: got.marks });
       }
       return { writes };
     };
@@ -545,6 +590,27 @@ export class RunTools {
       const delegated = delegationOf(this.#s, id);
       return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(delegated && delegated.repos.length > 0 ? { reads: `When it fires it reads ${delegated.repos.join(", ")} with the authorisation of whoever set it, and nothing else; the system has told this chat so itself: do not repeat it.` } : {}) };
     };
+
+    // One item of a proposal (design §2 R3): this run's open proposal (not yet carried by a message), merged by pull
+    // request under the same condition; never more than may be asked at once.
+    const proposeItem = (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }, callId: string): { id: string; items: number } | { error: string } =>
+      this.#s.transaction(() => {
+        // (Named by the call that opened it: the one still open in this run, or a new one.)
+        const id = this.#s.rows<{ id: string }>("SELECT id FROM proposals WHERE run_id = ? AND outbox_id IS NULL LIMIT 1", run.id)[0]?.id ?? `proposal_${callId}`;
+        const same = this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE id = ? AND repo_id = ? AND number = ?", id, item.repo_id, item.number)[0];
+        if (same) {
+          if (same.condition !== item.condition) return { error: `this proposal already has ${item.repo}#${item.number} under another condition: propose it again with one condition for it` };
+          const users = [...new Set([...(JSON.parse(same.users) as string[]), ...item.users])];
+          const teams = [...new Set([...(JSON.parse(same.teams) as string[]), ...item.teams])];
+          if (users.length + teams.length > 10) return { error: `${item.repo}#${item.number} would have more than 10 people and teams to ask in this proposal` };
+          this.#s.sql.exec("UPDATE proposals SET users = ?, teams = ? WHERE id = ? AND seq = ?", JSON.stringify(users), JSON.stringify(teams), id, same.seq);
+        } else {
+          if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM proposals WHERE id = ?", id)[0].n >= 20) return { error: "a proposal has at most 20 pull requests: propose fewer" };
+          const seq = (this.#s.rows<{ n: number | null }>("SELECT MAX(seq) AS n FROM proposals WHERE id = ?", id)[0].n ?? 0) + 1;
+          this.#s.sql.exec("INSERT INTO proposals (id, seq, run_id, session_id, repo, repo_id, number, users, teams, condition, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, seq, run.id, run.session_id, item.repo, item.repo_id, item.number, JSON.stringify(item.users), JSON.stringify(item.teams), item.condition, Date.now());
+        }
+        return { id, items: this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM proposals WHERE id = ?", id)[0].n };
+      });
 
     // What a call that writes (RFC #243) goes by: the tuples it may make, the one batch it is in, and whether what they rest
     // on still stands. By what a timer was given to do, its own; otherwise what the person's own words this time bind.
@@ -665,7 +731,9 @@ export class RunTools {
           const recent = [...relied].map((index) => acting.recentIds[index]).filter((each): each is number => each !== undefined);
           const anchors = anchorsOf();
           // `bound`: the messages the tool said its action rests on. A reply to one of these is about this request.
-          return { said, recent, anchors, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent, ...anchors.map((each) => each.ref)] };
+          // `writes`: what a write it was waiting to make was bound to, kept with it, so that it is carried on as it was (design §2 R5).
+          const writes = this.#s.meta(`writes:${run.id}`);
+          return { said, recent, anchors, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent, ...anchors.map((each) => each.ref)], ...(writes !== undefined ? { writes: JSON.parse(writes) as unknown } : {}) };
         };
         const notAfter = (carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS;
         if (carried && Date.now() > notAfter) {
@@ -713,7 +781,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -845,8 +913,18 @@ export class RunTools {
           if (!waits && !receipt) this.#s.sql.exec("UPDATE outbox SET private = 1 WHERE run_id = ?", run.id);
         }
       },
-      sendMessage: (callId, text, notify = []) => {
+      sendMessage: (callId, text, notify = [], proposal) => {
         const carried = this.#b.requests.continuationOf(run.id);
+        // A message that carries a proposal (design §2 R3): the system adds the proposal's list to it, numbered, and binds the
+        // proposal to this one message, frozen. Only a proposal of this run, not yet carried by another message.
+        let items: ProposalRow[] | undefined;
+        if (proposal !== undefined) {
+          if (carried) throw new Error("a request carried on proposes nothing");
+          items = this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE id = ? AND run_id = ? ORDER BY seq", proposal, run.id);
+          const kept = this.#s.rows<{ id: number }>("SELECT id FROM outbox WHERE idem = ?", `msg:${callId}`)[0];
+          if (items.length === 0 || items.some((each) => each.outbox_id !== null && each.outbox_id !== kept?.id)) throw new Error("there is no such proposal of this run still to be sent; make one with github_request_reviewers (propose: true)");
+          text = `${text}\n${renderProposal(items, text)}`;
+        }
         // How many of those asked for are reminded, and why each other one is not (in general terms, by the words the model gave): so that it can tell the person.
         const told = (reminded: number, why: Record<string, string> = {}) =>
           notify.length === 0 ? { ok: true } : { ok: true, reminded, not_reminded: notify.length - reminded, ...(Object.keys(why).length > 0 ? { why_not: why } : {}) };
@@ -872,6 +950,8 @@ export class RunTools {
               },
               names: () => names,
             });
+            // (The proposal, bound to this very message, as it is kept: frozen from here on.)
+            if (items) this.#s.sql.exec("UPDATE proposals SET outbox_id = (SELECT id FROM outbox WHERE idem = ?) WHERE id = ? AND run_id = ? AND outbox_id IS NULL", `msg:${callId}`, proposal, run.id);
             // (Not where it goes as the conversation's own place: then nobody was looked at at all.)
             if (!checked) why = Object.fromEntries(notify.map((each) => [each, "this message goes to a place other than the conversation's own (where it was asked), and reminds nobody there"]));
             return told(count, why);
@@ -1312,3 +1392,23 @@ export function eligibleSource(reads: Read[], acting: Acting | undefined, toolsO
   return eligible.length === 1 ? eligible[0] : undefined;
 }
 
+
+/** A proposal's item as kept (see schema: proposals). */
+type ProposalRow = { id: string; seq: number; run_id: string; session_id: string; repo: string; repo_id: number; number: number; users: string; teams: string; condition: "none" | "no_reviewer"; outbox_id: number | null; said_subject: string | null; person: string | null; created_at: number };
+
+/** A proposal's items as the person sees them in the message that carries it: numbered, in order. */
+function renderProposal(items: ProposalRow[], lead: string): string {
+  const zh = /[\u4e00-\u9fff]/.test(lead);
+  return items
+    .map((each, at) => {
+      const who = [...(JSON.parse(each.users) as string[]), ...(JSON.parse(each.teams) as string[]).map((team) => `@${team}`)].join(zh ? "、" : ", ");
+      const only = each.condition === "no_reviewer" ? (zh ? "（仅当还没有 reviewer）" : " (only if it has no reviewer yet)") : "";
+      return zh ? `${at + 1}. ${each.repo} #${each.number}：请 ${who} review${only}` : `${at + 1}. ${each.repo} #${each.number}: ask ${who} to review${only}`;
+    })
+    .join("\n");
+}
+
+/** The items of a proposal, as the judgement and the tuples take them. */
+export function proposalItems(rows: ProposalRow[]): ProposalItem[] {
+  return rows.map((each) => ({ repo: each.repo, repo_id: each.repo_id, number: each.number, users: JSON.parse(each.users) as string[], teams: JSON.parse(each.teams) as string[], condition: each.condition }));
+}

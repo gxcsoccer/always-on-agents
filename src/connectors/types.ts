@@ -284,7 +284,7 @@ export function isWaiting(result: unknown): result is Waiting {
  * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
  * model chooses), and at most how many at a time on one pull request.
  */
-export type WriteTuple = { action: "request_reviewers"; repo: string; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number };
+export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer. */ exact?: true };
 
 export interface ConnectorTool {
   name: string;
@@ -428,6 +428,13 @@ export interface ToolContext {
    * from anything read. "later": not to be found out just now; `why`: none may be made, and why (to be said).
    */
   writeTuples?: (action: WriteTuple["action"]) => Promise<WriteTuple[] | "later" | { why: string }>;
+  /**
+   * Records one item of a proposal to ask for reviews in the person's name (docs/design/writes-like-a-colleague.zh-CN.md
+   * §2 R3), writing nothing: merged with one for the same pull request under the same condition, refused where the
+   * conditions differ or it would ask more than may be asked at once. The proposal's id, to be given to send_message.
+   * Only in a run the person's own request started, never in one carried on or after work.
+   */
+  propose?: (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }) => { id: string; items: number } | { error: string };
   /** The one request, or firing, this call is part of: what is asked once per pull request goes by it. */
   batch?: string;
   /** Where what a write comes to is said, frozen as it is asked (a reminder's own place, or the run's): for a late word of it. */

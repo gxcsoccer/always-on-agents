@@ -79,6 +79,8 @@ const NOTICES = {
   timerNoScope: { en: "This reminder was set without saying which repository it reads, so it read none. To have it read one, whoever set it can set it again, writing the repository out.", zh: "这个提醒设置时没有说明要读哪个仓库，到点没有读。要读的话，请设置这个提醒的人重设一次，并写出仓库名。" },
   timerWrites: { en: "Reminder set: when it fires, it asks for reviews {scope} in {repos} with the GitHub authorisation of whoever set it.", zh: "提醒已设：到点用设置人的 GitHub 授权在 {repos} 上{scope}请求 review。" },
   reviewersSettled: { en: "The request for reviews of {url} went through after all: asked {who}. To take it back, say \"撤销 {url}\".", zh: "刚才 {url} 的 review 请求最终已生效：已请求 {who}。要撤回，说“撤销 {url}”。" },
+  timerWritesAgain: { en: "This reminder did not ask for reviews this time: it was set before reminders kept which repository it is to ask in; whoever set it can set it again.", zh: "这次提醒没有请求 review：它设置得较早，没有记下是哪个仓库；请设置人重新设置一次。" },
+  repoReplaced: { en: "This reminder did not ask for reviews this time: the repository going by that name is no longer the one it was set for.", zh: "这次提醒没有请求 review：这个名字对应的仓库已经不是设置提醒时的那一个。" },
   timerNoAccess: { en: "This reminder did not ask for reviews this time: whoever set it may no longer ask for reviews in that repository.", zh: "这次提醒没有请求 review：设置人已经不能在那个仓库请求 review。" },
   timerReviewers: { en: "Asked {who} to review {url} with the GitHub authorisation of whoever set this reminder. To take it back, whoever set it can say \"撤销 {url}\".", zh: "已用设置人的 GitHub 授权在 {url} 请求 {who} review。要撤回，请设置人说“撤销 {url}”。" },
   timerOutOfScope: { en: "This reminder reads only the repositories confirmed when it was set, and what it was to read this time is not one of them.", zh: "这个提醒只读设置时确认过的仓库，这次要读的不在其中。" },
@@ -435,6 +437,8 @@ export class Outbox implements Wakes {
             receipt?.in_reply_to ?? under(JSON.parse(row.target) as Target) ?? null,
             row.run_id,
           );
+          // A proposal this message carries (design §2 R3): bound to the message as delivered, and to whom it answered.
+          this.#s.sql.exec("UPDATE proposals SET said_subject = ?, person = ? WHERE outbox_id = ? AND said_subject IS NULL", receipt?.subject ?? null, this.#answeredFor(row) ?? this.#b.actedFor(row.run_id) ?? null, row.id);
         }
       });
       this.scrub("id = ?", row.id);

@@ -17,7 +17,7 @@ export interface ToolCall {
 export interface ToolHost {
   /** A tool that is not one of the Brain's own: a connector's, if this run may use it. */
   connectorTool(callId: string, name: string, args: Record<string, unknown>): Promise<unknown>;
-  sendMessage(callId: string, text: string, notify?: string[]): unknown;
+  sendMessage(callId: string, text: string, notify?: string[], proposal?: string): unknown;
   sendReview(callId: string, summary: string, commit: string | null, comments: { path: string; line: number; body: string }[]): unknown;
   memoryList(): unknown;
   memoryRead(path: string): unknown;
@@ -121,6 +121,11 @@ export const TOOLS: ToolDefinition[] = [
         items: { type: "string" },
         description:
           "People this message is to remind (they get a notification where the place has such a thing), or null. Each as you see them in this conversation: a person's id, or a name the person who asked wrote with a mention (@name), which may be another bot of the chat. Only the one who asked for the thing, people they named that way, and people who have written to you here can be reminded; anyone else is left out, and you are told how many were. Writing @name or an id in `text` reminds nobody: it is only text. Remind someone when they asked to be told, or the one who asked wanted them told; not otherwise.",
+      },
+      proposal: {
+        type: ["string", "null"],
+        description:
+          "Where this message proposes asking for reviews in the person's name: the proposal id github_request_reviewers (propose: true) gave. The system adds the proposal's list to this message itself, numbered, so that the person can reply to it (\"确认\", \"好\", or narrowing it: \"只要第一个\"); do not write the list yourself. Otherwise null.",
       },
     },
   ),
@@ -281,7 +286,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
   switch (call.name) {
     case "send_message":
       if (a.notify != null && (!Array.isArray(a.notify) || a.notify.length > 20 || a.notify.some((each) => typeof each !== "string" || each.length > 200))) throw new Error("notify is a short list of people, or null");
-      return host.sendMessage(call.call_id, text(a.text, "text", MAX_MESSAGE_TEXT), a.notify == null ? [] : (a.notify as string[]));
+      if (a.proposal != null && (typeof a.proposal !== "string" || a.proposal.length > 200)) throw new Error("proposal is the id github_request_reviewers gave, or null");
+      return host.sendMessage(call.call_id, text(a.text, "text", MAX_MESSAGE_TEXT), a.notify == null ? [] : (a.notify as string[]), a.proposal == null ? undefined : (a.proposal as string));
     case "send_review": {
       if (!Array.isArray(a.comments) || a.comments.length > MAX_REVIEW_COMMENTS) throw new Error(`comments must be a list of at most ${MAX_REVIEW_COMMENTS}`);
       const comments = a.comments.map((c: Record<string, unknown>, i: number) => ({
