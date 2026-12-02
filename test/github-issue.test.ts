@@ -6448,6 +6448,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 2 }])).toEqual({ recorded: [subject], recalled: [subject] });
   });
 
+  it("folds rows from before into floors once, not at every start (Codex's review of ca97c8b, P3)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_fold" });
+    const subject = "feishu:message:om_fold";
+    const counted = (state: DurableObjectState) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM message_holders WHERE scope = ? AND present = 0", scope).toArray()[0].n;
+    const start = (instance: any, state: DurableObjectState) => new instance.constructor(state, env);
+    await runInDurableObject(registry(), async (instance: any, state: DurableObjectState) => {
+      // A row from before (as the deployed version wrote it): folded at the first start after.
+      state.storage.sql.exec("DELETE FROM registry_once WHERE name = 'holders_floor_fold'");
+      state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, 7, 1)", subject, scope);
+      start(instance, state);
+      expect(counted(state)).toBe(0);
+      expect(state.storage.sql.exec("SELECT seq FROM message_holders_floor WHERE scope = ?", scope).toArray()).toEqual([{ seq: 7 }]);
+      // Started again: not looked at again (a row like that is not left by anything now; one put here stays).
+      state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, 9, 1)", subject, scope);
+      start(instance, state);
+      expect(counted(state)).toBe(1);
+      state.storage.sql.exec("DELETE FROM message_holders WHERE scope = ?", scope);
+    });
+  });
+
   it("never lets an older word that a conversation holds a message undo a newer one that it does not, however late it comes (Codex's review of adcd529, 2)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_floor" });
     const subject = "feishu:message:om_floor";
