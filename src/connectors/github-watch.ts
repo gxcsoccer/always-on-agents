@@ -520,13 +520,32 @@ async function personHere(env: Env, tenant: string, dest: Dest, tenantKey: strin
 export type Decision = { version: number; facts_only: boolean; text: string; remind: string[]; covers: string[]; root: string | null; words: Record<string, string> };
 
 /**
- * Whether some words link to a repository's issue or pull request by its number: GitHub's own address of it
- * (github.com, or www., with or without the scheme), standing on its own (not inside another address, as a mirror's
- * path or a query's value), and of that very number (not one with more to it, like 12-notes or 120).
+ * Whether some words link to a repository's issue or pull request by its number. Each address standing on its own is
+ * taken out of the words first (between spaces and the like, with brackets and closing marks around it taken off, and
+ * at most a short label before it, as "PR:"); then it is read as an address: GitHub's own site (github.com or
+ * www.github.com, over http or https, no port, no one's name in it), and the path that repository's issues or pulls
+ * and that number, whole, as a step of the path (not 12.html, 12-notes or 120). An address found inside another one
+ * (a mirror's path, a query's value) is that other address, and is not one.
  */
 export function linksTo(text: string, repo: string, number: number): boolean {
-  const name = repo.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-  return new RegExp(`(?:^|[^\\w./:?=&%#@+~-])(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/${name}\\/(?:issues|pull)\\/${number}(?![\\w-])`, "i").test(text);
+  const [owner, name] = repo.toLowerCase().split("/");
+  for (const piece of text.split(/[\s,，。；、！？《》「」【】（）"'`]+/)) {
+    const at = piece.search(/https?:\/\/|(?:www\.)?github\.com\//i);
+    if (at < 0) continue;
+    // (Before the address, only a label of letters, as "PR:", or brackets: nothing an address is made of.)
+    if (!/^[^\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]*[:：]?[(<[{]*$/.test(piece.slice(0, at))) continue;
+    const bare = piece.slice(at).replace(/[)\]}>.:;!?]+$/, "");
+    let url: URL;
+    try {
+      url = new URL(/^https?:\/\//i.test(bare) ? bare : `https://${bare}`);
+    } catch {
+      continue;
+    }
+    if (!["http:", "https:"].includes(url.protocol) || !["github.com", "www.github.com"].includes(url.hostname) || url.port !== "" || url.username !== "" || url.password !== "") continue;
+    const path = url.pathname.split("/").filter((each) => each !== "");
+    if (path.length >= 4 && path[0].toLowerCase() === owner && path[1].toLowerCase() === name && (path[2] === "issues" || path[2] === "pull") && path[3] === String(number)) return true;
+  }
+  return false;
 }
 
 /** A short mark of some words, to know them again (not to keep them). */
