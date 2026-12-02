@@ -391,6 +391,9 @@ export class BrainAgent extends DurableObject<Env> {
     }
     // Also on a duplicate: the first delivery may have been stored without its wake-up being scheduled.
     // Not for one that was dropped as it was taken in (see InboundEvent.supersedes): there is nothing of it to wake up for.
+    // Someone's words while the run here waits only for the day's budget: it is looked at again now (a limit may have
+    // been raised), and they are not left until tomorrow behind it.
+    if (inserted && event.kind === "message" && principal.kind === "human" && this.#runner.unparkForBudget()) await this.#wakeBy(Date.now());
     if (this.#store.rows("SELECT 1 FROM inbox WHERE source = ? AND source_id = ? AND status = 'dropped' LIMIT 1", event.source, event.source_id).length === 0) await this.#wakeBy(Date.now() + BATCH_WINDOW_MS);
     return { accepted: true, duplicate: !inserted };
   }
