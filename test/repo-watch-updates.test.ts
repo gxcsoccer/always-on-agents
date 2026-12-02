@@ -38,6 +38,10 @@ const world = {
   appEvents: [] as string[],
   installEvents: [] as string[],
 };
+/** A thread root the chat service says was withdrawn: a reply under it is refused. */
+let missingRoot = "";
+/** What GitHub says acme/site (701) is called now. */
+let siteName = "acme/site";
 const ALL_EVENTS = ["issues", "pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"];
 
 const registry = () => (env as any).REGISTRY.getByName("global");
@@ -53,6 +57,7 @@ function install() {
   world.decisions.length = 0;
   world.asked.length = 0;
   world.busy = false;
+  siteName = "acme/site";
   world.appEvents = [...ALL_EVENTS];
   world.installEvents = [...ALL_EVENTS];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -77,6 +82,7 @@ function install() {
       if (url.pathname.endsWith("/im/v1/messages") || reply) {
         const content = JSON.parse(body.content);
         if (world.busy) return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
+        if (reply && reply[1] === missingRoot) return Response.json({ code: 230011, msg: "Message withdrawn" });
         const parts = body.msg_type === "post" ? content.zh_cn.content.flat() : [];
         const text = body.msg_type === "post" ? parts.map((each: any) => each.text ?? "").join("") : String(content.text ?? "");
         const mentions = body.msg_type === "post" ? parts.filter((each: any) => each.tag === "at").map((each: any) => each.user_id) : [...text.matchAll(/<at user_id="([^"]+)">/g)].map((each) => each[1]);
@@ -98,7 +104,7 @@ function install() {
     if (asApp && /^\/repos\/acme\/site\/installation$/.test(url.pathname)) return Response.json({ id: Number(INSTALLATION), account: { id: 7, login: "acme", type: "Organization" } });
     if (url.pathname === "/repos/solo/hooked" || url.pathname === "/repositories/702") return Response.json({ id: 702, full_name: "solo/hooked", private: false, visibility: "public", owner: { id: 9 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
     if (asApp && /^\/repos\/solo\/hooked\/installation$/.test(url.pathname)) return Response.json({ message: "Not Found" }, { status: 404 });
-    if (url.pathname === "/repos/acme/site" || url.pathname === "/repositories/701") return Response.json({ id: 701, full_name: "acme/site", private: false, visibility: "public", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
+    if (url.pathname === "/repos/acme/site" || url.pathname === "/repositories/701") return Response.json({ id: 701, full_name: siteName, private: false, visibility: "public", owner: { id: 7 }, created_at: iso(Date.now() - 400 * 24 * HOUR) });
     const thing = /^\/repositories\/701\/(issues|pulls)\/(\d+)$/.exec(url.pathname);
     if (thing) {
       const found = world.things.get(Number(thing[2]));
@@ -246,7 +252,7 @@ describe("updates said in a chat that watches the repository", () => {
     const chat = newChat();
     expect((await watch(chat)).ok).toBe(true);
     const rows = await registry().repoWatches(TENANT, chat);
-    expect(rows.map((each: any) => `${each.kind}:${each.status}`).sort()).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
+    expect(rows.map((each: any) => `${each.kind}:${each.status}`).sort()).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.line:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
     expect(await registry().updateStands(TENANT, chat, 701, "pr.comment", Date.now() + 1000)).toBe(true);
   });
 
@@ -320,7 +326,7 @@ describe("updates said in a chat that watches the repository", () => {
     await registry().repoWatches(TENANT, chat);
     const { watchListOf } = await import("../src/connectors/github-watch");
     const list = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
-    expect("say" in list && list.say).toContain("更新：评论、review 请求、review");
+    expect("say" in list && list.say).toContain("更新：评论、行内评论、review 请求、review");
     await watch(chat, []);
     const none = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
     expect("say" in none && none.say).toContain("更新：不提醒");
@@ -490,7 +496,7 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     const chat = newChat();
     const set = await watch(chat);
     expect(set.ok).toBe(true);
-    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.line:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
     await settle(chat);
     const said = textsTo(chat).map((each) => each.text).join("\n");
     expect(said).toMatch(/Issue comment/);
@@ -513,7 +519,7 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     world.installEvents = [...ALL_EVENTS];
     await signed("installation", { action: "new_permissions_accepted", installation: { id: Number(INSTALLATION) }, sender: sender() });
     await settle(chat);
-    expect(await setRows(chat)).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.line:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
     expect(textsTo(chat).some((each) => /已开始关注/.test(each.text) && /评论/.test(each.text))).toBe(true);
     const { made, opened } = thing("issue");
     await signed(opened.event, opened.payload);
@@ -535,7 +541,7 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("DELETE FROM watch_updates_chosen WHERE chat = ?", chat));
     await registry().giveUpdatesTo(TENANT, chat);
     await settle(chat);
-    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.line:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
     expect(textsTo(chat).some((each) => /Issue comment/.test(each.text))).toBe(true);
   });
 });
@@ -700,5 +706,175 @@ describe("before each attempt, every update a message tells of is looked at agai
     const list = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
     // (Review requests reach here by pull_request; reviews, by pull_request_review, do not: listed as they are.)
     expect("say" in list && list.say).toContain("更新：评论、状态变化、review 请求）");
+  });
+});
+
+// Codex's second round on 6ee0c26 (its review 6145005389), as it wrote them.
+describe("Codex's second review: receipts, leases, a withdrawn root, the user's choice, line comments, a weekend at the hand-off", () => {
+  it("records only summarized events when one category was disabled before the receipt", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made } = thing("pr");
+    await runInDurableObject(brainOf(chat), async (o, state) => {
+      await o.inspect();
+      for (let i=0; i<WATCH_UPDATE_SINGLES; i++)
+        state.storage.sql.exec("INSERT INTO watch_sent (idem,hour,repo_id,kind) VALUES (?,?,701,'update')", "before"+i, Math.floor(Date.now()/HOUR));
+    });
+    world.decisions.push({send:true,text:"评论和请求",remind:[],covers:["e1","e2"]});
+    await signed("issue_comment", commented(made).payload);
+    await signed("pull_request", reviewRequested(made,{id:21,login:"carol"}));
+    await settle(chat);
+    await watch(chat, ["comment"]);
+    await runInDurableObject(brainOf(chat), async(_o,state) => state.storage.sql.exec("UPDATE watch_update_pending SET aside_at = aside_at - 3600000"));
+    await settle(chat);
+    expect(world.sent.map(row=>row.text).join(" ")).toContain("评论 1");
+    expect((await told(chat)).filter(row=>row.message_ref)).toHaveLength(1);
+  });
+
+  it("schedules a wake at the remaining judgment lease in a quiet group", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const {made}=thing("issue");
+    await signed("issue_comment", commented(made).payload);
+    await runDurableObjectAlarm(registry());
+    const until = Date.now()+240000;
+    const next=await runInDurableObject(brainOf(chat), async(o,state) => {
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_events").one().n).toBe(1);
+      state.storage.sql.exec("UPDATE watch_events SET status='judging',next_at=?",until);
+      await state.storage.deleteAlarm();
+      await o.alarm();
+      return await state.storage.getAlarm();
+    });
+    expect(next).not.toBeNull();
+    expect(next!).toBeLessThanOrEqual(until+1000);
+  });
+
+  it("makes a new root for the next public update after a definitively withdrawn root", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event,opened.payload);
+    await settle(chat);
+    missingRoot="om_1";
+    try {
+      for(let i=0;i<2;i++) {
+        world.decisions.push({send:true,text:"新进展",remind:[],covers:["e1"]});
+        await signed("issue_comment",commented(made).payload);
+        await settle(chat);
+      }
+      expect(world.sent.length).toBeGreaterThan(1);
+    } finally { missingRoot=""; }
+  });
+
+  it("keeps the user's choice when it arrives during background migration lookups", async () => {
+    const chat = newChat();
+    await watch(chat, []);
+    await runInDurableObject(registry(), async(_o,state) => state.storage.sql.exec("DELETE FROM watch_updates_chosen WHERE chat=?", chat));
+    const { giveUpdates }=await import("../src/connectors/github-watch");
+    const original=globalThis.fetch;
+    let announce!:()=>void;
+    let release!:()=>void;
+    const paused=new Promise<void>(r=>announce=r);
+    const resume=new Promise<void>(r=>release=r);
+    let stopOnce=true;
+    vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+      if(stopOnce){stopOnce=false; announce(); await resume;}
+      return original(...args);
+    });
+    const running=giveUpdates(env as any,TENANT,chat);
+    await paused;
+    try { await watch(chat,[]); } finally { release(); }
+    expect(await running).toBe(true);
+    expect((await registry().repoWatches(TENANT,chat)).map((r:any)=>r.kind).sort()).toEqual(["issue","pr"]);
+  });
+
+  it("accepts a line comment when the installation subscribes to line comments only among PR comment events", async()=>{
+    world.installEvents=world.appEvents=["issues","pull_request","pull_request_review_comment"];
+    const chat=newChat();
+    await watch(chat);
+    const {made}=thing("pr");
+    const comment=commented(made);
+    world.decisions.push({send:true,text:"一条行内评论",remind:[],covers:["e1"]});
+    await signed("pull_request_review_comment",{...comment.payload,pull_request:{number:made.number}});
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+  });
+
+  it("delivers an already accepted Friday update if its first group handoff is Monday morning",async()=>{
+    const clock=vi.spyOn(Date,"now");
+    try {
+      clock.mockReturnValue(Date.parse("2026-12-04T10:00:00Z"));
+      await registry().setWatchHours(TENANT,{zone:"Asia/Shanghai",days:[1,2,3,4,5],from:9,to:19});
+      const chat=newChat();
+      await watch(chat);
+      const {made}=thing("issue");
+      clock.mockReturnValue(Date.parse("2026-12-04T12:00:00Z"));
+      await signed("issue_comment",commented(made).payload);
+      const kept=await runInDurableObject(registry(),async(_o,state)=>state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_intake WHERE done=0 AND what='update'").one().n);
+      expect(kept).toBe(1);
+      clock.mockReturnValue(Date.parse("2026-12-07T01:00:00Z"));
+      world.decisions.push({send:true,text:"更新",remind:[],covers:["e1"]});
+      await settle(chat);
+      expect(decisions()).toHaveLength(1);
+      expect(world.sent).toHaveLength(1);
+    } finally {clock.mockRestore();}
+  });
+});
+
+describe("a decision is kept whole and never mended (§10.1 c)", () => {
+  async function queued(chat: string, text: string, body = "原来的评论") {
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: true, text, remind: [], covers: ["e1"] });
+    world.busy = true;
+    const comment = commented(made, body, sender("bob", 12), Date.now() + 1000);
+    await signed("issue_comment", comment.payload);
+    await settle(chat);
+    return { made, id: comment.id };
+  }
+  const release = async (chat: string) => {
+    world.busy = false;
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+  };
+
+  it("says only the facts where a comment it was made from was edited since", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { id } = await queued(chat, "模型的措辞：bob 说的是 A");
+    world.comments.get(id)!.body = "改过的评论：其实是 B";
+    await release(chat);
+    const said = world.sent.filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    expect(said[0].text).not.toContain("模型的措辞");
+    expect(said[0].text).toContain("bob 评论了");
+  });
+
+  it("makes the link from the repository's name as it is when it goes", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made } = await queued(chat, "一条评论");
+    siteName = "acme/site-two";
+    await release(chat);
+    const said = world.sent.filter((each) => each.reply)[0].text;
+    expect(said).toContain(`https://github.com/acme/site-two/issues/${made.number}`);
+    expect(said).not.toContain(`https://github.com/acme/site/issues/`);
+  });
+
+  it("keeps a decision made of the facts once it was made, on every later attempt, even where what changed changes back", async () => {
+    const chat = newChat();
+    await watch(chat);
+    await queued(chat, "模型的措辞：一条评论");
+    // Comments turned off: on the next attempt (still refused) the decision is made anew, of the facts.
+    await watch(chat, ["state", "review"]);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+    const after = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ item: string }>("SELECT item FROM watch_out WHERE kind = 'update'").toArray());
+    // (Nothing it told of still stands: there is nothing left to say, and nothing is kept.)
+    expect(after).toHaveLength(0);
+    await watch(chat, ["comment", "state", "review"]);
+    await release(chat);
+    expect(world.sent.filter((each) => each.text.includes("模型的措辞"))).toHaveLength(0);
   });
 });

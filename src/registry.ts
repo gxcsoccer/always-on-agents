@@ -10,7 +10,7 @@ import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
 import { giveBack, openForVisit } from "./connectors/link-token";
 import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits";
-import { DEFAULT_WORK_HOURS, type WorkHours, validHours } from "./watch-hours";
+import { DEFAULT_WORK_HOURS, type WorkHours, dueBy, validHours } from "./watch-hours";
 
 /** Which Doubao app a chat app's people are served with, and how a person is known to be the same on both sides. */
 export interface DoubaoApp {
@@ -1265,7 +1265,7 @@ export class Registry extends DurableObject<Env> {
    * call it was asked in; the same call made again changes no wait's end. Every repository with a kind watched or
    * waiting counts among those a chat may watch. In one step with what is to be said of it.
    */
-  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string, keep = false): Promise<"full" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
+  async watchRepo(tenant: string, chat: string, dest: { connector: string; app_id: string; tenant_key: string | null }, repo: { id: number; name: string }, reach: Partial<Record<WatchKind, WatchReach>>, by: string, call?: string, keep = false, ifUnchosen = false): Promise<"full" | "chosen" | Partial<Record<WatchKind, "active" | "started" | "waiting">>> {
     this.#requireTenant(tenant);
     const kinds = Object.keys(reach) as WatchKind[];
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(chat)) throw new Error("chat must be a chat id");
@@ -1276,6 +1276,8 @@ export class Registry extends DurableObject<Env> {
       const now = Date.now();
       sql.exec("DELETE FROM watch_calls WHERE at < ?", now - WATCH_WAIT_MS);
       const again = call !== undefined && sql.exec("SELECT 1 FROM watch_calls WHERE tenant = ? AND chat = ? AND call = ?", tenant, chat, call).toArray().length > 0;
+      // (Written by the background only where nobody chose since it looked: compared, then written, in this one step.)
+      if (ifUnchosen && sql.exec("SELECT 1 FROM watch_updates_chosen WHERE tenant = ? AND chat = ? AND repo_id = ?", tenant, chat, repo.id).toArray().length > 0) return "chosen" as const;
       const others = sql.exec<{ n: number }>("SELECT COUNT(DISTINCT repo_id) AS n FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND status IN ('active', 'waiting') AND repo_id != ?", tenant, chat, repo.id).one().n;
       if (others >= MAX_WATCHED_REPOS) return "full" as const;
       // (Only a call that set something is kept as made.)
@@ -1730,7 +1732,7 @@ export class Registry extends DurableObject<Env> {
    */
   async takeUpdate(tenant: string, update: { repo_id: number; watch: WatchKind; event_key: string; at: number }, whole: Record<string, unknown>): Promise<void> {
     const now = Date.now();
-    if (now - update.at > WATCH_DEADLINE_MS || !WATCH_KINDS.includes(update.watch) || !update.watch.includes(".")) return;
+    if (!WATCH_KINDS.includes(update.watch) || !update.watch.includes(".") || now > dueBy(update.at, await this.watchHours(tenant))) return;
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at, what) VALUES (?, ?, ?, ?, ?, 'update')", `${tenant}:${update.repo_id}:u:${update.event_key}`, tenant, update.repo_id, JSON.stringify(whole), now);
     await this.#seeTo(now);
   }
@@ -1828,7 +1830,9 @@ export class Registry extends DurableObject<Env> {
       // (Past its day, nothing of it is said: not handed on.)
       const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
       const to = dest ? { connector: dest.connector, app_id: dest.app_id, chat: due.chat } : undefined;
-      const handed = !to || now - due.received_at > WATCH_DEADLINE_MS ? true : await (due.what === "update" ? brain.watchUpdate(to, { ...JSON.parse(due.opened), received_at: due.received_at }) : brain.watchOpened(to, { ...JSON.parse(due.opened), received_at: due.received_at })).then(() => true, () => false);
+      // (Past its time, nothing of it is said: not handed on. An update's time is its working day, as at every step: see dueBy.)
+      const pastDue = due.what === "update" ? now > dueBy(due.received_at, await this.watchHours(due.tenant)) : now - due.received_at > WATCH_DEADLINE_MS;
+      const handed = !to || pastDue ? true : await (due.what === "update" ? brain.watchUpdate(to, { ...JSON.parse(due.opened), received_at: due.received_at }) : brain.watchOpened(to, { ...JSON.parse(due.opened), received_at: due.received_at })).then(() => true, () => false);
       if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
       else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
     }
@@ -2132,13 +2136,13 @@ export const WATCH_ASPECTS: WatchAspect[] = ["comment", "state", "review"];
  * What a chat may watch of a repository, each a watch of its own: what is opened, of each base kind, and each kind of
  * update of it (a pull request's reviews only: an issue has none).
  */
-export type WatchKind = BaseKind | "issue.comment" | "issue.state" | "pr.comment" | "pr.state" | "pr.request" | "pr.review";
-export const WATCH_KINDS: WatchKind[] = ["issue", "pr", "issue.comment", "issue.state", "pr.comment", "pr.state", "pr.request", "pr.review"];
+export type WatchKind = BaseKind | "issue.comment" | "issue.state" | "pr.comment" | "pr.line" | "pr.state" | "pr.request" | "pr.review";
+export const WATCH_KINDS: WatchKind[] = ["issue", "pr", "issue.comment", "issue.state", "pr.comment", "pr.line", "pr.state", "pr.request", "pr.review"];
 /**
  * Which aspect a kind of update is of: review requests (brought by pull_request) and reviews (by pull_request_review)
  * are two kinds, each gated by its own event, of the one aspect a person turns on or off.
  */
-export const aspectOf = (kind: WatchKind): WatchAspect | undefined => (kind.includes(".") ? (kind.endsWith(".request") ? "review" : (kind.split(".")[1] as WatchAspect)) : undefined);
+export const aspectOf = (kind: WatchKind): WatchAspect | undefined => (kind.includes(".") ? (kind.endsWith(".request") ? "review" : kind.endsWith(".line") ? "comment" : (kind.split(".")[1] as WatchAspect)) : undefined);
 /** The kinds of update of the base kinds watched, of the aspects asked for. */
 export const updateKinds = (bases: BaseKind[], aspects: WatchAspect[]): WatchKind[] => WATCH_KINDS.filter((each) => each.includes(".") && bases.includes(each.split(".")[0] as BaseKind) && aspects.includes(aspectOf(each)!));
 /** One kind of what is opened in a repository, as a chat watches it. */

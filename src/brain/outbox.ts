@@ -92,6 +92,8 @@ export interface OutboxHost {
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
   /** One of those reached the chat: called in the step that keeps it sent (see Watch.sent). */
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
+  /** One of those given up on: called in the step that gives it up (see Watch.failed). */
+  watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
 
 /**
@@ -467,7 +469,11 @@ export class Outbox implements Wakes {
       // Given up on: where the system has a horizon for repeats and an attempt may have arrived,
       // that is what is recorded, not that it failed. Approval questions keep their own reckoning.
       const gaveUp = uncertain && window !== undefined ? "unverified" : "dead";
-      this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id);
+      this.#s.transaction(() => {
+        this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id);
+        // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
+        if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
+      });
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
       // A way in given up on: where it was put somewhere else than the request was made, that place is told it did not get there.

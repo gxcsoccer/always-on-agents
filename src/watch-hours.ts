@@ -56,3 +56,10 @@ export function nextWithin(at: number, hours: WorkHours): number {
   }
   return at + 8 * 24 * 3_600_000;
 }
+
+/**
+ * Until when something that came at `receivedAt` may still be said (RFC #231 §10.1 b): a day of its own, counted from
+ * the first working hours after it came, so that what comes on a Friday evening is still due on Monday morning. The one
+ * rule every step holds an update to: taking it in, handing it on, judging it, sending it, and summing it up.
+ */
+export const dueBy = (receivedAt: number, hours: WorkHours): number => nextWithin(receivedAt, hours) + 24 * 3_600_000;

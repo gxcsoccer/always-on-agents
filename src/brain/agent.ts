@@ -212,6 +212,7 @@ export class BrainAgent extends DurableObject<Env> {
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
+      watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
         return brain.#requests;

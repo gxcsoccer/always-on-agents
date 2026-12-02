@@ -10,11 +10,11 @@
  * the end of the hour it was set aside in. So an hour has at most WATCH_SINGLES words of one thing each and one
  * summary for each repository, however much arrives at once and however late.
  */
-import { type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf } from "../connectors/github-watch";
+import { type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
 import type { Env } from "../env";
 import { structured } from "../model/openai";
 import { type BaseKind, type WatchAspect, type WatchKind, type WatchNotice, registry } from "../registry";
-import { DEFAULT_WORK_HOURS, type WorkHours, nextWithin, withinHours } from "../watch-hours";
+import { DEFAULT_WORK_HOURS, type WorkHours, dueBy, nextWithin, withinHours } from "../watch-hours";
 import type { BrainStore, Row, Wakes } from "./store";
 
 const HOUR = 3_600_000;
@@ -143,9 +143,10 @@ export class Watch implements Wakes {
   /** Something an update was told from was taken back on GitHub: what is still to be said of it is said from its facts alone. */
   materialGone(ref: string): void {
     for (const out of this.#s.rows<{ idem: string; item: string }>("SELECT idem, item FROM watch_out WHERE kind = 'update'")) {
-      const kept = JSON.parse(out.item) as { facts: UpdateFacts; gone?: string[] };
-      if (!kept.facts.materials.includes(ref)) continue;
-      this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ ...kept, gone: [...new Set([...(kept.gone ?? []), ref])] }), out.idem);
+      const kept = JSON.parse(out.item) as { decision: Decision };
+      if (!(ref in kept.decision.words)) continue;
+      // (Not that decision any more: one of the facts alone, in its place, whole.)
+      this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ ...kept, decision: factsOnly(kept.decision, kept.decision.covers, kept.decision.root) }), out.idem);
     }
   }
 
@@ -213,7 +214,7 @@ export class Watch implements Wakes {
     const rows = this.#s.rows<{ event_key: string; item: string; dest: string; received_at: number }>("SELECT event_key, item, dest, received_at FROM watch_events WHERE status = 'pending' AND repo_id = ? AND number = ? ORDER BY received_at LIMIT ?", repoId, number, WATCH_BATCH_MAX);
     // (Past its day, nothing of it is judged: let go for good. Its day counts from the first working hours after it came,
     // so what came on a Friday evening is still to be judged on Monday morning.)
-    const due = rows.filter((each) => now - nextWithin(each.received_at, hours) <= 24 * HOUR);
+    const due = rows.filter((each) => now <= dueBy(each.received_at, hours));
     for (const each of rows) if (!due.includes(each)) this.#judged(each.event_key, null);
     if (due.length === 0) return;
     const keys = due.map((each) => each.event_key);
@@ -282,9 +283,12 @@ export class Watch implements Wakes {
       // (What it judged needed nothing is judged; what it tells of waits to be told until the message says it arrived.)
       still.forEach((each, i) => (told.includes(`e${i + 1}`) ? null : this.#judged(each.event_key, null)));
       const idem = `watch-update:${dest.chat}:${repoId}:${number}:${crypto.randomUUID()}`;
-      this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'update', ?, ?)", idem, JSON.stringify({ repo_id: repoId, number, facts, updates: still, text: decision.text, remind, covers: told }), JSON.stringify(dest));
+      // (Kept whole: the words, whom to remind, what it tells of, the root it was made under, and a mark of each comment's words.)
+      const words = Object.fromEntries(facts.events.flatMap((each, i) => (still[i]?.material && each.words !== undefined && facts.materials.includes(still[i].material!) ? [[still[i].material!, wordsMark(each.words)]] : [])));
+      const made: Decision = { version: 1, facts_only: false, text: decision.text, remind, covers: told, root: this.#root(repoId, number), words };
+      this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'update', ?, ?)", idem, JSON.stringify({ repo_id: repoId, number, facts, updates: still, decision: made }), JSON.stringify(dest));
       this.#s.sql.exec(`UPDATE watch_events SET status = 'queued' WHERE event_key IN (${stillKeys.map(() => "?").join(", ")})`, ...stillKeys);
-      this.#b.enqueue(idem, this.#session(), "…", this.#targetFor(dest, repoId, number));
+      this.#b.enqueue(idem, this.#session(), "…", this.#targetFor(dest, made.root));
     });
   }
 
@@ -293,11 +297,16 @@ export class Watch implements Wakes {
     this.#count(why, keys.length);
   }
 
-  /** Where to say something of a thing: under its first message here while that is fresh, else in the chat. */
-  #targetFor(dest: Dest, repoId: number, number: number): string {
+  /** A thing's first message here, while it is fresh: what later ones reply under. */
+  #root(repoId: number, number: number): string | null {
     const root = this.#s.rows<{ message_id: string; at: number }>("SELECT message_id, at FROM watch_roots WHERE repo_id = ? AND number = ?", repoId, number)[0];
-    if (!root || Date.now() - root.at > ROOT_MS) return targetOf(dest);
-    return JSON.stringify({ connector: dest.connector, address: { app_id: dest.app_id, chat_id: dest.chat, message_id: root.message_id, thread: "1" } });
+    return root && Date.now() - root.at <= ROOT_MS ? root.message_id : null;
+  }
+
+  /** Where to say something of a thing: in the thread of its first message here, else in the chat (where it becomes the first). */
+  #targetFor(dest: Dest, root: string | null): string {
+    if (!root) return targetOf(dest);
+    return JSON.stringify({ connector: dest.connector, address: { app_id: dest.app_id, chat_id: dest.chat, message_id: root, thread: "1" } });
   }
 
   /**
@@ -308,14 +317,38 @@ export class Watch implements Wakes {
     const out = this.#s.rows<{ kind: string; item: string }>("SELECT kind, item FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return;
     const message = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt?.subject ?? "")?.[1];
-    const item = JSON.parse(out.item) as { repo_id?: number; number?: number; updates?: Update[]; covers?: string[] };
+    const item = JSON.parse(out.item) as { repo_id?: number; number?: number; updates?: Update[]; decision?: Decision; counted?: string[] };
     if ((out.kind === "one" || out.kind === "update") && message && item.repo_id !== undefined && item.number !== undefined) {
       this.#s.sql.exec("INSERT INTO watch_roots (repo_id, number, message_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, number) DO UPDATE SET message_id = excluded.message_id, at = excluded.at WHERE watch_roots.at < ?", item.repo_id, item.number, message, Date.now(), Date.now() - ROOT_MS);
     }
-    if (out.kind === "update") (item.updates ?? []).forEach((each, i) => (item.covers ?? []).includes(`e${i + 1}`) && this.#judged(each.event_key, String(row.idem)));
-    // (A summary of updates tells, as it arrives, of each it counts.)
-    if (out.kind === "update-summary") for (const each of (item as { items?: { key?: string }[] }).items ?? []) if (each.key) this.#judged(each.key, String(row.idem));
+    if (out.kind === "update") (item.updates ?? []).forEach((each, i) => (item.decision?.covers ?? []).includes(`e${i + 1}`) && this.#judged(each.event_key, String(row.idem)));
+    // (A summary of updates tells, as it arrives, of each it counted when it was let go; the rest are judged, not told by it.)
+    if (out.kind === "update-summary") for (const each of (item as { items?: { key?: string }[] }).items ?? []) if (each.key) this.#judged(each.key, (item.counted ?? []).includes(each.key) ? String(row.idem) : null);
     this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
+  }
+
+  /**
+   * One of these the outbox gave up on (called in its step): what it would have told is judged, told where it may have
+   * arrived. Where the thread it was to go in is gone, that root is let go, and what still stands is said in the chat,
+   * of its facts alone, as a new decision: it becomes the thing's first message there (RFC #231 §10.1 g).
+   */
+  failed(row: Row, how: "gone" | "dead" | "unverified"): void {
+    const out = this.#s.rows<{ kind: string; item: string; dest: string }>("SELECT kind, item, dest FROM watch_out WHERE idem = ?", row.idem)[0];
+    if (!out) return;
+    this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
+    const ref = how === "unverified" ? String(row.idem) : null;
+    if (out.kind === "update-summary") return void ((JSON.parse(out.item) as { items?: { key?: string }[] }).items ?? []).forEach((each) => each.key && this.#judged(each.key, ref));
+    if (out.kind !== "update") return;
+    const kept = JSON.parse(out.item) as { repo_id: number; number: number; facts: UpdateFacts; updates: Update[]; decision: Decision };
+    const root = (JSON.parse(String(row.target)) as { address?: { message_id?: string } }).address?.message_id;
+    if (how === "gone" && root) {
+      this.#s.sql.exec("DELETE FROM watch_roots WHERE repo_id = ? AND number = ? AND message_id = ?", kept.repo_id, kept.number, root);
+      const idem = `${String(row.idem)}~${kept.decision.version + 1}`;
+      this.#s.sql.exec("INSERT OR IGNORE INTO watch_out (idem, kind, item, dest) VALUES (?, 'update', ?, ?)", idem, JSON.stringify({ ...kept, decision: factsOnly(kept.decision, kept.decision.covers, null) }), out.dest);
+      this.#b.enqueue(idem, this.#session(), "…", targetOf(JSON.parse(out.dest) as Dest));
+      return;
+    }
+    kept.updates.forEach((each, i) => kept.decision.covers.includes(`e${i + 1}`) && this.#judged(each.event_key, ref));
   }
 
   nextWakeAt(now: number): number | null {
@@ -325,8 +358,10 @@ export class Watch implements Wakes {
     const hours = this.#hoursKept?.hours;
     const ready = this.#s.rows<{ at: number | null }>("SELECT MIN(MAX(received_at + ?, next_at)) AS at FROM watch_events WHERE status = 'pending'", WATCH_BATCH_MS)[0]?.at;
     const aside = this.#s.rows<{ at: number | null }>("SELECT MIN(aside_at) AS at FROM watch_update_pending")[0]?.at;
+    // (A batch being judged: woken when its lease runs out, whatever else is quiet.)
+    const lease = this.#s.rows<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_events WHERE status = 'judging'")[0]?.at;
     const updates = [ready, aside == null ? null : endOfHour(aside)].filter((each): each is number => each != null).map((each) => (hours ? nextWithin(Math.max(each, now), hours) : Math.max(each, now)));
-    const all = [opened, ...updates].filter((each): each is number => each != null);
+    const all = [opened, lease ?? null, ...updates].filter((each): each is number => each != null);
     return all.length === 0 ? null : Math.min(...all);
   }
 
@@ -358,7 +393,7 @@ export class Watch implements Wakes {
     const ripeUpdates = this.#s.rows<{ repo_id: number; dest: string; first: number }>("SELECT repo_id, MIN(dest) AS dest, MIN(aside_at) AS first FROM watch_update_pending GROUP BY repo_id").filter((each) => endOfHour(each.first) <= now);
     for (const each of ripeUpdates) {
       this.#s.transaction(() => {
-        const items = this.#s.rows<{ key: string; kind: string; aspect: string; watch: string; at: number }>("SELECT key, kind, aspect, watch, at FROM watch_update_pending WHERE repo_id = ?", each.repo_id);
+        const items = this.#s.rows<{ key: string; kind: string; aspect: string; watch: string; at: number; received_at: number }>("SELECT key, kind, aspect, watch, at, received_at FROM watch_update_pending WHERE repo_id = ?", each.repo_id);
         const waiting = this.#s.rows<{ idem: string; item: string }>("SELECT w.idem, w.item FROM watch_out w JOIN outbox o ON o.idem = w.idem WHERE w.kind = 'update-summary' AND o.status = 'pending' AND o.uncertain = 0 AND json_extract(w.item, '$.repo_id') = ?", each.repo_id)[0];
         if (waiting) {
           const kept = JSON.parse(waiting.item) as { repo_id: number; items: unknown[] };
@@ -447,38 +482,39 @@ export class Watch implements Wakes {
       });
     }
     if (out.kind === "update") {
-      const kept = JSON.parse(out.item) as { repo_id: number; number: number; facts: UpdateFacts; updates: Update[]; text: string; remind: string[]; covers: string[]; gone?: string[] };
-      const covered = kept.updates.filter((_, i) => kept.covers.includes(`e${i + 1}`));
-      // (Each it tells of, judged as told: whether by this message or none, it is not judged again.)
-      const tell = (ref: string | null, of = covered) => of.forEach((each) => this.#judged(each.event_key, ref));
-      const dropUpdate = () => (tell(null), drop());
+      const kept = JSON.parse(out.item) as { repo_id: number; number: number; facts: UpdateFacts; updates: Update[]; decision: Decision };
+      const of = (decision: Decision) => kept.updates.filter((_, i) => decision.covers.includes(`e${i + 1}`));
+      // (Each it tells of, judged: told by this message as it arrives, or judged with none; not judged again.)
+      const judge = (ref: string | null, updates: Update[]) => updates.forEach((each) => this.#judged(each.event_key, ref));
       // (One that may have reached the chat, once a repeat would no longer be dropped: not sent again, and counted told.)
-      if (late(Date.now())) return this.#s.transaction(() => (tell(String(row.idem)), drop()));
-      // (Told meanwhile by another message, each of them: not told again by this one.)
-      const toldElsewhere = new Set(covered.filter((each) => this.#s.rows("SELECT 1 FROM watch_told WHERE event_key = ? AND message_ref IS NOT NULL AND message_ref != ?", each.event_key, row.idem).length > 0).map((each) => each.event_key));
-      if (toldElsewhere.size === covered.length) return this.#s.transaction(dropUpdate);
-      if (!withinHours(Date.now(), await this.#hours())) return { hold: nextWithin(Date.now(), await this.#hours()) };
-      const notice = await updateNoticeOf(this.#b.env, tenant, dest, kept.repo_id, kept, toldElsewhere);
+      if (late(Date.now())) return this.#s.transaction(() => (judge(String(row.idem), of(kept.decision)), drop()));
+      const hours = await this.#hours();
+      if (!withinHours(Date.now(), hours)) return { hold: nextWithin(Date.now(), hours) };
+      // Not to be told by this message: told by another since, or past its time (one rule for time, see dueBy).
+      const elsewhere = new Set(of(kept.decision).filter((each) => this.#s.rows("SELECT 1 FROM watch_told WHERE event_key = ? AND message_ref IS NOT NULL AND message_ref != ?", each.event_key, row.idem).length > 0).map((each) => each.event_key));
+      const pastDue = new Set(of(kept.decision).filter((each) => Date.now() > dueBy(each.received_at ?? Date.now(), hours)).map((each) => each.event_key));
+      const notice = await updateNoticeOf(this.#b.env, tenant, dest, kept.repo_id, kept, { excluded: new Set([...elsewhere, ...pastDue]), root: this.#root(kept.repo_id, kept.number) });
       if ("hold" in notice) return { hold: null };
       if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
-      if (!("say" in notice)) return this.#s.transaction(dropUpdate);
+      if (!("say" in notice)) return this.#s.transaction(() => (judge(null, of(kept.decision).filter((each) => !elsewhere.has(each.event_key))), drop()));
       const now = Date.now();
       return this.#s.transaction(() => {
-        if (late(now)) return (tell(String(row.idem)), drop());
-        // (What it no longer tells of: judged, no longer this message's; it tells, as it arrives, only of what still stands.)
-        const still = covered.filter((each) => notice.covers.includes(`e${kept.updates.indexOf(each) + 1}`));
-        tell(null, covered.filter((each) => !still.includes(each) && !toldElsewhere.has(each.event_key)));
-        this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ ...kept, covers: notice.covers }), row.idem);
+        if (late(now)) return (judge(String(row.idem), of(kept.decision)), drop());
+        const made = notice.decision;
+        // (A new decision, kept whole in place of the old; what the old told of and the new does not is judged, not told by it.)
+        if (made.version !== kept.decision.version) {
+          judge(null, of(kept.decision).filter((each) => !of(made).includes(each) && !elsewhere.has(each.event_key)));
+          this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ ...kept, decision: made }), row.idem);
+        }
         const hour = Math.floor(now / HOUR);
-        // (Past the hour's own share for updates: into the summary of updates, never into what is opened. Told only as
-        // that summary arrives.)
+        // (Past the hour's own share for updates: into the summary of updates, never into what is opened; told only as it arrives.)
         if (sent("update", kept.repo_id, hour) >= WATCH_UPDATE_SINGLES) {
-          if (mayHaveArrived) return (tell(String(row.idem), still), drop());
-          for (const each of still) this.#s.sql.exec("INSERT OR IGNORE INTO watch_update_pending (key, repo_id, kind, aspect, watch, at, dest, aside_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", each.event_key, kept.repo_id, each.kind, each.aspect, each.watch, each.at, out.dest, now);
-          this.#s.sql.exec(`UPDATE watch_events SET status = 'summary' WHERE event_key IN (${still.map(() => "?").join(", ")})`, ...still.map((each) => each.event_key));
+          if (mayHaveArrived) return (judge(String(row.idem), of(made)), drop());
+          for (const each of of(made)) this.#s.sql.exec("INSERT OR IGNORE INTO watch_update_pending (key, repo_id, kind, aspect, watch, at, received_at, dest, aside_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", each.event_key, kept.repo_id, each.kind, each.aspect, each.watch, each.at, each.received_at ?? now, out.dest, now);
+          this.#s.sql.exec(`UPDATE watch_events SET status = 'summary' WHERE event_key IN (${of(made).map(() => "?").join(", ")})`, ...of(made).map((each) => each.event_key));
           return drop();
         }
-        this.#s.sql.exec("UPDATE outbox SET target = ? WHERE idem = ? AND status = 'pending' AND started = 0", this.#targetFor(dest, kept.repo_id, kept.number), row.idem);
+        this.#s.sql.exec("UPDATE outbox SET target = ? WHERE idem = ? AND status = 'pending' AND started = 0", this.#targetFor(dest, made.root), row.idem);
         this.#s.sql.exec("DELETE FROM outbox_reminds WHERE idem = ?", row.idem);
         if (notice.mention.length > 0) this.#s.sql.exec("INSERT INTO outbox_reminds (idem, mention) VALUES (?, ?)", row.idem, JSON.stringify(notice.mention));
         this.#letGo(row, notice.say, { hour, repo_id: kept.repo_id, kind: "update" });
@@ -486,13 +522,15 @@ export class Watch implements Wakes {
       });
     }
     if (out.kind === "update-summary") {
-      const kept = JSON.parse(out.item) as { repo_id: number; items: { key?: string; kind: BaseKind; aspect: WatchAspect; watch: WatchKind; at: number }[] };
+      const kept = JSON.parse(out.item) as { repo_id: number; items: { key?: string; kind: BaseKind; aspect: WatchAspect; watch: WatchKind; at: number; received_at?: number }[] };
       // (A summary let go without arriving: what it would have counted is judged, never told by it.)
       const dropSummary = () => (kept.items.forEach((each) => each.key && this.#judged(each.key, late(Date.now()) ? String(row.idem) : null)), drop());
       if (late(Date.now())) return this.#s.transaction(dropSummary);
       if (!withinHours(Date.now(), await this.#hours())) return { hold: nextWithin(Date.now(), await this.#hours()) };
       if (sent("update-summary", kept.repo_id, Math.floor(Date.now() / HOUR)) > 0) return { hold: (Math.floor(Date.now() / HOUR) + 1) * HOUR };
-      const notice = await updateSummaryOf(this.#b.env, tenant, dest, kept.repo_id, kept.items);
+      // (Only what is still within its time, by the one rule: see dueBy.)
+      const hoursNow = await this.#hours();
+      const notice = await updateSummaryOf(this.#b.env, tenant, dest, kept.repo_id, kept.items.filter((each) => Date.now() <= dueBy(each.received_at ?? Date.now(), hoursNow)));
       if ("hold" in notice) return { hold: null };
       if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
       if (!("say" in notice)) return this.#s.transaction(dropSummary);
@@ -502,6 +540,8 @@ export class Watch implements Wakes {
         if (late(now)) return drop();
         const hour = Math.floor(now / HOUR);
         if (sent("update-summary", kept.repo_id, hour) > 0) return { hold: (hour + 1) * HOUR };
+        // (What it counts as it is let go: those alone are told by it as it arrives.)
+        this.#s.sql.exec("UPDATE watch_out SET item = ? WHERE idem = ?", JSON.stringify({ ...kept, counted: notice.counted ?? [] }), row.idem);
         this.#letGo(row, words, { hour, repo_id: kept.repo_id, kind: "update-summary" });
         return "send" as const;
       });
