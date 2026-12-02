@@ -552,17 +552,14 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
 }
 
 /**
- * How a person's authorisation lent to a piece of work was used, as the grant keeps it: whether a token was taken for the
- * work, and whether the authorisation stands as lapsed now. Asked when the work reports how it ended. Throws where that
- * cannot be asked (the report then comes again).
+ * When a person's authorisation lent to a piece of work was last used for it, as the grant keeps it (a token taken), if
+ * ever. Asked when the work reports how it ended; throws where that cannot be asked (the report then comes again).
+ * `forget`: the work has ended, and that is let go.
  */
-export async function lendUse(env: Env, record: unknown, task: string): Promise<{ used: boolean; lapsed: boolean } | undefined> {
+export async function lendUse(env: Env, record: unknown, task: string, forget?: true): Promise<number | undefined> {
   const lend = readLend(record);
   if (!lend) return undefined;
-  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
-  const used = await grant.took(task);
-  const { authorised } = await grant.standing();
-  return { used, lapsed: authorised === false };
+  return env.GITHUB_GRANTS.getByName(lend.grant).took(task, forget);
 }
 
 /**

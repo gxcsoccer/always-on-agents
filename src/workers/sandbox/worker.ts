@@ -59,7 +59,7 @@ export const sandboxWorker: Worker = {
   },
   // (Work bound to a chat's link: by that link. To a person's authorisation: by that. Bound to nothing: by the right its
   // files came to be under, which the task itself keeps.)
-  lendUse: (env, record, work) => (record !== undefined ? lendUse(env, record, work.id) : Promise.resolve(undefined)),
+  lendUse: (env, record, work, forget) => (record !== undefined ? lendUse(env, record, work.id, forget) : Promise.resolve(undefined)),
   holds: (env, record, work) => {
     const chat = readChatLend(record);
     if (chat) return chatLendHolds(env, chat);

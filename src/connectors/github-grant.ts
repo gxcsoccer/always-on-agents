@@ -860,7 +860,7 @@ export class GithubGrant extends DurableObject<Env> {
         const over = await Promise.all(kept.map((each) => done(each.slice("lent:".length)).catch(() => false)));
         const gone = kept.filter((_each, at) => over[at]);
         if (gone.length === 0) return undefined;
-        for (const each of gone) void this.ctx.storage.delete(each);
+        for (const each of gone) void this.ctx.storage.delete([each, `took:${each.slice("lent:".length)}`]);
         // (Asking took time: only under the authorisation as it stands now.)
       }
       // (Noted only under the authorisation as it stands at this very step.)
@@ -871,14 +871,15 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held || held === "later") return undefined;
     // Renewing takes time: taken away meanwhile, nothing is handed out. And the work is still noted as lent it.
     if (!this.#stands(await this.#load(), of) || (await this.ctx.storage.get(key)) === undefined) return undefined;
-    // (Kept: that a token was taken for this work, for whoever the work reports to; see lendUse.)
-    if ((await this.ctx.storage.get(`took:${of.task}`)) === undefined) await this.ctx.storage.put(`took:${of.task}`, Date.now());
+    // (Kept: when a token was last taken for this work, for whoever the work reports to; see lendUse.)
+    await this.ctx.storage.put(`took:${of.task}`, Date.now());
     return held.token;
   }
 
-  /** Whether a token was ever taken for this piece of work (see lendToken). */
-  async took(task: string): Promise<boolean> {
-    return (await this.ctx.storage.get(`took:${task}`)) !== undefined;
+  /** When a token was last taken for this piece of work, if ever (see lendToken). `forget`: the work is over; let it go. */
+  async took(task: string, forget?: boolean): Promise<number | undefined> {
+    if (forget) return void (await this.ctx.storage.delete(`took:${task}`));
+    return this.ctx.storage.get<number>(`took:${task}`);
   }
 
   /** Whether the authorisation something was lent under is the one that stands now. */
