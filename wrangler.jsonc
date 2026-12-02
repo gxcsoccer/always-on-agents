@@ -16,8 +16,9 @@
     // Where model calls go. The Brain calls it directly; the sandbox proxy adds the key for this host only.
     "OPENAI_BASE_URL": "https://api.openai.com/v1",
     "BRAIN_MODEL": "gpt-6.2-sol",
-    // Must be in pi's openai catalog (`pi --list-models`).
-    "WORKER_MODEL": "gpt-6-sol"
+    // Must be in pi's openai catalog (`pi --list-models` in the container). gpt-6.2-sol is not in pi 0.87.1's own
+    // catalog: the image adds it through container/pi/models.json.
+    "WORKER_MODEL": "gpt-6.2-sol"
   },
   // Secrets (wrangler secret put / .dev.vars): OPENAI_API_KEY, ADMIN_KEY,
   // optional GITHUB_WEBHOOK_SECRET, GITHUB_TOKEN; for reading people's Feishu documents:
