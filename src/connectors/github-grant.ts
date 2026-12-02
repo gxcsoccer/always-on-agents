@@ -27,7 +27,7 @@ import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-g
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
 import { type Attributed, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
-import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting } from "./types";
+import { type ConnectorTool, type Holds, type Invitation, type ToolContext, type Waiting, type WriteTuple } from "./types";
 
 const AUTHORIZE = "https://github.com/login/oauth/authorize";
 const TOKEN = "https://github.com/login/oauth/access_token";
@@ -2577,7 +2577,7 @@ export const githubUndo: ConnectorTool = {
 export const githubRequestReviewers: ConnectorTool = {
   name: "github_request_reviewers",
   description:
-    "Asks people (and teams) to review a pull request on GitHub, as the person who asked, in their own name: when their own words ask for it (\"安排合适的 reviewer\", \"请甲 review #12\"). Read the pull request first with github_read (what: reviewers) to see who owns and lately changed its files, who is already asked or has reviewed, and who may be asked; then choose, as they asked: only the people they named, if they named any; no more than they said; never its author. `repo` owner/name and `number` the pull request; `reviewers` logins, `team_reviewers` team slugs. `condition`: \"no_reviewer\" where they asked it only for pull requests with no reviewer yet. Once for each pull request in what they asked: choose before you call. It is done at once, in their name; say who was asked, who was not and why, and that they can take it back by saying \"撤销\" with its link (github_undo). What GitHub already notified cannot be taken back.",
+    "Asks people (and teams) to review a pull request on GitHub, as the person who asked, in their own name, when they ask for it (\"给 aoa 的 PR 安排合适的 reviewer\", \"请甲 review #12\"). Their asking is enough: as a colleague would, find which pull requests (the open ones, or those they name) and whom, then do it and tell them, without asking first. Read each pull request first with github_read (what: reviewers): who owns and lately changed its files, who is already asked or has reviewed, and who may be asked; choose as they asked (only people they named, if any; no more than they said; never its author). `repo` owner/name, `number` the pull request, `reviewers` logins, `team_reviewers` team slugs, `condition` \"no_reviewer\" where they asked only for pull requests with no reviewer yet. Once for each pull request in what they asked: choose before you call. Done at once, in their name: say who was asked, who was not and why, and that they can take it back by saying \"撤销\" with its link (github_undo); what GitHub already notified cannot be taken back. Only where you are not sure whom or which, propose instead (propose: true, for each pull request), then send the proposal in one message (send_message with its id); they accept by replying to it.",
   effect: "act",
   asAsker: true,
   optional: true,
@@ -2585,22 +2585,23 @@ export const githubRequestReviewers: ConnectorTool = {
   // Not done after a piece of work, nor carried on from one (RFC #243 §2 I8).
   follows: false,
   writes: "request_reviewers",
-  parameters: { repo: { type: "string" }, number: { type: "integer" }, reviewers: { type: "array", items: { type: "string" } }, team_reviewers: { type: "array", items: { type: "string" } }, condition: { type: "string", enum: ["none", "no_reviewer"] } },
+  parameters: { repo: { type: ["string", "null"] }, number: { type: ["integer", "null"] }, reviewers: { type: ["array", "null"], items: { type: "string" } }, team_reviewers: { type: ["array", "null"], items: { type: "string" } }, condition: { type: ["string", "null"], enum: ["none", "no_reviewer", null] }, propose: { type: ["boolean", "null"], description: "true to only propose it (nothing is asked): for when you are not sure enough to act, so that they can accept or narrow your list. Then send the proposal with send_message (proposal)." }, from_proposal: { type: ["string", "null"], description: "Where they replied to your proposal to accept it: its id, with `item` for each item they kept, every other field null (who, where and under what condition are taken from the proposal as they saw it). Never with propose." }, item: { type: ["integer", "null"], description: "With from_proposal: the item's number in the proposal's list as it was shown." } },
   run: reviewersAct,
 };
 
 const NOTHING_ASKED = "nobody was asked to review";
-/**
- * Why a request for reviews was stopped here, by this service's own check, before anything reached GitHub: said so, with
- * the cause as it is, so that it is not told as GitHub refusing it. How far it goes is said as it is: the whole request
- * (their words do not ask for it at all), only this call (one pull request, or the people, not as they asked: what else
- * was done stands), or not now (it could not be judged just now). (GitHub's own answers are said as GitHub's.)
- */
 /** How far a refusal of what their words bind reaches: not now, what it rests on gone, or the whole request. */
 export function reachOf(why: string): "request" | "now" | "withdrawn" {
   return /could not be (judged|confirmed) just now/.test(why) ? "now" : /taken back or changed/.test(why) ? "withdrawn" : "request";
 }
 
+/**
+ * Why a request for reviews was stopped here, by this service's own check, before anything reached GitHub: said so, with
+ * the cause as it is, so that it is not told as GitHub refusing it. How far it goes is said as it is: the whole request
+ * (their words do not ask for it at all), only this call (one pull request, or the people, not as they asked: what else
+ * was done stands), not now (it could not be judged just now), or withdrawn (what it rested on was taken back: this call
+ * and any not yet sent stop). (GitHub's own answers are said as GitHub's.)
+ */
 export function stoppedHere(why: string, reach: "request" | "item" | "now" | "withdrawn", delegated: boolean): string {
   const head = `Not sent to GitHub: this was stopped here, before anything reached GitHub, because ${why}. GitHub did not refuse anything: say that it was not sent and why, in plain words, never that GitHub refused or did not accept it`;
   if (reach === "withdrawn") return `${head}. What this request rested on no longer stands: this call and any not yet sent are stopped, and are not to be tried again; what was already done stands, and is said each as it came out. ${NOTHING_ASKED} by this call`;
@@ -2608,13 +2609,29 @@ export function stoppedHere(why: string, reach: "request" | "item" | "now" | "wi
   if (reach === "item") return `${head}. Only this call was not sent: what else was done in this request stands, and is said as it is. If you chose whom or how many, choose again within what they asked; do not ask them to allow more. ${NOTHING_ASKED} by this call`;
   const how = delegated
     ? "To have it done when the reminder fires, whoever set it sets it again, writing in their own words the action, the repository as owner/name and which pull requests (their numbers, or all open ones)"
-    : "To have it done, the person says in one message of their own the action, the repository as owner/name and which pull requests (their numbers, or \"所有开放的 PR\"), and whom if they want particular people, e.g. \"用我的身份给 acme/site 的 #12 #15 请 alice review\" or \"给 acme/site 所有没有 reviewer 的开放 PR 安排 reviewer\"; a reply that only says 确认, or only names the repository, does not";
+    : "To have it done, the person asks for it, naming the repository (owner/name, or one they wrote out here lately) and any limit they want, e.g. \"给 acme/site 所有没有 reviewer 的开放 PR 安排 reviewer\"; or you propose it (propose: true) and send the proposal (send_message with its id), and they accept it by replying to that message. A 确认 that replies to no proposal of yours does nothing";
   return `${head}. This holds for the whole request: say it once, without trying the pull requests one by one. ${how}. ${NOTHING_ASKED}`;
 }
 
-async function reviewersAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+async function reviewersAct(context: ToolContext, given: Record<string, unknown>): Promise<unknown> {
   const { env, scope } = context;
   if (context.after) return { error: `this is not done after a piece of work; ${NOTHING_ASKED}` };
+  // A proposal they accepted (design §2 R3): what is asked is the item as it was frozen and shown, never retyped.
+  let args = given;
+  // The item of the proposal this call carries out, selected whole: nothing of it is looked for again among the rest.
+  let chosen: WriteTuple | undefined;
+  const fromProposal = typeof given.from_proposal === "string" && given.from_proposal !== "";
+  if (fromProposal && given.propose === true) return { error: `a call either proposes or carries out a proposal they accepted, not both; ${NOTHING_ASKED}` };
+  if (fromProposal) {
+    if (!Number.isSafeInteger(given.item) || Number(given.item) < 1) return { error: `say which item of the proposal, by its number in the list; ${NOTHING_ASKED}` };
+    const tuples = await context.writeTuples?.("request_reviewers");
+    if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
+    if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
+    if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
+    chosen = tuples.find((each) => each.exact && each.from === given.from_proposal && each.item === Number(given.item));
+    if (!chosen || !chosen.people || !Array.isArray(chosen.prs)) return { error: stoppedHere("that is not an item of the proposal they accepted (or not one they kept)", "item", !!context.delegated) };
+    args = { repo: chosen.repo, number: chosen.prs[0], reviewers: chosen.people.users, team_reviewers: chosen.people.teams, condition: chosen.condition };
+  }
   const repo = String(args.repo ?? "").trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
   const number = Number(args.number);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name" };
@@ -2632,18 +2649,38 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   if (users.length + teams.length === 0 || users.length + teams.length > MAX_TARGETS) return { error: `name between 1 and ${MAX_TARGETS} reviewers in all` };
   if (args.condition !== undefined && args.condition !== null && args.condition !== "none" && args.condition !== "no_reviewer") return { error: `the condition is "none" or "no_reviewer"; ${NOTHING_ASKED}` };
   const condition = args.condition === "no_reviewer" ? ("no_reviewer" as const) : ("none" as const);
-  // Within what their own words bound (§2 I1): the repository, the pull request, who, how many, the condition.
+  // A proposal (design §2 R3): nothing is asked; the item is kept with the run's proposal, for one message to carry.
+  if (args.propose === true) {
+    if (!context.propose) return { error: `a proposal is made only in answer to a person's own request; ${NOTHING_ASKED}` };
+    const repository = await repositoryOf(env, scope.tenant, repo);
+    if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; nothing was proposed` };
+    if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; nothing was proposed` };
+    const made = context.propose({ repo: repository.name.toLowerCase(), repo_id: repository.id, number, users, teams, condition });
+    if ("error" in made) return { error: `${made.error}; nothing was proposed` };
+    return { proposed: true, proposal: made.id, items: made.items, ...(made.replaced ? { replaced: made.replaced, replaced_note: `This replaced what the proposal had for ${repo}#${number} (under the other condition): ${[...made.replaced.users, ...made.replaced.teams].join(", ")}. Say so if it matters to them.` } : {}), note: `Nothing was asked yet: this is a proposal of ${made.items} pull request(s). Send it in one message: send_message with proposal "${made.id}" and a sentence of your own; the system adds the numbered list to it, so do not list it yourself. They accept it by replying to that message ("确认", "好"), or narrow it ("只要第一个").` };
+  }
+  // Within what their request bound (design §2): the repository, the pull request, who, how many, the condition.
   const tuples = await context.writeTuples?.("request_reviewers");
   if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
   if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
-  if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, reachOf(tuples.why), !!context.delegated) };
-  const tuple = within(tuples, { repo, number, users, teams, condition });
+  if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
+  const tuple = chosen ?? within(tuples, { repo, number, users, teams, condition });
   if ("why" in tuple) return { error: stoppedHere(tuple.why, "item", !!context.delegated), ...(context.delegated ? { scope: "outside" } : {}) };
   // (By what a timer was given to do: why it was not done this time is said by the system, once, where it was set (§4.4).)
   const told = (why: string) => (context.delegated ? { told: why } : {});
   const here = await personHere(context, NOTHING_ASKED);
   if ("error" in here) return { ...here, ...told(/outside the organisation/.test(here.error) ? "delegationOutside" : /no longer in this chat/.test(here.error) ? "delegationGone" : "delegationUnknown") };
   const { who } = here;
+  // The repository: one this organisation connected, checked with its own credentials before anything waits, its GitHub id
+  // frozen with what is kept and compared again as it goes on (design §2 R5). A name that now goes to another repository
+  // than the one bound (or one kept before ids were): nothing.
+  if (context.delegated && tuple.repo_id === undefined) return { error: `this reminder was set before it kept which repository it asks in; ${NOTHING_ASKED}. Whoever set it can set it again`, ...told("timerWritesAgain") };
+  const repository = await repositoryOf(env, scope.tenant, repo);
+  if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${NOTHING_ASKED}. They can ask again in a little while`, ...told("delegationUnknown") };
+  if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; ${NOTHING_ASKED}` };
+  const frozen = context.resuming ? (Number.isSafeInteger(args.repo_id) ? Number(args.repo_id) : undefined) : tuple.repo_id;
+  if (context.resuming && frozen === undefined) return { error: `which repository this was to be done in was not kept with it; ${NOTHING_ASKED}. They can ask again` };
+  if (frozen !== undefined && frozen !== repository.id) return { error: `the repository going by ${repo} is no longer the one this was asked for; ${NOTHING_ASKED}`, ...told("repoReplaced") };
   const name = await grantName(who);
   const grant = env.GITHUB_GRANTS.getByName(name);
   const standing = await grant.standing().catch(() => undefined);
@@ -2658,11 +2695,8 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
     if (invitation === "superseded") return { error: `the person's GitHub authorisation changed just now; ${NOTHING_ASKED}. They can ask again` };
     if (invitation === "full") return { error: `too many authorisations were begun and not finished in the last hour; ${NOTHING_ASKED}. They can ask again later` };
     // (What is called again once they have authorised: the whole of it, as checked here; checked again then.)
-    return { waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, privately: true as const, request: { repo, number, reviewers: users, team_reviewers: teams, condition } } } satisfies Waiting;
+    return { waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, privately: true as const, request: { repo, number, reviewers: users, team_reviewers: teams, condition, repo_id: repository.id } } } satisfies Waiting;
   }
-  const repository = await repositoryOf(env, scope.tenant, repo);
-  if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${NOTHING_ASKED}`, ...told("delegationUnknown") };
-  if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; ${NOTHING_ASKED}` };
   // Asked again just before it is sent (§2 I3a): the reminder still standing to do this; the place, and the person still there.
   // (Why not, said apart: what it rests on gone, the person gone, the chat no longer the organisation's own.)
   let why: "withdrawn" | "gone" | "outside" | undefined;

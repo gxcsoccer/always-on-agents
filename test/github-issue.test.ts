@@ -8526,9 +8526,9 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     const stopped = String(toolOutputs(modelCalls.at(-2))[0].error);
     expect(stopped).toContain("Not sent to GitHub");
     expect(stopped).toContain("GitHub did not refuse anything");
-    expect(stopped).toContain("their own words do not ask for this");
+    expect(stopped).toContain("they did not ask for this to be done in their name");
     expect(stopped).toContain("owner/name");
-    expect(stopped).toContain("所有开放的 PR");
+    expect(stopped).toContain("replying to that message");
     expect(stopped).not.toMatch(/GitHub (itself answered|did not take)/);
     expect(posts()).toHaveLength(0);
     // GitHub's own answer, refusing what reached it: said as GitHub's.
@@ -8615,13 +8615,225 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(world.rpulls.get(KEY)!.users).toEqual(["bob"]);
   });
 
+  describe("authorised as a trusted colleague would be (docs/design/writes-like-a-colleague.zh-CN.md)", () => {
+    const proposes = (args: Record<string, unknown>, id: string) => requests({ ...args, propose: true }, id);
+    const nulls = { repo: null, number: null, reviewers: null, team_reviewers: null, condition: null, propose: null, from_proposal: null, item: null };
+    const fromProposal = (id: string, item: number, callId?: string) => call("github_request_reviewers", { ...nulls, from_proposal: id, item }, callId);
+    const carries = (proposal: string, text = "我建议这样安排：") => call("send_message", { text, proposal });
+    const lastSent = () => `om_sent_${world.sent.length}`;
+
+    it("给 aoa 的 PR 安排合适的 reviewer: done in one turn, in a repository she wrote out here before; told what was done and how to take it back (§5.1)", async () => {
+      const { group } = await member("oc_col_prod");
+      model.replies(...done("好的"));
+      await group.says(`我们最近在看 ${PRIVATE}`);
+      model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], writesJudged({ repo: PRIVATE, prs: "all_open", condition: "no_reviewer" }), ...done("已请 bob review，要撤回说「撤销」"));
+      await group.says("给 core 的 PR 安排合适的 reviewer");
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+      const said = toolOutputs(modelCalls.at(-2))[0];
+      expect(said).toMatchObject({ done: true, asked: ["bob"] });
+      expect(said.note).toContain("撤销");
+      // What it rests on is held: her request, and the message of hers that wrote the repository out.
+      const writes = (await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'writes:%'")).map((each: any) => JSON.parse(each.value));
+      expect(writes.at(-1).marks.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("a proposal she accepts by replying to it: carried out from the record, as the system showed it, the model given its items (§5.2, §5.4, §5.10)", async () => {
+      const { group } = await member("oc_col_prop");
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_p"), proposes({ reviewers: ["carol"] }, "rv_p2")], [carries("proposal_rv_p")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁 review 合适`);
+      expect(posts()).toHaveLength(0);
+      const proposal = lastSent();
+      // Merged by pull request under one condition: one item, both people.
+      expect(JSON.stringify(world.sent.at(-1))).toContain("1. acme/core #5");
+      expect(JSON.stringify(world.sent.at(-1))).toContain("bob、carol");
+      // (Kept restricted here, as a turn that went by private access is: the model sees a placeholder for its words.)
+      expect(await rowsOf(group.stub, "SELECT restricted FROM said ORDER BY outbox_id DESC LIMIT 1")).toEqual([{ restricted: 1 }]);
+      // A part of the list typed anew: turned down (one batch for the pull request would leave the rest out).
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("不行"));
+      await group.replies(proposal, "确认");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("exactly those of the proposal");
+      expect(posts()).toHaveLength(0);
+      // From the record: the model is given the proposal's items, and names only it and the number.
+      const before = modelCalls.length;
+      model.replies([fromProposal("proposal_rv_p", 1)], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
+      await group.replies(proposal, "好");
+      const given = JSON.stringify(modelCalls[before]);
+      expect(given).toContain("carried your proposal proposal_rv_p");
+      expect(given).toContain("1. acme/core #5: bob, carol");
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toEqual({ reviewers: ["bob", "carol"], team_reviewers: [] });
+      // Her next message, about something else: the list is not given again.
+      const after = modelCalls.length;
+      model.replies(...done("好的"));
+      await group.says("谢谢");
+      expect(JSON.stringify(modelCalls.slice(after))).not.toContain("carried your proposal");
+    });
+
+    it("the same number in two repositories: each item carried out as it was shown, by its number; proposing and carrying out at once is refused (Codex on 3a7f5d6)", async () => {
+      const { ann, group } = await member("oc_col_two");
+      world.repos.set(PUBLIC, { ...world.repos.get(PUBLIC)!, members: [ann.account] });
+      world.rpulls.set(`${PUBLIC}#5`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PUBLIC}:carol`);
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_t1"), proposes({ repo: PUBLIC, reviewers: ["carol"] }, "rv_t2")], [carries("proposal_rv_t1")], [say("")]);
+      await group.says(`给 ${PRIVATE} 和 ${PUBLIC} 的 PR 看看谁合适`);
+      const proposal = lastSent();
+      // Both modes at once: refused before anything.
+      // (Refused before anything is judged.)
+      model.replies([call("github_request_reviewers", { ...nulls, from_proposal: "proposal_rv_t1", item: 1, propose: true })], ...done("不行"));
+      await group.replies(proposal, "确认");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not both");
+      expect(posts()).toHaveLength(0);
+      model.replies([fromProposal("proposal_rv_t1", 1, "rv_one"), fromProposal("proposal_rv_t1", 2, "rv_two")], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("两项都请了"));
+      await group.replies(proposal, "两项都执行");
+      expect(posts().map((each) => [each.path, each.body.reviewers])).toEqual([[`/repos/${PRIVATE}/pulls/5/requested_reviewers`, ["bob"]], [`/repos/${PUBLIC}/pulls/5/requested_reviewers`, ["carol"]]]);
+    });
+
+
+    it("a proposal: redrawn under another condition before it is sent; at most 10 a pull request, 20 pull requests (§4)", async () => {
+      const { group } = await member("oc_col_limits");
+      const many = Array.from({ length: 11 }, (_, i) => `p${i}`);
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_c1"), proposes({ reviewers: ["carol"], condition: "no_reviewer" }, "rv_c2"), proposes({ reviewers: many.slice(0, 10), condition: "no_reviewer" }, "rv_c3")], [carries("proposal_rv_c1")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
+      const [, redrawn, over] = toolOutputs(modelCalls.at(-2));
+      expect(redrawn).toMatchObject({ proposed: true, items: 1, replaced: { users: ["bob"], teams: [], condition: "none" } });
+      expect(String(over.error)).toContain("more than 10");
+      expect(JSON.stringify(world.sent.at(-1))).toContain("请 carol review（仅当还没有 reviewer）");
+      expect(JSON.stringify(world.sent.at(-1))).not.toContain("bob");
+    });
+
+    it("a 确认 that replies to no proposal, or to someone else's, or to a proposal taken back, does nothing (§5.2, §5.6, §5.9)", async () => {
+      const { ann, group } = await member("oc_col_not");
+      model.replies(...done("在看"));
+      await group.says("在吗");
+      const plain = lastSent();
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("没有"));
+      await group.replies(plain, "好");
+      expect(posts()).toHaveLength(0);
+      // Her proposal; another member says 确认 to it: not hers to accept.
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_q")], [carries("proposal_rv_q")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
+      const proposal = lastSent();
+      const bea = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account, bea.account] });
+      await authorised(bea);
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("不是你的"));
+      await bea.at("oc_col_not").replies(proposal, "确认");
+      expect(posts()).toHaveLength(0);
+      // The proposal's message taken back: her 确认 does nothing.
+      const subject = (await rowsOf(group.stub, "SELECT said_subject FROM proposals WHERE id = 'proposal_rv_q'"))[0].said_subject;
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, 1, 1, '')", subject);
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("撤回了"));
+      await group.replies(proposal, "确认");
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("a plain message she replies to proves the repository, and nothing else (§5.12)", async () => {
+      const { group } = await member("oc_col_parent");
+      model.replies(...done(`你说的是 ${PRIVATE} 吧`));
+      await group.says("那个仓库最近怎么样");
+      const plain = lastSent();
+      // 好 alone: no action of hers to inherit.
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ asked: "no", repo: PRIVATE }), ...done("没做"));
+      await group.replies(plain, "好");
+      expect(posts()).toHaveLength(0);
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ repo: PRIVATE }), ...done("请了"));
+      await group.replies(plain, "给这个仓库的开放 PR 安排 reviewer");
+      expect(posts()).toHaveLength(1);
+    });
+
+    it("of an ordinary message replied to, only the repositories it names reach the judgement; and what is held is that very message (Codex on 49eb073)", async () => {
+      const { group } = await member("oc_col_input");
+      model.replies(...done(`${PRIVATE} 的 PR 可以请 @dave 和 @eve 看看`));
+      await group.says("看看那个仓库");
+      const plain = lastSent();
+      const before = modelCalls.length;
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ repo: PRIVATE }), ...done("请了"));
+      await group.replies(plain, "给这个仓库的开放 PR 安排 reviewer");
+      const judged = modelCalls.slice(before).map((each) => JSON.stringify(each)).find((each) => each.includes("replied_to_names_repositories"));
+      expect(judged).toBeDefined();
+      expect(judged).not.toContain("dave");
+      expect(judged).not.toContain("可以请");
+      const writes = (await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'writes:%'")).map((each: any) => JSON.parse(each.value));
+      expect(writes.at(-1).marks.map((each: any) => each.subject)).toContain(`feishu:message:${plain}`);
+      expect(posts()).toHaveLength(1);
+    });
+
+    it("a repository this organisation has not connected, or that cannot be told just now: no authorisation asked for, nothing kept waiting (§5.16b)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      const group = ann.at("oc_col_unconnected");
+      world.reposDown = true;
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("暂时无法确认"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      world.reposDown = false;
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("could not be confirmed");
+      model.replies([requests({ repo: "other/elsewhere", reviewers: ["bob"] })], writesJudged({ repo: "other/elsewhere", prs: [5] }), ...done("没连接"));
+      await group.says("给 other/elsewhere#5 请 bob review");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not one this organisation has connected");
+      expect(await rowsOf(group.stub, "SELECT id FROM continuations")).toEqual([]);
+      expect(ann.directly("interactive")).toEqual([]);
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("只给 #5 holds against a judgement that says all of them; 除了 #5 is never an allowance (§5.13, §5.17)", async () => {
+      const { group } = await member("oc_col_rote");
+      model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: "all_open" }), ...done("不行"));
+      await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not one they asked for this on");
+      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open" }), ...done("不行"));
+      await group.says(`给 ${PRIVATE} 的开放 PR 安排 reviewer，除了 #5`);
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("accepted before she authorised, the proposal taken back while it waits: once she authorises, nothing is asked; carried on as bound, not judged again (§5.15)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PRIVATE}:bob`);
+      const group = ann.at("oc_col_wait");
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_w")], [carries("proposal_rv_w")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁合适`);
+      const proposal = lastSent();
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), [say("")]);
+      await group.replies(proposal, "确认");
+      expect(toolOutputs(modelCalls.at(-1))[0]).toMatchObject({ waiting: true });
+      const kept = JSON.parse((await rowsOf(group.stub, "SELECT events FROM continuations WHERE status = 'waiting'"))[0].events);
+      expect(kept.writes.tuples).toEqual([expect.objectContaining({ prs: [5], exact: true, people: { users: ["bob"], teams: [] } })]);
+      const subject = (await rowsOf(group.stub, "SELECT said_subject FROM proposals WHERE id = 'proposal_rv_w'"))[0].said_subject;
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, 1, 1, '')", subject);
+      model.replies(...done("撤回了，没做"));
+      const card = ann.onlyIn("oc_col_wait").at(-1) ?? ann.directly("interactive").at(-1);
+      expect((await consent(linkOn(card), ann.account)).status).toBe(200);
+      await group.settle();
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("the repository going by that name is another by the time she authorises: nothing is asked (§5.16)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PRIVATE}:bob`);
+      const group = ann.at("oc_col_replaced");
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), [say("")]);
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      expect(toolOutputs(modelCalls.at(-1))[0]).toMatchObject({ waiting: true });
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 999 });
+      model.replies(...done("没做"));
+      const card = ann.onlyIn("oc_col_replaced").at(-1) ?? ann.directly("interactive").at(-1);
+      expect((await consent(linkOn(card), ann.account)).status).toBe(200);
+      await group.settle();
+      expect(posts()).toHaveLength(0);
+    });
+  });
+
   it("a timer set to ask for reviews, as its setter's words bind it, says so when set, does it when it fires, and says it did", async () => {
     const { group } = await member("oc_rv_timer");
     const sets = (acts: unknown[]) => call("set_timer", { delay_seconds: 60, note: "看看没有 reviewer 的 PR，安排合适的 reviewer", repeat_every_seconds: null, stop_after_reminding: null, reads: [], acts });
     model.replies([sets([{ action: "request_reviewers", repo: PRIVATE }])], writesJudged({ condition: "no_reviewer", when: "when_it_fires" }), [say("")]);
     await group.says(`1 分钟后，看看 ${PRIVATE} 没有 reviewer 的 PR，安排合适的 reviewer`);
     const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation);
-    expect(d.writes).toEqual([expect.objectContaining({ action: "request_reviewers", repo: PRIVATE, prs: "all_open", condition: "no_reviewer", people: null })]);
+    expect(d.writes).toEqual([expect.objectContaining({ action: "request_reviewers", repo: PRIVATE, repo_id: 102, prs: "all_open", condition: "no_reviewer", people: null })]);
     expect(group.heard().some((each) => each.includes("请求 review") && each.includes(PRIVATE))).toBe(true);
     // It fires: the write is offered (nothing else that writes), done as her, and said by the system.
     model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], ...done("安排好了"));
@@ -8631,6 +8843,31 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(offered(modelCalls.at(-2))).not.toContain("github_create_issue");
     expect(posts()).toHaveLength(1);
     expect(group.heard().some((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toBe(true);
+  });
+
+  it("a timer's write goes by the repository it was set for: another by that name, or one kept without its id, asks nothing, and says so once (§5.8, §5.20)", async () => {
+    const { group } = await member("oc_rv_timer_id");
+    const sets = (acts: unknown[]) => call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts });
+    model.replies([sets([{ action: "request_reviewers", repo: PRIVATE }])], writesJudged({ when: "when_it_fires" }), [say("")]);
+    await group.says(`每天给 ${PRIVATE} 的 PR 安排 reviewer`);
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 777 });
+    model.replies([requests({ reviewers: ["bob"] })], ...done("没做"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(posts()).toHaveLength(0);
+    expect(group.heard().some((each) => each.includes("已经不是设置提醒时的那一个"))).toBe(true);
+    // Kept as before ids were: nothing, and set again.
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 102 });
+    const row = (await rowsOf(group.stub, "SELECT id, delegation FROM timers WHERE status = 'active'"))[0];
+    const d = JSON.parse(row.delegation);
+    for (const each of d.writes) delete each.repo_id;
+    await rowsOf(group.stub, "UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify(d), row.id);
+    model.replies([requests({ reviewers: ["bob"] })], ...done("没做"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(posts()).toHaveLength(0);
+    expect(group.heard().some((each) => each.includes("没有记下是哪个仓库"))).toBe(true);
+    model.keep(0);
   });
 
   it("a timer's write lapses with the message it rests on, and its reading does not depend on it; nor does a wider call get through", async () => {
@@ -8957,7 +9194,8 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], writesJudged({ prs: [5], condition: "no_reviewer" }), [say("")]);
       await group.says(`给 ${PRIVATE}#5 没有 reviewer 的话请 bob review`);
       expect(posts()).toHaveLength(0);
-      model.replies(writesJudged({ prs: [5], condition: "no_reviewer" }), ...done("请了 bob"));
+      // (Carried on by what was bound when it was kept: not judged again, design §2 R5.)
+      model.replies(...done("请了 bob"));
       const card = ann.onlyIn("oc_rv_resume").at(-1) ?? ann.directly("interactive").at(-1);
       expect((await consent(linkOn(card), ann.account)).status).toBe(200);
       await group.settle();
@@ -9176,7 +9414,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
         const { group } = await member(`oc_rv_unread_${what.length}`);
         world.reviewerAnswerBody = body;
         model.replies([requests({ reviewers: ["bob"], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: ["bob"], teams: ["acme/platform"] } }), ...done("不确定"));
-        await group.says(`给 ${PRIVATE}#5 请 bob 和 @acme/platform review`);
+        await group.says(`给 ${PRIVATE}#5 请 @bob 和 @acme/platform review`);
         const said = toolOutputs(modelCalls.at(-2))[0];
         expect(said).toMatchObject({ done: true, asked: [] });
         expect(said.note).toContain("无法确认这次新请求了谁");

@@ -187,7 +187,8 @@ export function heldNow(store: BrainStore, subject: string): boolean {
 export function anchorsInUse(store: BrainStore): string[] {
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
-  const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => of(row.events));
+  // (A request that waits holds what it went by: its anchors, and what a write it is to make was bound to.)
+  const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)
   const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => of(row.events));

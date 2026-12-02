@@ -542,6 +542,12 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE IF NOT EXISTS watch_budget (day TEXT PRIMARY KEY, filters INTEGER NOT NULL DEFAULT 0, rounds INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS watch_update_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, aspect TEXT NOT NULL, watch TEXT NOT NULL, at INTEGER NOT NULL, received_at INTEGER NOT NULL, dest TEXT NOT NULL, aside_at INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS watch_counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);`,
+  // A proposal the agent made to ask for reviews in a person's name (docs/design/writes-like-a-colleague.zh-CN.md §2 R3):
+  // its items, frozen with the one message that carries it (outbox_id), and, once delivered, that message and whom it
+  // answered. Only that person, replying directly to that very message, can accept it.
+  `CREATE TABLE IF NOT EXISTS proposals (id TEXT NOT NULL, seq INTEGER NOT NULL, run_id TEXT NOT NULL, session_id TEXT NOT NULL, repo TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, users TEXT NOT NULL, teams TEXT NOT NULL, condition TEXT NOT NULL, outbox_id INTEGER, said_subject TEXT, person TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (id, seq));
+   CREATE INDEX IF NOT EXISTS proposals_said ON proposals(said_subject);
+   CREATE INDEX IF NOT EXISTS proposals_outbox ON proposals(outbox_id);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
