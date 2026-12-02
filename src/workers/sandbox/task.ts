@@ -22,8 +22,18 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
-import { type PersonLend, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
+import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
+import { hex, pullWhy } from "../../connectors/github-grant";
+import { branchHead } from "../../connectors/github-pulls";
+import { scopeName } from "../../events";
 import { type Plan, publishes, readPlan } from "./plan";
+
+/** What the agent is answered about a pull request it asked for: as GitHub would answer, with a note; or why not. */
+export type PullReply = { message?: string; number?: number; html_url?: string; draft?: boolean; note?: string };
+
+/** How long a pull request's title and text may be, as asked for from the work. */
+const MAX_PULL_TITLE = 256;
+const MAX_PULL_BODY = 30_000;
 
 /** The branches work pushes to begin with this, unless its tenant says another (`agent/<task>-<title>`). */
 export const DEFAULT_BRANCH_PREFIX = "agent/";
@@ -39,6 +49,20 @@ export interface Published {
   tries?: Record<string, string>;
   /** Pushes sent and never settled by a report (the connection dropped, a gateway's error): each commit, not known, until GitHub is asked. */
   unsettled?: string[];
+}
+
+/** The draft pull request a line of work opened from its branch in a repository, and the call of that opening (see GithubGrant.pullOpen). */
+export interface Pulled {
+  number: number;
+  url: string;
+  call: string;
+}
+
+/** Pull requests kept by earlier work, as kept: each with its number, link and call; nothing else is taken. */
+function pullsOf(value: unknown): Record<string, Pulled> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const kept = Object.entries(value as Record<string, Partial<Pulled>>).filter(([repo, each]) => /^[\w.-]+\/[\w.-]+$/.test(repo) && Number.isSafeInteger(each?.number) && typeof each?.url === "string" && /^https:\/\/github\.com\//.test(each.url) && typeof each?.call === "string");
+  return kept.length > 0 ? (Object.fromEntries(kept) as Record<string, Pulled>) : undefined;
 }
 
 /** A branch named for a piece of work: `<prefix><its short id>-<a slug of its title>` (just the short id where the title has no letters to make one of). */
@@ -67,7 +91,10 @@ function publishNote(state: TaskState): string {
   if (repos.length === 0) return "";
   const branches = repos.filter((repo) => state.branches?.[repo]);
   if (branches.length === 0) return "";
-  return `\n\nYou may push to ${branches.map((repo) => `${repo}, to the branch ${state.branches![repo]} and no other`).join("; ")}; never delete it. Each push is put to the person who asked, to approve: wait for it. Push your work there when it is ready to be looked at.`;
+  const asThem = branches.filter((repo) => publishes(plan, repo) === "person");
+  const opened = asThem.filter((repo) => state.pulls?.[repo]);
+  const pulls = asThem.length === 0 ? "" : ` Once it is pushed and ready to be looked at, open a draft pull request from that branch, in the name of the person who asked: POST https://api.github.com/repos/<owner>/<name>/pulls with title, body, head (the branch) and base (what it goes into). It is always opened as a draft. Change its title and text with PATCH https://api.github.com/repos/<owner>/<name>/pulls/<number>, giving both title and body; what it has in it is changed by pushing. Nothing else about it can be done from here (the person marks it ready when they say so). Give its link in what you answer.${opened.length > 0 ? ` Already opened from this work: ${opened.map((repo) => `${repo}#${state.pulls![repo].number}`).join(", ")}; push to it, and change that one, not another.` : ""}`;
+  return `\n\nYou may push to ${branches.map((repo) => `${repo}, to the branch ${state.branches![repo]} and no other`).join("; ")}; never delete it. Each push is put to the person who asked, to approve: wait for it. Push your work there when it is ready to be looked at.${pulls}`;
 }
 import type { WorkerEventKind } from "../../events";
 import { registry } from "../../registry";
@@ -138,6 +165,8 @@ export interface TaskState {
   published?: Record<string, Published>;
   /** The one branch it pushes to in each repository it may push to: decided once, for the whole line of work. */
   branches?: Record<string, string>;
+  /** The draft pull request opened from that branch, in each repository where one was: one for the whole line of work. */
+  pulls?: Record<string, Pulled>;
   cwd: string;
   created_at: number;
   agent_version?: string;
@@ -301,6 +330,8 @@ export interface StartInput {
   published?: Record<string, Published>;
   /** The branch earlier work it goes on from was given for each repository: this work's too, never another. */
   branches?: Record<string, string>;
+  /** The draft pull request earlier work it goes on from opened, in each repository: this work's too. */
+  pulls?: Record<string, Pulled>;
   /** What the work was called as it was handed over: its branch is named after it. */
   title?: string;
   ref?: string;
@@ -316,7 +347,7 @@ export interface StartInput {
    * Whoever starts this task has made sure it may: the earlier one is this conversation's.
    */
   /** (`material`: what the earlier task left may hold messages that were attached to it, or to one before it.) */
-  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string> };
+  seed?: { from: string; record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> };
   /** How long this task may run and how often it may ask the model, where whoever hands it over says; the fixed figures here otherwise. */
   bounds?: { lifetime_ms?: number; model_calls?: number };
   /**
@@ -584,6 +615,7 @@ export class TaskSandbox extends DurableObject<Env> {
       ...(typeof input.branch_prefix === "string" && /^(?:[A-Za-z0-9][\w.-]{0,39}\/){1,3}$/.test(input.branch_prefix) ? { branch_prefix: input.branch_prefix } : {}),
       ...((input.seed?.published ?? input.published) ? { published: input.seed?.published ?? input.published } : {}),
       branches: branchesFor(input, readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others])),
+      ...(pullsOf(input.seed?.pulls ?? input.pulls) ? { pulls: pullsOf(input.seed?.pulls ?? input.pulls) } : {}),
       cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
@@ -800,11 +832,11 @@ export class TaskSandbox extends DurableObject<Env> {
    * finished, where it is kept, and until when. Nothing unless the task succeeded, a checkpoint
    * was taken after it had (see #settle), and it has not yet been removed.
    */
-  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, Published>; branches?: Record<string, string> } | { lent: true; repositories: string[]; published?: Record<string, Published>; branches?: Record<string, string>; plan?: Plan } | null> {
+  async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> } | { lent: true; repositories: string[]; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled>; plan?: Plan } | null> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
     // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
-    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.plan ? { plan: state.plan } : {}) };
+    if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.pulls ? { pulls: state.pulls } : {}), ...(state.plan ? { plan: state.plan } : {}) };
     if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
@@ -816,7 +848,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const under = cameUnder(state);
     // (And whether it may hold messages of the conversation that were attached to it, or to work it went on from:
     // said with what it left, so that it is gone on from only as work that answers for them.)
-    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
+    return { record: state.checkpoint.record, cwd: state.cwd, ...(state.repository ? { repository: state.repository } : {}), ...(state.others && state.others.length > 0 ? { others: state.others } : {}), ...(state.plan ? { plan: state.plan } : {}), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.pulls ? { pulls: state.pulls } : {}), until, ...(under ? { under } : {}), ...(state.material ? { material: true as const } : {}) };
   }
 
   /**
@@ -1201,6 +1233,107 @@ export class TaskSandbox extends DurableObject<Env> {
       [repo]: { branch, ...(said === "ok" ? { sha, sure: true } : was.sha !== undefined ? { sha: was.sha, ...(was.sure ? { sure: true } : {}) } : {}), ...(Object.keys(tries).length > 0 ? { tries } : {}), ...(unsettled.length > 0 ? { unsettled } : {}) },
     };
     this.#save(state);
+    // Taken, on the branch of a pull request opened from this work: the pull request at that commit is still the work's.
+    if (said === "ok") await this.#notePushed(repo, sha);
+  }
+
+  /** A commit of the work's own, noted with the opening of the pull request from its branch there, where there is one. */
+  async #notePushed(repo: string, sha: string): Promise<void> {
+    const state = this.#state();
+    const lend = readLend(state?.lend);
+    const pulled = state?.pulls?.[repo];
+    if (!lend || !pulled) return;
+    await this.env.GITHUB_GRANTS.getByName(lend.grant).pullPushed({ generation: lend.generation, mark: lend.mark, account: lend.account }, pulled.call, sha).catch(() => undefined);
+  }
+
+  /**
+   * A draft pull request asked for by the agent (see Outbound): opened, or its title and text changed, in the name of
+   * the person who asked, and only on a repository they had this work change, with their own authorisation (asked
+   * now whether they may write there), from the work's own branch at a commit the work pushed and GitHub took
+   * (docs/design/draft-prs.zh-CN.md). Answered as GitHub would answer the agent, with why where it is not done.
+   */
+  async pullRequest(repo: string, asked: { act: "open" } | { act: "edit"; number: number }, given: unknown): Promise<{ status: number; body: PullReply }> {
+    const no = (status: number, message: string) => ({ status, body: { message } });
+    const state = this.#state();
+    if (!state || !(await this.isActive())) return no(403, "this task has ended");
+    const lend = readLend(state.lend);
+    const lent = lend ? lentRepos(lend).find((each) => each.repo === repo) : undefined;
+    if (!state.brain || publishes(this.#plan(), repo) !== "person" || !lend || !lent) return no(403, `a pull request is opened from here only on a repository the person who asked had this work change, read with their own GitHub authorisation; not on ${repo}. Push the branch, if you may, and say so instead`);
+    const branch = state.branches?.[repo];
+    if (!branch) return no(422, "this work has no branch there yet: push your work first");
+    const body = (given ?? {}) as Record<string, unknown>;
+    const keys = Object.keys(body);
+    const allowed = asked.act === "open" ? ["title", "body", "head", "base", "draft", "maintainer_can_modify"] : ["title", "body"];
+    const other = keys.filter((each) => !allowed.includes(each));
+    if (other.length > 0) return no(422, `only ${allowed.join(", ")} can be given here (not ${other.join(", ")})${asked.act === "edit" ? "; what it has in it is changed by pushing, and it is marked ready only by the person" : ""}`);
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    const text = body.body === undefined || body.body === null ? "" : typeof body.body === "string" ? body.body : undefined;
+    if (!title || title.length > MAX_PULL_TITLE || text === undefined || text.length > MAX_PULL_BODY) return no(422, `give a title (up to ${MAX_PULL_TITLE} characters) and a body (text, up to ${MAX_PULL_BODY})${asked.act === "edit" ? ", both" : ""}`);
+    if (asked.act === "edit" && typeof body.body !== "string") return no(422, "give both the title and the body, as they are to be");
+    // Asked now, as for a push with their token: they may still write there, and the work is still theirs.
+    const token = await this.#lentFor(repo, true);
+    if (!token) return no(403, `the person who asked cannot write to ${repo} with their own GitHub authorisation just now (or it was taken back, or this conversation is no longer theirs to act in); nothing was done`);
+    const head = await this.#branchAt(repo, branch, { token, account: lend.account });
+    if (head === undefined) return no(503, "GitHub could not be asked just now where the work's branch is; nothing was done. Try again in a little while");
+    if (head === "none") return no(422, `there is no branch ${branch} on ${repo} yet: push your work first`);
+    if (head === "moved") return no(409, `the branch ${branch} on ${repo} is at a commit this work did not push (someone else has pushed to it since); nothing was done`);
+    const of = { generation: lend.generation, mark: lend.mark, account: lend.account, task: state.id };
+    const where = { brain: lend.brain ?? scopeName({ tenant: lend.tenant, kind: "user", id: lend.person }), session: lend.session };
+    const grant = this.env.GITHUB_GRANTS.getByName(lend.grant);
+    const pulled = state.pulls?.[repo];
+    let answer: import("../../connectors/github-grant").PullAnswer;
+    if (asked.act === "open") {
+      const named = typeof body.head === "string" ? body.head.trim() : "";
+      const owner = repo.split("/")[0];
+      if (named !== branch && named.toLowerCase() !== `${owner}:${branch}`.toLowerCase() && !(named.toLowerCase().startsWith(`${owner}:`) && named.slice(owner.length + 1) === branch)) return no(422, `a pull request is opened from here only from this work's own branch, ${branch} (head)`);
+      const base = typeof body.base === "string" ? body.base.trim() : "";
+      if (!base || base.length > 255 || /\s|\.\.|^-/.test(base)) return no(422, "give the branch it goes into (base)");
+      if (pulled) return no(422, `this work already opened ${pulled.url} from its branch: push to it to change what it has in it, or change its title and text (PATCH .../pulls/${pulled.number}); not another`);
+      const call = `pull:${repo}:${branch}`;
+      answer = await grant.pullOpen(of, call, { repo, repo_id: lent.repo_id, branch, base, title, text, head, ...where });
+      if (answer.state === "done") {
+        const now = this.#state();
+        if (now) {
+          now.pulls = { ...now.pulls, [repo]: { number: answer.number, url: answer.url, call } };
+          this.#save(now);
+        }
+      }
+    } else {
+      if (!pulled || pulled.number !== asked.number) return no(403, pulled ? `only the pull request this work opened, ${pulled.url}, can be changed from here` : "only a pull request this work opened can be changed from here, and it opened none");
+      await this.#notePushed(repo, head);
+      answer = await grant.pullEdit(of, `edit:${(await hex(JSON.stringify([state.id, repo, asked.number, title, text]))).slice(0, 32)}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where });
+    }
+    if (answer.state === "done") {
+      const note = `${asked.act === "open" ? (answer.already ? "It was opened before, from this work; it is that one." : "Opened as a draft, in the name of the person who asked.") : answer.already ? "It was already so; nothing was changed." : "Changed, in the name of the person who asked."}${answer.differs ? ` Read back just after, its ${answer.differs.join(" and ")} was not as written: someone changed it just then; say so.` : ""} Give its link in what you answer; the person can mark it ready, or take this back, by asking.`;
+      return { status: asked.act === "open" && !answer.already ? 201 : 200, body: { number: answer.number, html_url: answer.url, ...(asked.act === "open" ? { draft: true } : {}), note } };
+    }
+    if (answer.state === "refused") return no(answer.why === "not_accepted" ? 422 : 409, `${pullWhy(answer.why, answer.detail)}${answer.url ? ` (${answer.url})` : ""}; nothing was done`);
+    if (answer.state === "unknown" || answer.state === "later") return no(503, "it could not be confirmed just now whether it was done (GitHub did not answer whole); it is looked for, and never done twice, if you ask again in a little while");
+    if (answer.state === "no_access") return no(403, `the person who asked cannot write to ${repo} any more; nothing was done`);
+    if (answer.state === "full") return no(429, "too much is kept for the person who asked just now; nothing was done");
+    return no(403, "the person's GitHub authorisation is not the one this work was lent any more; nothing was done");
+  }
+
+  /**
+   * Where the work's branch is now, as GitHub says: at a commit the work pushed (taken now as sure where it was not
+   * known before: a push whose answer never came back, say), "moved" where it is at one the work did not push, "none"
+   * where there is no such branch. Undefined where that cannot be found out.
+   */
+  async #branchAt(repo: string, branch: string, held: { token: string; account: number }): Promise<string | "none" | "moved" | undefined> {
+    const now = await branchHead(held, repo, branch);
+    if (now === undefined) return undefined;
+    if (now === null) return "none";
+    const state = this.#state();
+    const was = state?.published?.[repo];
+    if (!state || !was) return "moved";
+    const known = [was.sha, ...(was.unsettled ?? []), ...Object.values(was.tries ?? {})].filter((each): each is string => typeof each === "string");
+    if (!known.includes(now)) return "moved";
+    if (was.sha !== now || !was.sure) {
+      const unsettled = (was.unsettled ?? []).filter((each) => each !== now);
+      state.published = { ...state.published, [repo]: { ...was, sha: now, sure: true, ...(unsettled.length > 0 ? { unsettled } : { unsettled: undefined }) } };
+      this.#save(state);
+    }
+    return now;
   }
 
   /** The plan as it was kept; a task from before plans read everything as anyone would, and pushed nothing. */
