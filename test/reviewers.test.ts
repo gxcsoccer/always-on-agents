@@ -194,6 +194,10 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({})], ["给 acme/a 的 PR 安排 reviewer，别请老张"], reposIn)).toHaveProperty("why");
     // The condition written, missed by the judgement: not taken.
     expect(bindWrites([j({ condition: "none" })], ["给 acme/a 还没有 reviewer 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
+    // Choosing a reviewer is the request itself: plain. Choosing between what they listed: not plain.
+    expect(bindWrites([j({})], ["给 acme/a 选个合适的 reviewer"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
+    expect(bindWrites([j({})], ["给 acme/a 的 PR 挑个合适的 reviewer，选一下"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
+    expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的 #5 #7 选一个安排 reviewer"], reposIn)).toHaveProperty("why");
     // A choice: not plain.
     expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的 #5 或 #7，选一个安排 reviewer"], reposIn)).toHaveProperty("why");
     // The one condition that can be kept is no marker: plain.
@@ -228,6 +232,12 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["jia"], teams: [] }] })], ["只请 jia"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["bing"], teams: [] }] })], ["#32 请 bing"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 3, users: ["x"], teams: [] }] })], ["第三个"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // Accepted only under the condition that can be kept: held to, item by item; a proposal already so, accepted.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "none" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "no_reviewer" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }], condition: "no_reviewer" })], ["可以，只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], condition: "no_reviewer" })]);
+    // Narrowing as before.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }] })], ["#32 不用"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29] })]);
     // Nothing kept: nothing done.
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: [], teams: [] }] })], ["都不要了"], reposIn, "now", { proposal })).toHaveProperty("why");
     // Which they kept not made out (keep missing): nothing, never the whole of it.

@@ -98,7 +98,7 @@ export type WriteJudgement = {
 };
 
 /** One item of a proposal the agent made, frozen with the message that carried it. */
-export type ProposalItem = { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" };
+export type ProposalItem = { id?: string; repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" };
 
 const WRITE_INSTRUCTIONS = `You are told what one person just wrote to an assistant; where they wrote it as a reply to a message naming repositories, those repository names (only to understand which they mean); the names of code repositories they themselves wrote out in this conversation lately; and, where they replied to a proposal of the assistant's, that proposal as a numbered list.
 List each request they make for the assistant to ask people to review pull requests ("安排 reviewer", "request review", "找人 review") in their name. A request for the action is enough: which pull requests and whom are the assistant's to choose, as a colleague would, unless they set a limit. For each:
@@ -151,7 +151,7 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
   try {
     // (Of a reminder being set: what it is for and whether it repeats, as the agent set it, so that what is to be done when
     // it fires is told from what is to be done now. Not their words: nothing is taken as asked on its strength.)
-    const proposal = more?.proposal?.map((each, at) => ({ item: at + 1, repo: each.repo, pull_request: each.number, ask: [...each.users, ...each.teams.map((team) => `team ${team}`)], only_if_no_reviewer: each.condition === "no_reviewer" }));
+    const proposal = more?.proposal?.map((each, at) => ({ item: at + 1, repo: each.repo, pull_request: each.number, users: each.users, teams: each.teams, only_if_no_reviewer: each.condition === "no_reviewer" }));
     const input = JSON.stringify({ wrote: words, ...(replied !== undefined ? { replied_to: replied } : {}), ...(more?.candidates && more.candidates.length > 0 ? { repositories: more.candidates } : {}), ...(more?.parentRepos && more.parentRepos.length > 0 ? { replied_to_names_repositories: more.parentRepos } : {}), ...(proposal ? { proposal } : {}), ...(reminder ? { reminder_being_set: reminder } : {}) });
     const { value } = await structured({ baseUrl: env.OPENAI_BASE_URL, apiKey: env.OPENAI_API_KEY, model: env.INTENT_MODEL || env.BRAIN_MODEL, instructions: WRITE_INSTRUCTIONS, input, name: "writes", schema: WRITE_SCHEMA, timeoutMs: 15_000 });
     const list = (value as { writes?: unknown } | undefined)?.writes;
@@ -184,12 +184,12 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
  */
 export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean; noReviewer: boolean };
 // (Deliberately coarse, not a parser (design §2 R2, as revised in review). Written-out pull requests and handles only ever
-// narrow what may be done. It is not plain, and they are asked to say it plainly, where: a marker of exclusion or choice
-// stands anywhere (but in the one condition that can be kept); or handles stand with more than one pull request, or with
-// more than one repository: one pull request a message where they name people. The one condition that can be kept, where
+// narrow what may be done. It is not plain, and they are asked to say it plainly, where, beside something written out: a
+// marker of exclusion or choice stands anywhere (but in the one condition that can be kept); or handles stand with more
+// than one pull request or repository; or pull requests with more than one repository. The one condition that can be kept, where
 // written, is held to: a judgement without it is not taken.)
-const MARKERS = /(不|别|勿|莫|除了|除去|以外|之外|排除|跳过|去掉|或|或者|还是|选一|选个|任选|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|either|maybe|perhaps|other than)/i;
-const CONDITION = /(还没有\s*reviewer|没有\s*reviewer|无\s*reviewer|no\s+reviewers?(\s+yet)?|without\s+(a\s+)?reviewers?|has\s+no\s+reviewers?(\s+yet)?|if\s+it\s+has\s+no\s+reviewers?(\s+yet)?)/gi;
+const MARKERS = /(不|别|勿|莫|除了|除去|以外|之外|排除|跳过|去掉|或|或者|还是|选一个|选其一|二选一|其中一个|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|either|maybe|perhaps|other than)/i;
+const CONDITION = /(还没有\s*reviewer|没有\s*reviewer|无\s*reviewer|no\s+reviewers?(\s+yet)?|without\s+(a\s+|any\s+)?reviewers?|has\s+no\s+reviewers?(\s+yet)?|if\s+it\s+has\s+no\s+reviewers?(\s+yet)?|(?:don't|doesn't|do\s+not|does\s+not)\s+have\s+(?:a\s+|any\s+)?reviewers?(\s+yet)?)/gi;
 const PR = /(?:#|\/pulls?\/|\bpr\s*#?)(\d{1,7})\b/gi;
 const HANDLE = /(?<![\w.`@/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g;
 export function itemsOf(words: string[], handles: string[], reposIn: (text: string) => string[] = () => []): Items {
@@ -200,8 +200,11 @@ export function itemsOf(words: string[], handles: string[], reposIn: (text: stri
   const people = [...new Set([...text.matchAll(HANDLE)].map((m) => m[1].toLowerCase()).filter((name) => known.has(name)))].map((name) => ({ name, team: name.includes("/") }));
   const repos = new Set(reposIn(text));
   const noReviewer = new RegExp(CONDITION.source, "i").test(text);
-  const marked = MARKERS.test(text.replace(CONDITION, " "));
-  const plain = !marked && !(people.length > 0 && (prs.length > 1 || repos.size > 1));
+  // (Markers count only where something is written out to cap by: that is where a cap could be turned round. With
+  // nothing written out, what they meant is the judgement's, as any limit in plain words is: design §3.)
+  const tokens = prs.length > 0 || people.length > 0;
+  const marked = tokens && MARKERS.test(text.replace(CONDITION, " "));
+  const plain = !marked && !(people.length > 0 && (prs.length > 1 || repos.size > 1)) && !(prs.length > 0 && repos.size > 1);
   return { prs, people, plain, noReviewer };
 }
 
@@ -227,18 +230,23 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
   for (const each of asked) {
     if (each.asked !== "yes" || !each.confident) return { why: "it is not plain that they ask for this to be done in their name; ask them to say so" };
     if (each.via === "accepted_proposal") {
+      // One acceptance, of one proposal: two of them read off one reply is not plain.
+      if (asked.filter((other) => other.via === "accepted_proposal").length > 1) return { why: "it is not plain what of the proposal they accept; ask them to say" };
       const proposal = more?.proposal;
       if (!proposal || proposal.length === 0) return { why: "what they replied to is no proposal of the agent's bound to that message; ask them to say what they want" };
       // Only "all", or a subset made out item by item: anything else is not plain, and nothing is done.
       if (each.keep === undefined) return { why: "it is not plain which of the proposal they accept; ask them to say" };
-      const keep = each.keep === "all" ? proposal.map((item, at) => ({ item: at + 1, users: item.users, teams: item.teams })) : each.keep;
+      const keep = (each.keep === "all" ? proposal.map((item, at) => ({ item: at + 1, users: item.users, teams: item.teams })) : each.keep).map((k) => ({ item: k.item, users: [...new Set(k.users)], teams: [...new Set(k.teams)] }));
+      if (new Set(keep.map((k) => k.item)).size !== keep.length) return { why: "it is not plain what of the proposal they accept; ask them to say" };
+      // The one condition that can be kept, written in their reply: held to, item by item; a proposal not under it is redrawn.
+      if (items.noReviewer && (each.condition !== "no_reviewer" || keep.some((k) => proposal[k.item - 1]?.condition !== "no_reviewer"))) return { why: "they accept it only for pull requests with no reviewer yet, and the proposal is not so: propose it again under that condition" };
       for (const k of keep) {
         const item = proposal[k.item - 1];
         // Narrowed only: an item that is in the list, people of that very item, its condition as it was.
         if (!item || !Number.isSafeInteger(k.item)) return { why: "what they kept is not an item of the proposal; ask them which" };
         if (k.users.some((u) => !item.users.includes(u)) || k.teams.some((t) => !item.teams.includes(t))) return { why: "they named someone the proposal did not have for that pull request; ask them to say it again" };
         if (k.users.length + k.teams.length === 0) continue;
-        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition, people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, by: "proposal" });
+        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition, people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, ...(item.id ? { from: item.id } : {}), by: "proposal" });
       }
       continue;
     }
@@ -248,7 +256,6 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (!by) return { why: "the repository is not one tied to them: not written out (owner/name) in their words, nor in the message they replied to, nor one they wrote out here lately; ask them to write it" };
     if (each.people && each.people.users.length + each.people.teams.length === 0) return { why: "it is not plain whom they ask for; ask them to say" };
     if (each.per_pr_max !== null && each.per_pr_max < 1) return { why: "it is not plain how many they ask for; ask them to say" };
-    if (each.people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
     if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
     // By rote, what of their words can be read so (design §2 R2): written-out pull requests and handles only narrow; any of
     // it not plain, and they are asked.
@@ -268,6 +275,7 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
       if (people === null) people = handles;
       else if (!people.users.every((u) => handles.users.includes(u)) || !people.teams.every((t) => handles.teams.includes(t))) return { why: "whom it would ask goes beyond the people they named; ask them to name everyone as @login, or no one" };
     }
+    if (people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
     tuples.push({ action: "request_reviewers", repo: each.repo, prs, condition: each.condition, people, per_pr_max: cap, by });
   }
   if (tuples.length === 0) return { why: "they kept nothing of the proposal: nothing is to be done" };

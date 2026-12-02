@@ -2590,17 +2590,18 @@ export const githubRequestReviewers: ConnectorTool = {
 };
 
 const NOTHING_ASKED = "nobody was asked to review";
-/**
- * Why a request for reviews was stopped here, by this service's own check, before anything reached GitHub: said so, with
- * the cause as it is, so that it is not told as GitHub refusing it. How far it goes is said as it is: the whole request
- * (their words do not ask for it at all), only this call (one pull request, or the people, not as they asked: what else
- * was done stands), or not now (it could not be judged just now). (GitHub's own answers are said as GitHub's.)
- */
 /** How far a refusal of what their words bind reaches: not now, what it rests on gone, or the whole request. */
 export function reachOf(why: string): "request" | "now" | "withdrawn" {
   return /could not be (judged|confirmed) just now/.test(why) ? "now" : /taken back or changed/.test(why) ? "withdrawn" : "request";
 }
 
+/**
+ * Why a request for reviews was stopped here, by this service's own check, before anything reached GitHub: said so, with
+ * the cause as it is, so that it is not told as GitHub refusing it. How far it goes is said as it is: the whole request
+ * (their words do not ask for it at all), only this call (one pull request, or the people, not as they asked: what else
+ * was done stands), not now (it could not be judged just now), or withdrawn (what it rested on was taken back: this call
+ * and any not yet sent stop). (GitHub's own answers are said as GitHub's.)
+ */
 export function stoppedHere(why: string, reach: "request" | "item" | "now" | "withdrawn", delegated: boolean): string {
   const head = `Not sent to GitHub: this was stopped here, before anything reached GitHub, because ${why}. GitHub did not refuse anything: say that it was not sent and why, in plain words, never that GitHub refused or did not accept it`;
   if (reach === "withdrawn") return `${head}. What this request rested on no longer stands: this call and any not yet sent are stopped, and are not to be tried again; what was already done stands, and is said each as it came out. ${NOTHING_ASKED} by this call`;
@@ -2646,7 +2647,7 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   const tuples = await context.writeTuples?.("request_reviewers");
   if (tuples === undefined) return { error: stoppedHere("this cannot be done in anyone's name here", "request", !!context.delegated) };
   if (tuples === "later") return { error: stoppedHere("it could not be confirmed just now what they asked for", "now", !!context.delegated) };
-  if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, reachOf(tuples.why), !!context.delegated) };
+  if (!Array.isArray(tuples)) return { error: stoppedHere(tuples.why, tuples.reach ?? reachOf(tuples.why), !!context.delegated) };
   const tuple = within(tuples, { repo, number, users, teams, condition });
   if ("why" in tuple) return { error: stoppedHere(tuple.why, "item", !!context.delegated), ...(context.delegated ? { scope: "outside" } : {}) };
   // (By what a timer was given to do: why it was not done this time is said by the system, once, where it was set (§4.4).)

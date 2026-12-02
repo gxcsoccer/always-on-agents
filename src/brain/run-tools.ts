@@ -438,7 +438,7 @@ export class RunTools {
     // The writes a run may make in the person's name (RFC #243 §2 I1): the tuples their own words this time bind, judged
     // apart from anything read, once a run (`writes:<run>`). What they rest on (their own messages, each as it stands) is
     // held while it is judged and while the run goes by it, so that word of one being taken back reaches here.
-    type Writes = { tuples?: WriteTuple[]; why?: string; marks: Mark[] };
+    type Writes = { tuples?: WriteTuple[]; why?: string; reach?: "request" | "now" | "withdrawn"; marks: Mark[] };
     const writesOf = async (acting: Acting, reminder?: { call: string; note: string; repeats: boolean }): Promise<Writes | "later"> => {
       // (Judged apart for what is asked now, and for each reminder being set, against what it is for: never one for all.)
       const at = reminder ? `writes:${run.id}:${reminder.call}` : `writes:${run.id}`;
@@ -454,12 +454,22 @@ export class RunTools {
       // A request carried on (after they authorised) goes by what was bound when it was kept, as it was: never judged again,
       // never wider (design §2 R5). One kept before that was kept with it does nothing in their name: they ask again.
       const carried = reminder ? undefined : this.#b.requests.continuationOf(run.id);
-      if (carried) return keep((JSON.parse(carried.events) as { writes?: Writes }).writes ?? { why: "what this was to do in their name was not kept with it; ask them to say it again", marks: [] });
+      if (carried) {
+        const kept = (JSON.parse(carried.events) as { writes?: Writes }).writes;
+        if (!kept) return keep({ why: "what this was to do in their name was not kept with it; ask them to say it again", marks: [] });
+        // (What it rests on, as it stands now, and as the registry has it: as for any other use.)
+        if (kept.tuples && kept.marks.length > 0) {
+          const now = await usable({ repo: "", ref: 0, marks: kept.marks });
+          if (now === "later") return "later";
+          if (now === "no") return keep({ why: "a message this rests on was taken back or changed", reach: "withdrawn", marks: kept.marks });
+        }
+        return keep(kept);
+      }
       const basis = this.#b.requests.basis(run.id);
       const marks: Mark[] = [];
       for (const event of basis) {
         const mark = markNow(this.#s, event);
-        if (!mark) return { why: "a message this rests on was taken back or changed", marks: [] };
+        if (!mark) return { why: "a message this rests on was taken back or changed", reach: "withdrawn", marks: [] };
         marks.push(mark);
       }
       // (Held as it is judged: the registry told first, so that a message seen here for the first time can be held too.)
@@ -472,7 +482,7 @@ export class RunTools {
         return now;
       };
       const first = await hold(marks);
-      if (first !== "yes") return first === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
+      if (first !== "yes") return first === "later" ? "later" : { why: "a message this rests on was taken back or changed", reach: "withdrawn", marks: [] };
       // What they replied to directly: to understand them by, and to tie a repository to them by; and a proposal of the
       // agent's, where the system bound one to that very message for this very person (design §2 R2, R3).
       // (One message, the same for its words, its name and what it rests on: the one their message replies to directly.)
@@ -496,19 +506,19 @@ export class RunTools {
       const more: Mark[] = [];
       if (bound.some((each) => each.by === "parent" || each.by === "proposal")) {
         const mark = replied ? markNowOf(this.#s, { subject: replied, revision: 0, holder: AS_HEARD }) : undefined;
-        if (!mark) return keep({ why: "the message they replied to was taken back or changed", marks });
+        if (!mark) return keep({ why: "the message they replied to was taken back or changed", reach: "withdrawn", marks });
         more.push(mark);
       }
       for (const repo of new Set(bound.filter((each) => each.by === "history").map((each) => each.repo))) {
         const found = acting.candidates?.find((each) => each.repo === repo);
         const latest = found ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${found.ids.map(() => "?").join(",")}) ORDER BY id DESC`, ...found.ids).map((row) => markNow(this.#s, row)).find((mark): mark is Mark => mark !== undefined) : undefined;
-        if (!latest) return keep({ why: `the message of theirs that wrote out ${repo} was taken back or changed; ask them to write it`, marks });
+        if (!latest) return keep({ why: `the message of theirs that wrote out ${repo} was taken back or changed; ask them to write it`, reach: "withdrawn", marks });
         more.push(latest);
       }
       if (more.length > 0) {
         const now = await hold([...marks, ...more]);
         if (now === "later") return "later";
-        if (now === "no") return keep({ why: "a message this rests on was taken back or changed", marks });
+        if (now === "no") return keep({ why: "a message this rests on was taken back or changed", reach: "withdrawn", marks });
       }
       return keep({ tuples: bound.map(({ by: _by, ...tuple }) => tuple), marks: [...marks, ...more] });
     };
@@ -603,11 +613,12 @@ export class RunTools {
         const id = this.#s.rows<{ id: string }>("SELECT id FROM proposals WHERE run_id = ? AND outbox_id IS NULL LIMIT 1", run.id)[0]?.id ?? `proposal_${callId}`;
         const same = this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE id = ? AND repo_id = ? AND number = ?", id, item.repo_id, item.number)[0];
         if (same) {
-          if (same.condition !== item.condition) return { error: `this proposal already has ${item.repo}#${item.number} under another condition: propose it again with one condition for it` };
-          const users = [...new Set([...(JSON.parse(same.users) as string[]), ...item.users])];
-          const teams = [...new Set([...(JSON.parse(same.teams) as string[]), ...item.teams])];
+          // Under another condition: redrawn, this call's in its place (nothing of it was sent or shown yet).
+          const redrawn = same.condition !== item.condition;
+          const users = redrawn ? [...new Set(item.users)] : [...new Set([...(JSON.parse(same.users) as string[]), ...item.users])];
+          const teams = redrawn ? [...new Set(item.teams)] : [...new Set([...(JSON.parse(same.teams) as string[]), ...item.teams])];
           if (users.length + teams.length > 10) return { error: `${item.repo}#${item.number} would have more than 10 people and teams to ask in this proposal` };
-          this.#s.sql.exec("UPDATE proposals SET users = ?, teams = ? WHERE id = ? AND seq = ?", JSON.stringify(users), JSON.stringify(teams), id, same.seq);
+          this.#s.sql.exec("UPDATE proposals SET users = ?, teams = ?, condition = ? WHERE id = ? AND seq = ? AND outbox_id IS NULL", JSON.stringify(users), JSON.stringify(teams), item.condition, id, same.seq);
         } else {
           if (this.#s.rows<{ n: number }>("SELECT COUNT(*) AS n FROM proposals WHERE id = ?", id)[0].n >= 20) return { error: "a proposal has at most 20 pull requests: propose fewer" };
           const seq = (this.#s.rows<{ n: number | null }>("SELECT MAX(seq) AS n FROM proposals WHERE id = ?", id)[0].n ?? 0) + 1;
@@ -637,8 +648,8 @@ export class RunTools {
         writeTuples: async () => {
           const got = await writesOf(acting);
           if (got === "later") return "later" as const;
-          if (!marksStand(got.marks)) return { why: "a message this rests on was taken back or changed" };
-          return got.tuples ?? { why: got.why ?? "their own words do not ask for this" };
+          if (!marksStand(got.marks)) return { why: "a message this rests on was taken back or changed", reach: "withdrawn" as const };
+          return got.tuples ?? { why: got.why ?? "their own words do not ask for this", ...(got.reach ? { reach: got.reach } : {}) };
         },
         batch: `request:${scopeName(this.#s.scope())}:${firing?.id ?? run.id}`,
         place: this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? undefined,
@@ -928,6 +939,7 @@ export class RunTools {
           const kept = this.#s.rows<{ id: number }>("SELECT id FROM outbox WHERE idem = ?", `msg:${callId}`)[0];
           if (items.length === 0 || items.some((each) => each.outbox_id !== null && each.outbox_id !== kept?.id)) throw new Error("there is no such proposal of this run still to be sent; make one with github_request_reviewers (propose: true)");
           text = `${text}\n${renderProposal(items, text)}`;
+          if (text.length > MAX_MESSAGE_TEXT) throw new Error("the message with the proposal's list is too long: say less, or propose fewer pull requests");
         }
         // How many of those asked for are reminded, and why each other one is not (in general terms, by the words the model gave): so that it can tell the person.
         const told = (reminded: number, why: Record<string, string> = {}) =>
@@ -1414,5 +1426,5 @@ function renderProposal(items: ProposalRow[], lead: string): string {
 
 /** The items of a proposal, as the judgement and the tuples take them. */
 export function proposalItems(rows: ProposalRow[]): ProposalItem[] {
-  return rows.map((each) => ({ repo: each.repo, repo_id: each.repo_id, number: each.number, users: JSON.parse(each.users) as string[], teams: JSON.parse(each.teams) as string[], condition: each.condition }));
+  return rows.map((each) => ({ id: each.id, repo: each.repo, repo_id: each.repo_id, number: each.number, users: JSON.parse(each.users) as string[], teams: JSON.parse(each.teams) as string[], condition: each.condition }));
 }

@@ -284,7 +284,7 @@ export function isWaiting(result: unknown): result is Waiting {
  * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
  * model chooses), and at most how many at a time on one pull request.
  */
-export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer. */ exact?: true };
+export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; and which proposal. */ exact?: true; from?: string };
 
 export interface ConnectorTool {
   name: string;
@@ -427,7 +427,7 @@ export interface ToolContext {
    * The writes this call may make in the person's name (RFC #243 §2 I1): the tuples their own words bound, judged apart
    * from anything read. "later": not to be found out just now; `why`: none may be made, and why (to be said).
    */
-  writeTuples?: (action: WriteTuple["action"]) => Promise<WriteTuple[] | "later" | { why: string }>;
+  writeTuples?: (action: WriteTuple["action"]) => Promise<WriteTuple[] | "later" | { why: string; /** How far it reaches, where the caller knows: never read off the words. */ reach?: "request" | "now" | "withdrawn" }>;
   /**
    * Records one item of a proposal to ask for reviews in the person's name (docs/design/writes-like-a-colleague.zh-CN.md
    * §2 R3), writing nothing: merged with one for the same pull request under the same condition, refused where the
