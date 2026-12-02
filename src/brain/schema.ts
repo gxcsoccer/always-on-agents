@@ -531,6 +531,17 @@ export const MIGRATIONS: string[] = [
   // (The column is added before it, where it is not there yet: see timerDelegation.)
   `CREATE TABLE IF NOT EXISTS task_delegation (task_id TEXT PRIMARY KEY, timer_id TEXT NOT NULL, made INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS delegation_told (timer_id TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (timer_id, kind, reason));`,
+  // 58: updates of a watched repository (RFC #231, see watch.ts): each update handed here, by its event key, until it is
+  // judged; which were told here (or judged, with no message), each with the message that told it; the first message of
+  // each thing here, that later ones reply under; what the chat spent on judging them each day; updates set aside for
+  // the hour's summary of updates; and counts of what was let go without being judged.
+  `CREATE TABLE IF NOT EXISTS watch_events (event_key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, aspect TEXT NOT NULL, item TEXT NOT NULL, dest TEXT NOT NULL, received_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending');
+   CREATE INDEX IF NOT EXISTS watch_events_by_thing ON watch_events (status, repo_id, number, received_at);
+   CREATE TABLE IF NOT EXISTS watch_told (event_key TEXT PRIMARY KEY, message_ref TEXT, at INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_roots (repo_id INTEGER NOT NULL, number INTEGER NOT NULL, message_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo_id, number));
+   CREATE TABLE IF NOT EXISTS watch_budget (day TEXT PRIMARY KEY, filters INTEGER NOT NULL DEFAULT 0, rounds INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE IF NOT EXISTS watch_update_pending (key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, kind TEXT NOT NULL, aspect TEXT NOT NULL, watch TEXT NOT NULL, at INTEGER NOT NULL, received_at INTEGER NOT NULL, dest TEXT NOT NULL, aside_at INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS watch_counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

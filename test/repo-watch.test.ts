@@ -2,7 +2,7 @@
  * A group chat watching a repository for new issues and pull requests (RFC #201): set by a member there, taken in from
  * GitHub's webhook, handed to each watching chat page by page, and said there by the system in fixed words, each time
  * only once it has been looked at afresh that it may still be said there. With the real Registry and Brain, and
- * stand-ins for GitHub and the chat service.
+ * stand-ins for GitHub and the chat service. (Each watch here asks for no updates: those are tested in repo-watch-updates.)
  */
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
@@ -239,7 +239,7 @@ function context(chat: string, words: string, over: Partial<ToolContext> = {}): 
   return { env: env as any, scope: { tenant: TENANT, kind: "chat", id: chat }, person: "ou_amy", origin: { app_id: APP, tenant_key: ORG }, said: [{ text: words, data: { group: true } }], recent: [], callId: `call_${++numbers}`, sessionKey: `feishu:${chat}`, ...over } as ToolContext;
 }
 
-const watch = (chat: string, repo: string, kinds: ("issue" | "pr")[] | null = null) => githubWatchRepo.run(context(chat, `@bot 关注一下 ${repo} 的新 issue 和 PR`), { action: "watch", repository: repo, kinds }) as Promise<any>;
+const watch = (chat: string, repo: string, kinds: ("issue" | "pr")[] | null = null) => githubWatchRepo.run(context(chat, `@bot 关注一下 ${repo} 的新 issue 和 PR`), { action: "watch", repository: repo, kinds, updates: [] }) as Promise<any>;
 
 let key: string;
 beforeAll(async () => {
@@ -622,7 +622,7 @@ describe("setting it, by someone in the chat", () => {
   it("is an act a run that read outside text may not do, offered in a group, on a repository the person named", async () => {
     expect(githubWatchRepo).toMatchObject({ effect: "act", shared: true });
     const chat = newChat();
-    const refused = await githubWatchRepo.run(context(chat, "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "acme/site", kinds: null });
+    const refused = await githubWatchRepo.run(context(chat, "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "acme/site", kinds: null, updates: [] });
     expect(refused).toMatchObject({ error: expect.stringContaining("name the repository") });
     expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
   });
@@ -1416,9 +1416,9 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     // The same call made again (the run was interrupted): the wait is not made longer.
     const call = context(chat, "@bot 关注一下 acme/board 的新 issue 和 PR");
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
-    await githubWatchRepo.run(call, { action: "watch", repository: "acme/board", kinds: ["issue", "pr"] });
+    await githubWatchRepo.run(call, { action: "watch", repository: "acme/board", kinds: ["issue", "pr"], updates: [] });
     const once = await until();
-    await githubWatchRepo.run(call, { action: "watch", repository: "acme/board", kinds: ["issue", "pr"] });
+    await githubWatchRepo.run(call, { action: "watch", repository: "acme/board", kinds: ["issue", "pr"], updates: [] });
     expect(await until()).toBe(once);
     vi.restoreAllMocks();
     expect(once).toBeGreaterThan(first);
@@ -1669,7 +1669,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
       await watch(full, name);
     }
     const refused = context(full, "@bot 关注一下 acme/board 的新 issue 和 PR");
-    expect(((await githubWatchRepo.run(refused, { action: "watch", repository: "acme/board", kinds: null })) as any).error).toMatch(/20/);
+    expect(((await githubWatchRepo.run(refused, { action: "watch", repository: "acme/board", kinds: null, updates: [] })) as any).error).toMatch(/20/);
     expect(await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_calls WHERE call = ?", refused.callId).one().n)).toBe(0);
   });
 
