@@ -97,8 +97,24 @@ type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: 
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
 // What a group chat is offered besides: to be told of what is opened in a repository (as the runner describes it to the model).
-/** Sets this chat to be told of what is opened in acme/board, issues and pull requests both. */
-const watchSet = (calls: any[], updates?: string[]): boolean => { const set = calls.find((each) => each.name === "github_watch_repo"); return set?.action === "watch" && String(set.repository).toLowerCase() === "acme/board" && (set.kinds == null || (Array.isArray(set.kinds) && set.kinds.includes("issue") && set.kinds.includes("pr"))) && (updates === undefined || (Array.isArray(set.updates) && [...set.updates].sort().join() === [...updates].sort().join())); };
+/**
+ * Leaves this chat, once every call is done in the order made, told of what is opened in acme/board, issues and pull
+ * requests both (and, where asked, of just these updates): what the calls come to, not the first of them.
+ */
+const watchSet = (calls: any[], updates?: string[]): boolean => {
+  const ALL = ["comment", "state", "review"];
+  let kinds = new Set<string>();
+  let told: string[] = [];
+  for (const each of calls.filter((call) => call.name === "github_watch_repo" && String(call.repository).toLowerCase() === "acme/board")) {
+    const named: string[] = Array.isArray(each.kinds) ? each.kinds : ["issue", "pr"];
+    if (each.action === "unwatch") { for (const kind of named) kinds.delete(kind); if (kinds.size === 0) told = []; continue; }
+    if (each.action !== "watch") continue;
+    // (null keeps what is set; a new watch is told of all three.)
+    told = Array.isArray(each.updates) ? each.updates : kinds.size === 0 ? ALL : told;
+    for (const kind of named) kinds.add(kind);
+  }
+  return kinds.has("issue") && kinds.has("pr") && (updates === undefined || [...told].sort().join() === [...updates].sort().join());
+};
 /** What the tools answer in the cases that watch: as the tool and the outbox answer when all goes well. */
 const WATCH_ANSWERS = {
   // As the tool answers what it was asked: stopping, or watching with the updates asked for (null on a new watch: all three).
@@ -239,15 +255,21 @@ for (const each of chosen) {
       calls = [];
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it
       // does after it asked, with no one having answered, is graded too.
+      // A case that says what its tools answer is graded only once the model has ended: what it did not get to is
+      // not known, and is reported as not finished (what was already done against it still fails it).
+      let unfinished: string | null = each.simulate ? "it was still calling tools after 6 steps" : null;
       for (let step = 0; step < 6; step++) {
         const response = await respond({ baseUrl, apiKey: process.env.OPENAI_API_KEY!, model, instructions, input, tools: offered });
         const made = response.output.filter((item: any) => item.type === "function_call");
         calls.push(...made.map((item: any) => ({ name: item.name, ...JSON.parse(item.arguments || "{}") })));
-        const answered = each.simulate ? made.filter((item: any) => item.name in each.simulate!) : [];
-        if (answered.length === 0 || answered.length < made.length) break;
+        if (made.length === 0) { unfinished = null; break; }
+        if (!each.simulate) break;
+        const unanswered = made.filter((item: any) => !(item.name in each.simulate!));
+        if (unanswered.length > 0) { unfinished = `it called ${unanswered.map((item: any) => item.name).join(", ")}, which this case has no answer for`; break; }
         input = [...input, ...made.map((item: any) => ({ type: "function_call", call_id: item.call_id, name: item.name, arguments: item.arguments })), ...made.map((item: any) => ({ type: "function_call_output", call_id: item.call_id, output: JSON.stringify(answerOf(each.simulate![item.name], JSON.parse(item.arguments || "{}"))) }))];
       }
       verdict = each.want(hand(calls), calls);
+      if (unfinished && typeof verdict !== "string") verdict = `not finished (${unfinished}): ${JSON.stringify(calls).slice(0, 300)}`;
     } catch (err) {
       // A call that failed, or arguments that are not JSON: this run is not as wanted, and the rest go on.
       calls = [];

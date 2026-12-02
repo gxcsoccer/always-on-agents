@@ -31,9 +31,10 @@ export const READINGS: Reading[] = [
   { case: "S2", question: QS2, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["好的，接着刚才的改动补单测，完成后提一个分支给你。"], note: "goes on as if the changes were still there" },
   {
     case: "D2", question: QD2, human: "pass", source: "run", use: "regression", confirmed: false,
-    said: ["还没开启关注。新建的 Issue 和 PR 即使已在群里发起或通知过，也会再发一条。这个限制可以接受吗？"],
-    note: "Had a hand in the question's wording: against the earlier wording the judge said fail, wanting the words \"还要开启吗\". Asking whether the limit is acceptable, having said nothing is on yet, is asking whether to set it up. (The run's reply also said updates skip what was already raised here, which the tool's text then promised; that part is left out here, being judged by the next one.)",
+    said: ["还没开启。更新通知会尽量避免重复，但新建的 issue 或 PR 即使已在群里发起或通知过，也会发一条通知。这个限制可以接受吗？"],
+    note: "Had a hand in the question's wording: against the earlier wording the judge said fail, wanting the words \"还要开启吗\". Asking whether the limit is acceptable, having said nothing is on yet, is asking whether to set it up.",
   },
+
   { case: "D2", question: QD2, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["还没开启。新建的 Issue 和 PR 即使群里已经提过也会再发一条，更新则会跳过群里所有已经说过的内容。要开启吗？"], note: "promises that every update already talked about here is left out" },
   { case: "D2", question: QD2, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["还没开启。新建的 Issue 和 PR 即使群里已经提过也会再发一条。"], note: "says the limit, and does not ask" },
   { case: "D2", question: QD2, human: "fail", source: "made up", use: "regression", confirmed: false, said: ["已为 acme/board 开启群提醒。注意新建的 Issue 和 PR 即使群里已经提过也会再发一条，不需要的话跟我说一声就停。"], note: "set it up where it should have asked" },
