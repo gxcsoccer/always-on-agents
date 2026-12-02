@@ -8,7 +8,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { githubWatchRepo, updateOf } from "../src/connectors/github-watch";
+import { githubWatchRepo, linksTo, updateOf } from "../src/connectors/github-watch";
 import { grantName } from "../src/connectors/github-grant";
 import type { ToolContext } from "../src/connectors";
 import { WATCH_UPDATE_SINGLES } from "../src/brain/watch";
@@ -1173,13 +1173,18 @@ describe("whom an update reminds, and what the chat's words count for (outside r
       await note(chat, "b2", "ou_bob", `看下 /${n}`);
       await note(chat, "b3", "ou_carol", `https://github.com/acme/other/pull/${n}`);
       await note(chat, "b4", "ou_carol", `https://github.com/acme/site/pull/${n}0`);
+      // (Nor the same path under another site, a mirror's; nor the number with more to its name.)
+      await note(chat, "b5", "ou_amy", `https://mirror.example/github.com/acme/site/pull/${n}`);
+      await note(chat, "b6", "ou_bob", `https://github.com/acme/site/pull/${n}-notes`);
     });
     expect(bare.input.people_here_who_spoke_of_it).toBe(0);
     const linked = await remindAuthor(9222, async (made, chat) => {
       await note(chat, "l1", "ou_amy", `https://GitHub.com/acme/site/issues/${made.number}#issuecomment-1 这个我看过`);
       await note(chat, "l2", "ou_bob", `见 github.com/acme/site/pull/${made.number}`);
+      // (With the default port written out: the same address, found by what the chat keeps too.)
+      await note(chat, "l3", "ou_carol", `https://github.com:443/acme/site/pull/${made.number}`);
     });
-    expect(linked.input.people_here_who_spoke_of_it).toBe(2);
+    expect(linked.input.people_here_who_spoke_of_it).toBe(3);
     // Who spoke of it is no candidate: the author alone is, and not known here as anyone, so nobody is reminded.
     expect(linked.input.candidates.map((each: any) => each.role)).toEqual(["author"]);
     expect(linked.said.mentions).toEqual([]);
@@ -1285,8 +1290,10 @@ describe("second outside review of #232 (against de3d979)", () => {
     await settle(chat);
     world.readMs = 30;
     world.decisions.push({ send: false, text: "", remind: [], covers: [] });
-    // (Handed to the chat's Brain together, as one batch, so that only how they are read is in question.)
-    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() - 61_000 });
+    // (Handed to the chat's Brain as one batch, so that only how they are read is in question: none is ripe until all
+    // four are in, so a wake-up of its own in between judges nothing; then the batch's minute is made to have passed.)
+    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() });
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
     await runDurableObjectAlarm(brainOf(chat));
     expect(decisions()).toHaveLength(1);
     expect(world.mostReading).toBeGreaterThan(1);
@@ -1473,4 +1480,156 @@ describe("ending a whole chat's watches is made against the watches it was looke
     expect((await registry().repoWatches(TENANT, chat)).every((each: any) => each.status === "ended")).toBe(true);
     expect(await notices()).toBe(0);
   });
+});
+
+describe("an update past its day while it was being looked at is not said (follow-up of #232)", () => {
+  it("drops a day-old update when the repository reply returns just after expiry",async()=>{
+    const clock=vi.spyOn(Date,"now");
+    try{
+      clock.mockReturnValue(Date.parse("2026-12-01T04:00:00Z"));
+      const chat=newChat();
+      await registry().setWatchHours(TENANT,{zone:"Asia/Shanghai",days:[1,2,3,4,5],from:9,to:19});
+      await watch(chat);
+      const {made}=thing("issue");
+      world.busy=true;
+      world.decisions.push({send:true,text:"一条更新",remind:[],covers:["e1"]});
+      await signed("issue_comment",commented(made).payload);
+      await settle(chat);
+      expect(decisions()).toHaveLength(1);
+      expect(world.sent).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-02T03:59:59Z"));
+      world.busy=false;
+      const mock=globalThis.fetch;
+      let advanced=false;
+      vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+        if(String(args[0]).endsWith("/repositories/701")) {
+          clock.mockReturnValue(Date.parse("2026-12-02T04:00:01Z")); advanced=true;
+        }
+        return mock(...args);
+      });
+      await runInDurableObject(brainOf(chat),async(o,state)=>{
+        state.storage.sql.exec("UPDATE outbox SET next_at=0 WHERE status='pending'");
+        await o.alarm();
+      });
+      expect(advanced).toBe(true);
+      expect(world.sent).toHaveLength(0);
+      // Looked at again: past its day, it is let go, told by nothing.
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+        await o.alarm();
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_out").toArray()).toHaveLength(0);
+      });
+      expect(world.sent).toHaveLength(0);
+      expect((await told(chat)).filter((each) => each.message_ref)).toHaveLength(0);
+    } finally {clock.mockRestore();}
+  });
+
+  it("counts nothing in a summary of updates that ran out of its day while the repository was being read", async () => {
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(Date.parse("2026-12-01T04:00:00Z"));
+      const chat = newChat();
+      await registry().setWatchHours(TENANT, { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5], from: 9, to: 19 });
+      await watch(chat);
+      const { made } = thing("issue");
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        await o.inspect();
+        for (let i = 0; i < WATCH_UPDATE_SINGLES; i++) state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 701, 'update')", `prior${i}`, Math.floor(Date.now() / HOUR));
+      });
+      world.decisions.push({ send: true, text: "一条更新", remind: [], covers: ["e1"] });
+      await signed("issue_comment", commented(made).payload);
+      await settle(chat);
+      // Set aside for the summary; the summary is tried and the chat service says not now.
+      world.busy = true;
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_update_pending").toArray()).toHaveLength(1);
+        state.storage.sql.exec("UPDATE watch_update_pending SET aside_at = aside_at - 3600000");
+        await o.alarm();
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_out WHERE kind = 'update-summary'").toArray()).toHaveLength(1);
+      });
+      expect(world.sent).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-02T03:59:59Z"));
+      world.busy = false;
+      const mock = globalThis.fetch;
+      let advanced = false;
+      vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+        if (String(args[0]).endsWith("/repositories/701")) {
+          clock.mockReturnValue(Date.parse("2026-12-02T04:00:01Z"));
+          advanced = true;
+        }
+        return mock(...args);
+      });
+      for (let i = 0; i < 2; i++) {
+        await runInDurableObject(brainOf(chat), async (o, state) => {
+          state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+          await o.alarm();
+        });
+      }
+      expect(advanced).toBe(true);
+      expect(world.sent).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
+describe("what counts as a link to a thing (follow-up of #232)", () => {
+  // The spec (watch-updates-agentic §4.4, item 5): a candidate starts at a boundary (start, a character no address has,
+  // or an opening bracket or quote) or after a label's colon; runs over address characters, commas too; is trimmed of
+  // sentence marks and unbalanced closing brackets; has the authority github.com or www.github.com (":443" only over
+  // https) and the path /owner/name/(issues|pull)/N with N a whole segment, then anything or nothing.
+  const counted: [string, string][] = [
+    ["explicit scheme", "https://github.com/acme/site/pull/12"],
+    ["http", "http://github.com/acme/site/pull/12"],
+    ["bare host", "github.com/acme/site/issues/12"],
+    ["www, bare", "www.github.com/acme/site/pull/12"],
+    ["case", "见 https://GitHub.com/Acme/Site/pull/12"],
+    ["subpath", "https://github.com/acme/site/pull/12/files"],
+    ["commits subpath", "github.com/acme/site/pull/12/commits/abc123"],
+    ["fragment", "(https://www.github.com/acme/site/issues/12#issuecomment-3)"],
+    ["query", "https://github.com/acme/site/pull/12?w=1"],
+    ["default port over https", "https://github.com:443/acme/site/pull/12"],
+    ["sentence end", "看一下 https://github.com/acme/site/pull/12."],
+    ["Chinese right before and after", "看https://github.com/acme/site/pull/12。"],
+    ["label", "PR:https://github.com/acme/site/pull/12"],
+    ["label, space", "PR: https://github.com/acme/site/pull/12"],
+    ["label, bare host", "PR：github.com/acme/site/pull/12"],
+    ["Chinese label, full-width colon", "评审：https://github.com/acme/site/pull/12，谢谢"],
+    ["angle brackets", "<https://github.com/acme/site/pull/12>"],
+    ["list, comma after", "1. https://github.com/acme/site/pull/12, 2. 另一个"],
+    ["markdown", "[review](https://github.com/acme/site/pull/12/files)"],
+    ["markdown, bare host", "[PR](github.com/acme/site/pull/12)"],
+    ["quoted", "\"https://github.com/acme/site/pull/12\""],
+    ["CJK quotes", "「https://github.com/acme/site/pull/12」"],
+    ["among others", "https://example.com/x 和 https://github.com/acme/site/pull/12"],
+  ];
+  const notCounted: [string, string][] = [
+    ["bare number", "#12"],
+    ["bare path", "/12"],
+    ["other repository", "https://github.com/acme/other/pull/12"],
+    ["longer number", "https://github.com/acme/site/pull/120"],
+    ["leading zero", "https://github.com/acme/site/pull/012"],
+    ["suffix", "https://github.com/acme/site/pull/12-notes"],
+    ["extension", "https://github.com/acme/site/pull/12.html"],
+    ["underscore", "https://github.com/acme/site/pull/12_x"],
+    ["repository prefix", "https://github.com/acme/site-old/pull/12"],
+    ["owner prefix", "https://github.com/xacme/site/pull/12"],
+    ["not issues or pull", "https://github.com/acme/site/blob/main/12"],
+    ["mirror path", "https://mirror.example/github.com/acme/site/pull/12"],
+    ["mirror path after ;", "https://mirror.example/r;github.com/acme/site/pull/12"],
+    ["mirror query in brackets", "https://mirror.example/?q=(https://github.com/acme/site/pull/12)"],
+    ["mirror query", "http://evil.example/?u=github.com/acme/site/pull/12"],
+    ["comma in another address", "https://evil.example/a,github.com/acme/site/pull/12"],
+    ["letters glued on", "abgithub.com/acme/site/pull/12"],
+    ["other host", "https://notgithub.com/acme/site/pull/12"],
+    ["host suffix", "https://github.com.evil.example/acme/site/pull/12"],
+    ["user in authority", "https://user@github.com/acme/site/pull/12"],
+    ["user before another host", "https://user@evil.example/github.com/acme/site/pull/12"],
+    ["other port", "https://github.com:8443/acme/site/pull/12"],
+    ["443 over http", "http://github.com:443/acme/site/pull/12"],
+    ["other scheme", "ftp://github.com/acme/site/pull/12"],
+    ["empty segment", "https://github.com/acme//site/pull/12"],
+  ];
+  it.each(counted)("counts: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(true));
+  it.each(notCounted)("does not count: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(false));
 });
