@@ -599,7 +599,8 @@ export class GithubGrant extends DurableObject<Env> {
     const acting = await this.#acting(of);
     if (typeof acting === "string") return { state: acting };
     const opened = await this.#openingOf(what.repo, what.number, of);
-    if (!opened) return { state: "refused", why: "mark" };
+    // (Opened under another giving of the authorisation, or as another account: not this one's to change.)
+    if (!opened) return [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).values()].some((each) => each.kind === "pull" && each.repo === what.repo && each.pull?.number === what.number) ? { state: "changed" } : { state: "refused", why: "mark" };
     const key = `op:${call}`;
     const before = await this.ctx.storage.get<Op>(key);
     if (before?.stage === "posted" && before.pull) return { state: "done", number: before.pull.number, url: before.pull.url, already: true };
