@@ -226,8 +226,8 @@ export async function postPull(held: Held, ours: Ours, planned: PullState): Prom
   }
 }
 
-/** Asks GitHub to change its title and text, or to close it. */
-export async function patchPull(held: Held, repo: string, number: number, change: { title: string; body: string } | { state: "closed" }): Promise<Wrote> {
+/** Asks GitHub to change its title or text (only what is given is sent), or to close it. */
+export async function patchPull(held: Held, repo: string, number: number, change: { title?: string; body?: string } | { state: "closed" }): Promise<Wrote> {
   try {
     return await wroteOf(await api(held, `/repos/${repo}/pulls/${number}`, { method: "PATCH", body: JSON.stringify(change) }));
   } catch {

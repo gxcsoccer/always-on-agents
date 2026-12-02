@@ -4303,7 +4303,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "First")).toBe("unconfirmed");
         await aged(ann, (row) => row.kind === "pull_edit" && row.title === "First");
         expect((await work.edit(500, { title: "Second", body: "Second body" })).status).toBe(200);
-        expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "First")).toBe("refused");
+        expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "First")).toBe("presumed_unwritten");
         expect(world.pulls[0].title).toBe("Second");
       });
 
@@ -4372,6 +4372,96 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "Awaiting receipt")).toBe("unconfirmed");
         expect(await undoBy(ann, "call_aged")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
         expect({ title: world.pulls[0].title, state: world.pulls[0].state }).toEqual({ title: "Fix the flaky test", state: "open" });
+      });
+
+      describe("taking back, held to what that step changed (review of 8fa26e2)", () => {
+        it("puts back only what the step changed, and sends only that: a text a maintainer added just then stays", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          await work.edit(500, { title: "Title only", body: "The test waited on a timer." });
+          const replacement = world.pulls[0].body.replace("The test waited on a timer.", "A maintainer added details.");
+          world.beforeTitleWrite = async () => void (world.pulls[0].body = replacement);
+          await undoBy(ann, "call_title");
+          expect(Object.keys(world.pullWrites.at(-1)!.body)).toEqual(["title"]);
+          expect(world.pulls[0]).toMatchObject({ title: "Fix the flaky test", body: replacement });
+        });
+
+        for (const condition of ["closed", "retargeted"]) {
+          it(`does not write to one that was ${condition} since`, async () => {
+            const { ann, work } = await ready();
+            await work.open();
+            await work.edit(500, { title: "New title", body: "New text" });
+            if (condition === "closed") world.pulls[0].state = "closed";
+            else world.pulls[0].base = "next-release";
+            const writes = world.pullWrites.length;
+            const answer = await undoBy(ann, "call_pre");
+            expect({ result: answer.state, writes: world.pullWrites.length - writes, title: world.pulls[0].title }).toEqual({ result: "refused", writes: 0, title: "New title" });
+          });
+        }
+
+        it("keeps a taking back that found nothing to take back as that answer: asked again, it takes back nothing done since", async () => {
+          const { ann, work } = await ready();
+          world.afterPullWrite = (pull) => {
+            world.afterPullWrite = undefined;
+            pull.title = "Maintainer correction";
+          };
+          await work.open();
+          expect((await undoBy(ann, "call_empty")).state).toBe("nothing_left");
+          expect((await work.edit(500, { title: "Next title", body: "Next description" })).status).toBe(200);
+          const writes = world.pullWrites.length;
+          const replay = await undoBy(ann, "call_empty");
+          expect({ result: replay.state, writes: world.pullWrites.length - writes, title: world.pulls[0].title }).toEqual({ result: "nothing_left", writes: 0, title: "Next title" });
+        });
+
+        it("can always begin taking back, though steps to take back fill all the room: each taken back makes room again", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+            for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind !== "pull") await state.storage.delete(key);
+          });
+          for (let i = 1; i <= 30; i++) expect((await work.edit(500, { title: `Edit ${i}`, body: `Text ${i}` })).status).toBe(200);
+          expect((await work.edit(500, { title: "Next edit", body: "Next" })).status).toBe(429);
+          expect({ undo: (await undoBy(ann, "call_full")).state, title: world.pulls[0].title }).toEqual({ undo: "undone", title: "Edit 29" });
+          // (The step taken back no longer holds room once its time is past: then a new one can be begun.)
+        });
+
+        it("waits for a line held by a step that went away under way, and goes on once that can no longer land", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          const hold = async (until: number) =>
+            runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              const opening = [...(await state.storage.list<any>({ prefix: "op:" })).values()].find((each) => each.kind === "pull");
+              await state.storage.put(`lease:${opening.line}`, { until });
+            });
+          const writes = world.pullWrites.length;
+          await hold(Date.now() + 60_000);
+          expect((await work.edit(500, { title: "After restart", body: "x" })).status).toBe(503);
+          expect(world.pullWrites).toHaveLength(writes);
+          await hold(Date.now() - 1);
+          expect((await work.edit(500, { title: "After restart", body: "x" })).status).toBe(200);
+        });
+
+        it("presumes, past LAND_MS, a step seen as it was not written: its own state, never GitHub's refusal; a landing later still could (the accepted risk)", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          let late: () => void = () => {
+            throw new Error("nothing held");
+          };
+          world.beforeTitleWrite = async () => {
+            const held = world.pullWrites.at(-1)!.body;
+            late = () => {
+              world.pulls[0].title = held.title;
+            };
+            throw new Error("the answer timed out after GitHub queued it");
+          };
+          expect((await work.edit(500, { title: "Delayed edit", body: "Delayed" })).status).toBe(503);
+          expect((await work.edit(500, { title: "Next edit", body: "Current" })).status).toBe(503);
+          await aged(ann, (row) => row.kind === "pull_edit");
+          expect((await work.edit(500, { title: "Next edit", body: "Current" })).status).toBe(200);
+          expect(await logOf(ann, (row) => row.kind === "pull_edit" && row.title === "Delayed edit")).toBe("presumed_unwritten");
+          late();
+          expect(world.pulls[0].title).toBe("Delayed edit");
+        });
       });
 
       describe("each move of the table, as it is made", () => {
@@ -4446,7 +4536,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           expect(await editLog(ann, "Eight")).toBe("differs");
         });
 
-        it("unconfirmed → refused: seen as it was before, once it can no longer land", async () => {
+        it("unconfirmed → presumed_unwritten: seen as it was before, past LAND_MS", async () => {
           const { ann, work } = await ready();
           await work.open();
           world.beforeTitleWrite = async () => {
@@ -4455,7 +4545,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           await work.edit(500, { title: "Ten", body: "b" });
           await aged(ann, (row) => row.title === "Ten");
           await work.edit(500, { title: "Eleven", body: "b" });
-          expect(await editLog(ann, "Ten")).toBe("refused");
+          expect(await editLog(ann, "Ten")).toBe("presumed_unwritten");
         });
       });
     });
