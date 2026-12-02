@@ -519,6 +519,16 @@ async function personHere(env: Env, tenant: string, dest: Dest, tenantKey: strin
  */
 export type Decision = { version: number; facts_only: boolean; text: string; remind: string[]; covers: string[]; root: string | null; words: Record<string, string> };
 
+/**
+ * Whether some words link to a repository's issue or pull request by its number: GitHub's own address of it
+ * (github.com, or www., with or without the scheme), standing on its own (not inside another address, as a mirror's
+ * path or a query's value), and of that very number (not one with more to it, like 12-notes or 120).
+ */
+export function linksTo(text: string, repo: string, number: number): boolean {
+  const name = repo.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\w./:?=&%#@+~-])(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/${name}\\/(?:issues|pull)\\/${number}(?![\\w-])`, "i").test(text);
+}
+
 /** A short mark of some words, to know them again (not to keep them). */
 export const wordsMark = (text: string): string => {
   let h = 0x811c9dc5;

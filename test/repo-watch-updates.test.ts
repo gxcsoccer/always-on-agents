@@ -8,7 +8,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { githubWatchRepo, updateOf } from "../src/connectors/github-watch";
+import { githubWatchRepo, linksTo, updateOf } from "../src/connectors/github-watch";
 import { grantName } from "../src/connectors/github-grant";
 import type { ToolContext } from "../src/connectors";
 import { WATCH_UPDATE_SINGLES } from "../src/brain/watch";
@@ -1173,6 +1173,9 @@ describe("whom an update reminds, and what the chat's words count for (outside r
       await note(chat, "b2", "ou_bob", `看下 /${n}`);
       await note(chat, "b3", "ou_carol", `https://github.com/acme/other/pull/${n}`);
       await note(chat, "b4", "ou_carol", `https://github.com/acme/site/pull/${n}0`);
+      // (Nor the same path under another site, a mirror's; nor the number with more to its name.)
+      await note(chat, "b5", "ou_amy", `https://mirror.example/github.com/acme/site/pull/${n}`);
+      await note(chat, "b6", "ou_bob", `https://github.com/acme/site/pull/${n}-notes`);
     });
     expect(bare.input.people_here_who_spoke_of_it).toBe(0);
     const linked = await remindAuthor(9222, async (made, chat) => {
@@ -1472,5 +1475,105 @@ describe("ending a whole chat's watches is made against the watches it was looke
     expect(await registry().endChatWatches(TENANT, chat, "outside", await registry().chatWatchIds(TENANT, chat))).toBe("ended");
     expect((await registry().repoWatches(TENANT, chat)).every((each: any) => each.status === "ended")).toBe(true);
     expect(await notices()).toBe(0);
+  });
+});
+
+describe("an update past its day while it was being looked at is not said (follow-up of #232)", () => {
+  it("drops a day-old update when the repository reply returns just after expiry",async()=>{
+    const clock=vi.spyOn(Date,"now");
+    try{
+      clock.mockReturnValue(Date.parse("2026-12-01T04:00:00Z"));
+      const chat=newChat();
+      await registry().setWatchHours(TENANT,{zone:"Asia/Shanghai",days:[1,2,3,4,5],from:9,to:19});
+      await watch(chat);
+      const {made}=thing("issue");
+      world.busy=true;
+      world.decisions.push({send:true,text:"一条更新",remind:[],covers:["e1"]});
+      await signed("issue_comment",commented(made).payload);
+      await settle(chat);
+      expect(decisions()).toHaveLength(1);
+      expect(world.sent).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-02T03:59:59Z"));
+      world.busy=false;
+      const mock=globalThis.fetch;
+      let advanced=false;
+      vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+        if(String(args[0]).endsWith("/repositories/701")) {
+          clock.mockReturnValue(Date.parse("2026-12-02T04:00:01Z")); advanced=true;
+        }
+        return mock(...args);
+      });
+      await runInDurableObject(brainOf(chat),async(o,state)=>{
+        state.storage.sql.exec("UPDATE outbox SET next_at=0 WHERE status='pending'");
+        await o.alarm();
+      });
+      expect(advanced).toBe(true);
+      expect(world.sent).toHaveLength(0);
+      // Looked at again: past its day, it is let go, told by nothing.
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+        await o.alarm();
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_out").toArray()).toHaveLength(0);
+      });
+      expect(world.sent).toHaveLength(0);
+      expect((await told(chat)).filter((each) => each.message_ref)).toHaveLength(0);
+    } finally {clock.mockRestore();}
+  });
+
+  it("counts nothing in a summary of updates that ran out of its day while the repository was being read", async () => {
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(Date.parse("2026-12-01T04:00:00Z"));
+      const chat = newChat();
+      await registry().setWatchHours(TENANT, { zone: "Asia/Shanghai", days: [1, 2, 3, 4, 5], from: 9, to: 19 });
+      await watch(chat);
+      const { made } = thing("issue");
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        await o.inspect();
+        for (let i = 0; i < WATCH_UPDATE_SINGLES; i++) state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 701, 'update')", `prior${i}`, Math.floor(Date.now() / HOUR));
+      });
+      world.decisions.push({ send: true, text: "一条更新", remind: [], covers: ["e1"] });
+      await signed("issue_comment", commented(made).payload);
+      await settle(chat);
+      // Set aside for the summary; the summary is tried and the chat service says not now.
+      world.busy = true;
+      await runInDurableObject(brainOf(chat), async (o, state) => {
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_update_pending").toArray()).toHaveLength(1);
+        state.storage.sql.exec("UPDATE watch_update_pending SET aside_at = aside_at - 3600000");
+        await o.alarm();
+        expect(state.storage.sql.exec("SELECT 1 FROM watch_out WHERE kind = 'update-summary'").toArray()).toHaveLength(1);
+      });
+      expect(world.sent).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-02T03:59:59Z"));
+      world.busy = false;
+      const mock = globalThis.fetch;
+      let advanced = false;
+      vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+        if (String(args[0]).endsWith("/repositories/701")) {
+          clock.mockReturnValue(Date.parse("2026-12-02T04:00:01Z"));
+          advanced = true;
+        }
+        return mock(...args);
+      });
+      for (let i = 0; i < 2; i++) {
+        await runInDurableObject(brainOf(chat), async (o, state) => {
+          state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+          await o.alarm();
+        });
+      }
+      expect(advanced).toBe(true);
+      expect(world.sent).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
+describe("what counts as a link to a thing (follow-up of #232)", () => {
+  it("is GitHub's own address of that repository's issue or pull request by its number, nothing more and nothing less", () => {
+    const yes = ["https://github.com/acme/site/pull/12", "github.com/acme/site/issues/12", "见 https://GitHub.com/Acme/Site/pull/12/files", "(https://www.github.com/acme/site/issues/12#issuecomment-3)", "看https://github.com/acme/site/pull/12。", "https://github.com/acme/site/pull/12?w=1"];
+    const no = ["#12", "/12", "https://mirror.example/github.com/acme/site/pull/12", "https://notgithub.com/acme/site/pull/12", "https://github.com.evil.example/acme/site/pull/12", "https://github.com/acme/site/pull/12-notes", "https://github.com/acme/site/pull/120", "https://github.com/acme/site/pull/12_x", "https://github.com/acme/site-old/pull/12", "https://github.com/xacme/site/pull/12", "https://github.com/acme/site/blob/main/12", "http://evil.example/?u=github.com/acme/site/pull/12"];
+    for (const each of yes) expect(linksTo(each, "acme/site", 12), each).toBe(true);
+    for (const each of no) expect(linksTo(each, "acme/site", 12), each).toBe(false);
   });
 });

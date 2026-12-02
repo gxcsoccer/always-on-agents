@@ -10,7 +10,7 @@
  * the end of the hour it was set aside in. So an hour has at most WATCH_SINGLES words of one thing each and one
  * summary for each repository, however much arrives at once and however late.
  */
-import { type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
+import { type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, linksTo, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
 import type { Env } from "../env";
 import { structured } from "../model/openai";
 import { type BaseKind, type WatchAspect, type WatchKind, type WatchNotice, registry } from "../registry";
@@ -321,9 +321,8 @@ export class Watch implements Wakes {
     // (Only what listening keeps now: while it is on, of its generation now, within how long it keeps words.)
     const listening = JSON.parse(this.#s.meta("listening") ?? "null") as { on?: boolean; gen?: number; retention_ms?: number } | null;
     if (!listening?.on || typeof listening.gen !== "number" || typeof listening.retention_ms !== "number") return 0;
-    const link = new RegExp(`github\\.com/${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/(issues|pull)/${number}(?![0-9])`, "i");
     const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text IS NOT NULL AND gen = ? AND received_at > ? AND text LIKE ?", listening.gen, Date.now() - listening.retention_ms, `%github.com/${repo}/%`);
-    return new Set(rows.filter((each) => link.test(each.text)).map((each) => each.person)).size;
+    return new Set(rows.filter((each) => linksTo(each.text, repo, number)).map((each) => each.person)).size;
   }
 
   /** A thing's first message here, while it is fresh: what later ones reply under. */
@@ -535,6 +534,9 @@ export class Watch implements Wakes {
         // (The window, with the clock read after everything was asked: one that closed meanwhile holds it to the next.)
         if (!withinHours(now, hours)) return { hold: nextWithin(now, hours) };
         const made = notice.decision;
+        // (Its day, with the same clock: one that ran out meanwhile is not told; looked at again at once, where it is past
+        // its time and left out, and what still stands is said of its facts alone, or nothing.)
+        if (of(made).some((each) => now > dueBy(each.received_at ?? now, hours))) return { hold: now };
         // (A new decision, kept whole in place of the old; what the old told of and the new does not is judged, not told by it.)
         if (made.version !== kept.decision.version) {
           judge(null, of(kept.decision).filter((each) => !of(made).includes(each) && !elsewhere.has(each.event_key)));
@@ -575,6 +577,8 @@ export class Watch implements Wakes {
       return this.#s.transaction(() => {
         if (late(now)) return dropSummary();
         if (!withinHours(now, hoursNow)) return { hold: nextWithin(now, hoursNow) };
+        // (Its count, with the same clock: one counted that ran out meanwhile, and it is counted again at once.)
+        if (kept.items.some((each) => each.key && (notice.counted ?? []).includes(each.key) && now > dueBy(each.received_at ?? now, hoursNow))) return { hold: now };
         const hour = Math.floor(now / HOUR);
         if (sent("update-summary", kept.repo_id, hour) > 0) return { hold: (hour + 1) * HOUR };
         // (What it counts as it is let go: those alone are told by it as it arrives.)
