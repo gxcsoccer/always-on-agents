@@ -1181,8 +1181,10 @@ describe("whom an update reminds, and what the chat's words count for (outside r
     const linked = await remindAuthor(9222, async (made, chat) => {
       await note(chat, "l1", "ou_amy", `https://GitHub.com/acme/site/issues/${made.number}#issuecomment-1 这个我看过`);
       await note(chat, "l2", "ou_bob", `见 github.com/acme/site/pull/${made.number}`);
+      // (With the default port written out: the same address, found by what the chat keeps too.)
+      await note(chat, "l3", "ou_carol", `https://github.com:443/acme/site/pull/${made.number}`);
     });
-    expect(linked.input.people_here_who_spoke_of_it).toBe(2);
+    expect(linked.input.people_here_who_spoke_of_it).toBe(3);
     // Who spoke of it is no candidate: the author alone is, and not known here as anyone, so nobody is reminded.
     expect(linked.input.candidates.map((each: any) => each.role)).toEqual(["author"]);
     expect(linked.said.mentions).toEqual([]);

@@ -321,7 +321,8 @@ export class Watch implements Wakes {
     // (Only what listening keeps now: while it is on, of its generation now, within how long it keeps words.)
     const listening = JSON.parse(this.#s.meta("listening") ?? "null") as { on?: boolean; gen?: number; retention_ms?: number } | null;
     if (!listening?.on || typeof listening.gen !== "number" || typeof listening.retention_ms !== "number") return 0;
-    const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text IS NOT NULL AND gen = ? AND received_at > ? AND text LIKE ?", listening.gen, Date.now() - listening.retention_ms, `%github.com/${repo}/%`);
+    // (Narrowed by the two ways the address may be written before the repository, then read by linksTo alone.)
+    const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text IS NOT NULL AND gen = ? AND received_at > ? AND (text LIKE ? OR text LIKE ?)", listening.gen, Date.now() - listening.retention_ms, `%github.com/${repo}/%`, `%github.com:443/${repo}/%`);
     return new Set(rows.filter((each) => linksTo(each.text, repo, number)).map((each) => each.person)).size;
   }
 
