@@ -6,7 +6,8 @@
  * the owner as GitHub allows one (letters, digits and single hyphens, not starting with one), and not
  *  - two numbers ("12/2", a date or a fraction);
  *  - a short abbreviation in capitals before the slash ("CI/CD", "PR/issue");
- *  - a file by its extension ("src/index.ts", "docs/README.md").
+ *  - a file by its extension ("src/index.ts", "docs/README.md");
+ *  - a team named with @ ("@acme/platform"): a team, not a repository.
  */
 const FILE = /\.(ts|tsx|mts|cts|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|c|h|cc|cpp|hpp|cs|swift|md|mdx|txt|json|jsonc|yml|yaml|toml|ini|cfg|conf|lock|html|htm|css|scss|sh|sql|xml|csv|png|jpg|jpeg|gif|svg|pdf|zip|log)$/i;
 
@@ -19,6 +20,6 @@ function standsAlone(owner: string, name: string): boolean {
 
 export function reposIn(text: string): string[] {
   const addresses = [...text.matchAll(/https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)/gi)].map((found) => found[1]);
-  const bare = [...text.replace(/https?:\/\/\S+/gi, " ").matchAll(/(?<![\w.\/-])([\w.-]+)\/([\w.-]+)(?![\w\/-])/g)].filter((found) => standsAlone(found[1], found[2].replace(/[.]+$/, ""))).map((found) => `${found[1]}/${found[2]}`);
+  const bare = [...text.replace(/https?:\/\/\S+/gi, " ").matchAll(/(?<![\w.\/@-])([\w.-]+)\/([\w.-]+)(?![\w\/-])/g)].filter((found) => standsAlone(found[1], found[2].replace(/[.]+$/, ""))).map((found) => `${found[1]}/${found[2]}`);
   return [...addresses, ...bare].map((found) => found.replace(/(\.git|[.\/])+$/i, "").toLowerCase());
 }

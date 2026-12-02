@@ -183,34 +183,24 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
  * @alice") or not plain ("#5 还是 #6"), by the clause it stands in. Where one person or team stands in a clause with
  * exactly one pull request, it is that pull request's.
  */
-export type Items = { prs: { n: number; as: "include" | "unclear" }[]; people: { name: string; team: boolean; as: "include" | "unclear"; pr?: number }[] };
-// (Deliberately not a parser: any negation or hedge anywhere in what they wrote, or people named beside more than one
-// pull request in a clause, and none of it is taken as plain. Then they are asked to say it plainly.)
-const NEGATION = /(除了|除去|以外|之外|不要|不用|不需要|不必|别|勿|排除|跳过|去掉|还是|或者|或是|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|maybe|perhaps|other than)/i;
+export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean };
+// (Deliberately coarse, not a parser (design §2 R2, as revised in review): written-out pull requests and handles only ever
+// narrow what may be done; a marker of exclusion or choice anywhere (but in the one condition that can be kept), or
+// handles beside more than one pull request, and none of it is plain: they are asked to say it plainly, one pull request
+// a message where they name people.)
+const MARKERS = /(不|别|除了|除去|以外|之外|排除|跳过|去掉|或|或者|还是|选一|选个|任选|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|either|maybe|perhaps|other than)/i;
+const CONDITION = /(还没有\s*reviewer|没有\s*reviewer|无\s*reviewer|no\s+reviewers?(\s+yet)?|without\s+(a\s+)?reviewers?|has\s+no\s+reviewers?(\s+yet)?|if\s+it\s+has\s+no\s+reviewers?(\s+yet)?)/gi;
 const PR = /(?:#|\/pulls?\/|\bpr\s*#?)(\d{1,7})\b/gi;
 const HANDLE = /(?<![\w.`@/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g;
 export function itemsOf(words: string[], handles: string[]): Items {
-  const prs: Items["prs"] = [];
-  const people: Items["people"] = [];
   const known = new Set(handles.map((each) => each.toLowerCase()));
-  const hedged = words.some((text) => NEGATION.test(text));
-  for (const text of words) {
-    for (const clause of text.split(/[，,；;。.!！?？\n]+/)) {
-      const here = [...new Set([...clause.matchAll(PR)].map((m) => Number(m[1])))];
-      for (const n of here) prs.push({ n, as: hedged ? "unclear" : "include" });
-      for (const m of clause.matchAll(HANDLE)) {
-        const name = m[1].toLowerCase();
-        // (Only what was typed as a handle: a chat's own @ of someone shows their display name, not a login.)
-        if (!known.has(name)) continue;
-        // Beside more than one pull request in a clause, whose it is cannot be read off: not plain.
-        people.push({ name, team: name.includes("/"), as: hedged || here.length > 1 ? "unclear" : "include", ...(here.length === 1 ? { pr: here[0] } : {}) });
-      }
-    }
-  }
-  // People named beside one pull request in one place and beside none in another, where several pull requests are named:
-  // whose each is cannot be read off either.
-  if (new Set(prs.map((p) => p.n)).size > 1 && people.some((p) => p.pr !== undefined) && people.some((p) => p.pr === undefined)) for (const p of people) p.as = "unclear";
-  return { prs, people };
+  const text = words.join("\n");
+  const prs = [...new Set([...text.matchAll(PR)].map((m) => Number(m[1])))];
+  // (Only what was typed as a handle: a chat's own @ of someone shows their display name, not a login.)
+  const people = [...new Set([...text.matchAll(HANDLE)].map((m) => m[1].toLowerCase()).filter((name) => known.has(name)))].map((name) => ({ name, team: name.includes("/") }));
+  const marked = MARKERS.test(text.replace(CONDITION, " "));
+  const plain = (prs.length === 0 && people.length === 0) || (!marked && !(prs.length > 1 && people.length > 0));
+  return { prs, people, plain };
 }
 
 /** A tuple a write may be made within, and what its repository was tied to the person by. */
@@ -258,37 +248,21 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (each.per_pr_max !== null && each.per_pr_max < 1) return { why: "it is not plain how many they ask for; ask them to say" };
     if (each.people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
     if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
-    // By rote, what of their words can be read so (design §2 R2): an exclusion, or one not plain, is never an allowance.
-    if (items.prs.some((p) => p.as !== "include") || items.people.some((p) => p.as !== "include")) return { why: "what they named cannot be read plainly (a pull request or person left out, a choice between them, or people beside more than one pull request): ask them to say it plainly, one pull request and whom for it in each part, or the open ones generally" };
-    const namedPrs = [...new Set(items.prs.map((p) => p.n))];
+    // By rote, what of their words can be read so (design §2 R2): written-out pull requests and handles only narrow; any of
+    // it not plain, and they are asked.
+    if (!items.plain) return { why: "what they named cannot be read plainly (something left out, a choice, or people named with more than one pull request): ask them to say it plainly, one pull request a message where they name people, or the open ones generally" };
     let prs: number[] | "all_open" = each.prs;
-    if (namedPrs.length > 0) {
-      if (prs !== "all_open" && prs.some((n) => !namedPrs.includes(n))) return { why: "a pull request it would be done on is not one they wrote; ask them to say which" };
-      prs = prs === "all_open" ? namedPrs : prs;
+    if (items.prs.length > 0) {
+      if (prs !== "all_open" && prs.some((n) => !items.prs.includes(n))) return { why: "a pull request it would be done on is not one they wrote; ask them to say which" };
+      prs = prs === "all_open" ? items.prs : prs;
     }
     const cap = Math.min(each.per_pr_max ?? 10, 10);
-    const named = items.people;
-    const asPeople = (list: typeof named) => ({ users: list.filter((p) => !p.team).map((p) => p.name), teams: list.filter((p) => p.team).map((p) => p.name) });
-    const narrower = (people: { users: string[]; teams: string[] } | null, within: { users: string[]; teams: string[] }) => (people === null ? within : people.users.every((u) => within.users.includes(u)) && people.teams.every((t) => within.teams.includes(t)) ? people : undefined);
-    // Named for each pull request apart: each its own, never pooled.
-    // (Only where they name people for more than one pull request, each in its own clause: then pairs, kept apart.)
-    const paired = named.filter((p) => p.pr !== undefined);
-    if (new Set(paired.map((p) => p.pr)).size > 1) {
-      for (const n of prs === "all_open" ? [...new Set(paired.map((p) => p.pr!))] : prs) {
-        const mine = asPeople(paired.filter((p) => p.pr === n));
-        if (mine.users.length + mine.teams.length === 0) return { why: "who is to be asked on each pull request is not plain; ask them to say" };
-        tuples.push({ action: "request_reviewers", repo: each.repo, prs: [n], condition: each.condition, people: mine, per_pr_max: cap, by });
-      }
-      continue;
-    }
-    // Written as handles, they are a limit: never dropped (people: null becomes them), never left out (whom else they
-    // named in plain words, the judgement keeps beside them).
     // Written as handles, they are the limit: whom the judgement takes beyond them is not taken; none, and it is them.
     let people = each.people;
-    if (named.length > 0) {
-      const handles = asPeople(named);
+    if (items.people.length > 0) {
+      const handles = { users: items.people.filter((p) => !p.team).map((p) => p.name), teams: items.people.filter((p) => p.team).map((p) => p.name) };
       if (people === null) people = handles;
-      else if (!narrower(people, handles)) return { why: "whom it would ask goes beyond the people they named; ask them to name everyone as @login, or no one" };
+      else if (!people.users.every((u) => handles.users.includes(u)) || !people.teams.every((t) => handles.teams.includes(t))) return { why: "whom it would ask goes beyond the people they named; ask them to name everyone as @login, or no one" };
     }
     tuples.push({ action: "request_reviewers", repo: each.repo, prs, condition: each.condition, people, per_pr_max: cap, by });
   }
