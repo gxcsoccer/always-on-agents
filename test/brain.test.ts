@@ -181,6 +181,34 @@ describe("inbox and runs", () => {
       expect((await stub.inspect()).outbox.map((each: any) => each.text)).toContain("on it");
     });
 
+    it("recognises a run parked before the mark was kept (until just after midnight, with the day's notice), and wakes it when someone speaks", async () => {
+      for (const noticed of [true, false]) {
+        const { stub } = brain();
+        await stub.ingest(message("hi"));
+        await spent(stub, 99_999_999);
+        await wake(stub);
+        // As an older version left it: no mark, waiting until just after the next UTC midnight; the notice there or not.
+        const midnight = new Date();
+        midnight.setUTCHours(24, 0, 30, 0);
+        await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+          state.storage.sql.exec("DELETE FROM meta WHERE key LIKE 'parked:%'");
+          state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", midnight.getTime());
+          if (!noticed) state.storage.sql.exec("DELETE FROM outbox WHERE idem LIKE 'budget:%'");
+        });
+        await spent(stub, 0);
+        model.replies([call("send_message", { text: "on it" })], [say("")], [say("")], [say("")]);
+        await stub.ingest(message("do it now"));
+        if (noticed) {
+          expect((await stub.inspect()).active_run.retry_at).toBeLessThanOrEqual(Date.now());
+          await wake(stub);
+          expect((await stub.inspect()).outbox.map((each: any) => each.text)).toContain("on it");
+        } else {
+          // Nothing shows it waits for the budget: it keeps its time.
+          expect((await stub.inspect()).active_run.retry_at).toBe(midnight.getTime());
+        }
+      }
+    });
+
     it("leaves a run backing off after an error to its own delay", async () => {
       const { stub } = brain();
       await stub.ingest(message("hi"));

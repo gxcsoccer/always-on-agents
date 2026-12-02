@@ -1929,8 +1929,21 @@ export class Runner {
    */
   unparkForBudget(): boolean {
     const active = this.activeRun();
-    if (!active || active.retry_at === null || active.retry_at <= Date.now() || this.#s.meta(`parked:${active.id}`) !== "budget") return false;
+    if (!active || active.retry_at === null || active.retry_at <= Date.now() || !this.#parkedForBudget(active)) return false;
     this.#s.sql.exec("UPDATE runs SET retry_at = ? WHERE id = ?", Date.now(), active.id);
+    return true;
+  }
+
+  /**
+   * Whether this run waits for the day's budget: by its mark, or, for one parked before marks were kept, by what such a
+   * pause left behind and nothing else does (the day's notice said for it, and a wait until just after midnight UTC).
+   * One found that way is marked, so it is not worked out again.
+   */
+  #parkedForBudget(active: RunRow): boolean {
+    if (this.#s.meta(`parked:${active.id}`) === "budget") return true;
+    if (active.retry_at === null || active.retry_at % 86_400_000 !== 30_000) return false;
+    if (this.#s.rows("SELECT 1 FROM outbox WHERE idem LIKE ? LIMIT 1", `budget:${active.id}:%`).length === 0) return false;
+    this.#s.setMeta(`parked:${active.id}`, "budget");
     return true;
   }
 
