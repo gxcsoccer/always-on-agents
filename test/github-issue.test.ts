@@ -4555,7 +4555,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           pullReadsDown = 1;
           expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toMatchObject({ state: "unknown" });
           await expire(ann, (row) => row.kind === "pull_ready");
-          expect((await work.edit(500, { title: "Later", body: "later" })).status).toBe(200);
+          // (Other work of the person makes room: the line is not held then.)
+          await (await ann.grant()).begin(ann.who, "call_issue_room", { repo: PRIVATE, repo_id: 102, private: true, title: "Separate", body: "x" }, brain);
           expect(await receiptOf(ann, "call_ready_down")).toMatchObject({ answer: { state: "abandoned" } });
           const writes = world.pullWrites.length;
           expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toEqual({ state: "abandoned" });
@@ -4579,6 +4580,61 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             await state.storage.put(`lease:${opening.line}`, { until: Date.now() + 60_000 });
           });
           expect((await undoBy(ann, "call_held_empty")).state).toBe("nothing_left");
+        });
+      });
+
+      describe("sent only by the call that claims it, never past its cleaning (review of 6005376)", () => {
+        const expire = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) =>
+          runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => {
+            for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (find(each)) await state.storage.put(key, { ...each, created_at: 1, deadline: 1 });
+          });
+        const brainOf = (person: ReturnType<typeof someone>) => scopeName({ tenant: TENANT, kind: "user", id: person.openId });
+
+        it("a step gone on with while other work makes room: its line is held, so it is kept, sent, and said as it was done", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          pullReadsDown = 1;
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap")).toMatchObject({ state: "unknown" });
+          await expire(ann, (row) => row.kind === "pull_ready");
+          // Gone on with; meanwhile, other work of the same person begins (an issue), and makes room.
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await (await ann.grant()).begin(ann.who, "call_other_work", { repo: PRIVATE, repo_id: 102, private: true, title: "Separate", body: "x" }, brainOf(ann));
+          };
+          const answer = await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap");
+          expect(answer).toMatchObject({ state: "done", check: "confirmed" });
+          expect(world.pulls[0].draft).toBe(false);
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap")).toEqual(answer);
+        });
+
+        it("a step whose record was let go before it was claimed is never sent: it and every asking again say it was never done", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          pullReadsDown = 1;
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toMatchObject({ state: "unknown" });
+          // Let go just before it would be sent (as cleaning does: settled as never done, and its receipt left).
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              const row = await state.storage.get<any>("op:call_lost_claim");
+              await state.storage.put("receipt:call_lost_claim", { kind: "pull_ready", answer: { state: "abandoned" }, brain: row.brain, session: row.session });
+              await state.storage.delete("op:call_lost_claim");
+            });
+          };
+          const writes = world.pullWrites.length;
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toEqual({ state: "abandoned" });
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toEqual({ state: "abandoned" });
+          expect({ writes: world.pullWrites.length - writes, draft: world.pulls[0].draft }).toEqual({ writes: 0, draft: true });
+        });
+
+        it("reads a receipt only for the call's own conversation", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+            await state.storage.put("receipt:call_elsewhere", { kind: "pull_undo", answer: { state: "undone", kind: "pull_edit" }, brain: "another:conversation", session: "s" });
+          });
+          // Asked from another conversation (not their own chat): not this one's receipt.
+          expect(await (await ann.grant()).undo(URL_, "t:chat:oc_other", "s2", false, "call_elsewhere")).toMatchObject({ state: "none" });
         });
       });
 
