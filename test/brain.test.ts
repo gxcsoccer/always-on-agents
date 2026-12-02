@@ -4,6 +4,7 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDecision, readTiedDecision, wantsStanding } from "../src/brain/agent";
+import { BUDGET_RECHECK_MS } from "../src/brain/runner";
 import { MIGRATIONS, migrate } from "../src/brain/schema";
 import { MAX_RESULT_TEXT, clipResult } from "../src/workers/sandbox/result";
 import { brain, call, installFakeModel, message, model, modelCalls, say, task, wake } from "./helpers";
@@ -123,6 +124,105 @@ describe("inbox and runs", () => {
     expect(state.inbox).toMatchObject({ claimed: 1, done: 0, dead: 0 });
     expect(state.active_run.retry_at).toBeGreaterThan(Date.now());
     expect(state.outbox).toHaveLength(1);
+  });
+
+  describe("a run waiting for the day's budget is looked at again when there may be room", () => {
+    const spent = (stub: any, tokens: number) =>
+      runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", `tokens:${new Date().toISOString().slice(0, 10)}`, String(tokens));
+      });
+    const ripen = (stub: any) =>
+      runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", Date.now() - 1);
+      });
+
+    it("waits minutes, not until midnight, and goes on once there is room again, saying it waits only once", async () => {
+      const { stub } = brain();
+      await stub.ingest(message("hi"));
+      await spent(stub, 99_999_999);
+      await wake(stub);
+      let state = await stub.inspect();
+      expect(modelCalls).toHaveLength(0);
+      expect(state.active_run.retry_at).toBeLessThanOrEqual(Date.now() + BUDGET_RECHECK_MS + 1_000);
+
+      // Looked at again with the budget still used up: it waits again, and is not said a second time.
+      await ripen(stub);
+      await wake(stub);
+      state = await stub.inspect();
+      expect(modelCalls).toHaveLength(0);
+      expect(state.active_run.retry_at).toBeGreaterThan(Date.now());
+      expect(state.outbox).toHaveLength(1);
+
+      // The limit raised (here: what was counted is under it again): at the next look it goes on.
+      await spent(stub, 0);
+      model.replies([call("send_message", { text: "hello" })], [say("")]);
+      await ripen(stub);
+      await wake(stub);
+      state = await stub.inspect();
+      expect(modelCalls.length).toBeGreaterThan(0);
+      expect(state.active_run).toBeNull();
+      expect(state.outbox.map((each: any) => each.text)).toContain("hello");
+      expect(state.outbox).toHaveLength(2);
+    });
+
+    it("is looked at again at once when someone says something meanwhile", async () => {
+      const { stub } = brain();
+      await stub.ingest(message("hi"));
+      await spent(stub, 99_999_999);
+      await wake(stub);
+      expect((await stub.inspect()).active_run.retry_at).toBeGreaterThan(Date.now());
+
+      await spent(stub, 0);
+      await stub.ingest(message("do it now"));
+      expect((await stub.inspect()).active_run.retry_at).toBeLessThanOrEqual(Date.now());
+      model.replies([call("send_message", { text: "on it" })], [say("")], [say("")], [say("")]);
+      await wake(stub);
+      expect(modelCalls.length).toBeGreaterThan(0);
+      expect((await stub.inspect()).outbox.map((each: any) => each.text)).toContain("on it");
+    });
+
+    it("recognises a run parked before the mark was kept (until just after midnight, with the day's notice), and wakes it when someone speaks", async () => {
+      for (const noticed of [true, false]) {
+        const { stub } = brain();
+        await stub.ingest(message("hi"));
+        await spent(stub, 99_999_999);
+        await wake(stub);
+        // As an older version left it: no mark, waiting until just after the next UTC midnight; the notice there or not.
+        const midnight = new Date();
+        midnight.setUTCHours(24, 0, 30, 0);
+        await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+          state.storage.sql.exec("DELETE FROM meta WHERE key LIKE 'parked:%'");
+          state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", midnight.getTime());
+          if (!noticed) state.storage.sql.exec("DELETE FROM outbox WHERE idem LIKE 'budget:%'");
+        });
+        await spent(stub, 0);
+        model.replies([call("send_message", { text: "on it" })], [say("")], [say("")], [say("")]);
+        await stub.ingest(message("do it now"));
+        if (noticed) {
+          expect((await stub.inspect()).active_run.retry_at).toBeLessThanOrEqual(Date.now());
+          await wake(stub);
+          expect((await stub.inspect()).outbox.map((each: any) => each.text)).toContain("on it");
+        } else {
+          // Nothing shows it waits for the budget: it keeps its time.
+          expect((await stub.inspect()).active_run.retry_at).toBe(midnight.getTime());
+        }
+      }
+    });
+
+    it("leaves a run backing off after an error to its own delay", async () => {
+      const { stub } = brain();
+      await stub.ingest(message("hi"));
+      await spent(stub, 99_999_999);
+      await wake(stub);
+      // The same run, now waiting as one backing off after an error does: not for the budget.
+      const later = Date.now() + 120_000;
+      await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+        state.storage.sql.exec("DELETE FROM meta WHERE key LIKE 'parked:%'");
+        state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", later);
+      });
+      await stub.ingest(message("still there?"));
+      expect((await stub.inspect()).active_run.retry_at).toBe(later);
+    });
   });
 });
 
