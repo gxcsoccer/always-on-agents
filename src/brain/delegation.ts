@@ -69,6 +69,11 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
   return "live";
 }
 
+/** Whether a timer was given anything to read at all (RFC #243): one given only writes is not one that reads, whatever stands. */
+export function readsGiven(d: Delegation): boolean {
+  return d.repos.length > 0 || d.tools.length > 0;
+}
+
 /** Whether the timer itself stands, apart from what it reads or writes (RFC #243): it is the one set then, and not called off. */
 export function firingStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "cancelled" {
   const d = delegationOf(store, timer);

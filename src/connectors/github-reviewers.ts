@@ -284,6 +284,11 @@ export async function eventsSince(get: Get, repo: string, number: number, since:
     const raw = Number(each.review_requester?.id ?? each.actor?.id);
     const by = Number.isSafeInteger(raw) ? raw : -1;
     if (at < since) continue;
+    // (One that names neither whom nor which team cannot be placed against anyone: the reading is not whole.)
+    if (!each.requested_reviewer?.login && !each.requested_team?.slug) {
+      complete = false;
+      continue;
+    }
     events.push({ id: each.id, event: each.event, by, at, ...(each.requested_reviewer?.login ? { user: lower(each.requested_reviewer.login) } : {}), ...(each.requested_team?.slug ? { team: lower(each.requested_team.slug) } : {}) });
   }
   return { events: events.sort((a, b) => a.at - b.at || a.id - b.id), complete };
@@ -303,10 +308,13 @@ export function attribute(targets: Targets, before: Targets, present: Targets, r
     const about = read.events.filter((each) => each[kind] === target);
     const inWindow = about.filter((each) => each.event === "review_requested" && each.at >= window.from - SKEW_MS && each.at <= window.to + SKEW_MS);
     const mine = inWindow.filter((each) => each.by === account);
-    const others = inWindow.filter((each) => each.by !== account);
+    // (Someone else's only where GitHub says who: one whose actor is not said is no one's, and leaves it not known.)
+    const others = inWindow.filter((each) => each.by !== account && each.by !== -1);
+    const nobody = inWindow.filter((each) => each.by === -1);
+    if (nobody.length > 0) return { as: "unknown", why: "unclear" };
     if (!read.complete) return { as: "unknown", why: "incomplete" };
     // A team asked for and then put in its members' place by GitHub's own assignment: there, but not as this request left it.
-    if (kind === "team" && mine.length === 1 && others.length === 0 && about.some((each) => each.event === "review_request_removed" && each.at >= mine[0].at && each.by !== account)) return { as: "satisfied", why: "team_assigned" };
+    if (kind === "team" && mine.length === 1 && others.length === 0 && about.some((each) => each.event === "review_request_removed" && each.at >= mine[0].at && each.by !== account && each.by !== -1)) return { as: "satisfied", why: "team_assigned" };
     // (Not in what GitHub answered the request with: not added by it, whatever events say.)
     if (!now.includes(target)) return mine.length === 0 && others.length === 0 ? { as: "not_there" } : { as: "unknown", why: "unclear" };
     if (mine.length === 1 && others.length === 0) return { as: "ours", event: mine[0].id, at: mine[0].at };

@@ -4241,6 +4241,21 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         expect(await work.edit(500, { title: "t", body: "b" })).toMatchObject({ status: 503 });
       });
 
+      it("a taking back asked again after what it waited on can be read is gone on with, not answered as it stood (review of a1155d4)", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        model.replies([call("github_ready_pr", { url: URL_ })], ...done("好"));
+        await alone.says("可以 review 了");
+        // The taking back is sent, and reading it back after fails: not known yet.
+        world.readsDownAfterWrite = 3;
+        const first = await undoBy(ann, "call_wait_again");
+        expect(first.state).toMatch(/unknown|unconfirmed/);
+        world.readsDownAfterWrite = 0;
+        pullReadsDown = 0;
+        // Asked again: settled now, by reading, and answered as it is.
+        expect(await undoBy(ann, "call_wait_again")).toMatchObject({ state: "undone" });
+      });
+
       it("does not count a taking back done where reading it back shows otherwise: the step stays, to be looked at again (6)", async () => {
         const { ann, work } = await ready();
         await work.open();
@@ -8823,11 +8838,16 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     it("R4: the wake-up is the soonest of all that is owed", async () => {
       const { ann, group } = await member("oc_rv_r4");
       const grant = await ann.grant();
-      void group;
       const now = Date.now();
       // One not settled (looked at again in five minutes) and one word owed that cannot be told just now (in seconds).
       await put(grant, "op:unsettled_r4", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv: { asked: { users: ["x"], teams: [] }, targets: { users: ["x"], teams: [] }, condition: "none", batch: "b4", pending: true }, log: "unconfirmed", stage: "lost", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: "b", session: "s", v: 2 });
-      await put(grant, "op:owed_r4", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 6, private: false, title: "", body: "", pull: { number: 6, url: URL_ }, rv: { asked: { users: ["y"], teams: [] }, condition: "none", batch: "b5", pending: true, say: { session: "nowhere" }, attributed: { users: { y: { as: "ours", event: 1, at: 1 } }, teams: {} } }, log: "confirmed", stage: "posted", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_r4" }), v: 2 });
+      await put(grant, "op:owed_r4", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 6, private: false, title: "", body: "", pull: { number: 6, url: URL_ }, rv: { asked: { users: ["y"], teams: [] }, condition: "none", batch: "b5", pending: true, say: { session: "chat" }, attributed: { users: { y: { as: "ours", event: 1, at: 1 } }, teams: {} } }, log: "confirmed", stage: "posted", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_r4" }), v: 2 });
+      // (Told just now, it cannot be: tried again soon.)
+      await runInDurableObject(group.stub, (instance: any) => {
+        instance.reviewersSettled = async () => {
+          throw new Error("not now");
+        };
+      });
       await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.setAlarm(Date.now()));
       await runDurableObjectAlarm(grant);
       const alarm = await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm());
@@ -8929,5 +8949,72 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(group.heard().filter((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toHaveLength(1);
       expect((await opAt(grant, "op:rv_timer_owed")).rv.told).toBe(true);
     });
+  });
+
+  describe("the second outside review of #247 (against a1155d4)", () => {
+    const opAt = (grant: any, key: string) => runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get<any>(key));
+
+    it("nothing left to take back, on a pull request with no draft of hers: that answer is kept, and a later step is never taken back by it", async () => {
+      const { ann, group } = await member("oc_rv_nothing");
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      const grant = await ann.grant();
+      const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_nothing" });
+      // Taken back once (bob); asked again under one call, there is nothing left: kept so.
+      await grant.undo(URL_, brain, "chat", false, "undo_first");
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_none")).toMatchObject({ state: "nothing_left" });
+      model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5] }), ...done("好"));
+      await group.says(`再给 ${PRIVATE}#5 请 carol review`);
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_none")).toMatchObject({ state: "nothing_left" });
+      expect(world.rpulls.get(KEY)!.users).toEqual(["carol"]);
+    });
+
+    it("the grant's own wake-up does not settle a taking back while the pull request is held", async () => {
+      const { ann } = await member("oc_rv_lockheld");
+      const grant = await ann.grant();
+      const now = Date.now() - 26 * 3_600_000;
+      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+        await state.storage.put("op:undo_held", { kind: "pull_undo", target_kind: "reviewers", undoes: "op:x", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv_undo: { removed: { users: ["bob"], teams: [] }, kept: [] }, log: "unconfirmed", stage: "lost", sent_at: now, created_at: now, deadline: now, generation: 1, account: ann.account, mark: "m", brain: "b", session: "s", v: 2 });
+        await state.storage.put("lease:pr:102#5", { until: Date.now() + 60_000 });
+        await state.storage.setAlarm(Date.now());
+      });
+      await runDurableObjectAlarm(grant);
+      expect((await opAt(grant, "op:undo_held")).log).toBe("unconfirmed");
+    });
+
+    it("a word owed where there is no longer anywhere to say it is let go, and the wake-ups stop", async () => {
+      const { ann } = await member("oc_rv_nowhere");
+      const grant = await ann.grant();
+      const now = Date.now();
+      await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+        await state.storage.put("op:owed_nowhere", { kind: "reviewers", repo: PRIVATE, repo_id: 102, number: 6, private: false, title: "", body: "", pull: { number: 6, url: URL_ }, rv: { asked: { users: ["y"], teams: [] }, condition: "none", batch: "bn", pending: true, say: { session: "nowhere" }, attributed: { users: { y: { as: "ours", event: 1, at: 1 } }, teams: {} } }, log: "confirmed", stage: "posted", sent_at: now, created_at: now, deadline: now + 3_600_000, generation: 1, account: ann.account, mark: "m", brain: scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_nowhere" }), v: 2 });
+        await state.storage.setAlarm(Date.now());
+      });
+      await runDurableObjectAlarm(grant);
+      expect((await opAt(grant, "op:owed_nowhere")).rv.told).toBe(true);
+      expect(await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.getAlarm())).toBeNull();
+    });
+
+    it("a taking back that ended uncertain is answered so", async () => {
+      const { ann } = await member("oc_rv_unc_answer");
+      const grant = await ann.grant();
+      const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_unc_answer" });
+      const long = Date.now() - 26 * 3_600_000;
+      await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.put("op:undo_unc", { kind: "pull_undo", target_kind: "reviewers", undoes: "op:x", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv_undo: { removed: { users: ["bob"], teams: [] }, kept: [] }, log: "uncertain", stage: "lost", sent_at: long, created_at: long, deadline: long, generation: 1, account: ann.account, mark: "m", brain, session: "chat", v: 2 }));
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_unc")).toMatchObject({ state: "uncertain" });
+    });
+  });
+
+  it("a reminder that only writes guards what its run says by its writing, never by a reading it was never given (Codex on a1155d4)", async () => {
+    const { group } = await member("oc_rv_wguard");
+    const set = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+    model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
+    await group.says(`每天给 ${PRIVATE}#5 请 bob review`);
+    const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers WHERE delegation IS NOT NULL LIMIT 1"))[0].delegation);
+    expect([d.repos, d.tools, d.made_from]).toEqual([[], [], []]);
+    model.replies([requests({ reviewers: ["bob"] })], ...done("review 已安排"));
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'delegated_reads:%'")).map((each: any) => each.value)).toEqual(["0"]);
   });
 });

@@ -90,7 +90,7 @@ export const SETTLE_WITHIN_MS = 24 * 3_600_000;
  * person's name, after the call that made it had answered (or after it ended without answering), and not told yet. Read
  * from the record as it is, never kept apart from it, so that it cannot be lost between two writes.
  */
-const owesWord = (op: Op): boolean => op.kind === "reviewers" && (op.log === "confirmed" || op.log === "differs") && op.rv?.pending === true && !op.rv.told && Object.values(op.rv.attributed?.users ?? {}).concat(Object.values(op.rv.attributed?.teams ?? {})).some((each) => each.as === "ours");
+const owesWord = (op: Op): boolean => op.kind === "reviewers" && (op.log === "confirmed" || op.log === "differs") && op.rv?.pending === true && !op.rv.told && Date.now() < (op.sent_at ?? op.created_at) + SETTLE_WITHIN_MS && Object.values(op.rv.attributed?.users ?? {}).concat(Object.values(op.rv.attributed?.teams ?? {})).some((each) => each.as === "ours");
 const mayStillLand = (op: Op, now = Date.now()) => !op.accepted && now < (op.sent_at ?? now) + LAND_MS;
 /** Taken back by asking (the design's invariant 3): done by this itself, judged done as planned, with a state to go back to, not taken back yet. */
 const undoable = (op: Op): boolean =>
@@ -194,6 +194,7 @@ function undoAnswerFrom(op: Op, kind: Op["kind"] | undefined): UndoAnswer {
   if (op.log === "confirmed") return { state: op.changed ? "undone" : "already", ...with_ };
   if (op.log === "differs") return { state: "unconfirmed", check: "differs", ...(op.differs?.length ? { detail: op.differs.join(" and ") } : {}), ...with_ };
   if (op.log === "presumed_unwritten") return { state: "presumed_unwritten", ...with_ };
+  if (op.log === "uncertain") return { state: "uncertain", ...with_ };
   if (op.log === "refused" && op.ended === "abandoned") return { state: "abandoned", ...with_ };
   if (op.log === "refused") return op.ended === "refused" || op.ended === undefined ? { state: "refused", why: (op.why as Why | undefined) ?? "changed", ...(op.detail ? { detail: op.detail } : {}), ...with_ } : ({ state: op.ended === "later" ? "later" : op.ended === "full" ? "failed" : op.ended, ...with_ } as UndoAnswer);
   return { state: op.log === "unconfirmed" ? "unconfirmed" : "unknown", ...with_ };
@@ -848,6 +849,25 @@ export class GithubGrant extends DurableObject<Env> {
     return this.#onLine(pr, { state: "unknown" }, () => (line ? this.#onLine(line, { state: "unknown" } as UndoAnswer, () => this.#undoStep(url, brain, session, anywhere, call, line, known, recheck)) : this.#undoStep(url, brain, session, anywhere, call, undefined, undefined, recheck)));
   }
 
+  /**
+   * Settles, by reading only, every step of one pull request not settled yet (held under its lock): its draft's line, by
+   * the line's own giving; requests for reviews of it, and their takings back. "clear" once none is left; "unknown" where
+   * the line's could not be read just now; "later" where another could not.
+   */
+  async #settlePull(url: string, line: string | undefined, known: [string, Op] | undefined): Promise<"clear" | "unknown" | "later"> {
+    if (line && known && known[1].mark !== undefined && known[1].account !== undefined) {
+      const acting = await this.#acting({ generation: known[1].generation, mark: known[1].mark, account: known[1].account });
+      if (typeof acting === "string" || (await this.#reconcile(line, acting)) !== "clear") {
+        if ((await this.#steps()).some(([, op]) => op.line === line && unsettled(op))) return "unknown";
+      }
+    }
+    for (const [each, op] of (await this.#steps()).filter(([, op]) => samePull(op, url) && unsettled(op) && (op.kind === "reviewers" || (op.kind === "pull_undo" && op.target_kind === "reviewers")))) {
+      if (op.kind === "reviewers") await this.#settleReviewers(each);
+      else await this.#settleTakeBack(each);
+    }
+    return (await this.#steps()).some(([, op]) => samePull(op, url) && unsettled(op)) ? "later" : "clear";
+  }
+
   /** The one step chosen, and taken back (see #pullUndo): under the pull request's lock, and its line's where it has one. */
   async #undoStep(url: string, brain: string, session: string, anywhere: boolean, call: string, line: string | undefined, known: [string, Op] | undefined, recheck?: () => Promise<"yes" | "no" | "later">): Promise<UndoAnswer> {
     const key = `op:${call}`;
@@ -855,40 +875,33 @@ export class GithubGrant extends DurableObject<Env> {
     // Let go long ago: its receipt, and nothing done.
     const receipt = kept ? undefined : await this.#receiptOf<UndoAnswer>(call);
     if (receipt && receipt !== "not_theirs") return receipt;
-    // Asked again by the same call: what it came to, as it stands now (settled first, by reading only, where it is not).
-    if (kept && kept.log !== "planned") {
-      if (unsettled(kept) && kept.target_kind === "reviewers") await this.#settleTakeBack(key);
-      return this.#undoAnswerOf(key);
-    }
-    // One rule for every step of the pull request, a draft's or a request for reviews (RFC #243): settle whatever of it is not
-    // settled, by reading only; while any is not, later. Mend what a taking back ended and did not mark. Then the latest,
-    // by its place in the order, under its own giving.
-    if (line && known && known[1].mark !== undefined && known[1].account !== undefined) {
-      const acting = await this.#acting({ generation: known[1].generation, mark: known[1].mark, account: known[1].account });
-      // (A step of the line not known yet, and not to be read just now: not known, as ever.)
-      if (typeof acting !== "string" && (await this.#reconcile(line, acting)) !== "clear") return { state: "unknown" };
-    }
-    for (const [each, op] of (await this.#steps()).filter(([, op]) => samePull(op, url) && unsettled(op) && (op.kind === "reviewers" || (op.kind === "pull_undo" && op.target_kind === "reviewers")))) {
-      if (op.kind === "reviewers") await this.#settleReviewers(each);
-      else await this.#settleTakeBack(each);
-    }
-    if ((await this.#steps()).some(([, op]) => samePull(op, url) && unsettled(op))) return { state: "later" };
+    // One way for every asking, again or anew, a draft's step or a request for reviews (RFC #243): settle whatever of the
+    // pull request is not settled, by reading only; asked again, answer as it then stands; otherwise, while any is not
+    // settled, not yet. Mend what a taking back ended and did not mark. Then the latest, by its place in the order, under
+    // its own giving; none: that is this asking's answer, kept.
+    const settled = await this.#settlePull(url, line, known);
+    kept = await this.ctx.storage.get<Op>(key);
+    if (kept && kept.log !== "planned") return this.#undoAnswerOf(key);
+    if (settled !== "clear") return { state: settled };
     for (const [, op] of (await this.#steps()).filter(([, op]) => op.kind === "pull_undo" && op.log === "confirmed" && op.undoes)) {
       const target = await this.ctx.storage.get<Op>(op.undoes!);
       if (target && !target.undone) await this.#advance(op.undoes!, { undone: { at: Date.now() } });
     }
     const steps = await this.#steps();
     const target = kept?.undoes ? steps.find(([each]) => each === kept!.undoes) : steps.filter(([, each]) => ((line !== undefined && each.line === line) || (each.kind === "reviewers" && samePull(each, url))) && undoable(each) && inReach(each, brain, session, anywhere)).sort(([, a], [, b]) => (b.seq ?? 0) - (a.seq ?? 0) || b.created_at - a.created_at)[0];
-    const giving = target?.[1] ?? known?.[1];
-    if (!giving || giving.mark === undefined || giving.account === undefined) return { state: "none" };
-    const acting = await this.#acting({ generation: giving.generation, mark: giving.mark, account: giving.account });
-    if (typeof acting === "string") return { state: acting === "later" ? "later" : "changed" };
     if (!target) {
-      // Nothing to take back: that is this asking's answer, kept (asked again, the same; never another step chosen).
+      // Nothing to take back: that is this asking's answer, kept (asked again, the same; never another step chosen). Kept
+      // by what is known of the pull request here (a draft's opening, or a request for reviews of it), whoever's giving.
+      const of = known?.[1] ?? steps.find(([, each]) => each.kind === "reviewers" && samePull(each, url) && inReach(each, brain, session, anywhere))?.[1];
+      if (!of) return { state: "none" };
       const now = Date.now();
-      await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull_undo", line, repo: giving.repo, repo_id: giving.repo_id, private: false, title: "", body: "", pull: giving.pull, log: "refused", stage: "failed", ended: "nothing_left", created_at: now, deadline: now + LIMIT_MS, generation: giving.generation, account: giving.account, mark: giving.mark, brain, session, v: 2 } satisfies Op);
+      await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull_undo", line, repo: of.repo, repo_id: of.repo_id, private: false, title: "", body: "", pull: of.pull, log: "refused", stage: "failed", ended: "nothing_left", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain, session, v: 2 } satisfies Op);
       return { state: "nothing_left" };
     }
+    const giving = target[1];
+    if (giving.mark === undefined || giving.account === undefined) return { state: "none" };
+    const acting = await this.#acting({ generation: giving.generation, mark: giving.mark, account: giving.account });
+    if (typeof acting === "string") return { state: acting === "later" ? "later" : "changed" };
     const [targetKey, step] = target;
     if (step.kind === "reviewers") return this.#undoReviewers(key, kept, targetKey, step, brain, session, recheck);
     if (!step.pull || !step.after || step.mark === undefined || step.account === undefined) return { state: "none", op: step };
@@ -1091,8 +1104,9 @@ export class GithubGrant extends DurableObject<Env> {
         await this.#advance(key, { rv: { ...op.rv!, owed: undefined, told: true } });
         continue;
       }
-      const heard = await this.env.BRAIN.getByName(op.brain).reviewersSettled(op.rv.say.session, key.slice("op:".length), answer.url, answer.ours, op.rv.say.target, op.rv.say.timer).then((each) => each.ok, () => false);
-      if (heard) await this.#advance(key, { rv: { ...op.rv, owed: undefined, told: true } });
+      const heard = await this.env.BRAIN.getByName(op.brain).reviewersSettled(op.rv.say.session, key.slice("op:".length), answer.url, answer.ours, op.rv.say.target, op.rv.say.timer).then((each) => (each.ok ? "yes" : each.never ? "never" : "no"), () => "no" as const);
+      // (Nowhere left to say it: let go, as told; otherwise tried again, until its time is over.)
+      if (heard !== "no") await this.#advance(key, { rv: { ...op.rv, owed: undefined, told: true } });
       else left = true;
     }
     return left;
@@ -1123,7 +1137,12 @@ export class GithubGrant extends DurableObject<Env> {
     }
     // (Takings back not settled yet: the same, by reading who is asked now.)
     for (const [key, op] of (await this.#steps()).filter(([, each]) => each.kind === "pull_undo" && each.target_kind === "reviewers" && unsettled(each))) {
-      await this.#settleTakeBack(key);
+      // (Under the pull request's lock, as every write of its steps is: never across a taking back under way.)
+      if (await this.#held(`pr:${op.repo_id}#${op.number}`)) {
+        left = true;
+        continue;
+      }
+      await this.#onLine(`pr:${op.repo_id}#${op.number}`, undefined, () => this.#settleTakeBack(key));
       if (unsettled((await this.ctx.storage.get<Op>(key)) ?? op)) left = true;
     }
     const owed = await this.#tellOwed();
@@ -1268,7 +1287,7 @@ export class GithubGrant extends DurableObject<Env> {
     const now = Date.now();
     for (const [key, each] of all.sort(([, a], [, b]) => a.created_at - b.created_at)) {
       // (One never sent, long past, is let go too: settled as never done in letGo, unless its pull request is held now.)
-      if (now < each.deadline + KEPT_AFTER_MS || unsettled(each) || undoable(each)) continue;
+      if (now < each.deadline + KEPT_AFTER_MS || unsettled(each) || undoable(each) || owesWord(each)) continue;
       if (await this.#held(`pr:${each.repo_id}#${each.number}`)) continue;
       if (await this.#letGo(key)) return;
     }
@@ -2733,6 +2752,9 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     if (state === "already") return { undone: true, already: true, url, note: `Nothing of the request for reviews was left to take back${left.length ? `: ${left.join("; ")}` : ""}.` };
     if (state === "later" || state === "unknown" || state === "unconfirmed") return { error: "it could not be gone on with, or confirmed, just now; it is not said to be taken back. They can ask again in a little while, or look at the pull request" };
     if (state === "refused") return { error: `GitHub did not take it back${detail ? ` (${detail})` : ""}; nothing is known to have changed` };
+    if (state === "uncertain") return { error: "it could never be confirmed whether the request for reviews was taken back; it is not said to be. They can look at the pull request on GitHub" };
+    if (state === "presumed_unwritten") return { error: "the taking back was never confirmed, and long after it was sent they were still asked, so it is taken as not done; they can ask again, or remove the reviewers on GitHub themselves" };
+    if (state === "abandoned") return { error: "the taking back was never done (it could not be gone on with at the time); nothing was changed. They can ask again" };
   }
   if (state === "nothing_left") return { error: "nothing of that pull request is left that was done from here and can be taken back (each step is taken back once, and only one that changed something and was seen done as written); nothing was changed. They can change it on GitHub themselves" };
   // A step of a draft pull request: the latest one done from here that can be taken back, and said as what it was.

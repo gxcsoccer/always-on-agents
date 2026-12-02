@@ -17,7 +17,7 @@ import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./his
 import { placeOfTimer } from "./timers";
 import { reposIn } from "../connectors/repos-in";
 import { CANDIDATE_MS } from "./repo-intent";
-import { delegationOf, delegationStands, firingOf, firingStands, marksOf, syncing, tellOnce, usedWell, writesStand } from "./delegation";
+import { delegationOf, delegationStands, firingOf, firingStands, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -1142,7 +1142,7 @@ export class Runner {
     // (The timer itself first; then what it reads and what it writes, each apart (RFC #243): either still standing is enough.)
     const kept = (): Why => {
       if (firingStands(this.#s, timer) !== "live") return "cancelled";
-      return delegationStands(this.#s, timer) === "live" || writesStand(this.#s, timer).length > 0 ? "ok" : "delegationWithdrawn";
+      return (readsGiven(d) && delegationStands(this.#s, timer) === "live") || writesStand(this.#s, timer).length > 0 ? "ok" : "delegationWithdrawn";
     };
     const unsettled = () => marksOf(d).some((mark) => syncing(this.#s, mark.subject));
     // (Nor until the registry knows this conversation holds it: word of what it was made from being taken back could not
@@ -1155,7 +1155,7 @@ export class Runner {
     else if (why === "ok") why = placed === "yes" ? "ok" : placed === "gone" ? "delegationGone" : placed === "outside" ? "delegationOutside" : "delegationUnknown";
     this.#s.setMeta(`delegated:${runId}`, why);
     // (Whether it reads by the delegation at all, as it starts (RFC #243): what it says goes out by what it was done by.)
-    if (why === "ok") this.#s.setMeta(`delegated_reads:${runId}`, delegationStands(this.#s, timer) === "live" ? "1" : "0");
+    if (why === "ok") this.#s.setMeta(`delegated_reads:${runId}`, readsGiven(d) && delegationStands(this.#s, timer) === "live" ? "1" : "0");
     if (why === "ok") return usedWell(this.#s, timer, "start");
     // (A settling still under way after it was tried just now is said once, like anything else not known: see tellOnce.)
     if (why === "cancelled") return;
@@ -1185,7 +1185,8 @@ export class Runner {
       const d = delegationOf(this.#s, timer);
       if (!d || this.#s.meta(`delegated:${runId}`) !== "ok" || firingStands(this.#s, timer) !== "live") return undefined;
       // What it reads, and what it writes, each only while what that rests on stands (RFC #243): one gone leaves the other.
-      const reads = delegationStands(this.#s, timer) === "live";
+      // (Given anything to read, and that standing: one given only writes reads nothing, by the same test as its start.)
+      const reads = readsGiven(d) && delegationStands(this.#s, timer) === "live";
       const acts = [...new Set(writesStand(this.#s, timer).map((each) => each.action))];
       if (!reads && acts.length === 0) return undefined;
       return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos : [], tools: reads ? d.tools : [], ...(acts.length > 0 ? { acts } : {}) } };

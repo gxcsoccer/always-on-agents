@@ -264,3 +264,19 @@ describe("the outside review of #247: what is read, and what is bound", () => {
     expect(got.users.a.as).not.toBe("ours");
   });
 });
+
+describe("Codex's round on a1155d4: events not saying whom, or not saying who", () => {
+  it("an event after ours that names no one keeps the taking back open", async () => {
+    const ev = (id: number, more: object) => ({ id, created_at: new Date(1000 * id).toISOString(), event: "review_requested", actor: { id: 7 }, ...more });
+    const read = await eventsSince(async () => ({ status: 200, body: [ev(1, { requested_reviewer: { login: "bob" } }), ev(2, { requested_reviewer: null, requested_team: null, actor: { id: 8 } })] }), "acme/core", 5, 0);
+    if (read === "unreachable") throw new Error("read");
+    expect(takeBack({ users: { bob: 1 }, teams: {} }, { users: ["bob"], teams: [], reviewed: [] }, read).remove.users).toEqual([]);
+  });
+
+  it("a request whose actor is not said is not known to be anyone's", async () => {
+    const read = await eventsSince(async () => ({ status: 200, body: [{ id: 1, created_at: new Date(1000).toISOString(), event: "review_requested", actor: null, requested_reviewer: { login: "bob" } }] }), "acme/core", 5, 0);
+    if (read === "unreachable") throw new Error("read");
+    const name = { users: ["bob"], teams: [] };
+    expect(attribute(name, { users: [], teams: [] }, name, read, 7, { from: 0, to: 2000 }).users.bob.as).toBe("unknown");
+  });
+});

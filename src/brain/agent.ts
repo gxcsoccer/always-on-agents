@@ -859,13 +859,14 @@ export class BrainAgent extends DurableObject<Env> {
    * A request for reviews made from here, settled only after it was answered (RFC #243 §4.4): who it asked, said where it
    * was asked, by the system, in fixed words, once for that call.
    */
-  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[], target?: string, timer?: string): Promise<{ ok: boolean }> {
+  async reviewersSettled(sessionKey: string, call: string, url: string, who: string[], target?: string, timer?: string): Promise<{ ok: boolean; never?: true }> {
     // (One word of it, whichever way it is said: the same key as the word said as the call answered.)
     const idem = `reviewers-told:${call}`;
     // (Said already: that is the answer, however often asked.)
     if (this.#store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0) return { ok: true };
     const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0];
-    if (!session) return { ok: false };
+    // (No such conversation here: there is nowhere to say it, now or later.)
+    if (!session) return { ok: false, never: true };
     if (who.length === 0) return { ok: true };
     // (By what a reminder was given to do: in the reminder's own words, and its writing used well.)
     const line = this.#outbox.notice(timer ? "timerReviewers" : "reviewersSettled", session.id);
