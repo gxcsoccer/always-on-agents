@@ -241,7 +241,7 @@ export class Watch implements Wakes {
       read = { hold: true };
     }
     if ("hold" in read) return void ifHeld(keys, () => mark("pending", Date.now() + 5 * 60_000));
-    if ("end" in read) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, repoId, read.end);
+    if ("end" in read) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, repoId, read.end, read.seen);
     if (!("facts" in read)) return void ifHeld(keys, () => keys.forEach((each) => this.#judged(each, null)));
     const { facts, still } = read;
     const stillKeys = still.map((each) => each.event_key);
@@ -262,6 +262,8 @@ export class Watch implements Wakes {
     const env = this.#b.env;
     // The filter, where one is set: facts only, no words; failing or full, nothing is said of these.
     if (env.WATCH_FILTER_MODEL) {
+      // (No call is reserved or made for what is no longer this judging's: see held.)
+      if (!held(stillKeys)) return;
       const day = this.#reserve("filter");
       if (!day) return void skip("budget_skipped");
       let probability: number | undefined;
@@ -277,7 +279,9 @@ export class Watch implements Wakes {
     }
     let decision: { send: boolean; text: string; remind: string[]; covers: string[] } | undefined;
     for (let attempt = 0; attempt < ROUND_TRIES && !decision; attempt++) {
-      // (Each call that is made is counted, a retry too: one that cannot be reserved is not made.)
+      // (Each call that is made is counted, a retry too: one that cannot be reserved is not made; nor one, first or
+      // again, for what is no longer this judging's. What was already called is settled as it is.)
+      if (!held(stillKeys)) return;
       const day = this.#reserve("round");
       if (!day) return void skip("budget_skipped");
       try {
@@ -475,7 +479,7 @@ export class Watch implements Wakes {
       if (before === "aside") return this.#s.transaction(() => aside(Date.now()));
       const notice = await noticeOf(this.#b.env, tenant, dest, item);
       if ("hold" in notice) return { hold: null };
-      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, item.repo_id, notice.end);
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, item.repo_id, notice.end, notice.seen);
       if (!("say" in notice)) return drop();
       const words = notice.say;
       const now = Date.now();
@@ -497,7 +501,7 @@ export class Watch implements Wakes {
       if (sent("summary", kept.repo_id, Math.floor(Date.now() / HOUR)) > 0) return { hold: (Math.floor(Date.now() / HOUR) + 1) * HOUR };
       const notice = await summaryOf(this.#b.env, tenant, dest, kept.repo_id, due);
       if ("hold" in notice) return { hold: null };
-      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end, notice.seen);
       if (!("say" in notice)) return drop();
       const words = notice.say;
       const now = Date.now();
@@ -523,7 +527,7 @@ export class Watch implements Wakes {
       const pastDue = new Set(of(kept.decision).filter((each) => Date.now() > dueBy(each.received_at ?? Date.now(), hours)).map((each) => each.event_key));
       const notice = await updateNoticeOf(this.#b.env, tenant, dest, kept.repo_id, kept, { excluded: new Set([...elsewhere, ...pastDue]), root: this.#root(kept.repo_id, kept.number) });
       if ("hold" in notice) return { hold: null };
-      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end, notice.seen);
       if (!("say" in notice)) return this.#s.transaction(() => (judge(null, of(kept.decision).filter((each) => !elsewhere.has(each.event_key))), drop()));
       const now = Date.now();
       return this.#s.transaction(() => {
@@ -564,7 +568,7 @@ export class Watch implements Wakes {
       const hoursNow = await this.#hours();
       const notice = await updateSummaryOf(this.#b.env, tenant, dest, kept.repo_id, kept.items.filter((each) => Date.now() <= dueBy(each.received_at ?? Date.now(), hoursNow)));
       if ("hold" in notice) return { hold: null };
-      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end);
+      if ("end" in notice) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, kept.repo_id, notice.end, notice.seen);
       if (!("say" in notice)) return this.#s.transaction(dropSummary);
       const words = notice.say;
       const now = Date.now();
@@ -582,7 +586,7 @@ export class Watch implements Wakes {
     if (out.kind === "state") {
       const said = await stateNoticeOf(this.#b.env, tenant, dest, JSON.parse(out.item) as WatchNotice);
       if ("hold" in said) return { hold: null };
-      if ("end" in said) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, (JSON.parse(out.item) as WatchNotice).repo_id, said.end);
+      if ("end" in said) await registry(this.#b.env).endRepoWatch(tenant, dest.chat, (JSON.parse(out.item) as WatchNotice).repo_id, said.end, said.seen);
       if (!("say" in said)) return drop();
       const words = said.say;
       return this.#s.transaction(() => {

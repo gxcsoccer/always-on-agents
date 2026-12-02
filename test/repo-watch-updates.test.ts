@@ -450,7 +450,8 @@ describe("updates said in a chat that watches the repository", () => {
     await signed("issue_comment", commented(made, "two").payload);
     await settle(chat);
     expect(textsTo(chat)).toHaveLength(1);
-    expect(decisions()).toHaveLength(0);
+    const budget=await runInDurableObject(brainOf(chat),(_b,state)=>state.storage.sql.exec("SELECT COALESCE(SUM(rounds), 0) AS rounds FROM watch_budget").one().rounds);
+    expect({calls:decisions().length,rounds:budget}).toEqual({calls:0,rounds:0});
     await registry().setWatchHours(TENANT, ALL_DAY);
     world.decisions.push({ send: true, text: "两条新评论", remind: [], covers: ["e1", "e2"] });
     await settle(chat);
@@ -653,7 +654,8 @@ describe("Codex's review of the implementation: held across a weekend, in the th
       await settle(chat);
       expect(await pending(chat)).toBe(1);
       const times = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec('SELECT received_at, status FROM watch_events').one());
-        expect(decisions()).toHaveLength(0);
+        const budget=await runInDurableObject(brainOf(chat),(_b,state)=>state.storage.sql.exec("SELECT COALESCE(SUM(rounds), 0) AS rounds FROM watch_budget").one().rounds);
+    expect({calls:decisions().length,rounds:budget}).toEqual({calls:0,rounds:0});
       clock.mockReturnValue(Date.parse("2026-12-07T01:00:00Z")); // Mon 09:00
       world.decisions.push({send:true, text:"周五的更新", remind:[], covers:["e1"]});
       await runInDurableObject(brainOf(chat), async o => o.alarm());
@@ -1044,7 +1046,8 @@ describe("an update in a private repository counts only from when the chat's lin
     const { chat, made, between } = await linkedAnew();
     await signed("issue_comment", comment(made, between));
     await settle(chat);
-    expect(decisions()).toHaveLength(0);
+    const budget=await runInDurableObject(brainOf(chat),(_b,state)=>state.storage.sql.exec("SELECT COALESCE(SUM(rounds), 0) AS rounds FROM watch_budget").one().rounds);
+    expect({calls:decisions().length,rounds:budget}).toEqual({calls:0,rounds:0});
     world.decisions.push({ send: true, text: "新评论", remind: [], covers: ["e1"] });
     await signed("issue_comment", comment(made, Date.now()));
     await settle(chat);
@@ -1282,8 +1285,9 @@ describe("second outside review of #232 (against de3d979)", () => {
     await settle(chat);
     world.readMs = 30;
     world.decisions.push({ send: false, text: "", remind: [], covers: [] });
-    for (let i = 0; i < 4; i++) await signed("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload);
-    await settle(chat);
+    // (Handed to the chat's Brain together, as one batch, so that only how they are read is in question.)
+    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() - 61_000 });
+    await runDurableObjectAlarm(brainOf(chat));
     expect(decisions()).toHaveLength(1);
     expect(world.mostReading).toBeGreaterThan(1);
   });
@@ -1315,3 +1319,104 @@ describe("second outside review of #232 (against de3d979)", () => {
     }
   });
 });
+
+it("review lease: an obsolete read must leave a freshly re-established watch active", async () => {
+  const chat = newChat();
+  await watch(chat);
+  const { made } = thing("pr");
+  const one = updateOf("issue_comment", commented(made).payload)!;
+  await brainOf(chat).watchUpdate({connector:"feishu", app_id:APP, chat}, { ...one, received_at: Date.now()-61_000 });
+  const original = globalThis.fetch;
+  let started!: () => void, release!: () => void;
+  const hasStarted = new Promise<void>(resolve => {started=resolve});
+  const resume = new Promise<void>(resolve => {release=resolve});
+  let first = true;
+  vi.stubGlobal("fetch",async (...args:Parameters<typeof fetch>)=>{
+    const p = new URL(String(args[0] instanceof Request ? args[0].url : args[0])).pathname;
+    if (first && p.endsWith("/is_in_chat")) {
+      first=false;
+      started();
+      await resume;
+      return Response.json({code:0, data:{is_in_chat:false}});
+    }
+    return original(...args);
+  });
+  const running=runDurableObjectAlarm(brainOf(chat));
+  await hasStarted;
+  try {
+    const changed=await runInDurableObject(brainOf(chat),(_brain,state)=>state.storage.sql.exec("UPDATE watch_events SET next_at=next_at+600000 WHERE status='judging' RETURNING event_key").toArray());
+    expect(changed.length).toBe(1);
+    await registry().unwatchRepo(TENANT,chat,REPO.id);
+    await watch(chat);
+    expect((await registry().repoWatches(TENANT,chat)).some((r:any)=>r.kind==="pr" && r.status==="active"),"new watch is active before old reply").toBe(true);
+  } finally { release(); }
+  await running;
+  const after=await registry().repoWatches(TENANT,chat);
+  expect(after.map((r:any)=>r.status),"new watch after old reply").toContain("active");
+});
+
+it("review lease: no paid decision starts when this judging lost its lease during the cheap filter", async () => {
+  const chat=newChat();
+  await watch(chat);
+  const { made,opened }=thing("pr");
+  await signed(opened.event,opened.payload); await settle(chat);
+  const oldModel=(env as any).WATCH_FILTER_MODEL;
+  (env as any).WATCH_FILTER_MODEL="review-filter";
+  const original=globalThis.fetch;
+  let changed=0;
+  vi.stubGlobal("fetch",async (...args:Parameters<typeof fetch>)=>{
+    const u=new URL(String(args[0] instanceof Request?args[0].url:args[0]));
+    if (u.pathname.endsWith("/responses") && JSON.parse(String(args[1]?.body)).text?.format?.name==="filter") {
+      const result=await original(...args);
+      changed=await runInDurableObject(brainOf(chat),(_b,state)=>state.storage.sql.exec("UPDATE watch_events SET next_at=next_at+600000 WHERE status='judging' RETURNING event_key").toArray().length);
+      return result;
+    }
+    return original(...args);
+  });
+  try {
+    world.decisions.push({send:true,text:"公共更新",remind:[],covers:["e1"]});
+    await signed("issue_comment",commented(made).payload); await settle(chat);
+    expect(changed).toBe(1);
+    const budget=await runInDurableObject(brainOf(chat),(_b,state)=>state.storage.sql.exec("SELECT COALESCE(SUM(rounds), 0) AS rounds FROM watch_budget").one().rounds);
+    expect({calls:decisions().length,rounds:budget}).toEqual({calls:0,rounds:0});
+  } finally {
+    if(oldModel===undefined) delete (env as any).WATCH_FILTER_MODEL;
+    else (env as any).WATCH_FILTER_MODEL=oldModel;
+  }
+});
+
+it("review lease: a fresh subscription survives a delayed old reply even without a lease takeover", async () => {
+  const chat = newChat();
+  await watch(chat);
+  const { made } = thing("pr");
+  const one = updateOf("issue_comment", commented(made).payload)!;
+  await brainOf(chat).watchUpdate({connector:"feishu", app_id:APP, chat}, { ...one, received_at: Date.now()-61_000 });
+  const original = globalThis.fetch;
+  let started!: () => void, release!: () => void;
+  const hasStarted = new Promise<void>(resolve => {started=resolve});
+  const resume = new Promise<void>(resolve => {release=resolve});
+  let first = true;
+  vi.stubGlobal("fetch",async (...args:Parameters<typeof fetch>)=>{
+    const p = new URL(String(args[0] instanceof Request ? args[0].url : args[0])).pathname;
+    if (first && p.endsWith("/is_in_chat")) {
+      first=false;
+      started();
+      await resume;
+      return Response.json({code:0, data:{is_in_chat:false}});
+    }
+    return original(...args);
+  });
+  const running=runDurableObjectAlarm(brainOf(chat));
+  await hasStarted;
+  try {
+    const changed=await runInDurableObject(brainOf(chat),(_brain,state)=>state.storage.sql.exec("SELECT event_key FROM watch_events WHERE status='judging'").toArray());
+    expect(changed.length).toBe(1);
+    await registry().unwatchRepo(TENANT,chat,REPO.id);
+    await watch(chat);
+    expect((await registry().repoWatches(TENANT,chat)).some((r:any)=>r.kind==="pr" && r.status==="active"),"new watch is active before old reply").toBe(true);
+  } finally { release(); }
+  await running;
+  const after=await registry().repoWatches(TENANT,chat);
+  expect(after.map((r:any)=>r.status),"new watch after old reply").toContain("active");
+});
+

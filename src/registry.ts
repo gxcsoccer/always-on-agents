@@ -1699,12 +1699,18 @@ export class Registry extends DurableObject<Env> {
       .map((each) => ({ ...each }));
   }
 
-  /** Ends a chat's watching of a repository by itself (it may no longer be said there), with why: not taken away. */
-  async endRepoWatch(tenant: string, chat: string, repoId: number, reason: string): Promise<void> {
+  /**
+   * Ends a chat's watching of a repository by itself (it may no longer be said there), with why: not taken away.
+   * `seen`: the watches (by watch_id) the caller found it could no longer see, read before it looked: only those end
+   * (RFC #231 §10.1 e). One stopped and set again meanwhile is another watch, made after that look, and stays.
+   */
+  async endRepoWatch(tenant: string, chat: string, repoId: number, reason: string, seen: string[]): Promise<void> {
+    if (seen.length === 0) return;
+    const ids = JSON.stringify(seen);
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active'", reason.slice(0, 200), Date.now(), tenant, chat, repoId);
+      this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET status = 'ended', ended_reason = ?, ended_at = ? WHERE tenant = ? AND chat = ? AND repo_id = ? AND status = 'active' AND watch_id IN (SELECT value FROM json_each(?))", reason.slice(0, 200), Date.now(), tenant, chat, repoId, ids);
       // (A kind of it still waiting ends too: and is said of as one that could not be set, as it may be said then.)
-      this.#endWaiting("tenant = ? AND chat = ? AND repo_id = ?", [tenant, chat, repoId], "notset", { why: "unseen" });
+      this.#endWaiting("tenant = ? AND chat = ? AND repo_id = ? AND watch_id IN (SELECT value FROM json_each(?))", [tenant, chat, repoId, ids], "notset", { why: "unseen" });
     });
     await this.#seeTo(Date.now());
   }

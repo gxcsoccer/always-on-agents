@@ -320,11 +320,20 @@ const minuteOf = (at: number) => new Date(at).toISOString().slice(0, 16).replace
 const seconds = (at: number) => Math.floor(at / 1000);
 
 /** What is to be said in a chat of one thing that was opened: words to say, nothing (dropped, or the watching ended, with why), or not yet. */
-export type Notice = { say: string } | { drop: true } | { end: string } | { hold: true };
+/** `end`: the watches `seen` are to be ended, with why. */
+export type Notice = { say: string } | { drop: true } | { end: string; seen: string[] } | { hold: true };
 
 /** The kinds a chat watches of a repository now, each from when, and whom to tell. */
+/**
+ * The kinds of a repository a chat watches now (active), with `seen`: every watch of it, active or waiting, by its id,
+ * as read now. What is ended on what is found after is only these (see Registry.endRepoWatch).
+ */
 async function watched(env: Env, tenant: string, chat: string, repoId: number) {
-  return (await registry(env).repoWatches(tenant, chat)).filter((each) => each.repo_id === repoId && each.status === "active");
+  const rows = (await registry(env).repoWatches(tenant, chat)).filter((each) => each.repo_id === repoId);
+  return Object.assign(
+    rows.filter((each) => each.status === "active"),
+    { seen: rows.filter((each) => each.status === "active" || each.status === "waiting").map((each) => each.watch_id) },
+  );
 }
 
 /** Whether something opened then falls under a kind watched from then, the chat allowed to see it from then: to the second, as GitHub counts. */
@@ -338,7 +347,7 @@ export async function noticeOf(env: Env, tenant: string, dest: Dest, item: Opene
   const stand = await standing(env, tenant, dest, item.repo_id, kind.repo, kind.tenant_key);
   if (stand.state === "held") return { hold: true };
   // (Where the whole chat's watching has just been ended, there is nothing more to end.)
-  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason, seen: kinds.seen };
   if (stand.repo.full_name.toLowerCase() !== kind.repo) await registry(env).renameWatchedRepo(tenant, item.repo_id, stand.repo.full_name);
   if (!covers(item.opened_at, kind.enabled_at, stand.since)) return { drop: true };
   const now = await itemNow(env, stand, item.kind, item.number, item.object_id);
@@ -360,7 +369,7 @@ export async function summaryOf(env: Env, tenant: string, dest: Dest, repoId: nu
   if (kinds.length === 0) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, kinds[0].repo, kinds[0].tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason, seen: kinds.seen };
   if (stand.repo.full_name.toLowerCase() !== kinds[0].repo) await registry(env).renameWatchedRepo(tenant, repoId, stand.repo.full_name);
   const counted = items.filter((each) => stillDue(each) && kinds.some((kind) => kind.kind === each.kind && covers(each.opened_at, kind.enabled_at, stand.since)));
   if (counted.length === 0) return { drop: true };
@@ -434,13 +443,13 @@ async function thingNow(env: Env, stand: Extract<Standing, { state: "open" }>, k
  * material; the people who might be reminded are only those GitHub's facts name (whom the thing is about, and whom an
  * update was aimed at; never whoever did it), each known here as a person only where they are in the chat now.
  */
-export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: number, kind: WatchKind, number: number, updates: Update[]): Promise<{ facts: UpdateFacts; still: Update[] } | { hold: true } | { drop: true } | { end: string }> {
+export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: number, kind: WatchKind, number: number, updates: Update[]): Promise<{ facts: UpdateFacts; still: Update[] } | { hold: true } | { drop: true } | { end: string; seen: string[] }> {
   const kinds = await watched(env, tenant, dest.chat, repoId);
   const row = kinds.find((each) => each.kind === kind);
   if (!row) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, row.repo, row.tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason, seen: kinds.seen };
   const still: Update[] = [];
   for (const each of updates) if (await updateStandsHere(env, tenant, dest.chat, repoId, stand, each)) still.push(each);
   if (still.length === 0) return { drop: true };
@@ -517,14 +526,14 @@ export const factsOnly = (was: Decision, covers: string[], root: string | null):
  * message, or past their time). Said as decided where nothing changed; otherwise a decision of the facts alone is made
  * and said (see Decision). The link is made each time, from the repository's name now.
  */
-export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoId: number, kept: { facts: UpdateFacts; updates: Update[]; decision: Decision }, now: { excluded: Set<string>; root: string | null }): Promise<({ say: string; mention: string[]; decision: Decision }) | { hold: true } | { drop: true } | { end: string }> {
+export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoId: number, kept: { facts: UpdateFacts; updates: Update[]; decision: Decision }, now: { excluded: Set<string>; root: string | null }): Promise<({ say: string; mention: string[]; decision: Decision }) | { hold: true } | { drop: true } | { end: string; seen: string[] }> {
   const { decision } = kept;
   const kinds = await watched(env, tenant, dest.chat, repoId);
   const row = kinds.find((each) => each.kind === kept.facts.kind);
   if (!row) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, row.repo, row.tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason, seen: kinds.seen };
   const facts = { ...kept.facts, repo: stand.repo.full_name, link: `https://github.com/${stand.repo.full_name}/${kept.facts.kind === "pr" ? "pull" : "issues"}/${kept.facts.number}` };
   // Every update it tells of, looked at again.
   const still: string[] = [];
@@ -569,7 +578,7 @@ export async function updateSummaryOf(env: Env, tenant: string, dest: Dest, repo
   if (kinds.length === 0) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, kinds[0].repo, kinds[0].tenant_key);
   if (stand.state === "held") return { hold: true };
-  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
+  if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason, seen: kinds.seen };
   const counted: typeof items = [];
   for (const each of items) if (await updateStandsHere(env, tenant, dest.chat, repoId, stand, each)) counted.push(each);
   if (counted.length === 0) return { drop: true };
@@ -613,7 +622,7 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
     if (stand.state === "open") shown.push(`- ${plainLine(stand.repo.full_name, 100)}（${kinds.map((each) => `${each.kind === "pr" ? "PR" : "issue"}${each.status === "waiting" ? `：等待开通，到 ${day(each.until)}` : ""}`).join("、")}${ofUpdates}）`);
     else hidden++;
     // (As on saying anything of it: one that may no longer be said here is ended, and no longer takes one of the places.)
-    if (stand.state === "ended") await registry(env).endRepoWatch(tenant, dest.chat, id, stand.reason);
+    if (stand.state === "ended") await registry(env).endRepoWatch(tenant, dest.chat, id, stand.reason, every.map((each) => each.watch_id));
   }
   if (shown.length === 0 && hidden === 0) return { say: "这个群目前没有关注任何仓库。" };
   return { say: [shown.length > 0 ? `这个群关注的仓库：\n${shown.join("\n")}` : "这个群目前没有可以列出的关注。", ...(hidden > 0 ? [`另有 ${hidden} 项关注已失效，或此刻无法在这里查看。`] : [])].join("\n") };
@@ -870,7 +879,7 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
     if (stand.whole || stand.reason === GONE_FROM_CHAT) return { drop: true };
     // (Not naming the repository: it may not be seen from here now.)
     if (notice.what === "over" || notice.what === "notset") return { say: "这个群的一项关注没有设成：现在无法从这个群确认那个仓库。" };
-    return { end: stand.reason };
+    return { end: stand.reason, seen: rows.filter((each) => each.status === "active" || each.status === "waiting").map((each) => each.watch_id) };
   }
   // (What the kinds it is still said of lacked, each by itself.)
   const gaps = (d as { gaps?: Record<string, string[]> }).gaps;
@@ -957,9 +966,10 @@ export const githubWatchRepo: ConnectorTool = {
     if (here === "outside") return { error: OUTSIDE };
     if (here !== "yes") return { error: UNSEEN };
     const found = await numberOf(env, scope.tenant, name);
+    const before = typeof found === "object" ? await watched(env, scope.tenant, scope.id, found.id) : undefined;
     const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, key, true) : undefined;
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
-    if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason);
+    if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason, before?.seen ?? []);
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
     const id = found.id;
     if (args.action === "unwatch") {
