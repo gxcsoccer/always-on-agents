@@ -64,7 +64,7 @@ jobs:
           exit "$code"
 
       - name: Save the freshly tested result for future observations
-        if: success() && steps.probe.outputs.status != '' && steps.probe.outputs.status != 'hit'
+        if: success() && steps.restore.outputs.cache-primary-key != '' && steps.probe.outputs.status != '' && steps.probe.outputs.status != 'hit'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

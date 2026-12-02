@@ -6,6 +6,9 @@ const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 4
 
 export default class TestSummary {
   onTestRunEnd(modules, unhandledErrors) {
+    const summary = process.env.GITHUB_STEP_SUMMARY;
+    if (!summary) return;
+
     const entries = [];
     let failures = 0;
     const add = (name, error, command) => {
@@ -16,8 +19,8 @@ export default class TestSummary {
     for (const file of modules) {
       const command = "pnpm exec vitest run " + quote(file.relativeModuleId);
       for (const test of file.children.allTests("failed")) {
-        const pattern = test.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        add(test.fullName, test.result().errors?.[0], command + " -t " + quote(pattern));
+        const pattern = test.fullName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        add(test.fullName, test.result().errors?.[0], command + " -t " + quote("^" + pattern + "$"));
       }
       for (const suite of [file, ...file.children.allSuites()]) {
         for (const error of suite.errors()) add(suite.fullName || file.relativeModuleId, error, command);
@@ -25,12 +28,11 @@ export default class TestSummary {
     }
     for (const error of unhandledErrors) add("Unhandled error", error, "pnpm test");
 
-    if (failures) {
-      const blocks = entries.map((entry) => entry.split("\n").map((line) => "    " + line).join("\n"));
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
-        "### Reproduce test failures", "", ...blocks.flatMap((block) => [block, ""]),
-        ...(failures > entries.length ? ["See the job log for the remaining failures.", ""] : []),
-      ].join("\n"));
-    }
+    if (!failures) return;
+    const blocks = entries.map((entry) => entry.split("\n").map((line) => "    " + line).join("\n"));
+    appendFileSync(summary, [
+      "", "### Reproduce test failures", "", ...blocks.flatMap((block) => [block, ""]),
+      ...(failures > entries.length ? ["See the job log for the remaining failures.", ""] : []),
+    ].join("\n"));
   }
 }

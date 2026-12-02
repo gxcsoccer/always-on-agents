@@ -7,7 +7,7 @@ export default {
         cache: {
           input: [
             "src/**", "test/**", "container/**", "design/**", "brand/**", "eval/**", "e2e/**",
-            ".github/**", "Dockerfile", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+            ".github/ci/**", ".github/workflows/ci.yml", "Dockerfile", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
             "tsconfig*.json", "vite.config.*", "vitest.config.*", "wrangler*.json*",
           ],
           env: ["CI", "LANG", "TZ", "NODE_OPTIONS"],
