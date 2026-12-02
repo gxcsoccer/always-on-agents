@@ -2,6 +2,11 @@ name: Rystic GitHub webhook
 
 on:
   workflow_dispatch:
+    inputs:
+      expect_pr:
+        description: 'Expected fixture PR number. Supply a deliberately wrong number to verify that the acceptance job fails.'
+        required: false
+        type: string
   pull_request:
     paths:
       - '.github/workflows/rystic-github.yml'
@@ -58,6 +63,7 @@ jobs:
       - name: Verify signed delivery, PR routing and redelivery
         env:
           WRANGLER_SEND_METRICS: 'false'
+          RYSTIC_EXPECT_PR: ${{ inputs.expect_pr }}
         run: |
           set -euo pipefail
           pnpm exec wrangler dev --config test/wrangler.jsonc --local --ip 127.0.0.1 \
