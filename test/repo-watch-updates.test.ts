@@ -9,6 +9,7 @@ import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { githubWatchRepo, updateOf } from "../src/connectors/github-watch";
+import { grantName } from "../src/connectors/github-grant";
 import type { ToolContext } from "../src/connectors";
 import { WATCH_UPDATE_SINGLES } from "../src/brain/watch";
 import { nextWithin, withinHours } from "../src/watch-hours";
@@ -191,6 +192,19 @@ const newChat = (members = ["ou_amy", "ou_bob", "ou_carol"]) => {
   return chat;
 };
 
+let accounts = 0;
+/** A GitHub account this tenant's person authorised as, through a chat app and organisation (this chat's own unless said). */
+async function bindGithub(account: number, open_id: string, at: { app_id?: string; tenant_key?: string } = {}) {
+  const who = { tenant: TENANT, chat_app_id: at.app_id ?? APP, tenant_key: at.tenant_key ?? ORG, open_id };
+  const name = await grantName(who);
+  await registry().releaseGithubPerson(name);
+  const noted = await registry().claimGithubPerson(TENANT, String(account), name, `b${++accounts}`);
+  if (!noted) throw new Error("account held");
+  await runInDurableObject((env as any).GITHUB_GRANTS.getByName(name), (_i: unknown, state: DurableObjectState) => state.storage.put("grant", { who, generation: 1, pending: [], bound: account, binding: noted.binding }));
+  return name;
+}
+const unbindGithub = (account: number) => registry().githubPersonGrant(TENANT, String(account)).then((noted: any) => noted && registry().releaseGithubPerson(noted.grant, String(account)));
+
 beforeEach(async () => {
   install();
   Object.assign(env as any, { GITHUB_APP_ID: "4343", GITHUB_APP_PRIVATE_KEY: key });
@@ -266,18 +280,21 @@ describe("updates said in a chat that watches the repository", () => {
     await signed(opened.event, opened.payload);
     await settle(chat);
     expect(textsTo(chat)).toHaveLength(1);
-    // Someone in the chat spoke of it: a candidate to remind.
-    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm1', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number} 我来看`, Date.now()));
-    // (c1 is the author, not known here as a person: named, not reminded; c2 spoke of it here; c9 is nobody.)
+    // Someone in the chat spoke of it, by its link: not grounds to remind them (only how many, for what not to repeat).
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm1', 'chat', 'ou_carol', ?, ?, 1)", `https://github.com/acme/site/pull/${made.number} 我来看`, Date.now()));
+    // (c1 is the author, not known here as a person: named, not reminded; c2 and c9 are nobody.)
     world.decisions.push({ send: true, text: "bob 在 PR 下指出一个问题 https://evil.test <at user_id=\"all\">", remind: ["c1", "c2", "c9"], covers: ["e1"] });
     await signed("issue_comment", commented(made).payload);
     await settle(chat);
+    const input = JSON.parse(decisions()[0].input);
+    expect(input.candidates.map((each: any) => each.role)).toEqual(["author"]);
+    expect(input.people_here_who_spoke_of_it).toBe(1);
     const said = world.sent.filter((each) => each.reply);
     expect(said).toHaveLength(1);
     expect(said[0].reply).toBe("om_1");
     expect(said[0].text).toContain(`https://github.com/acme/site/pull/${made.number}`);
     expect(said[0].text).not.toContain("https://evil.test");
-    expect(said[0].mentions).toEqual(["ou_carol"]);
+    expect(said[0].mentions).toEqual([]);
     expect(said[0].text).toContain("alice");
     // (The words decided are material for the model alone: what goes out has no mention in its words.)
     expect(said[0].text).not.toMatch(/<at user_id="all"/);
@@ -306,11 +323,11 @@ describe("updates said in a chat that watches the repository", () => {
   it("reminds only who is still in the chat when it goes: one who left meanwhile is not reminded", async () => {
     const chat = newChat();
     await watch(chat);
-    const { made, opened } = thing("pr");
+    const { made, opened } = thing("pr", { user_id: 9101, login: "carol" });
     await signed(opened.event, opened.payload);
     await settle(chat);
-    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm2', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number}`, Date.now()));
-    world.decisions.push({ send: true, text: "请 carol 看一下", remind: ["c2"], covers: ["e1"] });
+    await bindGithub(made.user_id, "ou_carol");
+    world.decisions.push({ send: true, text: "请 carol 看一下", remind: ["c1"], covers: ["e1"] });
     world.busy = true;
     await signed("issue_comment", commented(made).payload);
     await settle(chat);
@@ -664,7 +681,6 @@ describe("before each attempt, every update a message tells of is looked at agai
     const { made, opened } = thing("pr");
     await signed(opened.event, opened.payload);
     await settle(chat);
-    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm9', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number}`, Date.now()));
     world.decisions.push({ send: true, text: "模型写的措辞：评论和 review 请求都到了", remind: ["c2"], covers: ["e1", "e2"] });
     world.busy = true;
     await signed("issue_comment", commented(made, "a comment", sender("bob", 12), Date.now() + 1000).payload);
@@ -1069,5 +1085,95 @@ describe("an update in a private repository counts only from when the chat's lin
     await settle(chat);
     const summary = world.sent.find((each) => /条更新没有逐条说/.test(each.text));
     expect(summary?.text).toContain("还有 1 条更新");
+  });
+});
+
+describe("whom an update reminds, and what the chat's words count for (outside review of #232)", () => {
+  async function remindAuthor(user_id: number, before: (made: Thing, chat: string) => Promise<void>, between?: () => Promise<void>) {
+    const start = world.sent.length;
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr", { user_id, login: "alice" });
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    await before(made, chat);
+    world.decisions.push({ send: true, text: "alice 请看一下", remind: ["c1"], covers: ["e1"] });
+    if (between) world.busy = true;
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    if (between) {
+      await between();
+      world.busy = false;
+      await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+      await settle(chat);
+    }
+    const said = world.sent.slice(start).filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    return { said: said[0], input: JSON.parse(decisions().at(-1)!.input), chat };
+  }
+
+  it("reminds a GitHub account's person only through this chat's own app and organisation: open_ids are per app", async () => {
+    const { said } = await remindAuthor(9201, async (made) => void (await bindGithub(made.user_id, "ou_amy")));
+    expect(said.mentions).toEqual(["ou_amy"]);
+    // The same open_id, authorised through another chat app of the tenant: another person here, or nobody.
+    const other = await remindAuthor(9202, async (made) => void (await bindGithub(made.user_id, "ou_amy", { app_id: "cli_other" })));
+    expect(other.input.candidates[0].in_chat).toBe(false);
+    expect(other.said.mentions).toEqual([]);
+    expect(other.said.text).toContain("alice");
+    // Through this app, but in another organisation.
+    const elsewhere = await remindAuthor(9203, async (made) => void (await bindGithub(made.user_id, "ou_amy", { tenant_key: "org_other" })));
+    expect(elsewhere.said.mentions).toEqual([]);
+  });
+
+  it("looks again at the account's binding before each attempt: given up, or now another person's, and it says the facts alone", async () => {
+    const gone = await remindAuthor(9211, async (made) => void (await bindGithub(made.user_id, "ou_amy")), () => unbindGithub(9211));
+    expect(gone.said.mentions).toEqual([]);
+    expect(gone.said.text).not.toContain("请看一下");
+    const moved = await remindAuthor(9212, async (made) => void (await bindGithub(made.user_id, "ou_amy")), async () => {
+      await unbindGithub(9212);
+      await bindGithub(9212, "ou_bob");
+    });
+    expect(moved.said.mentions).toEqual([]);
+    expect(moved.said.text).not.toContain("请看一下");
+    // Bound again by the same person (a new binding): not the one decided on, either.
+    const again = await remindAuthor(9213, async (made) => void (await bindGithub(made.user_id, "ou_amy")), async () => {
+      await unbindGithub(9213);
+      await bindGithub(9213, "ou_amy");
+    });
+    expect(again.said.mentions).toEqual([]);
+  });
+
+  it("counts who here spoke of the thing only by its full link in this repository, never by a bare number, and never reminds them for it", async () => {
+    const note = (chat: string, id: string, person: string, text: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', ?, 'chat', ?, ?, ?, 1)", id, person, text, Date.now()));
+    const bare = await remindAuthor(9221, async (made, chat) => {
+      const n = made.number;
+      // (In a chat that watches several repositories a bare number names nothing; nor does another repository's link, or a longer number's.)
+      await note(chat, "b1", "ou_amy", `#${n} 我来看`);
+      await note(chat, "b2", "ou_bob", `看下 /${n}`);
+      await note(chat, "b3", "ou_carol", `https://github.com/acme/other/pull/${n}`);
+      await note(chat, "b4", "ou_carol", `https://github.com/acme/site/pull/${n}0`);
+    });
+    expect(bare.input.people_here_who_spoke_of_it).toBe(0);
+    const linked = await remindAuthor(9222, async (made, chat) => {
+      await note(chat, "l1", "ou_amy", `https://GitHub.com/acme/site/issues/${made.number}#issuecomment-1 这个我看过`);
+      await note(chat, "l2", "ou_bob", `见 github.com/acme/site/pull/${made.number}`);
+    });
+    expect(linked.input.people_here_who_spoke_of_it).toBe(2);
+    // Who spoke of it is no candidate: the author alone is, and not known here as anyone, so nobody is reminded.
+    expect(linked.input.candidates.map((each: any) => each.role)).toEqual(["author"]);
+    expect(linked.said.mentions).toEqual([]);
+    // (Nothing any of them wrote is given to the model: only how many.)
+    expect(JSON.stringify(linked.input)).not.toContain("这个我看过");
+  });
+
+  it("keeps what it says out of the conversation: private, its words wiped once sent, never an answer anyone reads back", async () => {
+    const { chat } = await remindAuthor(9231, async () => undefined);
+    await runInDurableObject(brainOf(chat), async (_o, state) => {
+      const rows = state.storage.sql.exec<{ idem: string; text: string; private: number; run_id: string | null }>("SELECT idem, text, private, run_id FROM outbox WHERE idem LIKE 'watch%'").toArray();
+      expect(rows.length).toBe(2);
+      expect(rows.every((each) => each.private === 1 && each.text === "" && each.run_id === null)).toBe(true);
+      expect(state.storage.sql.exec("SELECT 1 FROM said").toArray()).toHaveLength(0);
+      expect(state.storage.sql.exec("SELECT 1 FROM items i JOIN sessions s ON s.id = i.session_id WHERE s.session_key = 'system:repo-watch'").toArray()).toHaveLength(0);
+    });
   });
 });

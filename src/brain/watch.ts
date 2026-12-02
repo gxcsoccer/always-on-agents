@@ -224,11 +224,9 @@ export class Watch implements Wakes {
     const dest = JSON.parse(due[0].dest) as Dest;
     const kind = updates[0].kind;
     const tenant = this.#s.scope().tenant;
-    // Who here spoke of it (their persons, not their words): from what the chat's recording keeps, by its number or link.
-    const spoke = this.#s.rows<{ person: string }>("SELECT DISTINCT person FROM side_chat WHERE recalled = 0 AND person != '' AND (text LIKE ? OR text LIKE ?) LIMIT 10", `%#${number}%`, `%/${number}%`).map((each) => each.person);
     let read: Awaited<ReturnType<typeof updateFacts>>;
     try {
-      read = await updateFacts(this.#b.env, tenant, dest, repoId, kind, number, updates, spoke);
+      read = await updateFacts(this.#b.env, tenant, dest, repoId, kind, number, updates);
     } catch {
       read = { hold: true };
     }
@@ -238,12 +236,13 @@ export class Watch implements Wakes {
     const { facts, still } = read;
     for (const each of updates) if (!still.includes(each)) this.#judged(each.event_key, null);
     const stillKeys = still.map((each) => each.event_key);
+    const spoke = this.#spokeOf(facts.repo, number);
     const before = this.#s.rows<{ message_ref: string }>("SELECT DISTINCT message_ref FROM watch_told WHERE message_ref IS NOT NULL AND event_key LIKE ?", `${repoId}#${number}:%`).length;
     const input = JSON.stringify({
       repository: facts.repo, thing: { kind: facts.kind, number: facts.number, title: facts.title, state: facts.state },
       updates: facts.events.map(({ ref, aspect, action, actor, target, at, words }) => ({ ref, aspect, action, by: actor, ...(target ? { to: target } : {}), at: new Date(at).toISOString(), ...(words ? { words_material: words } : {}) })),
       candidates: facts.candidates.map(({ ref, role, login, person }) => ({ ref, role, ...(login ? { github: login } : {}), in_chat: !!person })),
-      told_here_before: before, people_here_who_spoke_of_it: spoke.length,
+      told_here_before: before, people_here_who_spoke_of_it: spoke,
     });
     const env = this.#b.env;
     // The filter, where one is set: facts only, no words; failing or full, nothing is said of these.
@@ -290,6 +289,17 @@ export class Watch implements Wakes {
       this.#s.sql.exec(`UPDATE watch_events SET status = 'queued' WHERE event_key IN (${stillKeys.map(() => "?").join(", ")})`, ...stillKeys);
       this.#b.enqueue(idem, this.#session(), "…", this.#targetFor(dest, made.root));
     });
+  }
+
+  /**
+   * How many people here spoke of a thing, from what the chat's recording keeps: only by its full link in this
+   * repository (a bare "#12" names nothing in a chat that watches several). Material for what not to repeat, never
+   * grounds to remind anyone; their words are not read out of here.
+   */
+  #spokeOf(repo: string, number: number): number {
+    const link = new RegExp(`github\\.com/${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/(issues|pull)/${number}(?![0-9])`, "i");
+    const rows = this.#s.rows<{ person: string; text: string }>("SELECT person, text FROM side_chat WHERE recalled = 0 AND person != '' AND text LIKE ?", `%github.com/${repo}/%`);
+    return new Set(rows.filter((each) => link.test(each.text)).map((each) => each.person)).size;
   }
 
   #skip(keys: string[], why: string): void {

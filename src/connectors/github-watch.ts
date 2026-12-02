@@ -374,7 +374,8 @@ async function updateStandsHere(env: Env, tenant: string, chat: string, repoId: 
 /** What an update was of, as it is said to whoever judges it and in what is sent: its words are material, never orders. */
 export type UpdateEvent = { ref: string; aspect: WatchAspect; action: string; actor: string; target?: string; at: number; words?: string };
 /** Someone who might be reminded of an update: by role, with their GitHub login and, where they are known here and in the chat, their person. */
-export type Candidate = { ref: string; role: string; login?: string; person?: string };
+/** Someone the facts say an update is about. `person` only where their GitHub account (`account`) is, by `binding`, a person of this chat's app and organisation, in the chat. */
+export type Candidate = { ref: string; role: string; login?: string; person?: string; account?: number; binding?: string };
 /** What is read of a thing and its updates when they are judged, and kept with what is to be said of them. */
 export type UpdateFacts = { repo: string; kind: WatchKind; number: number; title: string; state: string; link: string; events: UpdateEvent[]; candidates: Candidate[]; materials: string[] };
 
@@ -423,11 +424,10 @@ async function thingNow(env: Env, stand: Extract<Standing, { state: "open" }>, k
 /**
  * What is read of a thing and its updates for them to be judged in a chat (RFC #231 §4.4): only where the chat may see
  * the repository now, and only the updates it is still told of. Words of comments are read afresh and kept as
- * material; the people who might be reminded are those the thing is about (and whom an update was aimed at), and those
- * who spoke of it in the chat, each known here as a person only where they are in the chat now. `spoke`: people of the
- * chat who spoke of the thing (their persons).
+ * material; the people who might be reminded are only those GitHub's facts name (whom the thing is about, and whom an
+ * update was aimed at; never whoever did it), each known here as a person only where they are in the chat now.
  */
-export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: number, kind: WatchKind, number: number, updates: Update[], spoke: string[]): Promise<{ facts: UpdateFacts; still: Update[] } | { hold: true } | { drop: true } | { end: string }> {
+export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: number, kind: WatchKind, number: number, updates: Update[]): Promise<{ facts: UpdateFacts; still: Update[] } | { hold: true } | { drop: true } | { end: string }> {
   const kinds = await watched(env, tenant, dest.chat, repoId);
   const row = kinds.find((each) => each.kind === kind);
   if (!row) return { drop: true };
@@ -463,12 +463,21 @@ export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: 
   const candidates: Candidate[] = [];
   for (const each of people) {
     if (actors.has(each.id)) continue;
-    const person = (await personAs(env, tenant, String(each.id)))?.person;
-    candidates.push({ ref: `c${candidates.length + 1}`, role: each.role, login: each.login, ...(person && members.includes(person) ? { person } : {}) });
+    const as = await personHere(env, tenant, dest, row.tenant_key, each.id);
+    candidates.push({ ref: `c${candidates.length + 1}`, role: each.role, login: each.login, account: each.id, ...(as && members.includes(as.person) ? as : {}) });
   }
-  for (const person of [...new Set(spoke)]) if (members.includes(person) && !candidates.some((each) => each.person === person)) candidates.push({ ref: `c${candidates.length + 1}`, role: "spoke of it in this chat", person });
+  // (Only whom GitHub's own facts name: never whoever spoke of the thing in the chat, which is no ground to remind anyone.)
   const link = `https://github.com/${stand.repo.full_name}/${kind === "pr" ? "pull" : "issues"}/${number}`;
   return { facts: { repo: stand.repo.full_name, kind, number, title: plainLine(thing.title), state: thing.state, link, events, candidates, materials }, still };
+}
+
+/**
+ * Who a GitHub account is in this chat: the person it is bound to, only as this chat's app names them, in the chat's
+ * organisation (an open_id is per app); with the binding, to know it again before each attempt.
+ */
+async function personHere(env: Env, tenant: string, dest: Dest, tenantKey: string | null, account: number): Promise<{ person: string; binding: string } | null> {
+  if (!tenantKey) return null;
+  return personAs(env, tenant, String(account), { app_id: dest.app_id, tenant_key: tenantKey });
 }
 
 /**
@@ -531,8 +540,13 @@ export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoI
     const members = await chatMembers(env, dest.app_id, dest.chat);
     if (members === "unknown") return { hold: true };
     const reminded = decision.remind.map((ref) => facts.candidates.find((each) => each.ref === ref)).filter((each): each is Candidate => each !== undefined);
-    // (Someone it would remind no longer in the chat: not that decision any more.)
+    // (Someone it would remind no longer in the chat, or their account no longer theirs by the same binding: not that decision any more.)
     if (reminded.some((each) => each.person && !members.includes(each.person))) changed = true;
+    for (const each of changed ? [] : reminded) {
+      if (!each.person) continue;
+      const now = each.account === undefined ? null : await personHere(env, tenant, dest, row.tenant_key, each.account);
+      if (!now || now.person !== each.person || now.binding !== (each.binding ?? "")) changed = true;
+    }
     mention = [...new Set(reminded.map((each) => each.person).filter((each): each is string => !!each))];
     named = reminded.filter((each) => !each.person).map((each) => each.login).filter((each): each is string => !!each);
   }

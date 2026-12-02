@@ -379,11 +379,11 @@ export async function commentStanding(env: Env, scope: Scope, subject: string): 
  * hand. While the account is theirs there: given up, it is nobody's again. None where that
  * cannot be asked just now (they are then taken as not known, which lets nothing through).
  */
-export async function personAs(env: Env, tenant: string, account: string): Promise<{ person: string; binding: string } | null> {
+export async function personAs(env: Env, tenant: string, account: string, at?: { app_id: string; tenant_key: string }): Promise<{ person: string; binding: string } | null> {
   if (!/^\d+$/.test(account)) return null;
   try {
     const noted = await registry(env).githubPersonGrant(tenant, account);
-    const now = noted ? await env.GITHUB_GRANTS.getByName(noted.grant).personOf(Number(account)) : null;
+    const now = noted ? await env.GITHUB_GRANTS.getByName(noted.grant).personOf(Number(account), at) : null;
     // (The note and the grant have to say the same binding: one of them left over from another is not it.)
     return noted && now && now.binding === noted.binding ? now : null;
   } catch {

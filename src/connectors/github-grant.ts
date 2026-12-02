@@ -326,10 +326,14 @@ export class GithubGrant extends DurableObject<Env> {
   /**
    * Who, in the chat, a GitHub account is: the person this grant is of, while that account is
    * theirs here (from when they authorised as it until they give it up). None for any other account.
+   * `at`: only as known through this chat app, in this organisation: an open_id is one app's name for a person, so
+   * through another app of the same tenant it is another person, or nobody.
    */
-  async personOf(account: number): Promise<{ person: string; binding: string } | null> {
+  async personOf(account: number, at?: { app_id: string; tenant_key: string }): Promise<{ person: string; binding: string } | null> {
     const stored = await this.#load();
-    return stored && stored.bound === account ? { person: stored.who.open_id, binding: stored.binding ?? "" } : null;
+    if (!stored || stored.bound !== account) return null;
+    if (at && (stored.who.chat_app_id !== at.app_id || stored.who.tenant_key !== at.tenant_key)) return null;
+    return { person: stored.who.open_id, binding: stored.binding ?? "" };
   }
 
   /**
