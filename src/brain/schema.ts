@@ -529,7 +529,8 @@ export const MIGRATIONS: string[] = [
   // 57: what a timer was given to do in the name of whoever set it (RFC #228, see delegation.ts), kept with it from when
   // it was set; and, for work a run of it handed over, which delegation (by its timer and when it was made) it goes by.
   // (The column is added before it, where it is not there yet: see timerDelegation.)
-  `CREATE TABLE IF NOT EXISTS task_delegation (task_id TEXT PRIMARY KEY, timer_id TEXT NOT NULL, made INTEGER NOT NULL);`,
+  `CREATE TABLE IF NOT EXISTS task_delegation (task_id TEXT PRIMARY KEY, timer_id TEXT NOT NULL, made INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS delegation_told (timer_id TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (timer_id, kind, reason));`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
