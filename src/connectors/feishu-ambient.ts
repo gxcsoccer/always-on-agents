@@ -310,8 +310,12 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   const state = await registry(env).chatAmbient(app.app_id, chat);
   // A message taken back where it was written, whether or not anything is recorded there: whatever was made from it
   // (what a timer was given to do in someone's name, say) no longer stands. Only that, by the message's own name.
+  // Told to the chat it was written in and to every conversation that holds something made from it (a person's own, for
+  // one written to the agent alone): each written down before this is answered, or it is not answered, and comes again.
   if (type === "im.message.recalled_v1" && typeof event.message_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(event.message_id) && app.tenant) {
-    await env.BRAIN.getByName(scopeName({ tenant: app.tenant, kind: "chat", id: chat })).revise(`feishu:message:${event.message_id}`, Number.MAX_SAFE_INTEGER, true, "").catch(() => undefined);
+    const subject = `feishu:message:${event.message_id}`;
+    const holders = new Set([scopeName({ tenant: app.tenant, kind: "chat", id: chat }), ...(await registry(env).holdersOf(subject))]);
+    for (const holder of holders) await env.BRAIN.getByName(holder).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
   }
   // The bot was added to a group: recording is turned on there, where the app does it by default
   // (with every check and the card of turning it on by hand), and only where nobody decided. A Brain

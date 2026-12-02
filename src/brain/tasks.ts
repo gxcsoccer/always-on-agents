@@ -299,6 +299,22 @@ export class Tasks implements Wakes {
    * Nothing for work that needs no such thing. Throws where the worker cannot say just now.
    */
   async guardOf(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
+    return (await this.guardsOf(taskId))[0];
+  }
+
+  /**
+   * Everything a piece of work's words may be read and said only under: its worker's (see guardOf), and, for work handed
+   * over by what a timer was given to do in someone's name, that delegation (a guard the Brain answers itself: see
+   * Requests.over). Held to all of them, as the words are read and each time they go out.
+   */
+  async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
+    const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
+    const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
+    const own = await this.#workerGuard(taskId);
+    return [...(own ? [own] : []), ...delegated];
+  }
+
+  async #workerGuard(taskId: string): Promise<{ connector: string; condition: string } | undefined> {
     const name = this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker;
     if (name === undefined) return undefined;
     let worker: Worker;
@@ -312,6 +328,8 @@ export class Tasks implements Wakes {
 
   /** Whether what a piece of work was allowed under stands now, as its worker says. Throws where that cannot be found out, or the worker is not known. */
   async stands(taskId: string): Promise<"holds" | "gone"> {
+    // (And the delegation it was handed over by, where it was.)
+    if (!this.delegationLive(taskId)) return "gone";
     const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
@@ -1566,7 +1584,8 @@ export class Tasks implements Wakes {
     // work, and what goes into the conversation of it is only that it reported, in fixed words. A run
     // reads it by asking how the work stands, as text from outside read under that condition is.
     // (Found out before anything is written; where it cannot be, the report is not taken yet, and comes again.)
-    const guard = gone ? undefined : await this.guardOf(taskId);
+    const guards = gone ? [] : await this.guardsOf(taskId);
+    const guard = guards[0];
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
     if (Array.isArray(body.notes_not_read)) body = { ...body, notes_not_read: (body.notes_not_read as { id?: unknown; at?: unknown }[]).map((note) => ({ id: String(note?.id ?? ""), ...(typeof note?.at === "number" ? { at: note.at } : {}) })) };
     /** A push that could be put before nobody alone: refused at once, once this is written (see below). */
@@ -1671,7 +1690,7 @@ export class Tasks implements Wakes {
           }
           // (What the work asks says something of what it is at: where its end may be said only under a condition, so
           // may its question, asked about again as it goes out, the first time and each time after.)
-          if (guard && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify([{ connector: guard.connector, condition: guard.condition, generation: 0 }]), ask);
+          if (guards.length > 0 && ask) this.#s.sql.exec("UPDATE outbox SET guard = ? WHERE idem = ? AND status IN ('pending', 'draft')", JSON.stringify(guards.map((each) => ({ connector: each.connector, condition: each.condition, generation: 0 }))), ask);
         } catch {
           // No reply address: the question reaches nobody, so it cannot be approved.
           ask = undefined;

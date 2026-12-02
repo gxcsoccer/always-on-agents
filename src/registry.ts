@@ -150,6 +150,9 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
       -- What the branches sandbox work pushes to begin with, where a tenant says other than the default.
       CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
+      -- Which conversations hold something made from a message (what a timer was given to do, RFC #228), by the message's
+      -- name: where word of that message being taken back is to be told, wherever it was written.
+      CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -1840,6 +1843,19 @@ export class Registry extends DurableObject<Env> {
    */
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
+  /** Notes that a conversation holds something made from these messages (by their names): see holdersOf. */
+  async noteHolders(scope: string, subjects: string[]): Promise<void> {
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      for (const subject of subjects.slice(0, 50)) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_holders (subject, scope, at) VALUES (?, ?, ?)", subject, scope, now);
+    });
+  }
+
+  /** The conversations that hold something made from a message, by its name. */
+  async holdersOf(subject: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ?", subject).toArray().map((each) => each.scope);
+  }
+
   async branchPrefix(tenant: string): Promise<string | undefined> {
     return (this.ctx.storage.sql.exec("SELECT prefix FROM tenant_branch_prefix WHERE tenant = ?", tenant).toArray()[0] as { prefix?: string } | undefined)?.prefix;
   }

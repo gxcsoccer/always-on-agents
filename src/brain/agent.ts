@@ -549,6 +549,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
+      await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
       // A few runs per wake-up at most, so one busy scope cannot hold an invocation forever.
@@ -599,6 +600,8 @@ export class BrainAgent extends DurableObject<Env> {
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
+    // (What is owed the registry of the messages this conversation holds something made from: soon.)
+    if (this.#store.meta("holders_owed") !== undefined) candidates.push(Date.now() + 1_000);
     if (candidates.length === 0) return;
     // After wake-ups that failed, not sooner than a time that doubles with each, up to a minute.
     const failures = Number(this.#store.meta("wake_failures") ?? 0);
@@ -782,6 +785,21 @@ export class BrainAgent extends DurableObject<Env> {
     this.#watch.opened(dest, item);
     await this.#wakeBy(Date.now());
     return { ok: true };
+  }
+
+  /** Messages this conversation holds something made from, told to the registry until it has them (see Registry.holdersOf). */
+  async #holdersOwed(): Promise<void> {
+    const owed = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
+    if (owed.length === 0) return;
+    try {
+      await registry(this.env).noteHolders(this.#store.scopeName(), owed);
+      const now = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
+      const left = now.filter((each) => !owed.includes(each));
+      if (left.length > 0) this.#store.setMeta("holders_owed", JSON.stringify(left));
+      else this.#store.sql.exec("DELETE FROM meta WHERE key = 'holders_owed'");
+    } catch {
+      // Told again at the next wake-up.
+    }
   }
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */

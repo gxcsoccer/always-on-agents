@@ -6283,6 +6283,67 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await group.stub.delegationLive("no-such-task", { timer, made: 1 })).toBe(false);
   });
 
+  it("holds what work a timer handed over says, once taken in, to that delegation each time it goes out: its question and what is said of its end (Codex's review of 98ec9df, 1)", async () => {
+    const { group } = await member("oc_timer_derived_out");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const timer = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+    model.replies([call("hand_over", { worker: "sandbox", title: "看 issue", brief: "列出没关的 issue。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    await fire(group.stub);
+    const task = (await rowsOf(group.stub, "SELECT task_id FROM task_delegation"))[0].task_id;
+    // Its end is taken in, and what is said of it waits to go out; the timer is called off meanwhile.
+    world.messagesHeld = true;
+    model.replies([call("work_status", { work_id: task })], [call("send_message", { text: "结果：第七个还开着" })], [say("")]);
+    await group.stub.taskEvent(task, 1, "result", { text: "第七个还开着" });
+    await wake(group.stub);
+    await rowsOf(group.stub, "UPDATE timers SET status = 'cancelled' WHERE id = ?", timer);
+    world.messagesHeld = false;
+    await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await rest(group.stub);
+    expect(group.heard().join("\\n")).not.toContain("第七个还开着");
+    // A question it asks: its card is held to the delegation too, as it goes out and each time after.
+    const again = await rowsOf(group.stub, "SELECT id FROM timers WHERE id = ?", timer);
+    expect(again).toHaveLength(1);
+    await rowsOf(group.stub, "UPDATE timers SET status = 'active' WHERE id = ?", timer);
+    model.replies([call("hand_over", { worker: "sandbox", title: "再看", brief: "再列一次。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+    await fire(group.stub);
+    const second = (await rowsOf(group.stub, "SELECT task_id FROM task_delegation ORDER BY rowid DESC LIMIT 1"))[0].task_id;
+    model.replies([say("")]);
+    await group.stub.taskEvent(second, 1, "needs_input", { source: "gate", id: "q-1", command: "ls" });
+    await rest(group.stub);
+    const card = (await rowsOf(group.stub, "SELECT guard FROM outbox WHERE ask IS NOT NULL ORDER BY id DESC LIMIT 1"))[0];
+    expect(String(card?.guard ?? "")).toContain(`delegation|${timer}|`);
+  });
+
+  it("tells a delegation made in her own chat that what she said was recalled, and is told again where writing it down failed (Codex's review of 98ec9df, 2)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "第七个");
+    const alone = await authorised(ann);
+    model.replies([sets()], [say("")]);
+    const said = await alone.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    await wake(alone.stub);
+    const recall = () => receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: said, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    // The first time, her conversation cannot be told: not answered, so that it comes again.
+    const real = (env as any).BRAIN.getByName.bind((env as any).BRAIN);
+    const spy = vi.spyOn((env as any).BRAIN, "getByName").mockImplementation((name: unknown) => (String(name).includes(`:user:${ann.openId}`) ? { revise: async () => { throw new Error("not reached"); } } : real(name)));
+    await expect(recall()).rejects.toThrow();
+    spy.mockRestore();
+    await recall();
+    model.replies(...done("好"));
+    await fire(alone.stub);
+    expect(offered(modelCalls.at(-2))).not.toContain("github_read");
+  });
+
+  it("answers a start made again with what it was, once it was taken, though the reminder was called off since (Codex's review of 98ec9df, 3)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_timer_replay" });
+    const work = (live: boolean) => ({ id: "replayed", brief: "看看", options: { repository: `https://github.com/${PUBLIC}` }, brain: scope, delegation: { names: [PUBLIC], live } }) as never;
+    expect(await sandboxWorker.start!(env as any, work(true))).toMatchObject({ state: "started" });
+    expect(await sandboxWorker.start!(env as any, work(false))).toMatchObject({ state: "started" });
+    // One never taken: not started, and said so.
+    expect(await sandboxWorker.start!(env as any, { ...(work(false) as object), id: "never_taken" } as never)).toMatchObject({ state: "refused" });
+  });
+
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
     const { group } = await member("oc_timer_old");
     // A timer from before this (no delegation): its run acts for nobody.

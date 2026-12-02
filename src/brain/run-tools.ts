@@ -72,7 +72,7 @@ export interface RunToolsHost {
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed" | "asked">;
-  readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen" | "guardOf" | "stands">;
+  readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen" | "guardOf" | "guardsOf" | "stands">;
 }
 
 export class RunTools {
@@ -262,16 +262,16 @@ export class RunTools {
      * Runner.mayUse).
      */
     const read = async (callId: string, taskId: string): Promise<unknown> => {
-      const guard = await this.#b.tasks.guardOf(taskId);
-      if (!guard) return this.#b.tasks.status(taskId, session.session_key);
+      const guards = await this.#b.tasks.guardsOf(taskId);
+      if (guards.length === 0) return this.#b.tasks.status(taskId, session.session_key);
       if ((await this.#b.tasks.stands(taskId)) !== "holds") {
         const { status } = (await this.#b.tasks.status(taskId, session.session_key)) as { status?: unknown };
         return { id: taskId, status, note: "what this work was allowed under no longer stands: nothing of what it found or asked can be read or said here any more" };
       }
       const told = await this.#b.tasks.status(taskId, session.session_key);
       this.#b.outside.add(callId);
-      // (Noted for the condition alone: it is not something a connector's tool read, and is not counted among those.)
-      this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
+      // (Noted for each condition alone: it is not something a connector's tool read, and is not counted among those.)
+      for (const guard of guards) this.#b.requests.noteSource(run.id, { connector: guard.connector, condition: guard.condition, generation: 0 } as never);
       return told;
     };
 
@@ -664,7 +664,12 @@ export class RunTools {
         // (not a timer's own run: what such a run sets acts for nobody): see delegation.ts.
         if (this.#s.rows("SELECT 1 FROM timers WHERE id = ? AND delegation IS NULL", id).length > 0) {
           const made = this.#delegation(run, Date.now());
-          if (made) sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify(made), id);
+          if (made) {
+            sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify(made), id);
+            // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
+            const owed = JSON.parse(this.#s.meta("holders_owed") ?? "[]") as string[];
+            this.#s.setMeta("holders_owed", JSON.stringify([...new Set([...owed, ...made.made_from.map((each) => each.subject)])]));
+          }
         }
         // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
         // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
