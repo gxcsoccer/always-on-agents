@@ -7,6 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { standingOfMark } from "./revisions";
 import { delegationOf, delegationStands, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
@@ -332,6 +333,9 @@ export class Tasks implements Wakes {
   async stands(taskId: string): Promise<"holds" | "gone"> {
     // (And the delegation it was handed over by, where it was.)
     if (!this.delegationLive(taskId)) return "gone";
+    // (And the messages a repository taken as the person's rests on, where it does (RFC #236): each as it was taken.)
+    const anchors = JSON.parse(this.#s.meta(`task_anchors:${taskId}`) ?? "[]") as { marks: { subject: string; revision: number; holder: string }[] }[];
+    if (anchors.some((each) => each.marks.some((mark) => standingOfMark(this.#s, mark) !== "stands"))) return "gone";
     const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
@@ -604,6 +608,9 @@ export class Tasks implements Wakes {
           if (!bound.shared && bound.by !== requestedBy) throw new Error("who asked for this changed while it was being looked at; nothing was started. They can ask again");
           this.#s.sql.exec("INSERT INTO task_lends (task_id, record, options) VALUES (?, ?, ?)", id, bound.record, JSON.stringify(bound.options));
           if (bound.shared) this.#s.sql.exec("INSERT OR IGNORE INTO task_lends_shared (task_id) VALUES (?)", id);
+          // (What it rests on by repositories taken as the person's (RFC #236): kept with it, gone by only while it stands.)
+          const anchors = (actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? [];
+          if (anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
       });

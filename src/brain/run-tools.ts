@@ -12,7 +12,7 @@ import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type Anchor, type Judgement, judgeIntent, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
 import { anyoneReads, reposOf } from "../connectors/github-lend";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, markNow, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, toSync, usedWell } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
@@ -333,7 +333,7 @@ export class RunTools {
     // that this conversation holds that message, so that word of it being taken back reaches here: settled first where it can be.)
     const usable = async (anchor: Anchor): Promise<boolean> => {
       if (anchor.marks.some((mark) => syncing(this.#s, mark.subject))) await this.#b.settleHolders().catch(() => undefined);
-      return anchor.marks.every((mark) => !syncing(this.#s, mark.subject) && standingOfMark(this.#s, mark) === "stands");
+      return anchor.marks.every((mark) => !syncing(this.#s, mark.subject) && heldNow(this.#s, mark.subject) && standingOfMark(this.#s, mark) === "stands");
     };
     const judgementOf = async (acting: Acting & { candidates: NonNullable<Acting["candidates"]> }): Promise<Judgement | undefined> => {
       const kept = this.#s.meta(`intent:${run.id}`);
@@ -358,16 +358,31 @@ export class RunTools {
       const found = acting.candidates.find((each) => each.repo === repo);
       if (!found) return undefined;
       if (!meant(await judgementOf(acting as Acting & { candidates: NonNullable<Acting["candidates"]> }), repo)) return undefined;
-      // (On the latest message of theirs that wrote it out and still stands, as it stands here now: its revision noted.)
+      // What it rests on: every message the judgement was given, each as it stands here now, its revision noted (their
+      // words this time; the one they replied to, where it was given; and the message of theirs that wrote it out, the
+      // latest that still stands). One of them taken back or changed: nothing is taken, and they are asked.
+      const basis = this.#b.requests.basis(run.id);
+      const given: Mark[] = [];
+      for (const event of basis) {
+        const mark = markNow(this.#s, event);
+        if (!mark) return undefined;
+        given.push(mark);
+      }
+      const pointed = this.#pointed(basis)[0];
+      const parent = pointed ? (JSON.parse(basis[pointed.from]?.data ?? "{}") as { replies_to?: unknown }).replies_to : undefined;
+      if (typeof parent === "string") {
+        const mark = markNowOf(this.#s, { subject: parent, revision: 0, holder: AS_HEARD });
+        if (!mark) return undefined;
+        given.push(mark);
+      }
       for (const row of this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${found.ids.map(() => "?").join(",")}) ORDER BY id DESC`, ...found.ids)) {
         const mark = markNow(this.#s, row);
         if (!mark) continue;
-        const anchor = { repo, ref: row.id, marks: [mark] };
-        // (The registry is told this conversation holds that message, before it is gone by.)
-        toSync(this.#s, [mark.subject]);
-        if (!(await usable(anchor))) continue;
+        const anchor = { repo, ref: row.id, marks: [...given, mark] };
+        // (The registry is told this conversation holds those messages, before anything is gone by on them.)
+        toSync(this.#s, anchor.marks.map((each) => each.subject));
         keepAnchor(anchor);
-        return anchor;
+        return (await usable(anchor)) ? anchor : undefined;
       }
       return undefined;
     };
@@ -883,13 +898,13 @@ export class RunTools {
         if (unknown.length > 0) throw new Error(`${unknown.join(", ")} cannot be named to follow this work: ${may.length > 0 ? `only ${may.join(", ")} can here` : "nothing can be done in a person's name from this run"}; nothing was handed over`);
         // (What a repository the work is on and they did not write out this time rests on: the anchor decided for it
         // (RFC #236), and nothing read out of their words again. One anyone may read needs nobody's word, and is not judged.)
-        const anchorsFor = async (acting: Acting, options: Record<string, unknown>): Promise<{ repo: string; ref: number }[]> => {
+        const anchorsFor = async (acting: Acting, options: Record<string, unknown>): Promise<Anchor[]> => {
           const said = [...acting.said.map((each) => each.text), ...this.#pointed(this.#b.requests.basis(run.id)).map((each) => each.text)];
-          const found: { repo: string; ref: number }[] = [];
+          const found: Anchor[] = [];
           for (const repo of reposOf(options)) {
             if (said.some((text) => reposIn(text).includes(repo)) || (await anyoneReads(repo)) === true) continue;
             const anchor = await historyFor(acting, repo);
-            if (anchor) found.push({ repo: anchor.repo, ref: anchor.ref });
+            if (anchor) found.push(anchor);
           }
           return found;
         };

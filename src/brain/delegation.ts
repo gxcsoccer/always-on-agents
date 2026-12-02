@@ -82,7 +82,11 @@ export function markOf(event: InboxRow): Mark | undefined {
  */
 export function markNow(store: BrainStore, event: InboxRow): Mark | undefined {
   const mark = markOf(event);
-  if (!mark) return undefined;
+  return mark ? markNowOf(store, mark) : undefined;
+}
+
+/** The same, for a message known only by its revision's identifiers (one replied to, say). */
+export function markNowOf(store: BrainStore, mark: Mark): Mark | undefined {
   const known = store.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
   if (known?.deleted) return undefined;
   if (!known) return (noteMarks(store, [mark]), mark);
@@ -102,6 +106,24 @@ export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
     if (rows.some((row) => markOf(row)?.subject === subject && reposIn(row.text ?? "").length > 0)) held.add(subject);
   }
   return held;
+}
+
+/** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
+export function heldNow(store: BrainStore, subject: string): boolean {
+  return store.meta(`held:${subject}`) === "1";
+}
+
+/**
+ * The messages that what is still under way here rests on, by repositories taken as someone's (RFC #236): a run's, a
+ * request that waits, what is to follow work, and work handed over that has not ended. Held while so; let go after.
+ */
+export function anchorsInUse(store: BrainStore): string[] {
+  const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
+  const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
+  const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => of(row.events));
+  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')").flatMap((row) => of(row.events));
+  const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%' AND t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
+  return [...new Set([...running, ...waiting, ...following, ...handed])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
@@ -159,15 +181,21 @@ export async function syncHolders(store: BrainStore, scope: string, registry: { 
   // (At most as many as the registry writes down at once, those owed longest first: the rest at the next wake-up.)
   const subjects = Object.keys(queue).sort((a, b) => queue[a]! - queue[b]!).slice(0, HOLDERS_AT_ONCE);
   if (subjects.length === 0) return;
-  // (Held: what a timer was made from; and a message a repository may still be taken from here (RFC #236).)
-  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)), ...anchoring(store, subjects)]);
+  // (Held: what a timer was made from; a message a repository may still be taken from here; and what anything still
+  // under way goes by that rests on a repository taken as someone's (RFC #236).)
+  const held = new Set([...store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)), ...anchoring(store, subjects), ...anchorsInUse(store)]);
   const seq = Number(store.meta("holders_seq") ?? 0) + 1;
   store.setMeta("holders_seq", String(seq));
   const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));
   store.transaction(() => {
     for (const subject of noted.recalled) recalled(subject);
     const now = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
-    for (const subject of noted.recorded) if (now[subject] === queue[subject]) delete now[subject];
+    for (const subject of noted.recorded) if (now[subject] === queue[subject]) {
+      delete now[subject];
+      // (What the registry has written down, as it has it: held, or let go. Gone by only where held.)
+      if (held.has(subject)) store.setMeta(`held:${subject}`, "1");
+      else store.sql.exec("DELETE FROM meta WHERE key = ?", `held:${subject}`);
+    }
     if (Object.keys(now).length > 0) store.setMeta("holders_sync", JSON.stringify(now));
     else store.sql.exec("DELETE FROM meta WHERE key = 'holders_sync'");
   });

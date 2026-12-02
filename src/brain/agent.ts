@@ -649,6 +649,9 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.transaction(() => {
       // Old events lose their content but keep their identity for a year: the (source, source_id)
       // pair is what makes a replayed webhook a duplicate, and a signed webhook never expires.
+      // (What the registry has it that this conversation holds by repositories taken as someone's is settled again once a
+      // day: what nothing goes by any more is let go then (RFC #236).)
+      toSync(this.#store, this.#store.rows<{ key: string }>("SELECT key FROM meta WHERE key LIKE 'held:%'").map((row) => row.key.slice("held:".length)));
       // (A message a repository could be taken from no longer can once its words go: where the registry was told this
       // conversation holds it, that is settled again (RFC #236).)
       toSync(this.#store, this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE kind = 'message' AND status IN ('done', 'dead', 'dropped') AND received_at < ? AND text IS NOT NULL", old).filter((row) => reposIn(row.text ?? "").length > 0).flatMap((row) => markOf(row)?.subject ?? []));

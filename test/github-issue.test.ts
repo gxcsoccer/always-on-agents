@@ -7111,6 +7111,60 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(starts.at(-1)?.args.lend).toMatchObject({ kind: "github-person", repo: VAULT });
     });
 
+    it("keeps, with what it decided, every message the judgement was given, and goes by none once one of them is taken back (review of 11a6604, 1)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      reported(PRIVATE, 7, "第七个");
+      const group = ann.at();
+      await earlier(group, `我们最近在看 ${PRIVATE}`, 3);
+      // Not authorised yet: the read waits, on what was decided.
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), [say("")]);
+      const asked = await group.says("总结下今天的 issue");
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      const kept = (await rowsOf(group.stub, "SELECT events FROM continuations ORDER BY created_at DESC LIMIT 1"))[0].events;
+      const subjects = (JSON.parse(kept).anchors[0].marks as { subject: string }[]).map((each) => each.subject);
+      const request = (JSON.parse(kept).anchors[0].marks as { subject: string }[]).find((each) => each.subject.endsWith(asked))?.subject ?? `feishu:message:${asked}`;
+      // Her words this time, and the message of hers that wrote it out.
+      expect(subjects).toContain(request);
+      expect(subjects).toHaveLength(2);
+      // Her words this time taken back: once she authorises, nothing is read on that decision.
+      await group.stub.revise(request, Number.MAX_SAFE_INTEGER, true, "");
+      model.replies([say("")], [say("")], [say("")]);
+      await consent(linkOn(group.cards().at(-1)), ann.account).catch(() => undefined);
+      await group.settle();
+      expect(JSON.stringify(modelCalls.slice(-3).map((each: any) => each.input))).not.toContain("第七个");
+    });
+
+    it("keeps holding a message work still goes by after its words are let go, and lets it go once the work ends (review of 11a6604, 2)", async () => {
+      const { group } = await member("oc_hist_hold");
+      vi.useFakeTimers({ now: Date.now() - 3 * DAY, toFake: ["Date"] });
+      let said: string;
+      try {
+        model.replies(...done("好"));
+        said = await group.says(`我们最近在看 ${PRIVATE}`);
+      } finally {
+        vi.useRealTimers();
+      }
+      const subject = `feishu:message:${said!.replace("om_", "om_oc_hist_hold_")}`;
+      const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_hist_hold" });
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], judges("read", PRIVATE), [say("")]);
+      await group.says("把今天的 issue 都看一下");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id;
+      expect(JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_anchors:${task}`))[0].value)[0].marks.map((each: any) => each.subject)).toContain(subject);
+      await wake(group.stub);
+      expect(await registry().holdersOf(subject)).toEqual([scope]);
+      // Its words let go (as after thirty days): still held, the work goes by it.
+      await rowsOf(group.stub, "UPDATE inbox SET text = NULL WHERE source_id = ?", said!.replace("om_", "om_oc_hist_hold_"));
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: 9_000 }));
+      await wake(group.stub);
+      expect(await registry().holdersOf(subject)).toEqual([scope]);
+      // The work ends: let go.
+      await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded' WHERE id = ?", task);
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: 9_001 }));
+      await wake(group.stub);
+      expect(await registry().holdersOf(subject)).toEqual([]);
+    });
+
     it("says, once, in fixed words, that a reminder reads only what it was set to read, where it is asked to read something else", async () => {
       const { group } = await member("oc_hist_outside");
       model.replies([sets()], [say("")]);
