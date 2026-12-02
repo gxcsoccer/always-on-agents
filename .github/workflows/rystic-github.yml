@@ -1,21 +1,34 @@
 name: Rystic GitHub webhook
 
 on:
-  # Manual only until three consecutive green runs on one commit and the wrong-expectation control
-  # have passed (docs/design/rystic-github-ci.zh-CN.md, CI 上线顺序). Then restore pull_request with
-  # the same-repository condition and the paths filter from that commit.
   workflow_dispatch:
     inputs:
       expect_pr:
-        description: 'Negative control: a PR number the acceptor must NOT find (the run is expected to fail)'
+        description: 'Expected fixture PR number. Supply a deliberately wrong number to verify that the acceptance job fails.'
         required: false
         type: string
+  pull_request:
+    paths:
+      - '.github/workflows/rystic-github.yml'
+      - 'e2e/rystic-*.mjs'
+      - 'e2e/standins.mjs'
+      - 'src/connectors/github*.ts'
+      - 'src/connectors/index.ts'
+      - 'src/index.ts'
+      - 'src/events.ts'
+      - 'src/registry.ts'
+      - 'src/brain/agent.ts'
+      - 'src/brain/store.ts'
+      - 'src/brain/schema.ts'
+      - 'test/entry.ts'
+      - 'test/wrangler.jsonc'
 
 permissions:
   contents: read
 
 jobs:
   webhook:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
