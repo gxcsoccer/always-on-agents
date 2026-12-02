@@ -51,6 +51,9 @@ describe("a request only part of which can be done", () => {
     // And keeps the exception: a condition the part alone cannot keep, where a notice once sent cannot be taken back, is asked first.
     expect(githubWatchRepo.description).toMatch(/condition they set[^"]*ask first, saying that limit/);
     // And says what it leaves undone now that updates are told: a newly opened one at any hour, even where already raised.
-    expect(githubWatchRepo.description).toMatch(/newly opened one is told as it is opened, at any hour[^"]*already raised it/);
+    expect(githubWatchRepo.description).toMatch(/A newly opened one is told as it is opened, at any hour[^"]*already raised it/);
+    // And promises no more than it does: what was talked about here is not surely left out of updates.
+    expect(githubWatchRepo.description).toMatch(/cannot be sure to know everything already talked about here/);
+    expect(githubWatchRepo.description).not.toMatch(/leaves out what this chat was already told or said/);
   });
 });
