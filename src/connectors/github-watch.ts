@@ -13,7 +13,7 @@
  */
 import type { Env } from "../env";
 import { scopeName } from "../events";
-import { MAX_WATCHED_REPOS, WATCH_ASPECTS, WATCH_DEADLINE_MS, type BaseKind, type ChatRepoLink, type WatchAspect, type WatchKind, type WatchNotice, type WatchReach, registry, updateKinds } from "../registry";
+import { MAX_WATCHED_REPOS, WATCH_ASPECTS, WATCH_DEADLINE_MS, type BaseKind, type ChatRepoLink, type WatchAspect, type WatchKind, type WatchNotice, type WatchReach, aspectOf, registry, updateKinds } from "../registry";
 import { chatMembers } from "./feishu-api";
 import { chatFactsFor } from "./feishu-api";
 import { appSetup, covers as installationCovers, githubTokenFor, installAddress, installationOver, installationState, linkedNow } from "./github-app";
@@ -58,7 +58,7 @@ export function openedOf(type: string, payload: any): Opened | undefined {
  * same one, by whichever hook, is never two. `material`: what of it has words of its own, to be read and looked at again.
  */
 export type Update = {
-  repo_id: number; repo: string; kind: BaseKind; number: number; aspect: WatchAspect; action: string; event_key: string;
+  repo_id: number; repo: string; kind: BaseKind; number: number; aspect: WatchAspect; watch: WatchKind; action: string; event_key: string;
   actor_id: number; actor_login: string; target?: { id?: number; login?: string; team?: string }; at: number; material?: string; received_at?: number;
 };
 
@@ -74,7 +74,9 @@ export function updateOf(type: string, payload: any, appId?: string): Update | u
   const base = (kind: BaseKind, number: unknown, aspect: WatchAspect, action: string, key: string, at: unknown, extra: Partial<Update> = {}): Update | undefined => {
     const when = Date.parse(String(at ?? ""));
     if (!Number.isSafeInteger(number) || !Number.isFinite(when)) return undefined;
-    return { repo_id: repo.id, repo: repo.full_name.toLowerCase(), kind, number: number as number, aspect, action, event_key: `${repo.id}#${number}:${key}`, actor_id: sender.id, actor_login: sender.login, at: when, ...extra };
+    // (The kind of watch it is told under: a review request under its own, by the event that brings it.)
+    const watch = (action === "review_requested" ? "pr.request" : `${kind}.${aspect}`) as WatchKind;
+    return { repo_id: repo.id, repo: repo.full_name.toLowerCase(), kind, number: number as number, aspect, watch, action, event_key: `${repo.id}#${number}:${key}`, actor_id: sender.id, actor_login: sender.login, at: when, ...extra };
   };
   const action = String(payload.action ?? "");
   if (type === "issues" && ["closed", "reopened"].includes(action)) {
@@ -424,7 +426,7 @@ export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: 
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   const still: Update[] = [];
-  for (const each of updates) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.kind, each.aspect, each.at) && Math.floor(each.at / 1000) >= Math.floor(stand.since / 1000)) still.push(each);
+  for (const each of updates) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at) && Math.floor(each.at / 1000) >= Math.floor(stand.since / 1000)) still.push(each);
   if (still.length === 0) return { drop: true };
   const thing = await thingNow(env, stand, kind, number);
   if (thing === "unknown") return { hold: true };
@@ -466,7 +468,7 @@ export async function updateFacts(env: Env, tenant: string, dest: Dest, repoId: 
  * from were taken back since (then only what the facts say, see factLine); reminding only those decided on who are in
  * the chat now (the rest named, not reminded).
  */
-export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoId: number, kept: { facts: UpdateFacts; updates: Update[]; text: string; remind: string[]; covers: string[]; gone?: string[] }): Promise<({ say: string; mention: string[] }) | { hold: true } | { drop: true } | { end: string }> {
+export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoId: number, kept: { facts: UpdateFacts; updates: Update[]; text: string; remind: string[]; covers: string[]; gone?: string[] }, toldElsewhere: Set<string> = new Set()): Promise<({ say: string; mention: string[]; covers: string[] }) | { hold: true } | { drop: true } | { end: string }> {
   const { facts } = kept;
   const kinds = await watched(env, tenant, dest.chat, repoId);
   const row = kinds.find((each) => each.kind === facts.kind);
@@ -474,36 +476,42 @@ export async function updateNoticeOf(env: Env, tenant: string, dest: Dest, repoI
   const stand = await standing(env, tenant, dest, repoId, row.repo, row.tenant_key);
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
-  const covered = kept.updates.filter((_, i) => kept.covers.includes(`e${i + 1}`));
-  const standing_: Update[] = [];
-  for (const each of covered) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.kind, each.aspect, each.at)) standing_.push(each);
-  if (standing_.length === 0) return { drop: true };
-  // (Words it was told from, still there? Any taken back, and only the facts are said.)
-  let fresh = !(kept.gone ?? []).some((each) => facts.materials.includes(each));
+  // Every update it tells of, looked at again: only those still told here, and not told by another message since.
+  const still: string[] = [];
+  for (const [i, each] of kept.updates.entries()) {
+    const ref = `e${i + 1}`;
+    if (!kept.covers.includes(ref) || toldElsewhere.has(each.event_key)) continue;
+    if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at)) still.push(ref);
+  }
+  if (still.length === 0) return { drop: true };
+  // Anything changed (an update it told of no longer stands, or words it was told from were taken back): said afresh from
+  // the facts of what still stands, with none of the words decided, no reminder, and the link made anew.
+  let fresh = still.length === kept.covers.length && !(kept.gone ?? []).some((each) => facts.materials.includes(each));
   for (const ref of fresh ? facts.materials : []) {
     const now = await materialNow(env, stand, facts.kind, facts.number, ref);
     if (now === "unknown") return { hold: true };
     if (now === "gone") fresh = false;
   }
+  const events = facts.events.filter((each) => still.includes(each.ref));
+  if (!fresh) return { say: factLine(facts, events), mention: [], covers: still };
   const members = await chatMembers(env, dest.app_id, dest.chat);
   if (members === "unknown") return { hold: true };
   const reminded = kept.remind.map((ref) => facts.candidates.find((each) => each.ref === ref)).filter((each): each is Candidate => each !== undefined);
   const mention = [...new Set(reminded.map((each) => each.person).filter((each): each is string => !!each && members.includes(each)))];
   const named = reminded.filter((each) => !each.person || !members.includes(each.person)).map((each) => each.login).filter((each): each is string => !!each);
-  const events = facts.events.filter((each) => kept.covers.includes(each.ref));
-  const words = fresh && kept.text.trim() ? `${plainLine(kept.text, 200)}${named.length > 0 ? `（${named.map((each) => plainLine(each, 40)).join("、")}）` : ""}\n${facts.link}` : factLine(facts, events);
-  return { say: words, mention };
+  const words = kept.text.trim() ? `${plainLine(kept.text, 200)}${named.length > 0 ? `（${named.map((each) => plainLine(each, 40)).join("、")}）` : ""}\n${facts.link}` : factLine(facts, events);
+  return { say: words, mention, covers: still };
 }
 
 /** The updates said together after an hour's share was used (RFC #231 §8): how many of each kind, and the repository's list; nothing of any one of them. */
-export async function updateSummaryOf(env: Env, tenant: string, dest: Dest, repoId: number, items: { kind: BaseKind; aspect: WatchAspect; at: number }[]): Promise<Notice> {
+export async function updateSummaryOf(env: Env, tenant: string, dest: Dest, repoId: number, items: { kind: BaseKind; aspect: WatchAspect; watch: WatchKind; at: number }[]): Promise<Notice> {
   const kinds = await watched(env, tenant, dest.chat, repoId);
   if (kinds.length === 0) return { drop: true };
   const stand = await standing(env, tenant, dest, repoId, kinds[0].repo, kinds[0].tenant_key);
   if (stand.state === "held") return { hold: true };
   if (stand.state === "ended") return stand.whole ? { drop: true } : { end: stand.reason };
   const counted: typeof items = [];
-  for (const each of items) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.kind, each.aspect, each.at)) counted.push(each);
+  for (const each of items) if (await registry(env).updateStands(tenant, dest.chat, repoId, each.watch, each.at)) counted.push(each);
   if (counted.length === 0) return { drop: true };
   const n = (aspect: WatchAspect) => counted.filter((each) => each.aspect === aspect).length;
   const parts = [["评论", n("comment")], ["状态变化", n("state")], ["review", n("review")]].filter(([, k]) => (k as number) > 0).map(([w, k]) => `${w} ${k}`);
@@ -537,10 +545,11 @@ export async function watchListOf(env: Env, tenant: string, dest: Dest): Promise
     const stand = await standing(env, tenant, dest, id, kinds[0].repo, kinds[0].tenant_key, true);
     if (stand.state === "open" && stand.repo.full_name.toLowerCase() !== kinds[0].repo) await registry(env).renameWatchedRepo(tenant, id, stand.repo.full_name);
     const day = (at: number | null) => (at ? new Date(at).toISOString().slice(0, 10) : "");
-    const aspectWords: Record<string, string> = { comment: "评论", state: "状态变化", review: "review" };
-    const on = WATCH_ASPECTS.filter((aspect) => updates.some((each) => each.kind.endsWith(`.${aspect}`)));
-    const waits = WATCH_ASPECTS.filter((aspect) => updates.some((each) => each.kind.endsWith(`.${aspect}`)) && updates.filter((each) => each.kind.endsWith(`.${aspect}`)).every((each) => each.status === "waiting"));
-    const ofUpdates = `；更新：${on.length > 0 ? on.map((each) => `${aspectWords[each]}${waits.includes(each) ? "（等待开通）" : ""}`).join("、") : "不提醒"}`;
+    // (Each kind of update it has, as it is: review requests and reviews apart, as each reaches here by its own event.)
+    const updateWords: [string, string][] = [["comment", "评论"], ["state", "状态变化"], ["request", "review 请求"], ["review", "review"]];
+    const of = (suffix: string) => updates.filter((each) => each.kind.endsWith(`.${suffix}`));
+    const on = updateWords.filter(([suffix]) => of(suffix).length > 0);
+    const ofUpdates = `；更新：${on.length > 0 ? on.map(([suffix, word]) => `${word}${of(suffix).every((each) => each.status === "waiting") ? "（等待开通）" : ""}`).join("、") : "不提醒"}`;
     if (stand.state === "open") shown.push(`- ${plainLine(stand.repo.full_name, 100)}（${kinds.map((each) => `${each.kind === "pr" ? "PR" : "issue"}${each.status === "waiting" ? `：等待开通，到 ${day(each.until)}` : ""}`).join("、")}${ofUpdates}）`);
     else hidden++;
     // (As on saying anything of it: one that may no longer be said here is ended, and no longer takes one of the places.)
@@ -587,6 +596,7 @@ const EVENT: Record<WatchKind, { event: string; permission: string; tick: string
   "issue.state": { event: "issues", permission: "issues", tick: "Issues" },
   "pr.comment": { event: "issue_comment", permission: "pull_requests", tick: "Issue comment" },
   "pr.state": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
+  "pr.request": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
   "pr.review": { event: "pull_request_review", permission: "pull_requests", tick: "Pull request review" },
 };
 
@@ -679,8 +689,8 @@ export async function giveUpdates(env: Env, tenant: string, chat: string): Promi
   let done = true;
   for (const id of [...new Set(rows.filter((each) => !each.kind.includes(".")).map((each) => each.repo_id))]) {
     const of = rows.filter((each) => each.repo_id === id);
-    // (One given its kinds of update already, or set since with whichever it was asked for: as it is.)
-    if (of.some((each) => each.kind.includes("."))) continue;
+    // (One given its kinds of update already, or set since with whichever someone chose (none too): as it is.)
+    if (of.some((each) => each.kind.includes(".")) || (await registry(env).updatesChosen(tenant, chat, id))) continue;
     const bases = of.filter((each) => each.status === "active" && !each.kind.includes(".")).map((each) => each.kind as BaseKind);
     if (bases.length === 0) continue;
     const dest: Dest = { connector: of[0].connector, app_id: of[0].app_id, chat };
@@ -761,8 +771,8 @@ export async function waitingNow(env: Env, tenant: string, dest: Dest, repoId: n
   return kindState(env, tenant, stand.repo.full_name, kind, stand.repo.private, state, app);
 }
 
-const KIND_ENGLISH: Record<WatchKind, string> = { issue: "new issues", pr: "new pull requests", "issue.comment": "comments on issues", "issue.state": "issues closed or reopened", "pr.comment": "comments on pull requests", "pr.state": "pull requests closed, merged or reopened", "pr.review": "review requests and reviews" };
-const KIND_WORDS: Record<string, string> = { issue: "issue", pr: "PR", "issue.comment": "issue 评论", "issue.state": "issue 状态变化", "pr.comment": "PR 评论", "pr.state": "PR 状态变化", "pr.review": "PR review" };
+const KIND_ENGLISH: Record<WatchKind, string> = { issue: "new issues", pr: "new pull requests", "issue.comment": "comments on issues", "issue.state": "issues closed or reopened", "pr.comment": "comments on pull requests", "pr.state": "pull requests closed, merged or reopened", "pr.request": "review requests", "pr.review": "reviews" };
+const KIND_WORDS: Record<string, string> = { issue: "issue", pr: "PR", "issue.comment": "issue 评论", "issue.state": "issue 状态变化", "pr.comment": "PR 评论", "pr.state": "PR 状态变化", "pr.request": "PR review 请求", "pr.review": "PR review" };
 const kindWords = (kinds: unknown) => {
   const words = (Array.isArray(kinds) ? kinds : []).map((each) => KIND_WORDS[String(each)] ?? String(each));
   return words.length <= 1 ? words.join("") : `${words.slice(0, -1).join("、")} 和 ${words.at(-1)}`;
@@ -904,7 +914,7 @@ export const githubWatchRepo: ConnectorTool = {
     const now = (await registry(env).repoWatches(scope.tenant, scope.id)).filter((each) => each.repo_id === id && each.status !== "ended");
     const aspects: WatchAspect[] = Array.isArray(args.updates)
       ? [...new Set(args.updates.filter((each): each is WatchAspect => WATCH_ASPECTS.includes(each as WatchAspect)))]
-      : now.length === 0 ? [...WATCH_ASPECTS] : [...new Set(now.filter((each) => each.kind.includes(".")).map((each) => each.kind.split(".")[1] as WatchAspect))];
+      : now.length === 0 ? [...WATCH_ASPECTS] : [...new Set(now.map((each) => aspectOf(each.kind)).filter((each): each is WatchAspect => each !== undefined))];
     const reach = await reachesEach(env, scope.tenant, name, bases, updateKinds(bases, aspects), stand.repo.private);
     if ("missing" in reach) return { error: reach.missing };
     const kinds = Object.keys(reach.by) as WatchKind[];

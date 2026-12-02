@@ -28,7 +28,7 @@ const world = {
   comments: new Map<number, { body: string; deleted?: boolean }>(),
   /** Who is in each chat. */
   members: new Map<string, string[]>(),
-  sent: [] as { to: string; reply?: string; text: string; mentions: string[] }[],
+  sent: [] as { to: string; reply?: string; inThread?: boolean; text: string; mentions: string[] }[],
   /** What the model is to answer, in turn (a decision, or "fail"); and what it was asked. */
   decisions: [] as (Record<string, unknown> | "fail")[],
   asked: [] as { model: string; name: string; input: string }[],
@@ -80,7 +80,7 @@ function install() {
         const parts = body.msg_type === "post" ? content.zh_cn.content.flat() : [];
         const text = body.msg_type === "post" ? parts.map((each: any) => each.text ?? "").join("") : String(content.text ?? "");
         const mentions = body.msg_type === "post" ? parts.filter((each: any) => each.tag === "at").map((each: any) => each.user_id) : [...text.matchAll(/<at user_id="([^"]+)">/g)].map((each) => each[1]);
-        world.sent.push({ to: reply ? `reply:${reply[1]}` : body.receive_id, ...(reply ? { reply: reply[1] } : {}), text, mentions });
+        world.sent.push({ ...(reply ? { inThread: body.reply_in_thread } : {}), to: reply ? `reply:${reply[1]}` : body.receive_id, ...(reply ? { reply: reply[1] } : {}), text, mentions });
         return Response.json({ code: 0, data: { message_id: `om_${world.sent.length}` } });
       }
       return Response.json({ code: 0, data: {} });
@@ -246,8 +246,8 @@ describe("updates said in a chat that watches the repository", () => {
     const chat = newChat();
     expect((await watch(chat)).ok).toBe(true);
     const rows = await registry().repoWatches(TENANT, chat);
-    expect(rows.map((each: any) => `${each.kind}:${each.status}`).sort()).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.review:active", "pr.state:active", "pr:active"]);
-    expect(await registry().updateStands(TENANT, chat, 701, "pr", "comment", Date.now() + 1000)).toBe(true);
+    expect(rows.map((each: any) => `${each.kind}:${each.status}`).sort()).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
+    expect(await registry().updateStands(TENANT, chat, 701, "pr.comment", Date.now() + 1000)).toBe(true);
   });
 
   it("says a comment under the thing's first message, in the words decided, with the link the system makes and only the reminder it checked", async () => {
@@ -320,7 +320,7 @@ describe("updates said in a chat that watches the repository", () => {
     await registry().repoWatches(TENANT, chat);
     const { watchListOf } = await import("../src/connectors/github-watch");
     const list = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
-    expect("say" in list && list.say).toContain("更新：评论、review");
+    expect("say" in list && list.say).toContain("更新：评论、review 请求、review");
     await watch(chat, []);
     const none = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
     expect("say" in none && none.say).toContain("更新：不提醒");
@@ -490,7 +490,7 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     const chat = newChat();
     const set = await watch(chat);
     expect(set.ok).toBe(true);
-    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
     await settle(chat);
     const said = textsTo(chat).map((each) => each.text).join("\n");
     expect(said).toMatch(/Issue comment/);
@@ -513,7 +513,7 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     world.installEvents = [...ALL_EVENTS];
     await signed("installation", { action: "new_permissions_accepted", installation: { id: Number(INSTALLATION) }, sender: sender() });
     await settle(chat);
-    expect(await setRows(chat)).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.review:active", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.request:active", "pr.review:active", "pr.state:active", "pr:active"]);
     expect(textsTo(chat).some((each) => /已开始关注/.test(each.text) && /评论/.test(each.text))).toBe(true);
     const { made, opened } = thing("issue");
     await signed(opened.event, opened.payload);
@@ -530,10 +530,12 @@ describe("updates whose GitHub events do not reach here yet (§5): waiting, said
     const chat = newChat();
     await watch(chat, []);
     expect(await setRows(chat)).toEqual(["issue:active", "pr:active"]);
-    // As a watch made before this was: marked once to be given its updates (by default on), and the registry sees to it.
+    // As a watch made before there were updates (nobody chose its kinds of update): marked once to be given them (by
+    // default on), and the registry sees to it.
+    await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("DELETE FROM watch_updates_chosen WHERE chat = ?", chat));
     await registry().giveUpdatesTo(TENANT, chat);
     await settle(chat);
-    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.review:waiting", "pr.state:active", "pr:active"]);
+    expect(await setRows(chat)).toEqual(["issue.comment:waiting", "issue.state:active", "issue:active", "pr.comment:waiting", "pr.request:active", "pr.review:waiting", "pr.state:active", "pr:active"]);
     expect(textsTo(chat).some((each) => /Issue comment/.test(each.text))).toBe(true);
   });
 });
@@ -547,9 +549,156 @@ describe("a repository reached only through a webhook of its own that is not sen
     const chat = newChat();
     const set = (await githubWatchRepo.run(context(chat, "@bot 关注 solo/hooked 的 issue 和 PR，更新也说"), { action: "watch", repository: "solo/hooked", kinds: null, updates: null })) as any;
     expect(set.ok).toBe(true);
-    expect(set.note).toMatch(/review/i);
+    expect(set.note).toMatch(/reviews: /);
     expect(set.note).toMatch(/Pull request review/);
     const rows = (await registry().repoWatches(TENANT, chat)).map((each: any) => `${each.kind}:${each.status}`).sort();
-    expect(rows).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.state:active", "pr:active"]);
+    expect(rows).toEqual(["issue.comment:active", "issue.state:active", "issue:active", "pr.comment:active", "pr.request:active", "pr.state:active", "pr:active"]);
+  });
+});
+
+// Codex's acceptance cases on c156b72 (its review 6144904206), as it wrote them.
+describe("Codex's review of the implementation: held across a weekend, in the thread, explicit off kept, receipts, own events, recovery", () => {
+  it("sends updates inside the first notice's topic", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({send: true, text: "评论到了", remind: [], covers: ["e1"]});
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    expect((world.sent.find(m => m.reply) as any)?.inThread).toBe(true);
+  });
+
+  it("respects explicitly switching all updates off while the migration is pending", async () => {
+    const chat = newChat();
+    await watch(chat, []);
+    await registry().giveUpdatesTo(TENANT, chat);
+    await watch(chat, []);
+    await settle(chat);
+    const active = (await registry().repoWatches(TENANT, chat)).map((r:any) => r.kind).sort();
+    expect(active).toEqual(["issue","pr"]);
+  });
+
+  it("does not record an overflow update as delivered while the summary is still waiting", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made } = thing("issue");
+    await runInDurableObject(brainOf(chat), async (o,state) => {
+      await o.inspect();
+      for (let i=0; i<WATCH_UPDATE_SINGLES; i++)
+        state.storage.sql.exec("INSERT INTO watch_sent (idem, hour, repo_id, kind) VALUES (?, ?, 701, 'update')", "prior-" + i, Math.floor(Date.now()/HOUR));
+    });
+    world.decisions.push({send:true, text:"第七条", remind:[], covers:["e1"]});
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    expect(world.sent).toHaveLength(0);
+    expect((await told(chat)).filter(r => r.message_ref)).toHaveLength(0);
+  });
+
+  it("keeps a Friday evening update until Monday opening", async () => {
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(Date.parse("2026-12-04T10:00:00Z")); // Fri 18:00
+      await registry().setWatchHours(TENANT, {zone:"Asia/Shanghai",days:[1,2,3,4,5],from:9,to:19});
+      const chat = newChat();
+      await watch(chat);
+      const { made } = thing("issue");
+      clock.mockReturnValue(Date.parse("2026-12-04T12:00:00Z")); // Fri 20:00
+      await signed("issue_comment", commented(made).payload);
+      await settle(chat);
+      expect(await pending(chat)).toBe(1);
+      const times = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec('SELECT received_at, status FROM watch_events').one());
+        expect(decisions()).toHaveLength(0);
+      clock.mockReturnValue(Date.parse("2026-12-07T01:00:00Z")); // Mon 09:00
+      world.decisions.push({send:true, text:"周五的更新", remind:[], covers:["e1"]});
+      await runInDurableObject(brainOf(chat), async o => o.alarm());
+        expect(decisions()).toHaveLength(1);
+      expect(world.sent).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("continues delivering requested reviews when the subscribed pull_request event is sufficient", async () => {
+    world.installEvents = ["issues", "pull_request"];
+    world.appEvents = ["issues", "pull_request"];
+    const chat = newChat();
+    await watch(chat);
+    const {made} = thing("pr");
+    world.decisions.push({send:true,text:"请 review",remind:[],covers:["e1"]});
+    await signed("pull_request",reviewRequested(made,{id:21,login:"reviewer"}));
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+  });
+
+  it("sends a fresh update for its first open window after an interrupted judgment", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const {made} = thing("issue");
+    await signed("issue_comment",commented(made).payload);
+    await runDurableObjectAlarm(registry());
+    await runInDurableObject(brainOf(chat), async(_o,state)=>{
+      expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_events").one().n).toBe(1);
+      state.storage.sql.exec("UPDATE watch_events SET status='judging', received_at=received_at-600000");
+    });
+    world.decisions.push({send:true,text:"更新",remind:[],covers:["e1"]});
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+  });
+});
+
+describe("before each attempt, every update a message tells of is looked at again (Codex on c156b72)", () => {
+  it("says only those that still stand, rendered afresh from their facts, with no reminder and none of the old words, where any no longer does", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("pr");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("INSERT INTO side_chat (source, source_id, session_key, person, text, received_at, gen) VALUES ('feishu', 'm9', 'chat', 'ou_carol', ?, ?, 1)", `#${made.number}`, Date.now()));
+    world.decisions.push({ send: true, text: "模型写的措辞：评论和 review 请求都到了", remind: ["c2"], covers: ["e1", "e2"] });
+    world.busy = true;
+    await signed("issue_comment", commented(made, "a comment", sender("bob", 12), Date.now() + 1000).payload);
+    await signed("pull_request", reviewRequested(made, { id: 21, login: "carol" }, iso(Date.now() + 1000)));
+    await settle(chat);
+    expect(decisions()).toHaveLength(1);
+    // Review requests are turned off before it goes: that one no longer stands.
+    await watch(chat, ["comment", "state"]);
+    world.busy = false;
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0"));
+    await settle(chat);
+    const said = world.sent.filter((each) => each.reply);
+    expect(said).toHaveLength(1);
+    expect(said[0].text).not.toContain("模型写的措辞");
+    expect(said[0].text).toContain("bob 评论了");
+    expect(said[0].text).not.toContain("请求 review");
+    expect(said[0].mentions).toEqual([]);
+    // (What it no longer tells of is judged, not told by it; what it tells of is told by it.)
+    const marks = await told(chat);
+    expect(marks.filter((each) => each.message_ref).length).toBe(1);
+  });
+
+  it("lets go of what it kept to say once it is sent, in the same step", async () => {
+    const chat = newChat();
+    await watch(chat);
+    const { made, opened } = thing("issue");
+    await signed(opened.event, opened.payload);
+    await settle(chat);
+    world.decisions.push({ send: true, text: "评论", remind: [], covers: ["e1"] });
+    await signed("issue_comment", commented(made).payload);
+    await settle(chat);
+    const left = await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM watch_out").one().n);
+    expect(left).toBe(0);
+  });
+
+  it("lists a repository reached only through its own webhook with the updates it does cover, nothing more", async () => {
+    await registry().linkGithubRepo("solo/hooked", TENANT);
+    await registry().notePing("solo/hooked", { events: ["issues", "pull_request", "issue_comment"], active: true });
+    const chat = newChat();
+    await githubWatchRepo.run(context(chat, "@bot 关注 solo/hooked 的 issue 和 PR，更新也说"), { action: "watch", repository: "solo/hooked", kinds: null, updates: null });
+    const { watchListOf } = await import("../src/connectors/github-watch");
+    const list = await watchListOf(env as any, TENANT, { connector: "feishu", app_id: APP, chat });
+    // (Review requests reach here by pull_request; reviews, by pull_request_review, do not: listed as they are.)
+    expect("say" in list && list.say).toContain("更新：评论、状态变化、review 请求）");
   });
 });
