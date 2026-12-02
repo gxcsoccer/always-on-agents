@@ -15,7 +15,7 @@ import type { Worker } from "../workers";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
-import { delegationOf, delegationStands, firingOf } from "./delegation";
+import { delegationOf, delegationStands, firingOf, tellOnce, usedWell } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -1130,9 +1130,10 @@ export class Runner {
       why = now === "yes" ? "ok" : now === "gone" ? "delegationGone" : now === "outside" ? "delegationOutside" : "delegationUnknown";
     }
     this.#s.setMeta(`delegated:${runId}`, why);
-    if (why === "ok" || why === "cancelled") return;
+    if (why === "ok") return usedWell(this.#s, timer, "start");
+    if (why === "cancelled") return;
     const session = this.#s.rows<{ session_id: string }>("SELECT session_id FROM runs WHERE id = ?", runId)[0]?.session_id;
-    if (session) this.#b.outbox.notify(`delegation:${timer}:${why}`, session, null, this.#b.outbox.notice(why, session), undefined, d.place ? { target: d.place } : undefined);
+    if (session) this.#b.outbox.notify(tellOnce(this.#s, timer, "start", why), session, null, this.#b.outbox.notice(why, session), undefined, d.place ? { target: d.place } : undefined);
   }
 
   /**

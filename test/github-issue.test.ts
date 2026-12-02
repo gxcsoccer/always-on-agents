@@ -6397,6 +6397,62 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().holdersOf(subjects[59])).toEqual([scope]);
   });
 
+  it("links no chat from a timer's run, puts no card for it, and does not take that for a lapse (outside review of #229, 3)", async () => {
+    const { group } = await member("oc_timer_nolink");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const cards = group.cards().length;
+    model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, link_chat: true, then: null })], [say("")]);
+    await fire(group.stub);
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toContain("not linked from a reminder");
+    expect(group.cards()).toHaveLength(cards);
+    expect(group.heard().join("\\n")).not.toMatch(/授权已经失效|has lapsed/);
+  });
+
+  it("says a lapse once, and once again after it was used well in between (outside review of #229, 4)", async () => {
+    const { ann, group } = await member("oc_timer_lapse_again");
+    model.replies([sets()], [say("")]);
+    await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    const lapses = () => group.heard().filter((each) => /授权已经失效|has lapsed/.test(each)).length;
+    const read = () => model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("好"));
+    await (await ann.grant()).drop(ann.account);
+    read();
+    await fire(group.stub);
+    read();
+    await fire(group.stub);
+    expect(lapses()).toBe(1);
+    // Authorised again, and used well; then it lapses again: said once more.
+    await authorised(ann);
+    read();
+    await fire(group.stub);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: 1 });
+    await (await ann.grant()).drop(ann.account);
+    read();
+    await fire(group.stub);
+    read();
+    await fire(group.stub);
+    expect(lapses()).toBe(2);
+  });
+
+  it("lets the registry forget a conversation held something made from a message once what was made from it is gone (outside review of #229, 2)", async () => {
+    const { group } = await member("oc_timer_forget");
+    model.replies([sets("一次", null)], [say("")]);
+    const said = await group.says(`一分钟后帮我看下 ${PRIVATE} 的 issue`);
+    await wake(group.stub);
+    const subject = `feishu:message:${said.replace("om_", "om_oc_timer_forget_")}`;
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_timer_forget" });
+    expect(await registry().holdersOf(subject)).toEqual([scope]);
+    model.replies(...done("好"));
+    await fire(group.stub);
+    await rowsOf(group.stub, "UPDATE timers SET created_at = ?, due_at = ?", Date.now() - 40 * DAY, Date.now() - 40 * DAY);
+    await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+    model.replies(...done("好"));
+    await group.says("在吗");
+    await wake(group.stub);
+    expect(await rowsOf(group.stub, "SELECT id FROM timers WHERE delegation IS NOT NULL")).toEqual([]);
+    expect(await registry().holdersOf(subject)).toEqual([]);
+  });
+
   it("starts no work that would read as anyone a repository anyone cannot read, saying in the group only that it could not be read", async () => {
     const { group } = await member("oc_timer_old");
     // A timer from before this (no delegation): its run acts for nobody.

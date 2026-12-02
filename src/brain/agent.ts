@@ -604,7 +604,7 @@ export class BrainAgent extends DurableObject<Env> {
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
     // (What is owed the registry of the messages this conversation holds something made from: soon.)
-    if (this.#store.meta("holders_owed") !== undefined) candidates.push(Date.now() + 1_000);
+    if (this.#store.meta("holders_owed") !== undefined || this.#store.meta("holders_gone") !== undefined) candidates.push(Date.now() + 1_000);
     if (candidates.length === 0) return;
     // After wake-ups that failed, not sooner than a time that doubles with each, up to a minute.
     const failures = Number(this.#store.meta("wake_failures") ?? 0);
@@ -680,7 +680,12 @@ export class BrainAgent extends DurableObject<Env> {
       // for the last time is still gone by, by the run its firing starts, for whom it may remind.)
       // And not while a firing of it is still to be taken up, however late it fired.
       // (Nor one whose delegation work handed over by it still goes by, while that work is unfinished: see delegation.ts.)
-      this.#store.sql.exec("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT d.timer_id FROM task_delegation d JOIN tasks t ON t.id = d.task_id WHERE t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')) AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed'))", old, old);
+      const gone = this.#store.rows<{ delegation: string | null }>("DELETE FROM timers WHERE status != 'active' AND created_at < ? AND due_at < ? AND id NOT IN (SELECT d.timer_id FROM task_delegation d JOIN tasks t ON t.id = d.task_id WHERE t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')) AND id NOT IN (SELECT json_extract(principal, '$.id') FROM inbox WHERE source = 'timer' AND status IN ('pending', 'claimed')) RETURNING delegation", old, old);
+      // (What was made from messages goes with them: the registry is told this conversation no longer holds anything made
+      // from those no remaining timer was made from either.)
+      const kept = new Set(this.#store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as { made_from?: { subject: string }[] }).made_from?.map((mark) => mark.subject) ?? []));
+      const dropped = [...new Set(gone.flatMap((each) => (each.delegation ? ((JSON.parse(each.delegation) as { made_from?: { subject: string }[] }).made_from ?? []).map((mark) => mark.subject) : [])))].filter((subject) => !kept.has(subject));
+      if (dropped.length > 0) this.#store.setMeta("holders_gone", JSON.stringify([...new Set([...(JSON.parse(this.#store.meta("holders_gone") ?? "[]") as string[]), ...dropped])]));
       this.#store.sql.exec("DELETE FROM task_events WHERE at < ?", old);
       this.#store.sql.exec("DELETE FROM tasks WHERE status IN ('succeeded', 'failed', 'lost', 'cancelled') AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM task_bounds WHERE task_id NOT IN (SELECT id FROM tasks)");
@@ -804,8 +809,19 @@ export class BrainAgent extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** Messages this conversation holds something made from, told to the registry until it has them (see Registry.holdersOf). */
+  /** Messages this conversation holds something made from, told to the registry until it has them (see Registry.holdersOf); and those it no longer does. */
   async #holdersOwed(): Promise<void> {
+    const gone = JSON.parse(this.#store.meta("holders_gone") ?? "[]") as string[];
+    if (gone.length > 0) {
+      try {
+        const dropped = await registry(this.env).dropHolders(this.#store.scopeName(), gone);
+        const left = (JSON.parse(this.#store.meta("holders_gone") ?? "[]") as string[]).filter((each) => !dropped.includes(each));
+        if (left.length > 0) this.#store.setMeta("holders_gone", JSON.stringify(left));
+        else this.#store.sql.exec("DELETE FROM meta WHERE key = 'holders_gone'");
+      } catch {
+        // Told again at the next wake-up.
+      }
+    }
     const owed = JSON.parse(this.#store.meta("holders_owed") ?? "[]") as string[];
     if (owed.length === 0) return;
     try {

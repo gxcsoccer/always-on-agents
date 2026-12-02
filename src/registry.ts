@@ -1974,6 +1974,15 @@ export class Registry extends DurableObject<Env> {
     });
   }
 
+  /** A conversation no longer holds anything made from these messages: at most so many at a time; says which it forgot. */
+  async dropHolders(scope: string, subjects: string[]): Promise<string[]> {
+    const dropped = subjects.slice(0, HOLDERS_AT_ONCE);
+    this.ctx.storage.transactionSync(() => {
+      for (const subject of dropped) this.ctx.storage.sql.exec("DELETE FROM message_holders WHERE subject = ? AND scope = ?", subject, scope);
+    });
+    return dropped;
+  }
+
   /** A message was taken back where it was written (by name): kept, for whoever is told later that they hold something made from it. */
   async noteRecalled(subject: string): Promise<void> {
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_recalled (subject, at) VALUES (?, ?)", subject, Date.now());
