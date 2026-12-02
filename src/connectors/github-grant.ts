@@ -842,7 +842,7 @@ export class GithubGrant extends DurableObject<Env> {
    * was lent it is noted before it is handed out, so that the work can be stopped when the
    * authorisation goes. Never kept by whoever asks: asked for again each time.
    */
-  async lendToken(of: { generation: number; mark: string; account: number; task: string }): Promise<string | undefined> {
+  async lendToken(of: { generation: number; mark: string; account: number; task: string; delegated?: true }): Promise<string | undefined> {
     if (!of.task || !(await this.#standsNow(of))) return undefined;
     const key = `lent:${of.task}`;
     if ((await this.ctx.storage.get(key)) === undefined) {
@@ -860,7 +860,7 @@ export class GithubGrant extends DurableObject<Env> {
         const over = await Promise.all(kept.map((each) => done(each.slice("lent:".length)).catch(() => false)));
         const gone = kept.filter((_each, at) => over[at]);
         if (gone.length === 0) return undefined;
-        for (const each of gone) void this.ctx.storage.delete(each);
+        for (const each of gone) void this.ctx.storage.delete([each, `took:${each.slice("lent:".length)}`]);
         // (Asking took time: only under the authorisation as it stands now.)
       }
       // (Noted only under the authorisation as it stands at this very step.)
@@ -870,7 +870,17 @@ export class GithubGrant extends DurableObject<Env> {
     const held = await this.#token();
     if (!held || held === "later") return undefined;
     // Renewing takes time: taken away meanwhile, nothing is handed out. And the work is still noted as lent it.
-    return this.#stands(await this.#load(), of) && (await this.ctx.storage.get(key)) !== undefined ? held.token : undefined;
+    if (!this.#stands(await this.#load(), of) || (await this.ctx.storage.get(key)) === undefined) return undefined;
+    // (Kept, for work lent it by what a timer was given to do: when a token was last taken for it, for whoever the work
+    // reports to; see lendUse. Nothing of the kind for any other.)
+    if (of.delegated) await this.ctx.storage.put(`took:${of.task}`, Date.now());
+    return held.token;
+  }
+
+  /** When a token was last taken for this piece of work, if ever (see lendToken). `forget`: the work is over; let it go. */
+  async took(task: string, forget?: boolean): Promise<number | undefined> {
+    if (forget) return void (await this.ctx.storage.delete(`took:${task}`));
+    return this.ctx.storage.get<number>(`took:${task}`);
   }
 
   /** Whether the authorisation something was lent under is the one that stands now. */

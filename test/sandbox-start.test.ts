@@ -1,4 +1,8 @@
-import { expect, it, describe, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, describe, vi } from "vitest";
+import { openGit } from "./helpers";
+
+beforeEach(() => void openGit());
+afterEach(() => vi.restoreAllMocks());
 
 import { TaskSandbox } from "../src/workers/sandbox/task";
 import { withPlan } from "./plan-input";

@@ -61,6 +61,8 @@ export interface PersonLend {
   chat?: string;
   /** v2: more repositories the same work is lent it for, each as the first is. */
   others?: { repo: string; repo_id: number; installation: string; ref: number }[];
+  /** v2: lent by what a timer was given to do in the person's name (RFC #228): which, asked of at every use. */
+  delegation?: { timer: string; made: number };
 }
 
 /** One repository a record lends for: the first, or one of the others. */
@@ -80,6 +82,23 @@ const UNREADABLE =
   "that repository cannot be read from here; nothing was started. It is not one anyone may read, and nothing shows that the person may read it with a GitHub authorisation given here: there may be no repository of that name, it may not be connected to this organisation here, they may have given no authorisation that stands, or theirs may not reach it. Tell them that, without guessing which. (What can be tried for the case that it is not connected here: asking for it in a group chat of the organisation's own puts up a card there, through which an administrator of the repository confirms it on GitHub, and is told what is missing if they cannot)";
 
 /** Whether anyone at all may read a repository with git: asked as a stranger would. "unknown" where GitHub gave no answer about that. */
+/**
+ * Whether git, asked as a stranger now, says outright that it has nothing there for them (not there, or not theirs to
+ * read: 401 or 404, with nothing said of a limit). True only for that; a limit, a move elsewhere, a server's trouble or
+ * no answer is not that (false, or "unknown").
+ */
+export async function strangerCannotRead(repo: string): Promise<boolean | "unknown"> {
+  try {
+    const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
+    await answer.body?.cancel();
+    if (answer.status === 200) return false;
+    const limited = answer.headers.get("retry-after") !== null || answer.headers.get("x-ratelimit-remaining") === "0";
+    return (answer.status === 401 || answer.status === 404) && !limited ? true : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   try {
     const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
@@ -219,7 +238,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   const said = [...actor.said, ...actor.recent];
   // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
   // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
-  const named: ({ ref: number } | undefined)[] = repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
+  // (By what a timer was given to do in their name: what they named in setting it, and that alone; ref 0 stands for it.)
+  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
@@ -275,6 +295,9 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // They have given no authorisation that stands: they are asked for one (in a group, shown to them alone), whichever
   // repositories they named, and the work waits for it. Once they have given it, it is looked at again from the start.
   const redirect = redirectUri(env);
+  // (Nobody is asked to authorise from a timer: the work waits for nobody, and it is said that their authorisation lapsed.)
+  // (Said as what it waits on, with nothing asked for: the reminder's run says, once, in fixed words, that it lapsed.)
+  if (authorised === false && actor.delegated) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
   if (authorised === false && redirect && about.call) {
     // (Only looking: what it would wait on, with nothing asked for or kept.)
     if (about.look) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } };
@@ -296,6 +319,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     if (each === "open") continue;
     if (typeof each !== "object" || !authorised) return refused(unsure ? LATER : UNREADABLE);
     const sees = await grant.sees(each.repo, each.id).catch(() => "unreachable" as const);
+    // (By what a timer was given to do: a lapse found only now, as GitHub refused the authorisation itself. See above.)
+    if (sees === "unauthorised" && actor.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
     if (typeof sees !== "object" || (as && (sees.account !== as.account || sees.mark !== as.mark || sees.generation !== as.generation))) return refused(unsure ? LATER : UNREADABLE);
     as = sees;
     lent.push({ repo: each.repo, repo_id: each.id, installation: each.installation, ref: named[at]!.ref });
@@ -321,6 +346,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     ...(group || others.length > 0 ? { brain: scopeName(scope) } : {}),
     ...(group ? { chat: scope.id } : {}),
     ...(others.length > 0 ? { others } : {}),
+    ...(actor.delegated ? { v: 2 as const, brain: scopeName(scope), delegation: { timer: actor.delegated.timer, made: actor.delegated.made } } : {}),
   };
   return { kind: "bound", record: record as unknown as Record<string, unknown> };
 }
@@ -496,8 +522,9 @@ export function readLend(value: unknown): PersonLend | undefined {
   if (![lend.ref, lend.repo_id, lend.account, lend.generation].every(whole)) return undefined;
   if (lend.v === 2) {
     if (!text(lend.brain) || (lend.chat !== undefined && !text(lend.chat))) return undefined;
+    if (lend.delegation !== undefined && (!text(lend.delegation?.timer) || !whole(lend.delegation?.made))) return undefined;
     if (lend.others !== undefined && (!Array.isArray(lend.others) || !lend.others.every((each) => text(each?.repo) && text(each?.installation) && whole(each?.repo_id) && whole(each?.ref)))) return undefined;
-  } else if (lend.brain !== undefined || lend.chat !== undefined || lend.others !== undefined) return undefined;
+  } else if (lend.brain !== undefined || lend.chat !== undefined || lend.others !== undefined || lend.delegation !== undefined) return undefined;
   return lend as PersonLend;
 }
 
@@ -515,11 +542,27 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   if (!one) return undefined;
   // In a group: still the organisation's own, and the person still in it, asked now.
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
+  // Lent by what a timer was given to do: only while that stands, as the conversation it was lent in says now.
+  if (lend.delegation !== undefined && (await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation).catch(() => false)) !== true) return undefined;
   // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
   if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
-  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id, ...(lend.delegation !== undefined ? { delegated: true as const } : {}) });
+}
+
+/**
+ * When a person's authorisation lent to a piece of work was last used for it, as the grant keeps it (a token taken), if
+ * ever; and whether it stands as lapsed now. Asked when the work reports how it ended; throws where that cannot be asked
+ * (the report then comes again). `forget`: the work has ended, and what was kept of its use is let go.
+ */
+export async function lendUse(env: Env, record: unknown, task: string, forget?: true): Promise<{ used?: number; lapsed: boolean } | undefined> {
+  const lend = readLend(record);
+  if (!lend) return undefined;
+  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
+  if (forget) return void (await grant.took(task, true));
+  const used = await grant.took(task);
+  return { ...(used !== undefined ? { used } : {}), lapsed: (await grant.standing()).authorised === false };
 }
 
 /**

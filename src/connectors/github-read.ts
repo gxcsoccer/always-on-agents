@@ -9,8 +9,7 @@
  */
 import { scopeName } from "../events";
 import { registry } from "../registry";
-import { chatFactsFor } from "./feishu-api";
-import { chatIs } from "./feishu-docs";
+import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
 import { searchOf } from "./github-search";
@@ -177,6 +176,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (typeof asked === "string") return { error: asked };
   if (asked.what === "search" && searchOf(asked.query, repo) === undefined) return { error: "this search is not a query once the repositories, organisations and users it names are taken out (it is a search of this repository only); nothing was searched" };
   const paths = readPaths(repo, asked);
+  // By what a timer was given to do in someone's name: only what they named in setting it, however it would be read (as
+  // anyone, under the chat's link, or as them), and only while that still stands, asked again before each reading.
+  if (context.delegated && !context.delegated.names.includes(repo)) return refuse("not named");
+  const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
 
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
   const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
@@ -194,6 +197,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         })();
   if (open === "later") return later("public probe");
   if (open) {
+    if (delegationOver()) return refuse("delegation over");
     const answers = await readWith(undefined, paths);
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
@@ -205,6 +209,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (typeof link === "object") {
       const token = await githubTokenFor(env, scope.tenant, repo, "read").catch(() => undefined);
       if (!token) return later("installation token");
+      if (delegationOver()) return refuse("delegation over");
       const answers = await readWith(token.token, paths);
       if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
@@ -220,22 +225,23 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
   // it: replying to it is pointing at it).
   // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
-  const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
-  const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
-  const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
-  if (inSaid >= 0) context.relied?.("said", inSaid);
-  else if (pointedAt) context.relied?.("said", pointedAt.from);
-  else if (inRecent >= 0) context.relied?.("recent", inRecent);
-  else return refuse("not named");
+  // (By what a timer was given to do in their name: what they named in setting it, settled above.)
+  if (!context.delegated) {
+    const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
+    const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
+    const inRecent = inSaid < 0 && !pointedAt ? context.recent.findIndex((each) => reposIn(each.text).includes(repo)) : -1;
+    if (inSaid >= 0) context.relied?.("said", inSaid);
+    else if (pointedAt) context.relied?.("said", pointedAt.from);
+    else if (inRecent >= 0) context.relied?.("recent", inRecent);
+    else return refuse("not named");
+  }
+  // Where several people talk, before anything is done with their own authorisation, whoever calls for it: the chat the
+  // organisation's own, and they still in it, as the chat service says now (and asked again before what was read is said).
   if (scope.kind === "chat") {
-    let is: ReturnType<typeof chatIs> = "unknown";
-    try {
-      is = chatIs(await chatFactsFor(env, app.app_id, scope.id), origin.tenant_key);
-    } catch {
-      // Not known.
-    }
-    if (is === "unknown") return later("chat");
-    if (is !== "internal") return { error: is === "external" ? "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" : LATER };
+    const now = await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key);
+    if (now === "unknown") return later("chat");
+    if (now === "outside") return { error: "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" };
+    if (now === "gone") return { error: "the person is no longer in this chat, so nothing is read here with their own authorisation; nothing was read" };
   }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
   const name = await grantName(who);
@@ -244,6 +250,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // that being asked to authorise tells nothing of whether there is one, or whether it is the organisation's.
   const standing = await grant.standing().catch(() => undefined);
   if (!standing || standing.authorised === "later") return later("authorisation");
+  // (By what a timer was given to do in their name: nobody is asked to authorise from a timer. Said so, once.)
+  if (standing.authorised === false && context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   if (standing.authorised === false) {
     const invitation = await grant
       .invite(who, redirectUri(env)!, standing.generation, { brain: scopeName(scope), call: context.callId, text: context.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repo, where: scope.kind === "chat" ? "chat" : "private", action: `读取 ${repo}` })
@@ -264,9 +272,15 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   if (repository === "not_connected") return refuse("not the organisation's");
   // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
+  if (delegationOver()) return refuse("delegation over");
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
+  // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
+  // the lapse it is, said as one. No access to this repository, or not reached just now, is not.)
+  if (done === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   if (done === "no_access" || done === "unauthorised") return refuse(done);
+  // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
+  context.delegated?.used?.();
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
@@ -277,11 +291,13 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files: `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), or `file` (a file or directory at `path`, at `ref` if given). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where they named that repository themselves: in what they said, in what they said here lately, or in the message they replied to directly (whoever wrote it). They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.
   shared: true,
+  // (May be given to a timer to use in the name of whoever set it, for the repositories they named: RFC #228.)
+  delegable: { names: (texts) => [...new Set(texts.flatMap((each) => reposIn(each)))] },
   parameters: {
     repo: { type: "string" },
     what: { type: "string", enum: ["search", "issue", "file"] },

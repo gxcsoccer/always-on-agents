@@ -120,6 +120,7 @@ function bench(state: DurableObjectState) {
       cancel: async (...args: unknown[]) => (calls.push(["cancelTask", ...args]), { ok: true }),
       // (No work here says anything that is read only under a condition.)
       guardOf: async () => undefined,
+      guardsOf: async () => [],
     } as unknown as RunToolsHost["tasks"],
   };
   store.sql.exec("INSERT INTO sessions (id, session_key, target, created_at, updated_at) VALUES (?, ?, '{}', 1, 1)", SESSION, SESSION_KEY);

@@ -150,6 +150,12 @@ export class Registry extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
       -- What the branches sandbox work pushes to begin with, where a tenant says other than the default.
       CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
+      -- Which conversations hold something made from a message (what a timer was given to do, RFC #228), by the message's
+      -- name: where word of that message being taken back is to be told, wherever it was written.
+      CREATE TABLE IF NOT EXISTS message_holders (subject TEXT NOT NULL, scope TEXT NOT NULL, present INTEGER NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (subject, scope));
+      -- Messages taken back, by name, kept so that a conversation told of later as holding something made from one finds
+      -- out then (see noteHolders): which comes first, the recall or the telling, ends the same.
+      CREATE TABLE IF NOT EXISTS message_recalled (subject TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS github_installations (installation_id TEXT PRIMARY KEY, tenant TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (
         tenant TEXT NOT NULL, provider TEXT NOT NULL, external_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -1840,6 +1846,37 @@ export class Registry extends DurableObject<Env> {
    */
   /** What a tenant may use: its own figures where the operator set them, the defaults elsewhere. */
   /** What the branches a tenant's sandbox work pushes to begin with, where it said: none for the default. */
+  /**
+   * Where a conversation stands on messages (by name): whether it holds anything made from each, as of its numbered
+   * settling (`seq`); an older settling never undoes a newer one. At most so many at a time: says which it wrote down
+   * (the rest are to be told again), and which of those it holds were taken back already (see noteRecalled).
+   */
+  async syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> {
+    const now = Date.now();
+    const taken = entries.slice(0, HOLDERS_AT_ONCE);
+    return this.ctx.storage.transactionSync(() => {
+      for (const each of taken) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (subject, scope) DO UPDATE SET present = excluded.present, seq = excluded.seq, at = excluded.at WHERE excluded.seq > message_holders.seq",
+          each.subject, scope, each.present ? 1 : 0, each.seq, now,
+        );
+      }
+      // (One no longer held, kept only as long as it is the latest said: none older can come back after it.)
+      const recalled = taken.filter((each) => each.present && this.ctx.storage.sql.exec("SELECT 1 FROM message_recalled WHERE subject = ?", each.subject).toArray().length > 0).map((each) => each.subject);
+      return { recorded: taken.map((each) => each.subject), recalled };
+    });
+  }
+
+  /** A message was taken back where it was written (by name): kept, for whoever is told later that they hold something made from it. */
+  async noteRecalled(subject: string): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_recalled (subject, at) VALUES (?, ?)", subject, Date.now());
+  }
+
+  /** The conversations that hold something made from a message, by its name. */
+  async holdersOf(subject: string): Promise<string[]> {
+    return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ? AND present = 1", subject).toArray().map((each) => each.scope);
+  }
+
   async branchPrefix(tenant: string): Promise<string | undefined> {
     return (this.ctx.storage.sql.exec("SELECT prefix FROM tenant_branch_prefix WHERE tenant = ?", tenant).toArray()[0] as { prefix?: string } | undefined)?.prefix;
   }
@@ -2007,6 +2044,8 @@ export const MAX_CHAT_LINK_VISITS = 20;
 /** An open invitation: which chat (verified through which app, of which organisation), which repository, to link or to unlink, and until when. */
 export type ChatLinkInvitation = { id: string; kind: "link" | "unlink"; tenant: string; chat: string; repo: string; app_id: string; tenant_key: string; until: number; chat_name: string; link_version: string | null; press: string | null; repo_id: number | null };
 
+/** How many messages a conversation is noted as holding something made from, at a time (see noteHolders). */
+const HOLDERS_AT_ONCE = 50;
 /** How many repositories one chat can be linked to. */
 export const MAX_CHAT_REPOS = 10;
 /** How many repositories a chat may watch at once (RFC #201). */

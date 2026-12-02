@@ -1,0 +1,159 @@
+/**
+ * What a timer was given to do in the name of whoever set it (RFC #228, docs/design/timer-acts-as-setter.zh-CN.md):
+ * made once, as it is set, from that person's own messages; kept with the timer; and gone by when it fires, in the
+ * place it was set, for the repositories they named and nothing but reading them and saying things there. Whether it
+ * still stands is asked each time, from what is kept: the timer not called off, and what it was made from not taken back
+ * or changed, as the connector said (by the identifiers of each message's revision, kept with it: never the words).
+ */
+import type { Outbox } from "./outbox";
+import type { BrainStore, InboxRow } from "./store";
+import { standingOfMark } from "./revisions";
+
+/** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
+export type Mark = { subject: string; revision: number; holder: string };
+
+export interface Delegation {
+  connector: string;
+  person: string;
+  origin: Record<string, string>;
+  /** Where it was set, and where what is done of it is said: the timer's own place. */
+  place: string | null;
+  /** The repositories the person named, in setting it, in their own words (or in a message they replied to). */
+  repos: string[];
+  /** The tools a run of it may use: those of the person's then that read, and nothing that writes. */
+  tools: string[];
+  actions: ["read", "say"];
+  made_from: Mark[];
+  created_at: number;
+}
+
+/** The timer a run was started by the firing of, where that is all it was started by. */
+export function firingOf(basis: InboxRow[]): string | undefined {
+  if (basis.length !== 1 || basis[0].source !== "timer" || basis[0].kind !== "timer") return undefined;
+  const id = (JSON.parse(basis[0].principal) as { id?: unknown }).id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/** What a timer was given to do, as it was set; none for one set by a run that acted for nobody, or set before these were kept. */
+export function delegationOf(store: BrainStore, timer: string): Delegation | undefined {
+  const row = store.rows<{ delegation: string | null }>("SELECT delegation FROM timers WHERE id = ?", timer)[0];
+  if (!row?.delegation) return undefined;
+  try {
+    return JSON.parse(row.delegation) as Delegation;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a timer's delegation stands now: there is one (and, where it is named by when it was made, that very one), the
+ * timer was not called off (one that ended by itself is not called off), and nothing it was made from was taken back or
+ * changed. A repeated or older word of a message is not a change (see Revisions).
+ */
+export function delegationStands(store: BrainStore, timer: string, made?: number): "live" | "none" | "cancelled" | "withdrawn" {
+  const d = delegationOf(store, timer);
+  if (!d || (made !== undefined && d.created_at !== made)) return "none";
+  const status = store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status;
+  if (status === undefined) return "none";
+  if (status === "cancelled") return "cancelled";
+  if (d.made_from.some((mark) => standingOfMark(store, mark) !== "stands")) return "withdrawn";
+  return "live";
+}
+
+/** What a message's revision is taken as where its connector gives none with it: as it was heard, until it says otherwise. */
+export const AS_HEARD = "as-heard";
+
+/**
+ * Each message's revision, as its connector gave it with the message; or, for one it gave none with, the message by its
+ * own name (`<source>:message:<id>`) as it was heard, which word of it being taken back (see Revisions) ends.
+ */
+export function markOf(event: InboxRow): Mark | undefined {
+  const data = event.data ? (JSON.parse(event.data) as { subject?: unknown; revision?: unknown; holder?: unknown }) : {};
+  if (typeof data.subject === "string") return { subject: data.subject, revision: Number(data.revision ?? 0), holder: String(data.holder ?? "") };
+  return event.source_id ? { subject: `${event.source}:message:${event.source_id}`, revision: 0, holder: AS_HEARD } : undefined;
+}
+
+/** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */
+export function noteMarks(store: BrainStore, marks: Mark[]): void {
+  for (const mark of marks) store.sql.exec("INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 0, ?)", mark.subject, mark.revision, mark.holder);
+}
+
+/**
+ * Whether a reason about a timer's delegation may be said now: once for each timer, kind and reason, kept with the timer
+ * (delegation_told, gone with it), within the caller's step with what says it. The name to say it under where it may;
+ * nothing where it was said already and nothing was used well on the delegation since (see usedWell).
+ */
+export function tellOnce(store: BrainStore, timer: string, kind: "start" | "lapse", why: string): string | undefined {
+  const fresh = store.rows("INSERT OR IGNORE INTO delegation_told (timer_id, kind, reason, at) VALUES (?, ?, ?, ?) RETURNING timer_id", timer, kind, why, Date.now()).length > 0;
+  return fresh ? `delegation:${timer}:${kind}:${why}:${crypto.randomUUID()}` : undefined;
+}
+
+/** The delegation was used well (a run started on it; something read on it): a reason of that kind may be said once again. */
+export function usedWell(store: BrainStore, timer: string, kind: "start" | "lapse"): void {
+  store.sql.exec("DELETE FROM delegation_told WHERE timer_id = ? AND kind = ?", timer, kind);
+}
+
+/**
+ * Where word of a message being taken back is to reach this conversation (see Registry.holdersOf): one thing to settle
+ * for each message, whatever changed it (a delegation made from it, or the last one gone). Each settling is numbered;
+ * the registry keeps only the latest it was told, so an older one never undoes a newer.
+ */
+export function toSync(store: BrainStore, subjects: string[]): void {
+  if (subjects.length === 0) return;
+  const queue = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+  let gen = Number(store.meta("holders_gen") ?? 0);
+  for (const subject of subjects) queue[subject] = ++gen;
+  store.setMeta("holders_gen", String(gen));
+  store.setMeta("holders_sync", JSON.stringify(queue));
+}
+
+/** Whether this conversation is still to tell the registry where it stands on a message. */
+export function syncing(store: BrainStore, subject: string): boolean {
+  return subject in (JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>);
+}
+
+/**
+ * Tells the registry, for each message still to settle, whether this conversation holds anything made from it now (a
+ * timer of it was made from it), numbered so the registry keeps only the latest. What it wrote down is settled, unless
+ * it changed again meanwhile; what was taken back already is taken as taken back here at once (`recalled`).
+ */
+export async function syncHolders(store: BrainStore, scope: string, registry: { syncHolders(scope: string, entries: { subject: string; present: boolean; seq: number }[]): Promise<{ recorded: string[]; recalled: string[] }> }, recalled: (subject: string) => void): Promise<void> {
+  // (From before these were one thing to settle: taken up as such.)
+  const legacy = [...(JSON.parse(store.meta("holders_owed") ?? "[]") as string[]), ...(JSON.parse(store.meta("holders_gone") ?? "[]") as string[])];
+  if (legacy.length > 0) {
+    toSync(store, legacy);
+    store.sql.exec("DELETE FROM meta WHERE key IN ('holders_owed', 'holders_gone')");
+  }
+  const queue = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+  const subjects = Object.keys(queue);
+  if (subjects.length === 0) return;
+  const held = new Set(store.rows<{ delegation: string }>("SELECT delegation FROM timers WHERE delegation IS NOT NULL").flatMap((each) => (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject)));
+  const seq = Number(store.meta("holders_seq") ?? 0) + 1;
+  store.setMeta("holders_seq", String(seq));
+  const noted = await registry.syncHolders(scope, subjects.map((subject) => ({ subject, present: held.has(subject), seq })));
+  store.transaction(() => {
+    for (const subject of noted.recalled) recalled(subject);
+    const now = JSON.parse(store.meta("holders_sync") ?? "{}") as Record<string, number>;
+    for (const subject of noted.recorded) if (now[subject] === queue[subject]) delete now[subject];
+    if (Object.keys(now).length > 0) store.setMeta("holders_sync", JSON.stringify(now));
+    else store.sql.exec("DELETE FROM meta WHERE key = 'holders_sync'");
+  });
+}
+
+/** Timers taken away (housekeeping): what was made from their messages is settled again, and what was kept of them goes. */
+export function timersGone(store: BrainStore, gone: { delegation: string | null }[]): void {
+  toSync(store, [...new Set(gone.flatMap((each) => (each.delegation ? (JSON.parse(each.delegation) as Delegation).made_from.map((mark) => mark.subject) : [])))]);
+  store.sql.exec("DELETE FROM delegation_told WHERE timer_id NOT IN (SELECT id FROM timers)");
+}
+
+/**
+ * The authorisation of whoever set a timer lapsed: said where the timer was set, in fixed words, once for that timer
+ * until it is used well again (see tellOnce, usedWell). In the same step as it is kept as said.
+ */
+export function sayLapsed(store: BrainStore, outbox: Pick<Outbox, "notify" | "notice">, session: string, timer: string): void {
+  const place = store.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", timer)[0]?.target;
+  store.transaction(() => {
+    const idem = tellOnce(store, timer, "lapse", "delegationLapsed");
+    if (idem) outbox.notify(idem, session, null, outbox.notice("delegationLapsed", session), undefined, place ? { target: place } : undefined);
+  });
+}

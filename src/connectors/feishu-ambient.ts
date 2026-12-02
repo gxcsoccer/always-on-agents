@@ -308,6 +308,19 @@ export async function chatEvent(env: Env, app: FeishuApp, body: any): Promise<un
   const chat = event.chat_id;
   if (typeof chat !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(chat)) return { ignored: true };
   const state = await registry(env).chatAmbient(app.app_id, chat);
+  // A message taken back where it was written, whether or not anything is recorded there: whatever was made from it
+  // (what a timer was given to do in someone's name, say) no longer stands. Only that, by the message's own name.
+  // Told to the chat it was written in and to every conversation that holds something made from it (a person's own, for
+  // one written to the agent alone): each written down before this is answered, or it is not answered, and comes again.
+  if (type === "im.message.recalled_v1" && typeof event.message_id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(event.message_id) && app.tenant) {
+    const subject = `feishu:message:${event.message_id}`;
+    // (Kept first: a conversation told only later that it holds something made from it finds out then.)
+    await registry(env).noteRecalled(subject);
+    // (Only those that hold something made from it, as they told the registry: a person's own chat has an id like a
+    // group's, and is no group's conversation.)
+    const holders = new Set(await registry(env).holdersOf(subject));
+    for (const holder of holders) await env.BRAIN.getByName(holder).revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+  }
   // The bot was added to a group: recording is turned on there, where the app does it by default
   // (with every check and the card of turning it on by hand), and only where nobody decided. A Brain
   // not yet confirmed off is told again first; and where Feishu says here the chat has people from
