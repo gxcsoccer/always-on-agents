@@ -187,6 +187,13 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     // People named with more than one pull request: not plain, never a list shared between them (one pull request a message).
     expect(bindWrites([j({})], ["acme/a #5 请 @a，#7 请 @b"], reposIn, "now", { handles: ["a", "b"] })).toHaveProperty("why");
     expect(bindWrites([j({})], ["给 acme/a#5 请 @alice，#7 由你另选一个 reviewer"], reposIn, "now", { handles: ["alice"] })).toHaveProperty("why");
+    // The same number in two repositories, with handles: not plain either.
+    expect(bindWrites([j({ repo: "acme/a", prs: [5] })], ["acme/a#5 请 @alice，acme/b#5 请 @bob"], reposIn, "now", { handles: ["alice", "bob"] })).toHaveProperty("why");
+    // 勿, and a marker with nothing written out: not plain.
+    expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的开放 PR 安排 reviewer，#5 勿选"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({})], ["给 acme/a 的 PR 安排 reviewer，别请老张"], reposIn)).toHaveProperty("why");
+    // The condition written, missed by the judgement: not taken.
+    expect(bindWrites([j({ condition: "none" })], ["给 acme/a 还没有 reviewer 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
     // A choice: not plain.
     expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的 #5 或 #7，选一个安排 reviewer"], reposIn)).toHaveProperty("why");
     // The one condition that can be kept is no marker: plain.

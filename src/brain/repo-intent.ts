@@ -179,28 +179,30 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
 /**
  * What of a person's own words can be read by rote (design §2 R2): pull request numbers written out (#n, /pull/n, PR n)
  * and GitHub logins and teams written out literally (@login, @org/team: the handles the connector kept as typed, never a
- * chat's own @ of someone, which shows their display name). Each is taken as included, excluded ("除了 #5", "不要请
- * @alice") or not plain ("#5 还是 #6"), by the clause it stands in. Where one person or team stands in a clause with
- * exactly one pull request, it is that pull request's.
+ * chat's own @ of someone, which shows their display name). They only ever narrow. Whether all of it is plain is read
+ * off the whole of what they wrote, coarsely (see below); where not, they are asked to say it plainly.
  */
-export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean };
-// (Deliberately coarse, not a parser (design §2 R2, as revised in review): written-out pull requests and handles only ever
-// narrow what may be done; a marker of exclusion or choice anywhere (but in the one condition that can be kept), or
-// handles beside more than one pull request, and none of it is plain: they are asked to say it plainly, one pull request
-// a message where they name people.)
-const MARKERS = /(不|别|除了|除去|以外|之外|排除|跳过|去掉|或|或者|还是|选一|选个|任选|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|either|maybe|perhaps|other than)/i;
+export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean; noReviewer: boolean };
+// (Deliberately coarse, not a parser (design §2 R2, as revised in review). Written-out pull requests and handles only ever
+// narrow what may be done. It is not plain, and they are asked to say it plainly, where: a marker of exclusion or choice
+// stands anywhere (but in the one condition that can be kept); or handles stand with more than one pull request, or with
+// more than one repository: one pull request a message where they name people. The one condition that can be kept, where
+// written, is held to: a judgement without it is not taken.)
+const MARKERS = /(不|别|勿|莫|除了|除去|以外|之外|排除|跳过|去掉|或|或者|还是|选一|选个|任选|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|either|maybe|perhaps|other than)/i;
 const CONDITION = /(还没有\s*reviewer|没有\s*reviewer|无\s*reviewer|no\s+reviewers?(\s+yet)?|without\s+(a\s+)?reviewers?|has\s+no\s+reviewers?(\s+yet)?|if\s+it\s+has\s+no\s+reviewers?(\s+yet)?)/gi;
 const PR = /(?:#|\/pulls?\/|\bpr\s*#?)(\d{1,7})\b/gi;
 const HANDLE = /(?<![\w.`@/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g;
-export function itemsOf(words: string[], handles: string[]): Items {
+export function itemsOf(words: string[], handles: string[], reposIn: (text: string) => string[] = () => []): Items {
   const known = new Set(handles.map((each) => each.toLowerCase()));
   const text = words.join("\n");
   const prs = [...new Set([...text.matchAll(PR)].map((m) => Number(m[1])))];
   // (Only what was typed as a handle: a chat's own @ of someone shows their display name, not a login.)
   const people = [...new Set([...text.matchAll(HANDLE)].map((m) => m[1].toLowerCase()).filter((name) => known.has(name)))].map((name) => ({ name, team: name.includes("/") }));
+  const repos = new Set(reposIn(text));
+  const noReviewer = new RegExp(CONDITION.source, "i").test(text);
   const marked = MARKERS.test(text.replace(CONDITION, " "));
-  const plain = (prs.length === 0 && people.length === 0) || (!marked && !(prs.length > 1 && people.length > 0));
-  return { prs, people, plain };
+  const plain = !marked && !(people.length > 0 && (prs.length > 1 || repos.size > 1));
+  return { prs, people, plain, noReviewer };
 }
 
 /** A tuple a write may be made within, and what its repository was tied to the person by. */
@@ -220,7 +222,7 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
   const ownRepos = new Set(own.flatMap((each) => reposIn(each)));
   const parentRepos = new Set(more?.parentRepos ?? []);
   const history = new Set(more?.candidates ?? []);
-  const items = itemsOf(own, more?.handles ?? []);
+  const items = itemsOf(own, more?.handles ?? [], reposIn);
   const tuples: Bound[] = [];
   for (const each of asked) {
     if (each.asked !== "yes" || !each.confident) return { why: "it is not plain that they ask for this to be done in their name; ask them to say so" };
@@ -250,7 +252,9 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
     // By rote, what of their words can be read so (design §2 R2): written-out pull requests and handles only narrow; any of
     // it not plain, and they are asked.
-    if (!items.plain) return { why: "what they named cannot be read plainly (something left out, a choice, or people named with more than one pull request): ask them to say it plainly, one pull request a message where they name people, or the open ones generally" };
+    if (!items.plain) return { why: "what they wrote cannot be read plainly (something left out or not wanted, a choice, or people named with more than one pull request or repository): ask them to say it plainly, one pull request a message where they name people, or the open ones generally" };
+    // The one condition that can be kept, written: held to, whatever the judgement made of it.
+    if (items.noReviewer && each.condition !== "no_reviewer") return { why: "they limited it to pull requests with no reviewer yet, and that was not taken: ask them to say it again" };
     let prs: number[] | "all_open" = each.prs;
     if (items.prs.length > 0) {
       if (prs !== "all_open" && prs.some((n) => !items.prs.includes(n))) return { why: "a pull request it would be done on is not one they wrote; ask them to say which" };
