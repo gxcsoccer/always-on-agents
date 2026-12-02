@@ -1570,10 +1570,62 @@ describe("an update past its day while it was being looked at is not said (follo
 });
 
 describe("what counts as a link to a thing (follow-up of #232)", () => {
-  it("is GitHub's own address of that repository's issue or pull request by its number, nothing more and nothing less", () => {
-    const yes = ["https://github.com/acme/site/pull/12", "github.com/acme/site/issues/12", "见 https://GitHub.com/Acme/Site/pull/12/files", "(https://www.github.com/acme/site/issues/12#issuecomment-3)", "看https://github.com/acme/site/pull/12。", "https://github.com/acme/site/pull/12?w=1", "PR:https://github.com/acme/site/pull/12", "PR: https://github.com/acme/site/pull/12", "评审：https://github.com/acme/site/pull/12，谢谢", "<https://github.com/acme/site/pull/12>", "1. https://github.com/acme/site/pull/12, 2. 另一个"];
-    const no = ["#12", "/12", "https://mirror.example/github.com/acme/site/pull/12", "https://notgithub.com/acme/site/pull/12", "https://github.com.evil.example/acme/site/pull/12", "https://github.com/acme/site/pull/12-notes", "https://github.com/acme/site/pull/120", "https://github.com/acme/site/pull/12_x", "https://github.com/acme/site-old/pull/12", "https://github.com/xacme/site/pull/12", "https://github.com/acme/site/blob/main/12", "http://evil.example/?u=github.com/acme/site/pull/12", "https://mirror.example/r;github.com/acme/site/pull/12", "https://mirror.example/?q=(https://github.com/acme/site/pull/12)", "https://github.com/acme/site/pull/12.html", "https://github.com/acme/site/pull/012", "ftp://github.com/acme/site/pull/12", "https://user@evil.example/github.com/acme/site/pull/12", "https://github.com:8443/acme/site/pull/12"];
-    for (const each of yes) expect(linksTo(each, "acme/site", 12), each).toBe(true);
-    for (const each of no) expect(linksTo(each, "acme/site", 12), each).toBe(false);
-  });
+  // The spec (watch-updates-agentic §4.4, item 5): a candidate starts at a boundary (start, a character no address has,
+  // or an opening bracket or quote) or after a label's colon; runs over address characters, commas too; is trimmed of
+  // sentence marks and unbalanced closing brackets; has the authority github.com or www.github.com (":443" only over
+  // https) and the path /owner/name/(issues|pull)/N with N a whole segment, then anything or nothing.
+  const counted: [string, string][] = [
+    ["explicit scheme", "https://github.com/acme/site/pull/12"],
+    ["http", "http://github.com/acme/site/pull/12"],
+    ["bare host", "github.com/acme/site/issues/12"],
+    ["www, bare", "www.github.com/acme/site/pull/12"],
+    ["case", "见 https://GitHub.com/Acme/Site/pull/12"],
+    ["subpath", "https://github.com/acme/site/pull/12/files"],
+    ["commits subpath", "github.com/acme/site/pull/12/commits/abc123"],
+    ["fragment", "(https://www.github.com/acme/site/issues/12#issuecomment-3)"],
+    ["query", "https://github.com/acme/site/pull/12?w=1"],
+    ["default port over https", "https://github.com:443/acme/site/pull/12"],
+    ["sentence end", "看一下 https://github.com/acme/site/pull/12."],
+    ["Chinese right before and after", "看https://github.com/acme/site/pull/12。"],
+    ["label", "PR:https://github.com/acme/site/pull/12"],
+    ["label, space", "PR: https://github.com/acme/site/pull/12"],
+    ["label, bare host", "PR：github.com/acme/site/pull/12"],
+    ["Chinese label, full-width colon", "评审：https://github.com/acme/site/pull/12，谢谢"],
+    ["angle brackets", "<https://github.com/acme/site/pull/12>"],
+    ["list, comma after", "1. https://github.com/acme/site/pull/12, 2. 另一个"],
+    ["markdown", "[review](https://github.com/acme/site/pull/12/files)"],
+    ["markdown, bare host", "[PR](github.com/acme/site/pull/12)"],
+    ["quoted", "\"https://github.com/acme/site/pull/12\""],
+    ["CJK quotes", "「https://github.com/acme/site/pull/12」"],
+    ["among others", "https://example.com/x 和 https://github.com/acme/site/pull/12"],
+  ];
+  const notCounted: [string, string][] = [
+    ["bare number", "#12"],
+    ["bare path", "/12"],
+    ["other repository", "https://github.com/acme/other/pull/12"],
+    ["longer number", "https://github.com/acme/site/pull/120"],
+    ["leading zero", "https://github.com/acme/site/pull/012"],
+    ["suffix", "https://github.com/acme/site/pull/12-notes"],
+    ["extension", "https://github.com/acme/site/pull/12.html"],
+    ["underscore", "https://github.com/acme/site/pull/12_x"],
+    ["repository prefix", "https://github.com/acme/site-old/pull/12"],
+    ["owner prefix", "https://github.com/xacme/site/pull/12"],
+    ["not issues or pull", "https://github.com/acme/site/blob/main/12"],
+    ["mirror path", "https://mirror.example/github.com/acme/site/pull/12"],
+    ["mirror path after ;", "https://mirror.example/r;github.com/acme/site/pull/12"],
+    ["mirror query in brackets", "https://mirror.example/?q=(https://github.com/acme/site/pull/12)"],
+    ["mirror query", "http://evil.example/?u=github.com/acme/site/pull/12"],
+    ["comma in another address", "https://evil.example/a,github.com/acme/site/pull/12"],
+    ["letters glued on", "abgithub.com/acme/site/pull/12"],
+    ["other host", "https://notgithub.com/acme/site/pull/12"],
+    ["host suffix", "https://github.com.evil.example/acme/site/pull/12"],
+    ["user in authority", "https://user@github.com/acme/site/pull/12"],
+    ["user before another host", "https://user@evil.example/github.com/acme/site/pull/12"],
+    ["other port", "https://github.com:8443/acme/site/pull/12"],
+    ["443 over http", "http://github.com:443/acme/site/pull/12"],
+    ["other scheme", "ftp://github.com/acme/site/pull/12"],
+    ["empty segment", "https://github.com/acme//site/pull/12"],
+  ];
+  it.each(counted)("counts: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(true));
+  it.each(notCounted)("does not count: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(false));
 });

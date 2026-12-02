@@ -519,33 +519,69 @@ async function personHere(env: Env, tenant: string, dest: Dest, tenantKey: strin
  */
 export type Decision = { version: number; facts_only: boolean; text: string; remind: string[]; covers: string[]; root: string | null; words: Record<string, string> };
 
+/** A character an address may be written with (RFC 3986: unreserved, reserved, and "%"). */
+const ADDRESS_CHAR = /[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]/;
+/** An opening bracket or quote an address may stand right after, though some of them are characters an address may have. */
+const OPENING = new Set(["(", "<", "[", '"', "'"]);
+/** What an address to GitHub may start with. */
+const GITHUB_START = /^(?:https?:\/\/|(?:www\.)?github\.com\/)/i;
+
 /**
- * Whether some words link to a repository's issue or pull request by its number. Each address standing on its own is
- * taken out of the words first (between spaces and the like, with brackets and closing marks around it taken off, and
- * at most a short label before it, as "PR:"); then it is read as an address: GitHub's own site (github.com or
- * www.github.com, over http or https, no port, no one's name in it), and the path that repository's issues or pulls
- * and that number, whole, as a step of the path (not 12.html, 12-notes or 120). An address found inside another one
- * (a mirror's path, a query's value) is that other address, and is not one.
+ * Whether some words link to a repository's issue or pull request by its number (RFC #231 §4.4, item 5): only a hint
+ * of how many people here spoke of it, so the forms people paste are what is aimed at, not every string made up to
+ * look like one. The rule, whole:
+ * - an address starts at a boundary (the start, a character no address is written with, which takes in spaces and
+ *   Chinese, or an opening bracket or quote), or right after a label's colon where the label is a word that itself
+ *   starts at a boundary ("PR:https://…", "PR：github.com/…");
+ * - it runs on over the characters an address is written with, commas too, and is then trimmed of the marks that end
+ *   a sentence and of closing brackets it does not open; one address is read whole, and nothing inside it is read
+ *   again as another;
+ * - written with or without its scheme (https taken), its authority is exactly github.com or www.github.com, with
+ *   ":443" only over https;
+ * - its path is /owner/name/(issues|pull)/N, N a whole step of the path, and then anything or nothing.
+ * Anything outside this is not counted, by design.
  */
 export function linksTo(text: string, repo: string, number: number): boolean {
   const [owner, name] = repo.toLowerCase().split("/");
-  for (const piece of text.split(/[\s,，。；、！？《》「」【】（）"'`]+/)) {
-    const at = piece.search(/https?:\/\/|(?:www\.)?github\.com\//i);
-    if (at < 0) continue;
-    // (Before the address, only a label of letters, as "PR:", or brackets: nothing an address is made of.)
-    if (!/^[^\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]*[:：]?[(<[{]*$/.test(piece.slice(0, at))) continue;
-    const bare = piece.slice(at).replace(/[)\]}>.:;!?]+$/, "");
-    let url: URL;
-    try {
-      url = new URL(/^https?:\/\//i.test(bare) ? bare : `https://${bare}`);
-    } catch {
-      continue;
-    }
-    if (!["http:", "https:"].includes(url.protocol) || !["github.com", "www.github.com"].includes(url.hostname) || url.port !== "" || url.username !== "" || url.password !== "") continue;
-    const path = url.pathname.split("/").filter((each) => each !== "");
-    if (path.length >= 4 && path[0].toLowerCase() === owner && path[1].toLowerCase() === name && (path[2] === "issues" || path[2] === "pull") && path[3] === String(number)) return true;
+  const boundary = (at: number) => at < 0 || !ADDRESS_CHAR.test(text[at]) || OPENING.has(text[at]);
+  // (After a label's colon: the word before it all of letters, digits, "_" or "-", standing at a boundary itself.)
+  const afterLabel = (at: number) => {
+    if (text[at - 1] !== ":") return false;
+    let from = at - 1;
+    while (from > 0 && /[A-Za-z0-9_-]/.test(text[from - 1])) from--;
+    return from < at - 1 && boundary(from - 1);
+  };
+  for (let at = 0; at < text.length; at++) {
+    if (!(boundary(at - 1) || afterLabel(at)) || !GITHUB_START.test(text.slice(at, at + 16))) continue;
+    let end = at;
+    while (end < text.length && ADDRESS_CHAR.test(text[end])) end++;
+    if (isLinkTo(trimmed(text.slice(at, end)), owner, name, number)) return true;
+    at = end - 1;
   }
   return false;
+}
+
+/** An address taken out of words, without what ends the sentence after it, or a closing bracket it does not open. */
+function trimmed(address: string): string {
+  let out = address;
+  for (;;) {
+    const last = out.at(-1);
+    const unopened = (close: string, open: string) => last === close && out.split(close).length > out.split(open).length;
+    if (last !== undefined && (".,;:!?'\"".includes(last) || unopened(")", "(") || unopened("]", "["))) out = out.slice(0, -1);
+    else return out;
+  }
+}
+
+function isLinkTo(address: string, owner: string, name: string, number: number): boolean {
+  const written = /^(https?):\/\/([^/?#]*)(.*)$/i.exec(address) ?? /^()([^/?#]*)(.*)$/.exec(address);
+  if (!written) return false;
+  const https = written[1] === "" || written[1].toLowerCase() === "https";
+  const authority = written[2].toLowerCase();
+  const host = https && authority.endsWith(":443") ? authority.slice(0, -4) : authority;
+  if (host !== "github.com" && host !== "www.github.com") return false;
+  const path = written[3].split(/[?#]/)[0].split("/");
+  // ("", owner, name, issues|pull, N, then anything.)
+  return path[0] === "" && path[1]?.toLowerCase() === owner && path[2]?.toLowerCase() === name && (path[3] === "issues" || path[3] === "pull") && path[4] === String(number);
 }
 
 /** A short mark of some words, to know them again (not to keep them). */
