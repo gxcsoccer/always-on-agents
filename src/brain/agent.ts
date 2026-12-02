@@ -708,6 +708,8 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
       // What was to follow a task goes with the task; what a request had done, once none of its tasks is left and nothing of it waits.
       this.#store.sql.exec("DELETE FROM task_then WHERE task_id NOT IN (SELECT id FROM tasks)");
+      // (What work handed over went by, by repositories taken as someone's (RFC #236): with the work, and any left from before.)
+      this.#store.sql.exec("DELETE FROM meta WHERE key LIKE 'task_anchors:%' AND substr(key, 14) NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_on WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");

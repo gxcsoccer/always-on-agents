@@ -108,6 +108,9 @@ export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
   return held;
 }
 
+/** How long after work succeeded what is to follow it may still be taken up (FOLLOWS_WITHIN_MS), with room for a late wake-up. */
+const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
+
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
 export function heldNow(store: BrainStore, subject: string): boolean {
   return store.meta(`held:${subject}`) === "1";
@@ -121,7 +124,9 @@ export function anchorsInUse(store: BrainStore): string[] {
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => of(row.events));
-  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')").flatMap((row) => of(row.events));
+  // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
+  // time to be taken up is over, whichever is first. Called off: not.)
+  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => of(row.events));
   const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%' AND t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled')").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   return [...new Set([...running, ...waiting, ...following, ...handed])];
 }

@@ -7165,6 +7165,60 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await registry().holdersOf(subject)).toEqual([]);
     });
 
+    it("keeps holding what is to follow work after the work succeeded, until that is done or its time is over; and lets go of what ended work kept (review of a9899fe)", async () => {
+      const { group } = await member("oc_hist_then");
+      vi.useFakeTimers({ now: Date.now() - 3 * DAY, toFake: ["Date"] });
+      let said: string;
+      try {
+        model.replies(...done("好"));
+        said = await group.says(`我们最近在看 ${PRIVATE}`);
+      } finally {
+        vi.useRealTimers();
+      }
+      const subject = `feishu:message:${said!.replace("om_", "om_oc_hist_then_")}`;
+      const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_hist_then" });
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: ["github_comment"] })], judges("read", PRIVATE), [say("")]);
+      await group.says("把今天的 issue 都看一下，看完在第七个下面评论一下");
+      const task = (await rowsOf(group.stub, "SELECT id, (SELECT request FROM task_then WHERE task_id = tasks.id) AS request FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+      expect(task.request).toBeTruthy();
+      const resettle = async (seq: number) => {
+        await rowsOf(group.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ [subject]: seq }));
+        await wake(group.stub);
+      };
+      // Its words let go, the work succeeded, what is to follow not yet taken up: still held.
+      await rowsOf(group.stub, "UPDATE inbox SET text = NULL WHERE source_id = ?", said!.replace("om_", "om_oc_hist_then_"));
+      await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded', updated_at = ? WHERE id = ?", Date.now(), task.id);
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key = ?", `task_anchors:${task.id}`);
+      await resettle(9_100);
+      expect(await registry().holdersOf(subject)).toEqual([scope]);
+      // What was to follow is done: let go.
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO request_acts (request, tool, digest, result, at) VALUES (?, 'github_comment', 'd', '{}', ?)", task.request, Date.now());
+      await resettle(9_101);
+      expect(await registry().holdersOf(subject)).toEqual([]);
+      // Or its time to be taken up is over: let go too.
+      await rowsOf(group.stub, "DELETE FROM request_acts WHERE request = ?", task.request);
+      await resettle(9_102);
+      expect(await registry().holdersOf(subject)).toEqual([scope]);
+      await rowsOf(group.stub, "UPDATE tasks SET updated_at = ? WHERE id = ?", Date.now() - 3 * 3_600_000, task.id);
+      await resettle(9_103);
+      expect(await registry().holdersOf(subject)).toEqual([]);
+    });
+
+    it("clears what work handed over went by with the work when that is cleared out, and any left from before", async () => {
+      const { group } = await member("oc_hist_clean");
+      await earlier(group, `我们最近在看 ${PRIVATE}`, 2);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], judges("read", PRIVATE), [say("")]);
+      await group.says("把今天的 issue 都看一下");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id;
+      await rowsOf(group.stub, "INSERT INTO meta (key, value) VALUES ('task_anchors:gone-before', '[]')");
+      await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded', updated_at = ? WHERE id = ?", Date.now() - 40 * DAY, task);
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+      model.replies(...done("好"));
+      await group.says("在吗");
+      await wake(group.stub);
+      expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_anchors:%'")).toEqual([]);
+    });
+
     it("says, once, in fixed words, that a reminder reads only what it was set to read, where it is asked to read something else", async () => {
       const { group } = await member("oc_hist_outside");
       model.replies([sets()], [say("")]);
