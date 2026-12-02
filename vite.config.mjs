@@ -1,0 +1,20 @@
+// Only the optional Vite Task runner reads this config. Vitest uses vitest.config.ts.
+export default {
+  run: {
+    tasks: {
+      "ci-test": {
+        command: "vitest run",
+        cache: {
+          input: [
+            "src/**", "test/**", "container/**", "design/**", "brand/**", "eval/**", "e2e/**",
+            ".github/**", "Dockerfile", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+            "tsconfig*.json", "vite.config.*", "vitest.config.*", "wrangler*.json*",
+          ],
+          env: ["CI", "LANG", "TZ", "NODE_OPTIONS"],
+          untrackedEnv: ["GITHUB_STEP_SUMMARY"],
+          output: [],
+        },
+      },
+    },
+  },
+};

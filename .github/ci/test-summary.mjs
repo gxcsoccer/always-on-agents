@@ -1,0 +1,36 @@
+// Vitest calls this reporter in the coordinator, after results from all Workers have arrived.
+import { appendFileSync } from "node:fs";
+
+const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 400);
+
+export default class TestSummary {
+  onTestRunEnd(modules, unhandledErrors) {
+    const entries = [];
+    let failures = 0;
+    const add = (name, error, command) => {
+      failures++;
+      if (entries.length < 10) entries.push([firstLine(name), firstLine(error?.message), command].filter(Boolean).join("\n"));
+    };
+
+    for (const file of modules) {
+      const command = "pnpm exec vitest run " + quote(file.relativeModuleId);
+      for (const test of file.children.allTests("failed")) {
+        const pattern = test.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        add(test.fullName, test.result().errors?.[0], command + " -t " + quote(pattern));
+      }
+      for (const suite of [file, ...file.children.allSuites()]) {
+        for (const error of suite.errors()) add(suite.fullName || file.relativeModuleId, error, command);
+      }
+    }
+    for (const error of unhandledErrors) add("Unhandled error", error, "pnpm test");
+
+    if (failures) {
+      const blocks = entries.map((entry) => entry.split("\n").map((line) => "    " + line).join("\n"));
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+        "### Reproduce test failures", "", ...blocks.flatMap((block) => [block, ""]),
+        ...(failures > entries.length ? ["See the job log for the remaining failures.", ""] : []),
+      ].join("\n"));
+    }
+  }
+}
