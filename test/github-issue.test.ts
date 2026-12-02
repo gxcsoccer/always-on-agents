@@ -125,7 +125,15 @@ const world = {
   pullWrites: [] as { method: string; path: string; body: any; bearer: string }[],
   /** How many of the next pull request writes GitHub takes without the answer coming back. */
   dropPullAnswers: 0,
+  /** Something that happens as a pull request is read (before anything is written to it), where a test says. */
+  duringPullRead: undefined as undefined | (() => unknown),
+  /** Something done on GitHub just after a pull request write is taken (someone changing it just then), where a test says. */
+  afterPullWrite: undefined as undefined | ((pull: any) => void),
+  /** How many reads of a pull request, after a write is taken, GitHub does not answer. */
+  readsDownAfterWrite: 0,
 };
+/** How many reads of a pull request GitHub does not answer just now (see world.readsDownAfterWrite). */
+let pullReadsDown = 0;
 /** (An account can have been given another name since: by its number it is the same.) */
 const renamed = new Map<number, string>();
 const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
@@ -186,6 +194,10 @@ function installWorld() {
   world.branches.clear();
   world.pullWrites = [];
   world.dropPullAnswers = 0;
+  world.duringPullRead = undefined;
+  world.afterPullWrite = undefined;
+  world.readsDownAfterWrite = 0;
+  pullReadsDown = 0;
   world.repos.set(PUBLIC, { id: 101, private: false, full_name: "Acme/site", members: [] });
   world.repos.set(PRIVATE, { id: 102, private: true, full_name: "acme/core", members: [] });
   world.repos.set("other/thing", { id: 201, private: false, full_name: "other/thing", members: [] });
@@ -392,13 +404,19 @@ function installWorld() {
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       const described = (pull: (typeof world.pulls)[number]) => ({ number: pull.number, html_url: `https://github.com/${world.repos.get(pull.repo)!.full_name}/pull/${pull.number}`, node_id: `PR_${pull.repo}_${pull.number}`, state: pull.state, merged: pull.merged, draft: pull.draft, title: pull.title, body: pull.body, user: { id: pull.user }, head: { ref: pull.head.ref, sha: pull.head.sha, repo: { full_name: world.repos.get(pull.repo)!.full_name } }, base: { ref: pull.base } });
-      const written = (answer: Response) => (world.dropPullAnswers > 0 ? (world.dropPullAnswers--, Promise.reject(new Error("network"))) : answer);
+      let downAfter = 0;
+      const written = (answer: Response, pull?: (typeof world.pulls)[number]) => {
+        if (pull) world.afterPullWrite?.(pull);
+        downAfter = world.readsDownAfterWrite;
+        if (downAfter > 0) pullReadsDown = downAfter;
+        return world.dropPullAnswers > 0 ? (world.dropPullAnswers--, Promise.reject(new Error("network"))) : answer;
+      };
       if (method !== "GET") world.pullWrites.push({ method, path: url.pathname, body, bearer });
       if (url.pathname === "/graphql") {
         const pull = world.pulls.find((each) => `PR_${each.repo}_${each.number}` === body.variables.id);
         if (!pull) return Response.json({ errors: [{ message: "not found" }] });
         pull.draft = String(body.query).includes("convertPullRequestToDraft");
-        return written(Response.json({ data: {} }));
+        return written(Response.json({ data: {} }), pull);
       }
       const name = pulled![1].toLowerCase();
       const repo = world.repos.get(name);
@@ -415,15 +433,19 @@ function installWorld() {
         if (tenant || !repo.members.includes(user!.account)) return Response.json({ message: "Resource not accessible" }, { status: 403 });
         const pull = { repo: name, number: 500 + world.pulls.length, title: body.title, body: body.body, state: "open" as const, merged: false, draft: body.draft === true, user: user!.account, head: { ref: body.head, sha: world.branches.get(`${name}:${body.head}`) ?? "" }, base: body.base };
         world.pulls.push(pull);
-        return written(Response.json(described(pull), { status: 201 }));
+        return written(Response.json(described(pull), { status: 201 }), pull);
       }
       const pull = world.pulls.find((each) => each.repo === name && each.number === Number(pulled![2]));
       if (!pull) return Response.json({ message: "Not Found" }, { status: 404 });
-      if (method === "GET") return Response.json(described(pull));
+      if (method === "GET") {
+        if (pullReadsDown > 0) return (pullReadsDown--, Response.json({ message: "unavailable" }, { status: 503 }));
+        await world.duringPullRead?.();
+        return Response.json(described(pull));
+      }
       if (body.title !== undefined) pull.title = body.title;
       if (body.body !== undefined) pull.body = body.body;
       if (body.state === "closed") pull.state = "closed";
-      return written(Response.json(described(pull)));
+      return written(Response.json(described(pull)), pull);
     }
     const at = /^\/repos\/([^/]+\/[^/]+)(\/issues)?$/.exec(url.pathname);
     const repo = at ? world.repos.get(at[1].toLowerCase()) : undefined;
@@ -3927,8 +3949,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       const [pull] = world.pulls;
       expect(pull).toMatchObject({ user: ann.account, draft: true, base: "main", head: { ref: BRANCH, sha: A }, title: "Fix the flaky test" });
       // Its text: what was asked, then where it came from, and its mark; nothing of what made it.
-      expect(pull.body).toMatch(/^The test waited on a timer\.\n\n---\nOpened as a draft from a conversation, at its author's request\.\n<!-- always-on-agent:request:[0-9a-f]{32} -->$/);
-      expect(pull.body).not.toMatch(/cli_|ou_|oc_|test-app/);
+      expect(pull.body).toMatch(/^The test waited on a timer\.\n\n---\nOpened as a draft from a conversation, at its author's request\.\n<!-- ref:[0-9a-f]{32} -->$/);
+      expect(pull.body).not.toMatch(/cli_|ou_|oc_|test-app|always-on|agent/i);
       // With their own token, and no approval asked for it.
       expect(world.pullWrites.map((each) => [each.method, world.tokens.get(each.bearer)?.account])).toEqual([["POST", ann.account]]);
       expect((await work.state()).pulls).toEqual({ [PRIVATE]: { number: 500, url: "https://github.com/acme/core/pull/500", call: `pull:${PRIVATE}:${BRANCH}` } });
@@ -4027,6 +4049,136 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       await alone.says("撤回刚才的修改");
       expect(world.pulls[0].title).toBe("A maintainer's title");
       expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: expect.stringContaining("someone else has changed that pull request's title") }]);
+    });
+
+
+    describe("the steps of it, by the invariants of their record (review of 655e5ce)", () => {
+      const URL_ = "https://github.com/acme/core/pull/500";
+      const brainOf = (person: ReturnType<typeof someone>) => scopeName({ tenant: TENANT, kind: "user", id: person.openId });
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, brainOf(person), SESSION, true, callId);
+
+      it("takes back, asked again by the same call, the same step it chose, and nothing more (1)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        await work.edit(500, { title: "Fix (v2)", body: "More." });
+        expect(await undoBy(ann, "call_same")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        expect(world.pulls[0]).toMatchObject({ title: "Fix the flaky test", state: "open" });
+        // The same call again (a retry, a replay): that one step, as it came out; the pull request stays open.
+        expect(await undoBy(ann, "call_same")).toMatchObject({ state: "undone", op: { kind: "pull_edit" } });
+        expect(world.pulls[0].state).toBe("open");
+        // Another asking: the step before.
+        expect(await undoBy(ann, "call_next")).toMatchObject({ state: "undone", op: { kind: "pull" } });
+        expect(world.pulls[0].state).toBe("closed");
+        expect(await undoBy(ann, "call_more")).toMatchObject({ state: "nothing_left" });
+      });
+
+      it("once its opening may have been sent, never sends another, whatever becomes of the one there (2)", async () => {
+        const { work } = await ready();
+        world.dropPullAnswers = 1;
+        expect(await work.open()).toMatchObject({ status: 503 });
+        // Its author closes it, then rewrites its text (the mark goes with it): it is not found as ours any more.
+        world.pulls[0].state = "closed";
+        expect(await work.open()).toMatchObject({ status: 409, body: { message: expect.stringContaining("closed") } });
+        world.pulls[0].body = "rewritten by hand";
+        expect(await work.open()).toMatchObject({ status: 503 });
+        expect(await work.open()).toMatchObject({ status: 503 });
+        expect(world.pullWrites.filter((each) => each.method === "POST")).toHaveLength(1);
+        expect(world.pulls).toHaveLength(1);
+      });
+
+      it("keeps for taking back only steps that changed something (3): the same text again, or a ready someone else made, is not one", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        await work.edit(500, { title: "Fix (v2)", body: "More." });
+        // The same again: nothing written, and nothing to take back of it.
+        expect(await work.edit(500, { title: "Fix (v2)", body: "More." })).toMatchObject({ status: 200, body: { note: expect.stringContaining("already so") } });
+        // A maintainer marks it ready; asked to, it is "already", and nothing of that is taken back.
+        world.pulls[0].draft = false;
+        model.replies([call("github_ready_pr", { url: URL_ })], ...done("已经是可 review 的了"));
+        await alone.says("可以 review 了");
+        expect(toolOutputs(modelCalls.at(-2))).toEqual([expect.objectContaining({ ready: true, already: true })]);
+        // Taken back: the change of title (the latest that changed something), not the ready, nor a no-op.
+        expect(await undoBy(ann, "call_u1")).toMatchObject({ state: "undone", op: { kind: "pull_edit", to: { title: "Fix (v2)" } } });
+        expect(world.pulls[0]).toMatchObject({ title: "Fix the flaky test", draft: false });
+      });
+
+      it("takes each asking to change it as that one asking, not as its words: A, B, then A again leaves A (4)", async () => {
+        const { work } = await ready();
+        await work.open();
+        for (const title of ["Title A", "Title B", "Title A"]) expect(await work.edit(500, { title, body: "Same text." })).toMatchObject({ status: 200 });
+        expect(world.pulls[0].title).toBe("Title A");
+      });
+
+      it("checks the authorisation just before writing, after reading what it is (5): given up meanwhile, nothing is written", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        const writes = world.pullWrites.length;
+        world.duringPullRead = async () => {
+          world.duringPullRead = undefined;
+          await (await ann.grant()).drop();
+        };
+        expect(await work.edit(500, { title: "Fix (v2)", body: "More." })).toMatchObject({ status: 403 });
+        expect(world.pullWrites).toHaveLength(writes);
+        expect(world.pulls[0].title).toBe("Fix the flaky test");
+        void alone;
+      });
+
+      it("checks it just before marking it ready and before taking back, too (5)", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        const writes = world.pullWrites.length;
+        world.duringPullRead = async () => {
+          world.duringPullRead = undefined;
+          await (await ann.grant()).drop();
+        };
+        model.replies([call("github_ready_pr", { url: URL_ })], ...done("没能转"));
+        await alone.says("可以 review 了");
+        expect(world.pulls[0].draft).toBe(true);
+        expect(world.pullWrites).toHaveLength(writes);
+      });
+
+      it("does not say a step done where it could not be read back, nor keep it to be taken back (6)", async () => {
+        const { ann, alone, work } = await ready();
+        await work.open();
+        world.readsDownAfterWrite = 1;
+        model.replies([call("github_ready_pr", { url: URL_ })], ...done("不确定"));
+        await alone.says("可以 review 了");
+        expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: expect.stringContaining("could not be read back") }]);
+        world.readsDownAfterWrite = 0;
+        // Taken back: not the ready (not known done as written), so it stays ready; the opening is the step taken back.
+        expect(await undoBy(ann, "call_u")).toMatchObject({ state: "undone", op: { kind: "pull" } });
+        expect(world.pulls[0].draft).toBe(false);
+      });
+
+      it("does not count a taking back done where reading it back shows otherwise: the step stays, to be looked at again (6)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        await work.edit(500, { title: "Fix (v2)", body: "More." });
+        world.afterPullWrite = (pull) => {
+          world.afterPullWrite = undefined;
+          pull.title = "A maintainer's, just then";
+        };
+        expect(await undoBy(ann, "call_u1")).toMatchObject({ state: "unconfirmed", check: "differs", op: { kind: "pull_edit" } });
+        // Asked again (another asking): the same step is still the one, not taken as done; and it is not written over.
+        expect(await undoBy(ann, "call_u2")).toMatchObject({ state: "refused", why: "changed", op: { kind: "pull_edit" } });
+        expect(world.pulls[0].title).toBe("A maintainer's, just then");
+      });
+
+      it("notes the work's own push with the opening, again until it is noted, so it is never taken for someone else's (6)", async () => {
+        const { work } = await ready();
+        await work.open();
+        // The work pushed B, GitHub took it, and noting it with the opening failed (left owed).
+        world.pulls[0].head.sha = B;
+        world.branches.set(`${PRIVATE}:${BRANCH}`, B);
+        await runInDurableObject(work.stub, (_i: unknown, kept: DurableObjectState) => {
+          const state = kept.storage.kv.get<any>("state");
+          state.published[PRIVATE] = { branch: BRANCH, sha: B, sure: true };
+          state.pulls[PRIVATE].unnoted = [B];
+          kept.storage.kv.put("state", state);
+        });
+        expect(await work.edit(500, { title: "Fix (v2)", body: "More." })).toMatchObject({ status: 200 });
+        expect((await work.state()).pulls[PRIVATE].unnoted).toBeUndefined();
+      });
     });
 
     it("goes on from earlier work with the same pull request: pushed to, changed, never another opened", async () => {

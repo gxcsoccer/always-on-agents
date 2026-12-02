@@ -23,7 +23,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
-import { hex, pullWhy } from "../../connectors/github-grant";
+import { pullWhy } from "../../connectors/github-grant";
 import { branchHead } from "../../connectors/github-pulls";
 import { scopeName } from "../../events";
 import { type Plan, publishes, readPlan } from "./plan";
@@ -56,6 +56,8 @@ export interface Pulled {
   number: number;
   url: string;
   call: string;
+  /** Commits of the work's own, taken by GitHub, not yet noted with the opening (asking failed): noted again until they are. */
+  unnoted?: string[];
 }
 
 /** Pull requests kept by earlier work, as kept: each with its number, link and call; nothing else is taken. */
@@ -1237,13 +1239,31 @@ export class TaskSandbox extends DurableObject<Env> {
     if (said === "ok") await this.#notePushed(repo, sha);
   }
 
-  /** A commit of the work's own, noted with the opening of the pull request from its branch there, where there is one. */
-  async #notePushed(repo: string, sha: string): Promise<void> {
+  /**
+   * A commit of the work's own, noted with the opening of the pull request from its branch there, where there is one
+   * (the design's invariant 5): kept until that is done, and asked again (with every later one, and as the task's
+   * alarm goes off), so that the work's own commit is never taken for someone else's.
+   */
+  async #notePushed(repo: string, sha?: string): Promise<void> {
     const state = this.#state();
     const lend = readLend(state?.lend);
     const pulled = state?.pulls?.[repo];
-    if (!lend || !pulled) return;
-    await this.env.GITHUB_GRANTS.getByName(lend.grant).pullPushed({ generation: lend.generation, mark: lend.mark, account: lend.account }, pulled.call, sha).catch(() => undefined);
+    if (!state || !lend || !pulled) return;
+    const owed = [...new Set([...(pulled.unnoted ?? []), ...(sha ? [sha] : [])])];
+    if (owed.length === 0) return;
+    const grant = this.env.GITHUB_GRANTS.getByName(lend.grant);
+    const left: string[] = [];
+    for (const each of owed) if (!(await grant.pullPushed({ generation: lend.generation, mark: lend.mark, account: lend.account }, pulled.call, each).catch(() => false))) left.push(each);
+    const now = this.#state();
+    if (!now?.pulls?.[repo]) return;
+    const { unnoted: _unnoted, ...rest } = now.pulls[repo];
+    now.pulls = { ...now.pulls, [repo]: left.length > 0 ? { ...rest, unnoted: left } : rest };
+    this.#save(now);
+  }
+
+  /** Whatever pushes of the work are owed to be noted with their opening, noted now (see #notePushed). */
+  async #noteOwed(): Promise<void> {
+    for (const [repo, pulled] of Object.entries(this.#state()?.pulls ?? {})) if (pulled.unnoted?.length) await this.#notePushed(repo);
   }
 
   /**
@@ -1273,6 +1293,7 @@ export class TaskSandbox extends DurableObject<Env> {
     // Asked now, as for a push with their token: they may still write there, and the work is still theirs.
     const token = await this.#lentFor(repo, true);
     if (!token) return no(403, `the person who asked cannot write to ${repo} with their own GitHub authorisation just now (or it was taken back, or this conversation is no longer theirs to act in); nothing was done`);
+    await this.#noteOwed();
     const head = await this.#branchAt(repo, branch, { token, account: lend.account });
     if (head === undefined) return no(503, "GitHub could not be asked just now where the work's branch is; nothing was done. Try again in a little while");
     if (head === "none") return no(422, `there is no branch ${branch} on ${repo} yet: push your work first`);
@@ -1301,10 +1322,12 @@ export class TaskSandbox extends DurableObject<Env> {
     } else {
       if (!pulled || pulled.number !== asked.number) return no(403, pulled ? `only the pull request this work opened, ${pulled.url}, can be changed from here` : "only a pull request this work opened can be changed from here, and it opened none");
       await this.#notePushed(repo, head);
-      answer = await grant.pullEdit(of, `edit:${(await hex(JSON.stringify([state.id, repo, asked.number, title, text]))).slice(0, 32)}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where });
+      // (This one asking's own: the same words asked for again later are asked again, not taken for this.)
+      answer = await grant.pullEdit(of, `edit:${state.id}:${crypto.randomUUID()}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where });
     }
     if (answer.state === "done") {
-      const note = `${asked.act === "open" ? (answer.already ? "It was opened before, from this work; it is that one." : "Opened as a draft, in the name of the person who asked.") : answer.already ? "It was already so; nothing was changed." : "Changed, in the name of the person who asked."}${answer.differs ? ` Read back just after, its ${answer.differs.join(" and ")} was not as written: someone changed it just then; say so.` : ""} Give its link in what you answer; the person can mark it ready, or take this back, by asking.`;
+      const read = answer.check === "differs" ? ` GitHub took it, but read back just after, its ${answer.differs?.join(" and ") || "state"} was not as written (someone changed it just then): say so; it is not something to take back from here.` : answer.check === "unconfirmed" ? " GitHub took it, but it could not be read back just after to see it so: say that it is not confirmed." : "";
+      const note = `${asked.act === "open" ? (answer.already ? "It was opened before, from this work; it is that one." : "Opened as a draft, in the name of the person who asked.") : answer.already ? "It was already so; nothing was changed." : "Changed, in the name of the person who asked."}${read} Give its link in what you answer; the person can mark it ready, or take back what was done, by asking.`;
       return { status: asked.act === "open" && !answer.already ? 201 : 200, body: { number: answer.number, html_url: answer.url, ...(asked.act === "open" ? { draft: true } : {}), note } };
     }
     if (answer.state === "refused") return no(answer.why === "not_accepted" ? 422 : 409, `${pullWhy(answer.why, answer.detail)}${answer.url ? ` (${answer.url})` : ""}; nothing was done`);
@@ -1970,6 +1993,8 @@ export class TaskSandbox extends DurableObject<Env> {
   async alarm(): Promise<void> {
     // Rearm first: whatever throws below, the chain must not break.
     await this.ctx.storage.setAlarm(Date.now() + CHECK_INTERVAL_MS);
+    // Pushes owed to be noted with their pull request's opening: asked again (see #notePushed).
+    await this.#noteOwed().catch(() => undefined);
     const before = this.#state();
     if (!before) {
       await this.ctx.storage.deleteAlarm();
