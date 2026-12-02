@@ -6381,13 +6381,15 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
   it("keeps owed what the registry did not write down of a long list, and tells it the rest after (Codex's review of 468107c, 2)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_long" });
     const subjects = Array.from({ length: 60 }, (_, at) => `feishu:message:om_long_${at}`);
-    const noted = await registry().syncHolders(scope, subjects.map((subject) => ({ subject, present: true, seq: 1 })));
+    // (Told directly by another conversation, numbered as that one numbers its settlings.)
+    const other = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_long_other" });
+    const noted = await registry().syncHolders(other, subjects.map((subject) => ({ subject, present: true, seq: 1 })));
     expect(noted.recorded.length).toBeLessThan(60);
     expect(noted.recorded).toEqual(subjects.slice(0, noted.recorded.length));
     // An older word of the same never undoes a newer; a newer one does.
-    await registry().syncHolders(scope, [{ subject: subjects[0], present: false, seq: 0 }]);
-    expect(await registry().holdersOf(subjects[0])).toEqual([scope]);
-    await registry().syncHolders(scope, [{ subject: subjects[0], present: false, seq: 2 }]);
+    await registry().syncHolders(other, [{ subject: subjects[0], present: false, seq: 0 }]);
+    expect(await registry().holdersOf(subjects[0])).toEqual([other]);
+    await registry().syncHolders(other, [{ subject: subjects[0], present: false, seq: 2 }]);
     expect(await registry().holdersOf(subjects[0])).toEqual([]);
     // A Brain with a timer made from all of them, all to be settled: what was not written down stays to be, and is told at the next wake-up.
     const stub = (env as any).BRAIN.getByName(scope);
@@ -6409,8 +6411,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     const subjects = Array.from({ length: 120 }, (_, at) => `feishu:message:om_cap_${at}`);
     const stub = (env as any).BRAIN.getByName(scope);
     await runInDurableObject(stub, async (_i: unknown, state: DurableObjectState) => {
-      // Owed in the order they became so (the numbers each was owed under), not as the keys fall.
-      const owed = Object.fromEntries([...subjects].reverse().map((subject, at) => [subject, 1000 + at]));
+      // Owed in the order they became so (the numbers each was owed under), not as the keys fall: the keys in one order,
+      // the numbers in the other.
+      const owed = Object.fromEntries(subjects.map((subject, at) => [subject, 2000 - at]));
       state.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('holders_sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(owed));
       await state.storage.setAlarm(Date.now());
     });
@@ -6432,33 +6435,39 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_sync'")).toEqual([]);
   });
 
-  it("forgets, in time, the conversations that hold nothing of a message any more and what was taken back long ago, and nothing else (#229 follow-up)", async () => {
-    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_kept" });
-    const name = (what: string) => `feishu:message:om_kept_${what}`;
-    await registry().syncHolders(scope, [
-      { subject: name("gone_old"), present: false, seq: 1 },
-      { subject: name("gone_new"), present: false, seq: 1 },
-      { subject: name("held_old"), present: true, seq: 1 },
-    ]);
-    for (const what of ["recalled_old", "recalled_new"]) await registry().noteRecalled(name(what));
-    const day = 86_400_000;
+  it("never loses a recall to time: a conversation first telling, long after, that it holds something made from the message is told it was taken back (Codex's review of adcd529, 1)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_late" });
+    const subject = "feishu:message:om_late_recall";
+    await registry().noteRecalled(subject);
     await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => {
-      state.storage.sql.exec("UPDATE message_holders SET at = ? WHERE subject IN (?, ?)", Date.now() - 8 * day, name("gone_old"), name("held_old"));
-      state.storage.sql.exec("UPDATE message_holders SET at = ? WHERE subject = ?", Date.now() - 6 * day, name("gone_new"));
-      state.storage.sql.exec("UPDATE message_recalled SET at = ? WHERE subject = ?", Date.now() - 36 * day, name("recalled_old"));
-      state.storage.sql.exec("UPDATE message_recalled SET at = ? WHERE subject = ?", Date.now() - 34 * day, name("recalled_new"));
+      state.storage.sql.exec("UPDATE message_recalled SET at = ? WHERE subject = ?", Date.now() - 400 * 86_400_000, subject);
     });
-    // Whatever is written next clears what is past its time.
-    await registry().syncHolders(scope, [{ subject: name("other"), present: true, seq: 2 }]);
-    await registry().noteRecalled(name("recalled_now"));
-    const left = await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => ({
-      holders: state.storage.sql.exec<{ subject: string }>("SELECT subject FROM message_holders WHERE subject LIKE 'feishu:message:om_kept_%' ORDER BY subject").toArray().map((each) => each.subject),
-      recalled: state.storage.sql.exec<{ subject: string }>("SELECT subject FROM message_recalled WHERE subject LIKE 'feishu:message:om_kept_%' ORDER BY subject").toArray().map((each) => each.subject),
-    }));
-    // A conversation that still holds something made from a message is never forgotten, however long ago it said so.
-    expect(left.holders).toEqual([name("gone_new"), name("held_old"), name("other")].sort());
-    expect(left.recalled).toEqual([name("recalled_new"), name("recalled_now")].sort());
-    expect(await registry().holdersOf(name("held_old"))).toEqual([scope]);
+    // Other recalls, and other settlings, come and go meanwhile.
+    await registry().noteRecalled("feishu:message:om_late_other");
+    await registry().syncHolders(scope, [{ subject: "feishu:message:om_late_unrelated", present: true, seq: 1 }]);
+    expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 2 }])).toEqual({ recorded: [subject], recalled: [subject] });
+  });
+
+  it("never lets an older word that a conversation holds a message undo a newer one that it does not, however late it comes (Codex's review of adcd529, 2)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_floor" });
+    const subject = "feishu:message:om_floor";
+    await registry().syncHolders(scope, [{ subject, present: true, seq: 10 }]);
+    await registry().syncHolders(scope, [{ subject, present: false, seq: 12 }]);
+    expect(await registry().holdersOf(subject)).toEqual([]);
+    // Long after, whatever was cleared meanwhile: an older "holds" is not written down (it is told again, under a newer number).
+    await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => {
+      state.storage.sql.exec("UPDATE message_holders SET at = ? WHERE scope = ?", Date.now() - 400 * 86_400_000, scope);
+    });
+    await registry().syncHolders("gh:chat:oc_holders_floor_other", [{ subject: "feishu:message:om_floor_other", present: false, seq: 1 }]);
+    expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 11 }])).toEqual({ recorded: [], recalled: [] });
+    expect(await registry().holdersOf(subject)).toEqual([]);
+    // A newer one is.
+    expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 13 }])).toMatchObject({ recorded: [subject] });
+    expect(await registry().holdersOf(subject)).toEqual([scope]);
+    // What a conversation holds no longer is kept as one number for that conversation, not a row for each message.
+    await registry().syncHolders(scope, [{ subject, present: false, seq: 14 }]);
+    const rows = await runInDurableObject(registry(), async (_i: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM message_holders WHERE scope = ?", scope).toArray()[0]);
+    expect(rows).toEqual({ n: 0 });
   });
 
   it("links no chat from a timer's run, puts no card for it, and does not take that for a lapse (outside review of #229, 3)", async () => {
