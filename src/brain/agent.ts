@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { markOf, sayLapsed, syncHolders, timersGone, toSync } from "./delegation";
+import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync } from "./delegation";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -677,8 +677,6 @@ export class BrainAgent extends DurableObject<Env> {
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
         for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
-        // (What the run went by, while anything it wrote is still to go out on it: kept as long as that.)
-        if (this.#store.rows("SELECT 1 FROM outbox WHERE run_id = ? AND status IN ('pending', 'draft')", gone.id).length === 0) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `anchors:${gone.id}`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is
         // there: taken out now, and only then is the mark let go (both, or neither).
         if (this.#store.meta(`set_aside:${gone.id}`) !== undefined) {
@@ -710,8 +708,9 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM task_notes WHERE task_id NOT IN (SELECT id FROM tasks)");
       // What was to follow a task goes with the task; what a request had done, once none of its tasks is left and nothing of it waits.
       this.#store.sql.exec("DELETE FROM task_then WHERE task_id NOT IN (SELECT id FROM tasks)");
-      // (What work handed over went by, by repositories taken as someone's (RFC #236): with the work, and any left from before.)
-      this.#store.sql.exec("DELETE FROM meta WHERE key LIKE 'task_anchors:%' AND substr(key, 14) NOT IN (SELECT id FROM tasks)");
+      // (What runs and work went by, by repositories taken as someone's (RFC #236): let go once nothing goes by it, nor is
+      // anything still to go out on it; and what earlier passes left.)
+      collectAnchors(this.#store);
       this.#store.sql.exec("DELETE FROM task_on WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_asked WHERE task_id NOT IN (SELECT id FROM tasks)");
       this.#store.sql.exec("DELETE FROM task_lends WHERE task_id NOT IN (SELECT id FROM tasks)");

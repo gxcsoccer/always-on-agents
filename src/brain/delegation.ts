@@ -130,6 +130,19 @@ export function anchorsStand(store: BrainStore, key: string, missing: "stands" |
   return kept.every((each) => each.marks.every((mark) => standingOfMark(store, mark) === "stands"));
 }
 
+/**
+ * Lets go of what is kept of what was gone by (RFC #236): a run's (`anchors:<run>`) once the run is no longer running,
+ * work's (`task_anchors:<task>`) once the work is cleared out; and either only once nothing still to go out names it
+ * (a guard). Also what was left by earlier passes. What a guard names stays, so that it is asked as it was taken.
+ */
+export function collectAnchors(store: BrainStore): void {
+  const named = new Set(
+    store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1] ?? [])),
+  );
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'anchors:%' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = substr(m.key, 9) AND r.status = 'running')")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_anchors:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 14))")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+}
+
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
 export function heldNow(store: BrainStore, subject: string): boolean {
   return store.meta(`held:${subject}`) === "1";

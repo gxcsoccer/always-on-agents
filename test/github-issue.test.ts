@@ -7338,6 +7338,53 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         expect(starts.at(-1)?.args.plan).toMatchObject({ repos: { [PUBLIC]: { by: "anyone" } }, push: false });
       });
 
+      it("keeps what work went by past the work's clearing out while a reply still goes out on it, sends that reply, and lets it go at the next clearing", async () => {
+        const { group, task } = await handed("oc_use_life_task");
+        const key = `task_anchors:${task}`;
+        const pend = (idem: string, due: number) => rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT ?, NULL, '好了', 'pending', ?, ?, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", idem, Date.now(), due, JSON.stringify([{ connector: "brain", condition: `anchors|${key}`, generation: 0 }]));
+        await pend("life-task", Date.now() + DAY);
+        const clear = async () => {
+          await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+          await wake(group.stub);
+        };
+        // The work long done, and cleared out: what it went by stays while the reply waits.
+        await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded', updated_at = ? WHERE id = ?", Date.now() - 40 * DAY, task);
+        await clear();
+        expect(await rowsOf(group.stub, "SELECT id FROM tasks WHERE id = ?", task)).toEqual([]);
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key = ?", key)).toHaveLength(1);
+        // Its time comes: sent, not given up, as nothing it went by changed.
+        await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE idem = 'life-task'");
+        await wake(group.stub);
+        expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'life-task'"))[0].status).toBe("sent");
+        // The next clearing lets it go.
+        await clear();
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key = ?", key)).toEqual([]);
+      });
+
+      it("keeps what a run went by until the last reply still to go out on it has gone, then lets it go", async () => {
+        const { group } = await member("oc_use_life_run");
+        await earlier(group, `我们最近在看 ${PRIVATE}`, 3);
+        model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], judges("read", PRIVATE), ...done("读到了"));
+        await group.says("总结下今天的 issue");
+        const key = (await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'anchors:%' LIMIT 1"))[0].key;
+        for (const idem of ["life-run-1", "life-run-2"]) await rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT ?, NULL, '读到了', 'pending', ?, ?, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", idem, Date.now(), Date.now() + DAY, JSON.stringify([{ connector: "brain", condition: `anchors|${key}`, generation: 0 }]));
+        const clear = async () => {
+          await rowsOf(group.stub, "DELETE FROM meta WHERE key = 'housekeeping_at'");
+          await wake(group.stub);
+        };
+        await clear();
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key = ?", key)).toHaveLength(1);
+        await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE idem = 'life-run-1'");
+        await wake(group.stub);
+        expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'life-run-1'"))[0].status).toBe("sent");
+        await clear();
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key = ?", key)).toHaveLength(1);
+        await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE idem = 'life-run-2'");
+        await wake(group.stub);
+        await clear();
+        expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key = ?", key)).toEqual([]);
+      });
+
       it("sets a reminder that also reads one anyone may read, without asking anyone about that one", async () => {
         const { group } = await member("oc_use_public");
         model.replies([sets("看看", 86_400, [PRIVATE, PUBLIC])], [say("")]);
