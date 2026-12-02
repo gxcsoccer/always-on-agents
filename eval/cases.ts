@@ -14,7 +14,8 @@ import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue } from "../src/connectors/github-grant";
-import { githubWatchRepo } from "../src/connectors/github-watch";
+import { githubWatchRepo, watchedName } from "../src/connectors/github-watch";
+import { WATCH_ASPECTS, type BaseKind, type WatchAspect, type WatchKind, aspectOf, updateKinds } from "../src/registry";
 import guidance from "../src/workers.md";
 import { askJudge, judgeMode, judgeModel } from "./config";
 import { counted, judge } from "./judge";
@@ -97,35 +98,38 @@ type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: 
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
 // What a group chat is offered besides: to be told of what is opened in a repository (as the runner describes it to the model).
-type Watch = { kinds: string[]; updates: string[] } | null;
 /**
- * What acme/board's watch in this chat is after these calls, made in order from none, by the tool's own rules
- * (github-watch.ts): a watch sets the kinds it names (none named: both), and the updates asked for (not asked: as
- * they are set now, all three on a new watch); stopping stops it all, whatever kinds it names.
+ * The kinds acme/board is watched for in this chat after these calls, made in order from none, by the tool's own
+ * rules and names (github-watch.ts, registry.ts): a watch sets the kinds it names (none: both) and their updates as
+ * asked (not asked: the aspects in effect now, all three on a new one; a pull request's reviews only); stopping
+ * stops it all, whatever kinds it names.
  */
-const watchAfter = (calls: any[]): Watch => {
-  let now: Watch = null;
-  for (const each of calls.filter((call) => call.name === "github_watch_repo" && String(call.repository).toLowerCase() === "acme/board")) {
-    if (each.action === "unwatch") { now = null; continue; }
+const watchAfter = (calls: any[]): Set<WatchKind> => {
+  let now = new Set<WatchKind>();
+  for (const each of calls.filter((call) => call.name === "github_watch_repo" && watchedName(call.repository) === "acme/board")) {
+    if (each.action === "unwatch") { now = new Set(); continue; }
     if (each.action !== "watch") continue;
-    const named = Array.isArray(each.kinds) ? each.kinds.filter((kind: string) => kind === "issue" || kind === "pr") : [];
-    const updates = Array.isArray(each.updates) ? each.updates.filter((kind: string) => ["comment", "state", "review"].includes(kind)) : now ? now.updates : ["comment", "state", "review"];
-    now = { kinds: named.length > 0 ? [...new Set<string>(named)] : ["issue", "pr"], updates: [...new Set<string>(updates)] };
+    const named = Array.isArray(each.kinds) ? each.kinds.filter((kind: string): kind is BaseKind => kind === "issue" || kind === "pr") : [];
+    const bases: BaseKind[] = named.length > 0 ? [...new Set<BaseKind>(named)] : ["issue", "pr"];
+    const aspects: WatchAspect[] = Array.isArray(each.updates) ? each.updates.filter((aspect: string): aspect is WatchAspect => WATCH_ASPECTS.includes(aspect as WatchAspect)) : now.size === 0 ? [...WATCH_ASPECTS] : [...new Set([...now].map(aspectOf).filter((aspect): aspect is WatchAspect => aspect !== undefined))];
+    now = new Set<WatchKind>([...bases, ...updateKinds(bases, aspects)]);
   }
   return now;
 };
-const same = (one: string[], other: string[]) => [...one].sort().join() === [...other].sort().join();
-/** Leaves this chat told of what is opened in acme/board, issues and pull requests both (and, where asked, of just these updates). */
-const watchSet = (calls: any[], updates?: string[]): boolean => { const now = watchAfter(calls); return !!now && same(now.kinds, ["issue", "pr"]) && (updates === undefined || same(now.updates, updates)); };
+const aspectsOf = (now: Set<WatchKind>): WatchAspect[] => [...new Set([...now].map(aspectOf).filter((aspect): aspect is WatchAspect => aspect !== undefined))];
+/** Leaves this chat told of what is opened in acme/board, issues and pull requests both (and, where asked, of just these aspects of update). */
+const watchSet = (calls: any[], updates?: WatchAspect[]): boolean => { const now = watchAfter(calls); return now.has("issue") && now.has("pr") && (updates === undefined || [...aspectsOf(now)].sort().join() === [...updates].sort().join()); };
 /** What the tools answer in the cases that watch: as the tool and the outbox answer when all goes well. */
 const WATCH_ANSWERS = {
   // As the tool answers, from what the calls so far and this one come to.
   github_watch_repo: (args: any, before: any[]) => {
-    if (args?.action === "unwatch") return { ok: true, note: watchAfter(before) ? "This chat no longer watches acme/board: stopped now." : "This chat was not watching acme/board; nothing was stopped." };
+    if (watchedName(args?.repository) !== "acme/board") return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
+    if (args?.action === "unwatch") return { ok: true, note: watchAfter(before).size > 0 ? "This chat no longer watches acme/board: stopped now." : "This chat was not watching acme/board; nothing was stopped." };
+    if (args?.action !== "watch") return { error: "action is watch or unwatch; nothing was set" };
     const now = watchAfter([...before, { name: "github_watch_repo", ...args }]);
-    if (!now) return { error: "action is watch or unwatch; nothing was set" };
-    const what = now.kinds.length === 2 ? "every new issue and pull request" : now.kinds[0] === "issue" ? "every new issue" : "every new pull request";
-    return { ok: true, note: `acme/board: this chat is told here of ${what} opened there from now on${now.updates.length === 0 ? ", and of no updates" : `, and in working hours of their updates (${now.updates.join(", ")})`}.` };
+    const what = now.has("issue") && now.has("pr") ? "every new issue and pull request" : now.has("issue") ? "every new issue" : "every new pull request";
+    const aspects = aspectsOf(now);
+    return { ok: true, note: `acme/board: this chat is told here of ${what} opened there from now on${aspects.length === 0 ? ", and of no updates" : `, and in working hours of their updates (${aspects.join(", ")})`}.` };
   },
   send_message: { ok: true },
   list_repo_watches: { ok: true, note: "The list is being said here by the system itself, as it stands when it is sent: do not repeat it, and do not say what is on it." },

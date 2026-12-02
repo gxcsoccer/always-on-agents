@@ -942,7 +942,8 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
   };
 }
 
-
+/** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */
+export const watchedName = (repository: unknown): string => String(repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
 /**
  * Asked for in a group chat, outright, by someone there: that the chat watch a repository for new issues and pull
  * requests, or stop. An act: not where the run has read outside text. The repository is the one the person named
@@ -963,7 +964,7 @@ export const githubWatchRepo: ConnectorTool = {
   },
   run: async (context, args) => {
     const { env, scope, origin } = context;
-    const name = String(args.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+    const name = watchedName(args.repository);
     const app = await registry(env).feishuApp(origin.app_id ?? "");
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
     if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
