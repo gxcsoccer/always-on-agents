@@ -1290,8 +1290,10 @@ describe("second outside review of #232 (against de3d979)", () => {
     await settle(chat);
     world.readMs = 30;
     world.decisions.push({ send: false, text: "", remind: [], covers: [] });
-    // (Handed to the chat's Brain together, as one batch, so that only how they are read is in question.)
-    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() - 61_000 });
+    // (Handed to the chat's Brain as one batch, so that only how they are read is in question: none is ripe until all
+    // four are in, so a wake-up of its own in between judges nothing; then the batch's minute is made to have passed.)
+    for (let i = 0; i < 4; i++) await brainOf(chat).watchUpdate({ connector: "feishu", app_id: APP, chat }, { ...updateOf("issue_comment", commented(made, `comment ${i}`, sender("bob", 12), Date.now() + i).payload)!, received_at: Date.now() });
+    await runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE watch_events SET received_at = received_at - 61000 WHERE status = 'pending'"));
     await runDurableObjectAlarm(brainOf(chat));
     expect(decisions()).toHaveLength(1);
     expect(world.mostReading).toBeGreaterThan(1);
