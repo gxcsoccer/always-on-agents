@@ -7,7 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
-import { delegationOf, delegationStands } from "./delegation";
+import { delegationOf, delegationStands, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -89,6 +89,8 @@ export interface TasksHost {
   workers(): Worker[];
   /** The worker the tool from before there were several was for, if the deployment says which and still offers it. */
   firstWorker(): Worker | undefined;
+  /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
+  lapsed(sessionKey: string, timer: string): void;
   /** Where the tenant's places for tasks and its usage are kept. */
   registry(): Pick<ReturnType<typeof registry>, "acquireTaskSlot" | "releaseTaskSlot" | "recordUsage">;
   /** The people whose word counts in this run. */
@@ -1550,13 +1552,14 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     let gone = false;
+    let letGo: (() => void) | undefined;
     const bound = this.#lendOf(taskId).lend;
     // What work says that goes on into the conversation (its end, good or bad, and a question it
     // asks) is taken in only while what the work was allowed under still stands, as its worker says
     // now: asked before anything is written, and only of a report not taken before. Gone, it is
     // taken as failed, with nothing of what it said, so that nothing follows it.
     if (kind === "result" || kind === "failed" || kind === "needs_input") {
-      const task = this.#s.rows<{ worker: string; status: string }>("SELECT worker, status FROM tasks WHERE id = ?", taskId)[0];
+      const task = this.#s.rows<{ worker: string; status: string; session_key: string }>("SELECT worker, status, session_key FROM tasks WHERE id = ?", taskId)[0];
       // (Of work that has ended here already nothing is taken in whatever is said: nobody is asked.)
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
@@ -1577,6 +1580,20 @@ export class Tasks implements Wakes {
           gone = true;
           report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
+        }
+        // (Work handed over by what a timer was given to do in someone's name, ending: where their own authorisation was
+        // used for it after a lapse was last said, and that delegation still stands, a lapse after it may be said again.
+        // A lapse is said by a firing; by a report only where the timer has ended as it was to (done, not cancelled), so
+        // that no firing is left to say it, the delegation still stands, and it was not said yet.)
+        const by = this.#s.rows<{ timer_id: string; status: string | null }>("SELECT d.timer_id, t.status FROM task_delegation d LEFT JOIN timers t ON t.id = d.timer_id WHERE d.task_id = ?", taskId)[0];
+        if (by && kind !== "needs_input" && worker?.lendUse && bound !== undefined) {
+          const use = await worker.lendUse(this.#b.env, bound, { id: taskId });
+          const told = this.#s.rows<{ at: number }>("SELECT at FROM delegation_told WHERE timer_id = ? AND kind = 'lapse'", by.timer_id)[0]?.at;
+          if (use?.used !== undefined && told !== undefined && use.used > told && this.delegationLive(taskId)) usedWell(this.#s, by.timer_id, "lapse");
+          if (use?.lapsed && by.status === "done" && this.delegationLive(taskId)) this.#b.lapsed(task.session_key, by.timer_id);
+          // (What was kept of its use is let go once the work has ended here: see below.)
+          const ending = worker;
+          letGo = () => this.#b.waitUntil(ending.lendUse!(this.#b.env, bound, { id: taskId }, true).then(() => undefined, () => undefined));
         }
       }
     }
@@ -1703,6 +1720,7 @@ export class Tasks implements Wakes {
         // question is closed where it is shown, so nobody presses a button that does nothing.
         applied = kind === "result" ? this.#set(taskId, "succeeded", { result: JSON.stringify(body) }) : this.#set(taskId, kind, { result: JSON.stringify(body) });
         if (applied) this.#setAside(task);
+        if (applied) letGo?.();
       }
       else return { known: true, wake: false, terminal: false };
       // Not applied: the task had ended already. Where the worker says it has ended too, nothing

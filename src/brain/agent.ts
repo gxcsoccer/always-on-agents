@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { syncHolders, timersGone } from "./delegation";
+import { sayLapsed, syncHolders, timersGone } from "./delegation";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
@@ -115,6 +115,10 @@ export class BrainAgent extends DurableObject<Env> {
       },
       aside,
       direct,
+      lapsed: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
       workerNamed,
       workers,
       firstWorker,
@@ -150,6 +154,7 @@ export class BrainAgent extends DurableObject<Env> {
       isDecider: (principal, source) => this.#isDecider(principal, source),
       stillStands: (event) => this.#revisions.stillStands(event),
       // (Through the chat connector a person was verified in: only Feishu's chats are places several people talk here.)
+      settleHolders: () => this.#holdersOwed(),
       standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       reminders: this.#reminders,
       toolsOf,

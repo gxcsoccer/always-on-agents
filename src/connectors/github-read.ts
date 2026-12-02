@@ -251,7 +251,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const standing = await grant.standing().catch(() => undefined);
   if (!standing || standing.authorised === "later") return later("authorisation");
   // (By what a timer was given to do in their name: nobody is asked to authorise from a timer. Said so, once.)
-  if (standing.authorised === false && context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read, and they are not asked from here. They have to authorise again themselves, and then ask again", lapsed: "authorisation" };
+  if (standing.authorised === false && context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   if (standing.authorised === false) {
     const invitation = await grant
       .invite(who, redirectUri(env)!, standing.generation, { brain: scopeName(scope), call: context.callId, text: context.said.map((each) => each.text.trim()).filter(Boolean).join(" ") || repo, where: scope.kind === "chat" ? "chat" : "private", action: `读取 ${repo}` })
@@ -275,7 +275,12 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (delegationOver()) return refuse("delegation over");
   const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
+  // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
+  // the lapse it is, said as one. No access to this repository, or not reached just now, is not.)
+  if (done === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   if (done === "no_access" || done === "unauthorised") return refuse(done);
+  // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
+  context.delegated?.used?.();
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });

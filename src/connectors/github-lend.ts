@@ -296,7 +296,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // repositories they named, and the work waits for it. Once they have given it, it is looked at again from the start.
   const redirect = redirectUri(env);
   // (Nobody is asked to authorise from a timer: the work waits for nobody, and it is said that their authorisation lapsed.)
-  if (authorised === false && actor.delegated) return about.look ? { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } } : refused("the GitHub authorisation of whoever set this reminder has lapsed; nothing was started, and they are not asked from here");
+  // (Said as what it waits on, with nothing asked for: the reminder's run says, once, in fixed words, that it lapsed.)
+  if (authorised === false && actor.delegated) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
   if (authorised === false && redirect && about.call) {
     // (Only looking: what it would wait on, with nothing asked for or kept.)
     if (about.look) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: "", generation, until: 0 } };
@@ -318,6 +319,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     if (each === "open") continue;
     if (typeof each !== "object" || !authorised) return refused(unsure ? LATER : UNREADABLE);
     const sees = await grant.sees(each.repo, each.id).catch(() => "unreachable" as const);
+    // (By what a timer was given to do: a lapse found only now, as GitHub refused the authorisation itself. See above.)
+    if (sees === "unauthorised" && actor.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };
     if (typeof sees !== "object" || (as && (sees.account !== as.account || sees.mark !== as.mark || sees.generation !== as.generation))) return refused(unsure ? LATER : UNREADABLE);
     as = sees;
     lent.push({ repo: each.repo, repo_id: each.id, installation: each.installation, ref: named[at]!.ref });
@@ -545,7 +548,21 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
   if ((await reposStand(env, lend, lentRepos(lend), task.write ? task.repo : undefined)) !== "yes") return undefined;
-  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id });
+  return env.GITHUB_GRANTS.getByName(lend.grant).lendToken({ generation: lend.generation, mark: lend.mark, account: lend.account, task: task.id, ...(lend.delegation !== undefined ? { delegated: true as const } : {}) });
+}
+
+/**
+ * When a person's authorisation lent to a piece of work was last used for it, as the grant keeps it (a token taken), if
+ * ever; and whether it stands as lapsed now. Asked when the work reports how it ended; throws where that cannot be asked
+ * (the report then comes again). `forget`: the work has ended, and what was kept of its use is let go.
+ */
+export async function lendUse(env: Env, record: unknown, task: string, forget?: true): Promise<{ used?: number; lapsed: boolean } | undefined> {
+  const lend = readLend(record);
+  if (!lend) return undefined;
+  const grant = env.GITHUB_GRANTS.getByName(lend.grant);
+  if (forget) return void (await grant.took(task, true));
+  const used = await grant.took(task);
+  return { ...(used !== undefined ? { used } : {}), lapsed: (await grant.standing()).authorised === false };
 }
 
 /**
