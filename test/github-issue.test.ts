@@ -8528,6 +8528,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(stopped).toContain("GitHub did not refuse anything");
     expect(stopped).toContain("their own words do not ask for this");
     expect(stopped).toContain("owner/name");
+    expect(stopped).toContain("所有开放的 PR");
     expect(stopped).not.toMatch(/GitHub (itself answered|did not take)/);
     expect(posts()).toHaveLength(0);
     // GitHub's own answer, refusing what reached it: said as GitHub's.
@@ -8541,6 +8542,33 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(refused).toContain("GitHub itself answered");
     expect(refused).not.toContain("Not sent to GitHub");
     expect(posts()).toHaveLength(1);
+  });
+
+  it("one call out of what she asked is stopped alone: what else was done stands, and is not said as not sent", async () => {
+    const { group } = await member("oc_rv_item");
+    world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    model.replies([requests({ reviewers: ["bob"] }, "rv_five"), requests({ number: 6, reviewers: ["carol"] }, "rv_six")], writesJudged({ prs: [5, 6], people: { users: ["bob"], teams: [] } }), ...done("5 请了 bob"));
+    await group.says(`给 ${PRIVATE} 的 #5 #6 只请 bob review`);
+    const [five, six] = toolOutputs(modelCalls.at(-2));
+    expect(five).toMatchObject({ done: true, asked: ["bob"] });
+    const stopped = String(six.error);
+    expect(stopped).toContain("Not sent to GitHub");
+    expect(stopped).toContain("Only this call was not sent");
+    expect(stopped).toContain("do not ask them to allow more");
+    expect(stopped).not.toContain("whole request");
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("all open pull requests, numbers not written, is a scope she may give: the wording asks for no numbers then", async () => {
+    const { group } = await member("oc_rv_all");
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: "all_open", condition: "no_reviewer" }), ...done("请了"));
+    await group.says(`给 ${PRIVATE} 所有没有 reviewer 的开放 PR 安排 reviewer`);
+    // (The tool is called with condition "none" here, wider than hers: stopped as this call, and the scope is not what is asked for.)
+    const out = toolOutputs(modelCalls.at(-2))[0];
+    expect(String(out.error)).toContain("Only this call was not sent");
+    model.replies([requests({ reviewers: ["bob"], condition: "no_reviewer" })], writesJudged({ prs: "all_open", condition: "no_reviewer" }), ...done("请了"));
+    await group.says(`给 ${PRIVATE} 所有没有 reviewer 的开放 PR 安排 reviewer`);
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ done: true, asked: ["bob"] });
   });
 
   it("a request never answered is not said to be asked, and is never taken back", async () => {
