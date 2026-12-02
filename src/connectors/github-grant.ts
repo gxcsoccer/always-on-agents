@@ -2657,10 +2657,10 @@ async function reviewersAct(context: ToolContext, args: Record<string, unknown>)
   // The repository: one this organisation connected, checked with its own credentials before anything waits, its GitHub id
   // frozen with what is kept and compared again as it goes on (design §2 R5). A name that now goes to another repository
   // than the one bound (or one kept before ids were): nothing.
+  if (context.delegated && tuple.repo_id === undefined) return { error: `this reminder was set before it kept which repository it asks in; ${NOTHING_ASKED}. Whoever set it can set it again`, ...told("timerWritesAgain") };
   const repository = await repositoryOf(env, scope.tenant, repo);
   if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${NOTHING_ASKED}. They can ask again in a little while`, ...told("delegationUnknown") };
   if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; ${NOTHING_ASKED}` };
-  if (context.delegated && tuple.repo_id === undefined) return { error: `this reminder was set before it kept which repository it asks in; ${NOTHING_ASKED}. Whoever set it can set it again`, ...told("timerWritesAgain") };
   const frozen = context.resuming ? (Number.isSafeInteger(args.repo_id) ? Number(args.repo_id) : undefined) : tuple.repo_id;
   if (context.resuming && frozen === undefined) return { error: `which repository this was to be done in was not kept with it; ${NOTHING_ASKED}. They can ask again` };
   if (frozen !== undefined && frozen !== repository.id) return { error: `the repository going by ${repo} is no longer the one this was asked for; ${NOTHING_ASKED}`, ...told("repoReplaced") };

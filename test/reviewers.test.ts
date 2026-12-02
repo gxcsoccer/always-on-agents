@@ -172,7 +172,7 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
   });
 
   it("the repository by the message replied to, or by their own history (design §2 R2)", () => {
-    expect(bindWrites([j({})], ["给这个仓库的开放 PR 安排 reviewer"], reposIn, "now", { parent: "看下 acme/a 的情况" })).toEqual([expect.objectContaining({ repo: "acme/a", by: "parent" })]);
+    expect(bindWrites([j({})], ["给这个仓库的开放 PR 安排 reviewer"], reposIn, "now", { parentRepos: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/a", by: "parent" })]);
     expect(bindWrites([j({})], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/a", by: "history" })]);
     expect(bindWrites([j({ repo: "acme/z" })], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toHaveProperty("why");
   });
@@ -185,6 +185,13 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     const paired = bindWrites([j({})], ["acme/a #5 请 @a，#7 请 @b"], reposIn, "now", { handles: ["a", "b"] }) as any[];
     expect(paired).toEqual([expect.objectContaining({ prs: [5], people: { users: ["a"], teams: [] } }), expect.objectContaining({ prs: [7], people: { users: ["b"], teams: [] } })]);
     expect(within(paired, { repo: "acme/a", number: 5, users: ["b"], teams: [], condition: "none" })).toHaveProperty("why");
+    // Handles written out are the limit: one beyond them is not taken (users and teams alike).
+    expect(bindWrites([j({ people: { users: ["bob", "carol"], teams: [] } })], ["给 acme/a 的 PR 只请 @bob"], reposIn, "now", { handles: ["bob"] })).toHaveProperty("why");
+    expect(bindWrites([j({ people: { users: [], teams: ["acme/web", "acme/api"] } })], ["给 acme/a 的 PR 只请 @acme/web"], reposIn, "now", { handles: ["acme/web"] })).toHaveProperty("why");
+    // A negation anywhere, even after the item: not plain.
+    expect(bindWrites([j({ prs: "all_open" })], ["给 acme/a 的开放 PR 安排 reviewer，#5 不用"], reposIn)).toHaveProperty("why");
+    // People beside two pull requests in one clause: whose is whose cannot be read off; never a shared list.
+    expect(bindWrites([j({})], ["acme/a #5 请 @a 并给 #7 请 @b"], reposIn, "now", { handles: ["a", "b"] })).toHaveProperty("why");
     // Not plain: never widened.
     expect(bindWrites([j({ prs: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ people: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
@@ -209,6 +216,8 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 3, users: ["x"], teams: [] }] })], ["第三个"], reposIn, "now", { proposal })).toHaveProperty("why");
     // Nothing kept: nothing done.
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: [], teams: [] }] })], ["都不要了"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // Which they kept not made out (keep missing): nothing, never the whole of it.
+    expect(bindWrites([j({ via: "accepted_proposal" })], ["只要第一项"], reposIn, "now", { proposal })).toHaveProperty("why");
     // No proposal bound to what they replied to: a 确认 inherits nothing.
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all" })], ["确认"], reposIn)).toHaveProperty("why");
   });

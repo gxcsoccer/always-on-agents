@@ -8696,6 +8696,40 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(posts()).toHaveLength(1);
     });
 
+    it("of an ordinary message replied to, only the repositories it names reach the judgement; and what is held is that very message (Codex on 49eb073)", async () => {
+      const { group } = await member("oc_col_input");
+      model.replies(...done(`${PRIVATE} 的 PR 可以请 @dave 和 @eve 看看`));
+      await group.says("看看那个仓库");
+      const plain = lastSent();
+      const before = modelCalls.length;
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ repo: PRIVATE }), ...done("请了"));
+      await group.replies(plain, "给这个仓库的开放 PR 安排 reviewer");
+      const judged = modelCalls.slice(before).map((each) => JSON.stringify(each)).find((each) => each.includes("replied_to_names_repositories"));
+      expect(judged).toBeDefined();
+      expect(judged).not.toContain("dave");
+      expect(judged).not.toContain("可以请");
+      const writes = (await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'writes:%'")).map((each: any) => JSON.parse(each.value));
+      expect(writes.at(-1).marks.map((each: any) => each.subject)).toContain(`feishu:message:${plain}`);
+      expect(posts()).toHaveLength(1);
+    });
+
+    it("a repository this organisation has not connected, or that cannot be told just now: no authorisation asked for, nothing kept waiting (§5.16b)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      const group = ann.at("oc_col_unconnected");
+      world.reposDown = true;
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("暂时无法确认"));
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      world.reposDown = false;
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("could not be confirmed");
+      model.replies([requests({ repo: "other/elsewhere", reviewers: ["bob"] })], writesJudged({ repo: "other/elsewhere", prs: [5] }), ...done("没连接"));
+      await group.says("给 other/elsewhere#5 请 bob review");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not one this organisation has connected");
+      expect(await rowsOf(group.stub, "SELECT id FROM continuations")).toEqual([]);
+      expect(ann.directly("interactive")).toEqual([]);
+      expect(posts()).toHaveLength(0);
+    });
+
     it("只给 #5 holds against a judgement that says all of them; 除了 #5 is never an allowance (§5.13, §5.17)", async () => {
       const { group } = await member("oc_col_rote");
       model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: "all_open" }), ...done("不行"));
@@ -9334,7 +9368,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
         const { group } = await member(`oc_rv_unread_${what.length}`);
         world.reviewerAnswerBody = body;
         model.replies([requests({ reviewers: ["bob"], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: ["bob"], teams: ["acme/platform"] } }), ...done("不确定"));
-        await group.says(`给 ${PRIVATE}#5 请 bob 和 @acme/platform review`);
+        await group.says(`给 ${PRIVATE}#5 请 @bob 和 @acme/platform review`);
         const said = toolOutputs(modelCalls.at(-2))[0];
         expect(said).toMatchObject({ done: true, asked: [] });
         expect(said.note).toContain("无法确认这次新请求了谁");

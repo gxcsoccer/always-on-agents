@@ -475,15 +475,19 @@ export class RunTools {
       if (first !== "yes") return first === "later" ? "later" : { why: "a message this rests on was taken back or changed", marks: [] };
       // What they replied to directly: to understand them by, and to tie a repository to them by; and a proposal of the
       // agent's, where the system bound one to that very message for this very person (design §2 R2, R3).
-      const pointed = this.#pointed(basis)[0];
-      const replied = basis.map((each) => JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown }).find((each) => each.replied_directly === true && typeof each.replies_to === "string")?.replies_to as string | undefined;
+      // (One message, the same for its words, its name and what it rests on: the one their message replies to directly.)
+      const direct = basis.find((each) => { const d = JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown }; return d.replied_directly === true && typeof d.replies_to === "string"; });
+      const replied = direct ? ((JSON.parse(direct.data ?? "{}") as { replies_to: string }).replies_to) : undefined;
+      // Of an ordinary message replied to, only the repositories it names: nothing else of it (an action, people) goes into
+      // the judgement of what they asked (design §2 R2).
+      const parentRepos = direct ? reposIn(this.#pointed([direct])[0]?.text ?? "") : [];
       const rows = replied ? this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE said_subject = ? AND session_id = ? AND person = ? ORDER BY seq", replied, run.session_id, acting.person) : [];
       const proposal = rows.length > 0 ? proposalItems(rows) : undefined;
       const candidates = (acting.candidates ?? []).map((each) => each.repo);
       const handles = basis.flatMap((event) => ((JSON.parse(event.data ?? "{}") as { handles?: unknown }).handles as unknown[] | undefined) ?? []).map(String);
       const own = acting.said.map((each) => each.text);
-      const judged = await judgeWrites(this.#b.env, own, pointed?.text, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined, { candidates, proposal });
-      const bound = bindWrites(judged, own, reposIn, reminder ? "when_it_fires" : "now", { ...(pointed ? { parent: pointed.text } : {}), candidates, ...(proposal ? { proposal } : {}), handles });
+      const judged = await judgeWrites(this.#b.env, own, undefined, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined, { candidates, parentRepos, ...(proposal ? { proposal } : {}) });
+      const bound = bindWrites(judged, own, reposIn, reminder ? "when_it_fires" : "now", { parentRepos, candidates, ...(proposal ? { proposal } : {}), handles });
       if (!Array.isArray(bound)) return keep({ why: bound.why, marks });
       // What else it rests on, as it stands: the message replied to, where a repository or a proposal was taken from it;
       // and, for a repository taken from their history, the latest of their own messages that wrote it out and still

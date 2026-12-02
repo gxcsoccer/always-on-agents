@@ -100,12 +100,12 @@ export type WriteJudgement = {
 /** One item of a proposal the agent made, frozen with the message that carried it. */
 export type ProposalItem = { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" };
 
-const WRITE_INSTRUCTIONS = `You are told what one person just wrote to an assistant; where they wrote it as a reply, the message they replied to (only to understand their words by); the names of code repositories they themselves wrote out in this conversation lately; and, where they replied to a proposal of the assistant's, that proposal as a numbered list.
+const WRITE_INSTRUCTIONS = `You are told what one person just wrote to an assistant; where they wrote it as a reply to a message naming repositories, those repository names (only to understand which they mean); the names of code repositories they themselves wrote out in this conversation lately; and, where they replied to a proposal of the assistant's, that proposal as a numbered list.
 List each request they make for the assistant to ask people to review pull requests ("安排 reviewer", "request review", "找人 review") in their name. A request for the action is enough: which pull requests and whom are the assistant's to choose, as a colleague would, unless they set a limit. For each:
 - asked: "yes" if they ask for this, or plainly accept the proposal they replied to ("确认", "好", "就这样", "可以"); "no" if not, or if they decline or change it to something more or other than the proposal; "unsure" if you cannot tell.
 - via: "accepted_proposal" if this is their accepting the proposal they replied to; "own" otherwise.
 - confident: true only if you would act on it without asking them, as a careful colleague would.
-- repo: the repository (owner/name) they mean: written in their words, in the message they replied to, or one of the listed repositories their words clearly point at.
+- repo: the repository (owner/name) they mean: written in their words, named by the message they replied to, or one of the listed repositories their words clearly point at.
 - prs: the pull request numbers they limit it to; "all_open" if they set no such limit (the open pull requests generally); "unclear" if they set one you cannot make out.
 - condition: "no_reviewer" if they limit it to pull requests with no reviewer yet; "none" if no condition; "other" for any other condition (labels, authors, times, sizes, exclusions, anything else); "unclear" if you cannot tell.
 - people: the logins or teams (org/team) they limit it to, as written; null if they set no such limit; "unclear" if they set one you cannot make out.
@@ -146,13 +146,13 @@ const WRITE_SCHEMA = {
 const lowerName = (each: unknown) => String(each).replace(/^@/, "").toLowerCase();
 
 /** The judgement made apart, of writes. Nothing where it could not be made: then nothing is written, never assumed. */
-export async function judgeWrites(env: Env, words: string[], replied: string | undefined, reminder?: { note: string; repeats: boolean }, more?: { candidates?: string[]; proposal?: ProposalItem[] }): Promise<WriteJudgement[] | undefined> {
+export async function judgeWrites(env: Env, words: string[], replied: string | undefined, reminder?: { note: string; repeats: boolean }, more?: { candidates?: string[]; proposal?: ProposalItem[]; parentRepos?: string[] }): Promise<WriteJudgement[] | undefined> {
   if (!env.OPENAI_BASE_URL || words.length === 0) return undefined;
   try {
     // (Of a reminder being set: what it is for and whether it repeats, as the agent set it, so that what is to be done when
     // it fires is told from what is to be done now. Not their words: nothing is taken as asked on its strength.)
     const proposal = more?.proposal?.map((each, at) => ({ item: at + 1, repo: each.repo, pull_request: each.number, ask: [...each.users, ...each.teams.map((team) => `team ${team}`)], only_if_no_reviewer: each.condition === "no_reviewer" }));
-    const input = JSON.stringify({ wrote: words, ...(replied !== undefined ? { replied_to: replied } : {}), ...(more?.candidates && more.candidates.length > 0 ? { repositories: more.candidates } : {}), ...(proposal ? { proposal } : {}), ...(reminder ? { reminder_being_set: reminder } : {}) });
+    const input = JSON.stringify({ wrote: words, ...(replied !== undefined ? { replied_to: replied } : {}), ...(more?.candidates && more.candidates.length > 0 ? { repositories: more.candidates } : {}), ...(more?.parentRepos && more.parentRepos.length > 0 ? { replied_to_names_repositories: more.parentRepos } : {}), ...(proposal ? { proposal } : {}), ...(reminder ? { reminder_being_set: reminder } : {}) });
     const { value } = await structured({ baseUrl: env.OPENAI_BASE_URL, apiKey: env.OPENAI_API_KEY, model: env.INTENT_MODEL || env.BRAIN_MODEL, instructions: WRITE_INSTRUCTIONS, input, name: "writes", schema: WRITE_SCHEMA, timeoutMs: 15_000 });
     const list = (value as { writes?: unknown } | undefined)?.writes;
     if (!Array.isArray(list)) return undefined;
@@ -183,32 +183,33 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
  * @alice") or not plain ("#5 还是 #6"), by the clause it stands in. Where one person or team stands in a clause with
  * exactly one pull request, it is that pull request's.
  */
-export type Items = { prs: { n: number; as: "include" | "exclude" | "unclear" }[]; people: { name: string; team: boolean; as: "include" | "exclude" | "unclear"; pr?: number }[] };
-const EXCLUDE = /(除了|除去|以外|之外|不要|不用|不需要|别|排除|跳过|except|excluding|exclude|skip|not\b|but not|other than)/i;
-const UNCLEAR = /(还是|或者|或是|也许|可能|maybe|\bor\b|perhaps)/i;
+export type Items = { prs: { n: number; as: "include" | "unclear" }[]; people: { name: string; team: boolean; as: "include" | "unclear"; pr?: number }[] };
+// (Deliberately not a parser: any negation or hedge anywhere in what they wrote, or people named beside more than one
+// pull request in a clause, and none of it is taken as plain. Then they are asked to say it plainly.)
+const NEGATION = /(除了|除去|以外|之外|不要|不用|不需要|不必|别|勿|排除|跳过|去掉|还是|或者|或是|也许|可能|except|excluding|exclude|skip|without|\bnot\b|n't|\bno\b|\bor\b|maybe|perhaps|other than)/i;
 const PR = /(?:#|\/pulls?\/|\bpr\s*#?)(\d{1,7})\b/gi;
+const HANDLE = /(?<![\w.`@/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g;
 export function itemsOf(words: string[], handles: string[]): Items {
   const prs: Items["prs"] = [];
   const people: Items["people"] = [];
   const known = new Set(handles.map((each) => each.toLowerCase()));
+  const hedged = words.some((text) => NEGATION.test(text));
   for (const text of words) {
     for (const clause of text.split(/[，,；;。.!！?？\n]+/)) {
-      const before = (at: number) => clause.slice(0, at);
-      const as = (at: number): "include" | "exclude" | "unclear" => (EXCLUDE.test(before(at)) ? "exclude" : UNCLEAR.test(clause) ? "unclear" : "include");
-      const here: { n: number; at: number }[] = [];
-      for (const m of clause.matchAll(PR)) {
-        const n = Number(m[1]);
-        here.push({ n, at: m.index ?? 0 });
-        prs.push({ n, as: as(m.index ?? 0) });
-      }
-      for (const m of clause.matchAll(/(?<![\w.`@/])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g)) {
+      const here = [...new Set([...clause.matchAll(PR)].map((m) => Number(m[1])))];
+      for (const n of here) prs.push({ n, as: hedged ? "unclear" : "include" });
+      for (const m of clause.matchAll(HANDLE)) {
         const name = m[1].toLowerCase();
         // (Only what was typed as a handle: a chat's own @ of someone shows their display name, not a login.)
         if (!known.has(name)) continue;
-        people.push({ name, team: name.includes("/"), as: as(m.index ?? 0), ...(here.length === 1 ? { pr: here[0].n } : {}) });
+        // Beside more than one pull request in a clause, whose it is cannot be read off: not plain.
+        people.push({ name, team: name.includes("/"), as: hedged || here.length > 1 ? "unclear" : "include", ...(here.length === 1 ? { pr: here[0] } : {}) });
       }
     }
   }
+  // People named beside one pull request in one place and beside none in another, where several pull requests are named:
+  // whose each is cannot be read off either.
+  if (new Set(prs.map((p) => p.n)).size > 1 && people.some((p) => p.pr !== undefined) && people.some((p) => p.pr === undefined)) for (const p of people) p.as = "unclear";
   return { prs, people };
 }
 
@@ -221,13 +222,13 @@ export type Bound = WriteTuple & { by: "own" | "parent" | "history" | "proposal"
  * they replied to, or their own history, the last made good apart by the caller); limits as they set them, three-state,
  * capped by rote by what of their words can be read so; a proposal accepted, exactly its items, narrowed only.
  */
-export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], reposIn: (text: string) => string[], when: WriteJudgement["when"] = "now", more?: { parent?: string; candidates?: string[]; proposal?: ProposalItem[]; handles?: string[] }): Bound[] | { why: string } {
+export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], reposIn: (text: string) => string[], when: WriteJudgement["when"] = "now", more?: { parentRepos?: string[]; candidates?: string[]; proposal?: ProposalItem[]; handles?: string[] }): Bound[] | { why: string } {
   if (judged === undefined) return { why: "it could not be judged just now what they asked to be written; nothing is written in their name" };
   // (What is asked for the other time (now, or when a reminder fires) is not this one's to do.)
   const asked = judged.filter((each) => each.asked !== "no" && each.when === when);
   if (asked.length === 0) return { why: "they did not ask for this to be done in their name" };
   const ownRepos = new Set(own.flatMap((each) => reposIn(each)));
-  const parentRepos = new Set(more?.parent !== undefined ? reposIn(more.parent) : []);
+  const parentRepos = new Set(more?.parentRepos ?? []);
   const history = new Set(more?.candidates ?? []);
   const items = itemsOf(own, more?.handles ?? []);
   const tuples: Bound[] = [];
@@ -236,7 +237,9 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (each.via === "accepted_proposal") {
       const proposal = more?.proposal;
       if (!proposal || proposal.length === 0) return { why: "what they replied to is no proposal of the agent's bound to that message; ask them to say what they want" };
-      const keep = each.keep === undefined || each.keep === "all" ? proposal.map((item, at) => ({ item: at + 1, users: item.users, teams: item.teams })) : each.keep;
+      // Only "all", or a subset made out item by item: anything else is not plain, and nothing is done.
+      if (each.keep === undefined) return { why: "it is not plain which of the proposal they accept; ask them to say" };
+      const keep = each.keep === "all" ? proposal.map((item, at) => ({ item: at + 1, users: item.users, teams: item.teams })) : each.keep;
       for (const k of keep) {
         const item = proposal[k.item - 1];
         // Narrowed only: an item that is in the list, people of that very item, its condition as it was.
@@ -256,7 +259,7 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     if (each.people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
     if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
     // By rote, what of their words can be read so (design §2 R2): an exclusion, or one not plain, is never an allowance.
-    if (items.prs.some((p) => p.as !== "include") || items.people.some((p) => p.as !== "include")) return { why: "they leave something out, or it is not plain what they include; this can only do what is named, not all but some: ask them to say which to do" };
+    if (items.prs.some((p) => p.as !== "include") || items.people.some((p) => p.as !== "include")) return { why: "what they named cannot be read plainly (a pull request or person left out, a choice between them, or people beside more than one pull request): ask them to say it plainly, one pull request and whom for it in each part, or the open ones generally" };
     const namedPrs = [...new Set(items.prs.map((p) => p.n))];
     let prs: number[] | "all_open" = each.prs;
     if (namedPrs.length > 0) {
@@ -280,11 +283,12 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     }
     // Written as handles, they are a limit: never dropped (people: null becomes them), never left out (whom else they
     // named in plain words, the judgement keeps beside them).
+    // Written as handles, they are the limit: whom the judgement takes beyond them is not taken; none, and it is them.
     let people = each.people;
     if (named.length > 0) {
       const handles = asPeople(named);
       if (people === null) people = handles;
-      else if (!narrower(handles, people)) return { why: "someone they named is not among whom it would ask; ask them to say whom" };
+      else if (!narrower(people, handles)) return { why: "whom it would ask goes beyond the people they named; ask them to name everyone as @login, or no one" };
     }
     tuples.push({ action: "request_reviewers", repo: each.repo, prs, condition: each.condition, people, per_pr_max: cap, by });
   }
