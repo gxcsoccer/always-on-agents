@@ -18,6 +18,8 @@ const HOLD_MS = 50 * 60 * 1_000;
 const HOLD_POLL_MS = 2_000;
 const MAX_MODEL_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_PUSH_BYTES = 64 * 1024 * 1024;
+/** How large a request to open or change a pull request may be. */
+const MAX_PULL_REQUEST_BYTES = 64 * 1024;
 const ZERO = /^0+$/;
 /** Fields whose value the provider would fetch. */
 const REMOTE_KEYS = new Set(["image_url", "file_url", "server_url", "url", "file_id", "connector_id", "container"]);
@@ -205,6 +207,24 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    * git, and with none the read is anonymous: nothing is seen here that was not given to the task.
    */
   async #githubApi(request: Request, url: URL): Promise<Response> {
+    // A draft pull request opened, or its title and text changed, from the work's own branch: by the task, in the name
+    // of the person who asked, with what it is to be read here (nothing else the guest sent goes out).
+    const pull = classifyPull(url, request.method);
+    if (pull) {
+      const given = (await this.#task.repositories()).includes(pull.repo);
+      if (!given) return this.#refuse(request, url, "only the repositories this task was given can be reached on api.github.com");
+      const raw = await readBounded(request, MAX_PULL_REQUEST_BYTES);
+      if (!raw) return this.#refuse(request, url, "that request is too large");
+      let asked: unknown;
+      try {
+        asked = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        return json({ message: "the request is not JSON" }, 400);
+      }
+      if (!asked || typeof asked !== "object" || Array.isArray(asked)) return json({ message: "the request is not a JSON object" }, 400);
+      const answer = await this.#task.pullRequest(pull.repo, pull.number === undefined ? { act: "open" } : { act: "edit", number: pull.number }, asked);
+      return json(answer.body, answer.status);
+    }
     const api = classifyApi(url, request.method);
     if (!api) return this.#refuse(request, url, "only reading the repositories this task was given is allowed on api.github.com");
     // Which of the repositories it was given: the one the path names; for a search, the one its query names with repo:
@@ -474,6 +494,23 @@ export function classifyApi(url: URL, method: string): { repo: string } | { sear
   // A comparison can name the other side in another repository (owner:branch): that is a read of that one.
   if (/^\/repos\/[^/]+\/[^/]+\/compare\//i.test(path) && (path.includes(":") || /%3a/i.test(path))) return undefined;
   return { repo: `${owner}/${name}` };
+}
+
+/**
+ * Recognises the writes to GitHub's API a sandbox may ask for: opening a pull request in one repository (POST
+ * /repos/{owner}/{name}/pulls), and changing one (PATCH /repos/{owner}/{name}/pulls/{number}). Nothing else; nothing
+ * whose path is written so as to mean another place than it says, and nothing asked with a query.
+ */
+export function classifyPull(url: URL, method: string): { repo: string; number?: number } | undefined {
+  if (method !== "POST" && method !== "PATCH") return undefined;
+  const path = url.pathname;
+  if (url.search !== "" || /%/.test(path) || path.includes("//") || path.includes("\\")) return undefined;
+  const match = path.match(/^\/repos\/([\w.-]+)\/([\w.-]+)\/pulls(?:\/(\d{1,9}))?$/);
+  if (!match) return undefined;
+  const [, owner, name, number] = match;
+  if (/^\.+$/.test(owner) || /^\.+$/.test(name)) return undefined;
+  if ((method === "POST") !== (number === undefined)) return undefined;
+  return { repo: `${owner}/${name}`.toLowerCase(), ...(number !== undefined ? { number: Number(number) } : {}) };
 }
 
 /** Recognises git's smart-HTTP requests and whether they belong to a push. */

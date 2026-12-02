@@ -1,7 +1,7 @@
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { classifyApi, classifyGit, describePush, isLocalItem, parseReceivePack } from "../src/workers/sandbox/outbound";
+import { classifyApi, classifyGit, classifyPull, describePush, isLocalItem, parseReceivePack } from "../src/workers/sandbox/outbound";
 import { task } from "./helpers";
 
 /** What the proxy let through to the outside world. */
@@ -806,5 +806,44 @@ describe("what the agent sends the model for a note brought into its session", (
     expect(isLocalItem(item)).toBe(true);
     // And still nothing that names something for the provider to fetch.
     expect(isLocalItem({ type: "custom_message", content: "x" })).toBe(false);
+  });
+});
+
+describe("a draft pull request asked for over the proxy (docs/design/draft-prs.zh-CN.md)", () => {
+  it("recognises opening one and changing one, in one repository, and nothing else", () => {
+    const at = (path: string) => new URL(`https://api.github.com${path}`);
+    expect(classifyPull(at("/repos/Acme/Core/pulls"), "POST")).toEqual({ repo: "acme/core" });
+    expect(classifyPull(at("/repos/acme/core/pulls/12"), "PATCH")).toEqual({ repo: "acme/core", number: 12 });
+    // Not merging, reviewing, commenting, asking for reviewers, nor anything under another path or with a query.
+    for (const [path, method] of [["/repos/acme/core/pulls/12/merge", "PUT"], ["/repos/acme/core/pulls/12/reviews", "POST"], ["/repos/acme/core/pulls/12/requested_reviewers", "POST"], ["/repos/acme/core/pulls", "PATCH"], ["/repos/acme/core/pulls/12", "POST"], ["/repos/acme/core/issues", "POST"], ["/repos/acme/core/pulls?x=1", "POST"], ["/repos/acme/core%2fother/pulls", "POST"], ["/repos/../pulls", "POST"], ["/graphql", "POST"]] as const) {
+      expect(classifyPull(at(path), method)).toBeUndefined();
+    }
+  });
+
+  it("hands the task what was asked, read here, and answers what the task says; nothing is sent to GitHub from the proxy itself", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/core" });
+    const answer = await send("https://api.github.com/repos/acme/core/pulls", { method: "POST", headers: { "content-type": "application/json", authorization: "token guessed" }, body: JSON.stringify({ title: "Fix", body: "It fixes it.", head: "agent/t1-fix", base: "main", draft: false }) });
+    expect(answer.status).toBe(201);
+    expect(await answer.json()).toEqual({ number: 7, html_url: "https://github.com/acme/core/pull/7", draft: true });
+    expect(await recorded("pullRequest")).toEqual([{ repo: "acme/core", asked: { act: "open" }, given: { title: "Fix", body: "It fixes it.", head: "agent/t1-fix", base: "main", draft: false } }]);
+    await send("https://api.github.com/repos/acme/core/pulls/7", { method: "PATCH", body: JSON.stringify({ title: "Fix (v2)", body: "More." }) });
+    expect((await recorded("pullRequest")).at(-1)).toEqual({ repo: "acme/core", asked: { act: "edit", number: 7 }, given: { title: "Fix (v2)", body: "More." } });
+    expect(forwarded).toEqual([]);
+  });
+
+  it("is turned away for a repository the task was not given, and for what is not a JSON object", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/core" });
+    expect((await send("https://api.github.com/repos/other/thing/pulls", { method: "POST", body: "{}" })).status).toBe(403);
+    expect((await send("https://api.github.com/repos/acme/core/pulls", { method: "POST", body: "not json" })).status).toBe(400);
+    expect((await send("https://api.github.com/repos/acme/core/pulls", { method: "POST", body: "[1]" })).status).toBe(400);
+    expect(await recorded("pullRequest")).toEqual([]);
+    expect(forwarded).toEqual([]);
+  });
+
+  it("says why the task did not do it, as the task said", async () => {
+    const { send } = await proxyFor({ repository: "acme/core", pullAnswer: { status: 409, body: { message: "someone else has pushed to that pull request's branch since the work did; nothing was done" } } });
+    const answer = await send("https://api.github.com/repos/acme/core/pulls/7", { method: "PATCH", body: JSON.stringify({ title: "x", body: "y" }) });
+    expect(answer.status).toBe(409);
+    expect(await answer.json()).toEqual({ message: expect.stringContaining("someone else has pushed") });
   });
 });

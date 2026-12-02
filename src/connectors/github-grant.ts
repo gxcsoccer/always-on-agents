@@ -20,6 +20,7 @@ import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { searchOf } from "./github-search";
+import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWith, differences, draftPull, fromBranch, judge, owned, patchPull, postPull, readPull, stateOf, whyNot } from "./github-pulls";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
 import { githubTokenFor } from "./github-app";
@@ -39,6 +40,93 @@ const LIMIT_MS = 60 * 60_000;
 const KEPT_AFTER_MS = 2 * 60 * 60_000;
 const EXPIRY_MARGIN_MS = 60_000;
 const MAX_OPS = 30;
+/** How many commits of a work's branch are kept with its opening (the latest). */
+const MAX_HEADS = 50;
+/** The kinds of step of a draft pull request (see Op.kind). */
+const PULL_KINDS = new Set(["pull", "pull_edit", "pull_ready", "pull_undo"]);
+
+/**
+ * How far a step of a pull request got (the design's state machine): planned (nothing sent); maybe_sent (written down
+ * just before it is sent); confirmed or differs (read and judged); unconfirmed (sent, and not judged yet); refused
+ * (nothing written). Only the moves in TRANSITIONS are made.
+ */
+export type Log = "planned" | "maybe_sent" | "unconfirmed" | "confirmed" | "differs" | "refused" | "presumed_unwritten";
+export const TRANSITIONS: Record<Log, Log[]> = {
+  // (planned → confirmed: found already as planned, nothing sent; the step changed nothing.)
+  planned: ["maybe_sent", "refused", "confirmed"],
+  maybe_sent: ["confirmed", "differs", "unconfirmed", "refused", "presumed_unwritten"],
+  // (unconfirmed → presumed_unwritten: never confirmed, and seen as it was before past LAND_MS. Presumed by us, not said
+  // by GitHub: a write that lands later still can, and is accepted as a risk; see the design.)
+  unconfirmed: ["confirmed", "differs", "presumed_unwritten"],
+  confirmed: [],
+  differs: [],
+  refused: [],
+  presumed_unwritten: [],
+};
+/** Whether a step may go from one to the other: by the table, and nothing else. */
+export function forward(from: Log | undefined, to: Log): boolean {
+  return from === undefined || from === to || TRANSITIONS[from].includes(to);
+}
+const stageOf = (log: Log): Op["stage"] => (log === "planned" ? "asked" : log === "maybe_sent" ? "posting" : log === "unconfirmed" ? "lost" : log === "refused" || log === "presumed_unwritten" ? "failed" : "posted");
+/** Not settled: sent, or perhaps sent, and not judged yet. Nothing else is done on its line until it is (the design's invariant 6). */
+const unsettled = (op: Op) => op.log === "maybe_sent" || op.log === "unconfirmed";
+/**
+ * How long after a write was sent it may still land, where GitHub never said it took it. GitHub gives a write of a pull
+ * request no id to ask about it by, so "never landed" cannot be told from "may still land" but by time: a request is
+ * waited on for WRITE_TIMEOUT_MS, and this is well beyond it. Until then a step seen as it was before is not known yet.
+ */
+export const LAND_MS = 5 * 60_000;
+const mayStillLand = (op: Op, now = Date.now()) => !op.accepted && now < (op.sent_at ?? now) + LAND_MS;
+/** Taken back by asking (the design's invariant 3): done by this itself, judged done as planned, with a state to go back to, not taken back yet. */
+const undoable = (op: Op): boolean => (op.kind === "pull" || op.kind === "pull_edit" || op.kind === "pull_ready") && op.log === "confirmed" && op.changed === true && !op.undone && op.after !== undefined && (op.kind === "pull" || op.before !== undefined);
+/** Made under this giving of the authorisation, as this account. */
+const sameGiving = (op: Op, of: { generation: number; mark: string; account: number }) => op.generation === of.generation && op.mark === of.mark && op.account === of.account;
+/** What a line of work is known by for good: an opening that may have been sent (how a line never opens twice). Kept always, and apart from the room kept for other steps. */
+const identity = (op: Op) => op.kind === "pull" && op.log !== undefined && op.log !== "planned" && op.log !== "refused";
+/**
+ * Whether a kept one may be let go (the design's rule of keeping): its time long past; not what a line is known by; not
+ * unsettled, nor anything an unsettled one needs to be settled (what it is of, what it takes back); nor a step that can
+ * still be taken back.
+ */
+const evictable = (key: string, op: Op, now: number, needed: Set<string>) => now >= op.deadline + KEPT_AFTER_MS && !identity(op) && !unsettled(op) && !undoable(op) && !needed.has(key);
+/** A taking back: always able to begin, so not counted in the room (it is what frees it); let go once its time is long past and it is settled. */
+const undoReceipt = (op: Op) => op.kind === "pull_undo";
+/** What the unsettled ones among these need kept, to be settled. */
+const neededBy = (kept: [string, Op][]) => new Set(kept.filter(([, each]) => unsettled(each)).flatMap(([, each]) => [each.opened, each.undoes].filter((one): one is string => typeof one === "string")));
+
+/** What taking something back came to. (unconfirmed: a pull request's step was asked to be put back, and reading it back after did not show it so.) */
+export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"] };
+
+/** What a step of a draft pull request came to. */
+export type PullAnswer =
+  | { state: "done"; number: number; url: string; already?: true; check: "confirmed" | "differs" | "unconfirmed"; differs?: string[] }
+  | { state: "refused"; why: Why; number?: number; url?: string; detail?: string }
+  | { state: "unknown" | "unauthorised" | "later" | "changed" | "no_access" | "failed" | "full" | "none" | "presumed_unwritten" | "abandoned" };
+
+/** What a step of a pull request is answered, from what is written down of it (and frozen so in its receipt). */
+function pullAnswerFrom(op: Op): PullAnswer {
+  if ((op.log === "confirmed" || op.log === "differs") && op.pull) return { state: "done", number: op.pull.number, url: op.pull.url, check: op.log, ...(op.changed ? {} : { already: true as const }), ...(op.differs?.length ? { differs: op.differs } : {}) };
+  if (op.log === "presumed_unwritten") return { state: "presumed_unwritten" };
+  if (op.log === "refused" && op.ended === "abandoned") return { state: "abandoned" };
+  if (op.log === "refused") return op.ended === "refused" || op.ended === undefined ? { state: "refused", why: (op.why as Why | undefined) ?? "not_accepted", ...(op.pull ? { number: op.pull.number, url: op.pull.url } : {}), ...(op.detail ? { detail: op.detail } : {}) } : { state: op.ended === "nothing_left" ? "none" : op.ended };
+  // Taken by GitHub, by its word, and not read back yet: said so, with which it is.
+  if (op.log === "unconfirmed" && op.accepted && op.pull) return { state: "done", number: op.pull.number, url: op.pull.url, check: "unconfirmed" };
+  return { state: "unknown" };
+}
+
+/** What a taking back is answered, the same way; with what kind of step it takes back (all its saying needs). */
+function undoAnswerFrom(op: Op, kind: Op["kind"] | undefined): UndoAnswer {
+  const with_ = kind ? { kind } : {};
+  if (op.log === "confirmed") return { state: op.changed ? "undone" : "already", ...with_ };
+  if (op.log === "differs") return { state: "unconfirmed", check: "differs", ...(op.differs?.length ? { detail: op.differs.join(" and ") } : {}), ...with_ };
+  if (op.log === "presumed_unwritten") return { state: "presumed_unwritten", ...with_ };
+  if (op.log === "refused" && op.ended === "abandoned") return { state: "abandoned", ...with_ };
+  if (op.log === "refused") return op.ended === "refused" || op.ended === undefined ? { state: "refused", why: (op.why as Why | undefined) ?? "changed", ...(op.detail ? { detail: op.detail } : {}), ...with_ } : { state: op.ended === "later" ? "later" : op.ended === "full" ? "failed" : op.ended, ...with_ };
+  return { state: op.log === "unconfirmed" ? "unconfirmed" : "unknown", ...with_ };
+}
+
+/** Within the reach of whoever asks: in the conversation it was asked in (and, where that kept which part of it, that part), or anywhere where that is their own chat. */
+const inReach = (op: Op, brain: string, session: string, anywhere: boolean) => anywhere || (op.brain === brain && (op.session === undefined || op.session === session));
 const MAX_TITLE = 256;
 const MAX_BODY = 30_000;
 /** How many pages of an issue's comments are gone through to find one again. */
@@ -69,12 +157,49 @@ export interface Op {
   stage: "asked" | "posting" | "posted" | "lost" | "failed";
   why?: string;
   issue?: { number: number; url: string };
-  /** A comment, not an issue (none: an issue, as every one kept before there were comments). On which issue or pull request, by its number. */
-  kind?: "comment";
+  /**
+   * A comment, not an issue (none: an issue, as every one kept before there were comments). On which issue or pull request, by its number.
+   * Or a step of a draft pull request opened from work in their name (docs/design/draft-prs.zh-CN.md): its opening
+   * ("pull"), an update of its title and text ("pull_edit"), its marking ready ("pull_ready").
+   */
+  kind?: "comment" | "pull" | "pull_edit" | "pull_ready" | "pull_undo";
   number?: number;
   /** What it is a comment on, as the person's own token saw it just before it was sent. */
   target?: { title: string; url: string };
   comment?: { id: number; url: string };
+  /** The pull request a step is of, once it is known: by its number and link. */
+  pull?: { number: number; url: string };
+  /** An opening's: the work's branch, the base it is opened into, and every commit the work pushed there that GitHub took. */
+  branch?: string;
+  base?: string;
+  heads?: string[];
+  /** A later step's: the key of the opening it is of (whose line's mark and rule of what is ours it goes by). */
+  opened?: string;
+  /** An opening's: the line of work it is of (its mark is the line's, the same for every try). */
+  line?: string;
+  /** How far a step of a pull request got: only ever forward (see Log). */
+  log?: Log;
+  /** That this step itself changed the pull request (not found already so): only such a one is taken back. */
+  changed?: true;
+  /** A step's: the pull request as it was found just before (none for an opening), and as the step plans it to be. */
+  before?: PullState;
+  after?: PullState;
+  /** When it was sent (written down just before), and that GitHub said it took it. */
+  sent_at?: number;
+  accepted?: true;
+  /** Where it ended in nothing written: what it is answered (and, for a refusal, why: in `why`). */
+  ended?: "refused" | "changed" | "no_access" | "failed" | "later" | "none" | "full" | "nothing_left" | "abandoned";
+  /** A taking back's: what kind of step the one it takes back is (kept with its answer: what it is said to have done goes by it). */
+  target_kind?: Op["kind"];
+  /** Where it was judged to differ: in what. And where it was refused, more of why. */
+  differs?: string[];
+  detail?: string;
+  /** A taking back's: the step it takes back, chosen as it was first asked. */
+  undoes?: string;
+  /** A step of a pull request's place in the order steps were begun, here (never by the clock): the latest is taken back first. */
+  seq?: number;
+  /** The piece of work a step was asked from, where it was. */
+  task?: string;
   /** Taken back at the person's word (the issue closed, the comment deleted), and when. */
   undone?: { at: number };
   created_at: number;
@@ -403,9 +528,12 @@ export class GithubGrant extends DurableObject<Env> {
    * answered, an issue seen closed, a delete answered): GitHub answering "not found" for one is not taken for that.
    * Taken back once: asked again, it is said to be so (after the same checks).
    */
-  async undo(url: string, brain: string, session: string, anywhere: boolean): Promise<{ state: "undone" | "already" | "none" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed"; op?: Op }> {
+  async undo(url: string, brain: string, session: string, anywhere: boolean, call = ""): Promise<UndoAnswer> {
+    // A pull request's: one step at a time, chosen by the asking (see #pullUndo).
+    if (/\/pull\/\d+$/.test(url)) return this.#pullUndo(url, brain, session, anywhere, call || crypto.randomUUID());
     // Each asks within its own reach first; only then is the one change to GitHub shared.
-    const found = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].find(([, each]) => each.stage === "posted" && (each.issue?.url === url || each.comment?.url === url) && (anywhere || (each.brain === brain && each.session === session)));
+    const kept = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()];
+    const found = kept.find(([, each]) => each.stage === "posted" && !PULL_KINDS.has(each.kind ?? "") && (each.issue?.url === url || each.comment?.url === url) && (anywhere || (each.brain === brain && each.session === session)));
     if (!found) return { state: "none" };
     const [key] = found;
     const under = this.#undoing.get(key);
@@ -415,9 +543,9 @@ export class GithubGrant extends DurableObject<Env> {
     return going;
   }
 
-  #undoing = new Map<string, ReturnType<GithubGrant["undo"]>>();
+  #undoing = new Map<string, Promise<UndoAnswer>>();
 
-  async #undo(key: string): ReturnType<GithubGrant["undo"]> {
+  async #undo(key: string): Promise<UndoAnswer> {
     const op = await this.ctx.storage.get<Op>(key);
     if (!op || op.stage !== "posted") return { state: "none" };
     // Under the giving of the authorisation it was made under, as the same account: asked now, and again just before
@@ -478,6 +606,511 @@ export class GithubGrant extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Opens a draft pull request in this person's name, from a piece of work they were lent their authorisation for
+   * (docs/design/draft-prs.zh-CN.md, and the state machine of the steps of a pull request): under the very giving it
+   * was lent under, as the same account, while they may still write to the repository (still the one of that number).
+   * One line of work (`line`) opens one: each try is a record of its own (`<line>#<n>`), and once any try may have been
+   * sent the line is only ever settled and looked at again, never sent again. Done holding the line (see #onLine).
+   */
+  async pullOpen(of: { generation: number; mark: string; account: number; task: string }, line: string, what: { repo: string; repo_id: number; branch: string; base: string; title: string; text: string; head: string; brain: string; session?: string }): Promise<PullAnswer> {
+    return this.#onLine(line, { state: "unknown" }, async () => {
+      const acting = await this.#acting(of);
+      if (typeof acting === "string") return { state: acting };
+      const tries = await this.#triesOf(line);
+      // (Tried under another giving, or as another account, and not ended in nothing written: not this one's to go on with.)
+      if (tries.some(([, each]) => each.log !== "refused" && !sameGiving(each, of))) return { state: "changed" };
+      const writable = await this.#writable(acting, what.repo, what.repo_id);
+      if (writable !== "yes") return { state: writable };
+      if ((await this.#reconcile(line, acting)) !== "clear") return { state: "unknown" };
+      const settled = await this.#triesOf(line);
+      const mark = await pullMark(this.ctx.id.toString(), line);
+      const heads = [...new Set([...settled.flatMap(([, each]) => each.heads ?? []), what.head])].slice(-MAX_HEADS);
+      // Opened by this line already: that one, as it is now.
+      const opened = settled.find(([, each]) => (each.log === "confirmed" || each.log === "differs") && each.pull);
+      if (opened) {
+        const ours: Ours = { repo: what.repo, branch: what.branch, base: opened[1].base ?? what.base, heads, account: of.account, mark };
+        const now = await readPull(acting, what.repo, opened[1].pull!.number);
+        if (typeof now === "string") return { state: now === "unauthorised" ? "changed" : now };
+        const why = whyNot(now, ours);
+        return why ? { state: "refused", why, number: now.number, url: now.url } : { state: "done", number: now.number, url: now.url, already: true, check: opened[1].log === "differs" ? "differs" : "confirmed" };
+      }
+      // Nothing of this line was ever sent (each try ended in nothing written): one more try, by what is asked now.
+      const ours: Ours = { repo: what.repo, branch: what.branch, base: what.base, heads, account: of.account, mark };
+      const found = await fromBranch(acting, ours);
+      if (!found) return { state: "unknown" };
+      if (found.marked) return { state: "refused", why: owned(found.marked, ours) ?? "closed", number: found.marked.number, url: found.marked.url };
+      if (found.other) return { state: "refused", why: "taken", number: found.other.number, url: found.other.url };
+      const last = settled.at(-1);
+      const key = last?.[1].log === "planned" ? last[0] : `op:${line}#${settled.length + 1}`;
+      if (key !== last?.[0] && !(await this.#room())) return { state: "full" };
+      const now = Date.now();
+      const after: PullState = { title: what.title, body: bodyWith(what.text, mark), draft: true, state: "open", base: what.base };
+      await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull", line, repo: what.repo, repo_id: what.repo_id, private: false, title: what.title, body: what.text, branch: what.branch, base: what.base, heads, after, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain: what.brain, ...(what.session ? { session: what.session } : {}), task: of.task, v: 2 } satisfies Op);
+      await this.#write(key, of, ours, () => postPull(acting, ours, after));
+      return this.#answerOf(key);
+    });
+  }
+
+  /**
+   * Changes the title and text of the draft pull request a piece of work opened (as pullOpen, under what it was lent):
+   * only that one, and only while it is ours. `call`: this one request's own, never its words. What it was is read just
+   * before, and planned from: a change that changes nothing is done, and nothing of it is kept to take back.
+   */
+  async pullEdit(of: { generation: number; mark: string; account: number; task: string }, call: string, what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }): Promise<PullAnswer> {
+    const known = await this.#openingOf(what.repo, what.number);
+    if (!known?.[1].line) return { state: "refused", why: "mark" };
+    if (!sameGiving(known[1], of)) return { state: "changed" };
+    return this.#onLine(known[1].line, { state: "unknown" }, async () => {
+      const key = `op:${call}`;
+      const kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<PullAnswer>(call);
+      if (receipt && receipt !== "not_theirs") return receipt;
+      const acting = await this.#acting(of);
+      if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: acting };
+      if ((await this.#reconcile(known[1].line!, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: "unknown" };
+      // Asked again by the same request: what it came to, as it stands now; never written again.
+      if (kept && kept.log !== "planned") return this.#answerOf(key);
+      const opening = await this.ctx.storage.get<Op>(known[0]);
+      if (opening?.log !== "confirmed" && opening?.log !== "differs") return { state: "unknown" };
+      const ours = await this.#oursOf(known[0]);
+      if (!ours) return { state: "refused", why: "mark" };
+      return this.#change(key, kept, of, acting, ours, { kind: "pull_edit", opened: known[0], line: known[1].line, what, plan: (before) => ({ ...before, title: what.title, body: bodyWith(what.text, ours.mark) }), write: (pull, after) => patchPull(acting, what.repo, pull.number, { ...(after.title !== pull.title ? { title: after.title } : {}), ...(after.body.trimEnd() !== pull.body.trimEnd() ? { body: after.body } : {}) }) });
+    });
+  }
+
+  /**
+   * Marks ready for review a draft pull request opened in this person's name from their work, when they ask for that
+   * where they talk to the agent (`call`: that asking's own): only one opened in that same conversation (or, where it
+   * is their own chat with the agent, anywhere), under the giving it was opened under, as the same account, while it is
+   * ours and they may still write there. Asked again by the same call, it is what that call came to, as it stands now.
+   */
+  async pullReady(url: string, brain: string, session: string, anywhere: boolean, call: string): Promise<PullAnswer> {
+    // Let go long ago: its receipt, for its own conversation, before the line is held (it need not be free to say it).
+    if (!(await this.ctx.storage.get(`op:${call}`))) {
+      const receipt = await this.#receiptOf<PullAnswer>(call, { brain, session, anywhere });
+      if (receipt === "not_theirs") return { state: "none" };
+      if (receipt) return receipt;
+    }
+    const known = (await this.#steps()).find(([, each]) => identity(each) && each.pull?.url === url && inReach(each, brain, session, anywhere));
+    if (!known?.[1].line || known[1].mark === undefined || known[1].account === undefined) return { state: "none" };
+    const of = { generation: known[1].generation, mark: known[1].mark, account: known[1].account };
+    return this.#onLine(known[1].line, { state: "unknown" }, async () => {
+      const key = `op:${call}`;
+      const kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<PullAnswer>(call);
+      if (receipt && receipt !== "not_theirs") return receipt;
+      const acting = await this.#acting(of);
+      if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: acting };
+      if ((await this.#reconcile(known[1].line!, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#answerOf(key) : { state: "unknown" };
+      if (kept && kept.log !== "planned") return this.#answerOf(key);
+      const opening = await this.ctx.storage.get<Op>(known[0]);
+      if (opening?.log !== "confirmed" && opening?.log !== "differs") return { state: "none" };
+      const ours = await this.#oursOf(known[0]);
+      if (!ours) return { state: "none" };
+      return this.#change(key, kept, of, acting, ours, { kind: "pull_ready", opened: known[0], line: known[1].line, what: { repo: opening.repo, repo_id: opening.repo_id, number: opening.pull!.number, title: opening.title, text: "", brain, session }, plan: (before) => ({ ...before, draft: false }), write: (pull) => draftPull(acting, pull.node_id, false) });
+    });
+  }
+
+  /**
+   * A change of a pull request the line opened (an update, or marking it ready): read now; not done where it is not
+   * ours as the work left it (see whyNot); planned from what it is, and done only where that changes something.
+   */
+  async #change(key: string, kept: Op | undefined, of: { generation: number; mark: string; account: number }, acting: { token: string; account: number; version: string }, ours: Ours, step: { kind: "pull_edit" | "pull_ready"; opened: string; line?: string; what: { repo: string; repo_id: number; number: number; title: string; text: string; brain: string; session?: string }; plan: (before: PullState) => PullState; write: (pull: PullFacts, after: PullState) => Promise<Wrote> }): Promise<PullAnswer> {
+    const { what } = step;
+    if (!kept && !(await this.#room())) return { state: "full" };
+    const now = Date.now();
+    await this.ctx.storage.put(key, kept ?? ({ seq: await this.#nextSeq(), kind: step.kind, opened: step.opened, line: step.line, repo: what.repo, repo_id: what.repo_id, private: false, title: what.title, body: what.text, pull: (await this.ctx.storage.get<Op>(step.opened))?.pull, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: of.generation, account: of.account, mark: of.mark, brain: what.brain, ...(what.session ? { session: what.session } : {}), v: 2 } satisfies Op));
+    const writable = await this.#writable(acting, what.repo, what.repo_id);
+    if (writable !== "yes") return this.#end(key, writable === "unknown" ? "later" : writable);
+    const pull = await readPull(acting, what.repo, what.number);
+    if (typeof pull === "string") return pull === "unknown" ? { state: "unknown" } : this.#end(key, pull === "unauthorised" ? "changed" : "no_access");
+    const why = whyNot(pull, ours);
+    if (why) return this.#end(key, "refused", { why, number: pull.number, url: pull.url });
+    const before = stateOf(pull);
+    const after = step.plan(before);
+    await this.#advance(key, { before, after, pull: { number: pull.number, url: pull.url } });
+    // Already so: done, and nothing of it to take back.
+    if (differences(before, after).length === 0) return await this.#advance(key, { log: "confirmed" }), this.#answerOf(key);
+    await this.#write(key, of, ours, () => step.write(pull, after));
+    return this.#answerOf(key);
+  }
+
+  /**
+   * Takes back one step of a pull request opened in this person's name, at their asking (`call`: that asking's own),
+   * holding the line: whatever on it is not settled is settled first; then the latest step this did itself, judged done
+   * as planned, with a state to go back to, not taken back yet. That step is chosen once, as it is first asked, and kept:
+   * asked again by the same call it is that same step and what came of it, as it stands now. Done only where the pull
+   * request is still as that step left it; said taken back only where it is judged so.
+   */
+  async #pullUndo(url: string, brain: string, session: string, anywhere: boolean, call: string): Promise<UndoAnswer> {
+    // Let go long ago: its receipt, for its own conversation, before the line is held (it need not be free to say it).
+    if (!(await this.ctx.storage.get(`op:${call}`))) {
+      const receipt = await this.#receiptOf<UndoAnswer>(call, { brain, session, anywhere });
+      if (receipt === "not_theirs") return { state: "none" };
+      if (receipt) return receipt;
+    }
+    const known = (await this.#steps()).find(([, each]) => identity(each) && each.pull?.url === url && inReach(each, brain, session, anywhere));
+    if (!known?.[1].line || known[1].mark === undefined || known[1].account === undefined) return { state: "none" };
+    const line = known[1].line;
+    return this.#onLine(line, { state: "unknown" }, async () => {
+      const key = `op:${call}`;
+      let kept = await this.ctx.storage.get<Op>(key);
+      // Let go long ago: its receipt, and nothing done.
+      const receipt = kept ? undefined : await this.#receiptOf<UndoAnswer>(call);
+      if (receipt && receipt !== "not_theirs") return receipt;
+      const acting = await this.#acting({ generation: known[1].generation, mark: known[1].mark!, account: known[1].account! });
+      if (typeof acting === "string") return kept && kept.log !== "planned" ? this.#undoAnswerOf(key) : { state: acting === "later" ? "later" : "changed" };
+      if ((await this.#reconcile(line, acting)) !== "clear") return kept && kept.log !== "planned" ? this.#undoAnswerOf(key) : { state: "unknown" };
+      if (kept && kept.log !== "planned") return this.#undoAnswerOf(key);
+      const steps = await this.#steps();
+      const target = kept?.undoes ? steps.find(([each]) => each === kept!.undoes) : steps.filter(([, each]) => each.line === line && undoable(each) && inReach(each, brain, session, anywhere)).sort(([, a], [, b]) => (b.seq ?? 0) - (a.seq ?? 0) || b.created_at - a.created_at)[0];
+      if (!target) {
+        // Nothing to take back: that is this asking's answer, kept (asked again, the same; never another step chosen).
+        const now = Date.now();
+        await this.ctx.storage.put(key, { seq: await this.#nextSeq(), kind: "pull_undo", line, repo: known[1].repo, repo_id: known[1].repo_id, private: false, title: "", body: "", pull: known[1].pull, log: "refused", stage: "failed", ended: "nothing_left", created_at: now, deadline: now + LIMIT_MS, generation: known[1].generation, account: known[1].account, mark: known[1].mark, brain, session, v: 2 } satisfies Op);
+        return { state: "nothing_left" };
+      }
+      const [targetKey, step] = target;
+      if (!step.pull || !step.after || step.mark === undefined || step.account === undefined) return { state: "none", op: step };
+      const of = { generation: step.generation, mark: step.mark, account: step.account };
+      // What the step changed: the opening, the whole of it (taken back by closing it); any other, just what it changed.
+      const fields = step.kind === "pull" ? (["title", "body", "draft", "state", "base"] as const) : (differences(step.before!, step.after) as (keyof PullState)[]);
+      if (!kept) {
+        // (Not counted in the room: taking back is always able to begin, and is what frees it.)
+        await this.#room();
+        const now = Date.now();
+        kept = { seq: await this.#nextSeq(), kind: "pull_undo", undoes: targetKey, target_kind: step.kind, opened: step.kind === "pull" ? targetKey : step.opened, line, repo: step.repo, repo_id: step.repo_id, private: false, title: step.title, body: "", pull: step.pull, log: "planned", stage: "asked", created_at: now, deadline: now + LIMIT_MS, generation: step.generation, account: step.account, mark: step.mark, brain, session, v: 2 };
+        await this.ctx.storage.put(key, kept);
+      }
+      const writable = await this.#writable(acting, step.repo, step.repo_id);
+      if (writable !== "yes") return writable === "unknown" ? { state: "unknown", op: step } : (await this.#end(key, writable), this.#undoAnswerOf(key));
+      const ours = await this.#oursOf(step.kind === "pull" ? targetKey : (step.opened ?? ""));
+      if (!ours) return await this.#end(key, "none"), this.#undoAnswerOf(key);
+      const pull = await readPull(acting, step.repo, step.pull.number);
+      if (typeof pull === "string") return pull === "unknown" ? { state: "unknown", op: step } : (await this.#end(key, pull === "unauthorised" ? "changed" : "no_access"), this.#undoAnswerOf(key));
+      const mine = owned(pull, ours) ?? (pull.merged ? "merged" : undefined);
+      if (mine) return await this.#end(key, "refused", { why: mine }), this.#undoAnswerOf(key);
+      const now = stateOf(pull);
+      // As it is to be once taken back: the opening's, closed; any other's, what it changed put back, the rest as it is now.
+      const back: PullState = step.kind === "pull" ? { ...step.after, state: "closed" } : { ...now, ...Object.fromEntries(fields.map((field) => [field, step.before![field]])) };
+      // Already as it is taken back to (read only: nothing to write): that step is taken back.
+      if (differences(now, back).length === 0) {
+        await this.#advance(key, { before: now, after: back, log: "confirmed" });
+        await this.#advance(targetKey, { undone: { at: Date.now() } });
+        return this.#undoAnswerOf(key);
+      }
+      // To write, the whole of what makes it the work's as the work left it (its base, open, at a head the work pushed): any of that otherwise, not touched.
+      const why = whyNot(pull, ours);
+      if (why) return await this.#end(key, "refused", { why }), this.#undoAnswerOf(key);
+      // Nor where what the step changed is not as it left it (someone changed it since).
+      const changed = differences(now, step.after).filter((field) => (fields as readonly string[]).includes(field));
+      if (changed.length > 0) return await this.#end(key, "refused", { why: "changed", detail: changed.join(" and ") }), this.#undoAnswerOf(key);
+      await this.#advance(key, { before: now, after: back });
+      // Sent: only what is put back.
+      const put = Object.fromEntries(fields.filter((field) => field === "title" || field === "body").map((field) => [field, back[field]])) as { title?: string; body?: string };
+      await this.#write(key, of, ours, () => (step.kind === "pull" ? patchPull(acting, step.repo, pull.number, { state: "closed" }) : step.kind === "pull_edit" ? patchPull(acting, step.repo, pull.number, put) : draftPull(acting, pull.node_id, true)));
+      if ((await this.ctx.storage.get<Op>(key))?.log === "confirmed") await this.#advance(targetKey, { undone: { at: Date.now() } });
+      return this.#undoAnswerOf(key);
+    });
+  }
+
+  /**
+   * Sends one step's write, by the state machine: the authorisation checked just before (failing it, refused, nothing
+   * sent); maybe_sent written down, with when, before it is sent; then refused where GitHub turned it away outright,
+   * unconfirmed where nothing says whether it was taken, and otherwise judged by reading it back (see #judged).
+   */
+  async #write(key: string, of: { generation: number; mark: string; account: number }, ours: Ours, send: () => Promise<Wrote>): Promise<void> {
+    if (!(await this.#stillActing(of))) return void (await this.#end(key, "changed"));
+    // Claimed by this call, at once (one transaction): planned → maybe_sent, or nothing. Let go meanwhile (settled as
+    // never done), or moved on by anything else: never sent.
+    const claimed = await this.ctx.storage.transaction(async (txn) => {
+      const now = await txn.get<Op>(key);
+      if (!now || now.log !== "planned") return false;
+      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+      return true;
+    });
+    if (!claimed) return;
+    const wrote = await send();
+    if (wrote.state === "refused") return void (await this.#advance(key, { log: "refused", ended: "refused", why: wrote.why, ...(wrote.detail ? { detail: wrote.detail } : {}) }));
+    if (wrote.state === "unauthorised" || wrote.state === "no_access" || wrote.state === "failed") return void (await this.#advance(key, { log: "refused", ended: wrote.state === "unauthorised" ? "changed" : wrote.state }));
+    if (wrote.state === "unknown") return void (await this.#advance(key, { log: "unconfirmed" }));
+    await this.#advance(key, { accepted: true, ...(wrote.pull ? { pull: { number: wrote.pull.number, url: wrote.pull.url } } : {}) });
+    const op = await this.ctx.storage.get<Op>(key);
+    if (!op?.pull) return void (await this.#advance(key, { log: "unconfirmed" }));
+    const held = await this.#token();
+    if (!held || held === "later") return void (await this.#advance(key, { log: "unconfirmed" }));
+    await this.#judged(key, held, ours);
+  }
+
+  /**
+   * Settles, by reading only, every step of a line not settled yet (the design's invariant 6), oldest first: "clear"
+   * once none is left; "unknown" where one could not be settled now (nothing else is done on the line meanwhile). Each
+   * says whether it was settled by what was written down for it, never by anything worked out beside that.
+   */
+  async #reconcile(line: string, held: { token: string; account: number; version: string }): Promise<"clear" | "unknown"> {
+    const open = (await this.#steps()).filter(([, each]) => each.line === line && unsettled(each)).sort(([, a], [, b]) => (a.seq ?? 0) - (b.seq ?? 0) || a.created_at - b.created_at);
+    for (const [key] of open) {
+      const opening = await this.ctx.storage.get<Op>(key);
+      const ours = opening ? await this.#oursOf(opening.kind === "pull" ? key : (opening.opened ?? "")) : undefined;
+      if (!ours) return "unknown";
+      // An opening never heard back from: found by its mark first, then judged as any other.
+      if (opening!.kind === "pull" && !opening!.pull) {
+        const found = await fromBranch(held, ours);
+        if (!found?.marked) return "unknown";
+        await this.#advance(key, { pull: { number: found.marked.number, url: found.marked.url } });
+      }
+      if (!(await this.#judged(key, held, ours))) return "unknown";
+    }
+    return "clear";
+  }
+
+  /**
+   * Judges one step by the pull request as it is now (the one confirmation, see judge), and writes down the move that
+   * makes: confirmed (the step changed it), differs, not written (refused; only once it can no longer land), or none
+   * yet. Whether it is settled is read from what was written, after.
+   */
+  async #judged(key: string, held: { token: string; account: number }, ours: Ours): Promise<boolean> {
+    const op = await this.ctx.storage.get<Op>(key);
+    if (!op?.pull || !op.after) return false;
+    const now = await readPull(held, op.repo, op.pull.number);
+    if (typeof now === "string") {
+      if (op.log === "maybe_sent") await this.#advance(key, { log: "unconfirmed" });
+      return false;
+    }
+    const verdict = judge(now, ours, op.after, op.accepted ? undefined : op.before, mayStillLand(op));
+    if (verdict === "confirmed") await this.#advance(key, { log: "confirmed", changed: true });
+    else if (verdict === "differs") await this.#advance(key, { log: "differs", differs: differences(stateOf(now), op.after) });
+    else if (verdict === "not_written") await this.#advance(key, { log: "presumed_unwritten" });
+    else if (op.log === "maybe_sent") await this.#advance(key, { log: "unconfirmed" });
+    const settled = await this.ctx.storage.get<Op>(key);
+    // A taking back judged done: the step it takes back is taken back.
+    if (settled?.kind === "pull_undo" && settled.log === "confirmed" && settled.undoes) await this.#advance(settled.undoes, { undone: { at: Date.now() } });
+    return settled !== undefined && !unsettled(settled);
+  }
+
+  /** Ends a step in nothing written, with what it is answered. */
+  async #end(key: string, ended: NonNullable<Op["ended"]>, more: { why?: Why; detail?: string; number?: number; url?: string } = {}): Promise<PullAnswer> {
+    await this.#advance(key, { log: "refused", ended, ...(more.why ? { why: more.why } : {}), ...(more.detail ? { detail: more.detail } : {}), ...(more.number !== undefined && more.url ? { pull: { number: more.number, url: more.url } } : {}) });
+    return this.#answerOf(key);
+  }
+
+  /** What a step is answered, from what is written down of it now (asked again, the same way; never anything kept from before). */
+  async #answerOf(key: string): Promise<PullAnswer> {
+    const op = await this.ctx.storage.get<Op>(key);
+    // (Let go meanwhile: its receipt is what it came to.)
+    if (!op) {
+      const receipt = await this.#receiptOf<PullAnswer>(key.slice("op:".length));
+      return receipt && receipt !== "not_theirs" ? receipt : { state: "none" };
+    }
+    return pullAnswerFrom(op);
+  }
+
+  /** What a taking back is answered, the same way: from what is written down of it now. */
+  async #undoAnswerOf(key: string): Promise<UndoAnswer> {
+    const op = await this.ctx.storage.get<Op>(key);
+    if (!op) {
+      const receipt = await this.#receiptOf<UndoAnswer>(key.slice("op:".length));
+      return receipt && receipt !== "not_theirs" ? receipt : { state: "none" };
+    }
+    const step = op.undoes ? await this.ctx.storage.get<Op>(op.undoes) : undefined;
+    return { ...undoAnswerFrom(op, op.target_kind ?? step?.kind), ...(step ? { op: step } : {}) };
+  }
+
+  /**
+   * One step at a time on a line (the design's invariant 8): every step waits for the one before it on its line to be
+   * done, and holds the line, written down, while it is under way. One found held by a step that went away while it
+   * was under way (the object started again): the line waits until what it may have sent can no longer land.
+   */
+  async #onLine<T>(line: string, busy: T, go: () => Promise<T>): Promise<T> {
+    const before = this.#lines.get(line) ?? Promise.resolve();
+    let done!: () => void;
+    const mine = new Promise<void>((resolve) => (done = resolve));
+    const chained = before.then(() => mine);
+    this.#lines.set(line, chained);
+    try {
+      await before;
+      const key = `lease:${line}`;
+      if (await this.#leased(line)) return busy;
+      await this.ctx.storage.put(key, { until: Date.now() + LAND_MS });
+      try {
+        return await go();
+      } finally {
+        await this.ctx.storage.delete(key);
+      }
+    } finally {
+      done();
+      if (this.#lines.get(line) === chained) this.#lines.delete(line);
+    }
+  }
+
+  #lines = new Map<string, Promise<unknown>>();
+
+  /** The check made just before anything is written (the design's invariant 4): the giving it is done under still stands, as the same account. */
+  async #stillActing(of: { generation: number; mark: string; account: number }): Promise<boolean> {
+    if (!this.#stands(await this.#load(), of)) return false;
+    const held = await this.#token();
+    return Boolean(held) && held !== "later" && (held as Acting).account === of.account && this.#stands(await this.#load(), of);
+  }
+
+  /**
+   * A commit the work pushed to its branch, taken by GitHub, noted with the line's opening: the pull request at that
+   * commit is still ours (see github-pulls.ts). Only under what the work was lent.
+   */
+  async pullPushed(of: { generation: number; mark: string; account: number }, line: string, sha: string): Promise<boolean> {
+    for (const [key, op] of await this.#triesOf(line)) {
+      if (op.log === "refused" || !sameGiving(op, of) || op.heads?.includes(sha)) continue;
+      await this.ctx.storage.put(key, { ...op, heads: [...(op.heads ?? []), sha].slice(-MAX_HEADS) } satisfies Op);
+    }
+    return true;
+  }
+
+  /** The tries of one line's opening, in order. */
+  async #triesOf(line: string): Promise<[string, Op][]> {
+    const listed = [...(await this.ctx.storage.list<Op>({ prefix: `op:${line}#` })).entries()].sort(([a], [b]) => Number(a.split("#").pop()) - Number(b.split("#").pop()));
+    return listed.filter(([, each]) => each.kind === "pull");
+  }
+
+  /**
+   * Lets a kept one go. A step of a pull request leaves its receipt, under its call, for good: what it was answered,
+   * in a few dozen bytes (the design's rule of keeping), so that asked again by that call it is still that answer and
+   * nothing is done.
+   */
+  async #letGo(key: string): Promise<boolean> {
+    const first = await this.ctx.storage.get<Op>(key);
+    // (One never sent, not while its line is held: a step under way there is going on with it, and may claim it. The
+    // transaction below keeps the two apart regardless; this only lets the one under way go on.)
+    if (first?.log === "planned" && first.line && (await this.#held(first.line))) return false;
+    // (A taking back's answer reads the step it takes back: read before, outside the one transaction below.)
+    const undoKind = first?.kind === "pull_undo" ? first.target_kind : undefined;
+    return this.ctx.storage.transaction(async (txn) => {
+      let op = await txn.get<Op>(key);
+      if (!op) return false;
+      // Only what is settled leaves a receipt: one unsettled is never let go; one never sent is settled first, as never
+      // done, in this same transaction, so that it is either claimed to be sent or let go, never both.
+      if (unsettled(op)) return false;
+      if (PULL_KINDS.has(op.kind ?? "")) {
+        if (op.log === "planned") op = { ...op, log: "refused", stage: stageOf("refused"), ended: "abandoned" };
+        const answer = op.kind === "pull_undo" ? undoAnswerFrom(op, undoKind) : pullAnswerFrom(op);
+        await txn.put(`receipt:${key.slice("op:".length)}`, { kind: op.kind, answer, ...(op.brain ? { brain: op.brain } : {}), ...(op.session ? { session: op.session } : {}) });
+      }
+      await txn.delete(key);
+      return true;
+    });
+  }
+
+  /** Whether a line is held now: by a step under way here, or by a lease that has not run out (one check, everywhere). */
+  async #held(line: string): Promise<boolean> {
+    return this.#lines.has(line) || (await this.#leased(line));
+  }
+
+  /** Whether a lease on a line, written down, has not run out. */
+  async #leased(line: string): Promise<boolean> {
+    const lease = await this.ctx.storage.get<{ until: number }>(`lease:${line}`);
+    return lease !== undefined && lease.until > Date.now();
+  }
+
+  /** What a call that was let go was answered, from its receipt. */
+  async #receiptOf<T>(call: string, reach?: { brain: string; session: string; anywhere: boolean }): Promise<T | "not_theirs" | undefined> {
+    const kept = await this.ctx.storage.get<{ answer: T; brain?: string; session?: string }>(`receipt:${call}`);
+    if (!kept) return undefined;
+    // (Only for the call's own conversation: one kept for another is not this one's to say.)
+    if (reach && !reach.anywhere && kept.brain !== undefined && (kept.brain !== reach.brain || (kept.session !== undefined && kept.session !== reach.session))) return "not_theirs";
+    return kept.answer;
+  }
+
+  /** The next place in the order steps of pull requests are begun here. */
+  async #nextSeq(): Promise<number> {
+    const next = ((await this.ctx.storage.get<number>("seq")) ?? 0) + 1;
+    await this.ctx.storage.put("seq", next);
+    return next;
+  }
+
+  async #steps(): Promise<[string, Op][]> {
+    return [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()];
+  }
+
+  /** Changes a kept step, only by the table (see TRANSITIONS): a move it does not allow is not made. */
+  async #advance(key: string, more: Partial<Op>): Promise<void> {
+    const now = await this.ctx.storage.get<Op>(key);
+    if (!now) return;
+    if (more.log !== undefined && !forward(now.log, more.log)) {
+      const { log: _log, ...rest } = more;
+      more = rest;
+    }
+    const log = more.log ?? now.log;
+    await this.ctx.storage.put(key, { ...now, ...more, ...(log ? { log, stage: stageOf(log) } : {}) } satisfies Op);
+  }
+
+  /** What makes the pull request of one opening ours: from its record, with its line's mark and every commit the line pushed. */
+  async #oursOf(key: string): Promise<Ours | undefined> {
+    const op = await this.ctx.storage.get<Op>(key);
+    if (!op || op.kind !== "pull" || !op.branch || !op.base || op.account === undefined || !op.line) return undefined;
+    const heads = (await this.#triesOf(op.line)).flatMap(([, each]) => each.heads ?? []);
+    return { repo: op.repo, branch: op.branch, base: op.base, heads: [...new Set(heads)], account: op.account, mark: await pullMark(this.ctx.id.toString(), op.line) };
+  }
+
+  /** The opening of one pull request (by its repository and number) that may have been sent. */
+  async #openingOf(repo: string, number: number): Promise<[string, Op] | undefined> {
+    return (await this.#steps()).find(([, each]) => identity(each) && each.repo === repo && each.pull?.number === number);
+  }
+
+  /** The token to act with, where the giving something was lent under is the one that stands now, as the same account. */
+  async #acting(of: { generation: number; mark: string; account: number }): Promise<{ token: string; account: number; version: string } | "changed" | "later" | "unauthorised"> {
+    if (!(await this.#standsNow(of))) return "changed";
+    const held = await this.#token();
+    if (held === "later") return "later";
+    if (!held) return "unauthorised";
+    if (held.account !== of.account || !this.#stands(await this.#load(), of)) return "changed";
+    return held;
+  }
+
+  /** Whether the person may write to the repository now, and the name still means that one (by GitHub's number). */
+  async #writable(held: { token: string; version: string }, repo: string, repoId: number): Promise<"yes" | "no_access" | "changed" | "unknown"> {
+    let seen: Response;
+    try {
+      seen = await github(held.token, `/repos/${repo}`);
+    } catch {
+      return "unknown";
+    }
+    if (seen.status === 401) return await this.#refused(held.version), "changed";
+    if (await limited(seen)) return "unknown";
+    const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; permissions?: { push?: unknown } } | null) : null;
+    if (!found) return seen.status === 404 || seen.status === 403 || (seen.status >= 300 && seen.status < 400) ? "no_access" : "unknown";
+    return found.id === repoId && found.permissions?.push === true ? "yes" : "no_access";
+  }
+
+  /**
+   * Room for one more kept step (the design's rule of keeping): kept apart from what a line is known by; one is let go
+   * only by `evictable`. With none to let go, there is no room, and nothing new is begun.
+   */
+  async #room(listed?: [string, Op][]): Promise<boolean> {
+    const all = listed ?? (await this.#steps());
+    const needed = neededBy(all);
+    const now = Date.now();
+    // Steps of pull requests long settled: let go now, each leaving its receipt (so asked again it is still that answer).
+    const left: [string, Op][] = [];
+    for (const [key, each] of all) {
+      // (Counted as gone only where it was let go: one kept, though looked at, is still there.)
+      if (PULL_KINDS.has(each.kind ?? "") && evictable(key, each, now, needed) && (await this.#letGo(key))) continue;
+      left.push([key, each]);
+    }
+    const kept = left.filter(([, each]) => !identity(each) && !undoReceipt(each)).sort(([, a], [, b]) => a.created_at - b.created_at);
+    const tried = new Set<string>();
+    for (let over = kept.length - MAX_OPS + 1; over > 0; ) {
+      const oldest = kept.findIndex(([key, each]) => !tried.has(key) && evictable(key, each, now, needed));
+      if (oldest < 0) return false;
+      const [key] = kept[oldest];
+      tried.add(key);
+      if (!(await this.#letGo(key))) continue;
+      kept.splice(oldest, 1);
+      over--;
+    }
+    return true;
+  }
+
   /** Ends one not sent yet, whose request no longer waits for it (called off, ended or run out): it is never sent after this. */
   async withdraw(call: string): Promise<void> {
     const op = await this.op(call);
@@ -524,12 +1157,8 @@ export class GithubGrant extends DurableObject<Env> {
         each.body === what.body,
     );
     if (twice) return { same: twice[0].slice("op:".length) };
-    // One is dropped only once nothing can ask about it again.
-    for (let over = kept.length - MAX_OPS + 1; over > 0; over--) {
-      const oldest = kept.findIndex(([, each]) => now >= each.deadline + KEPT_AFTER_MS);
-      if (oldest < 0) return "full";
-      void this.ctx.storage.delete(kept.splice(oldest, 1)[0][0]);
-    }
+    // One is dropped only once nothing can ask about it again (see #room).
+    if (!(await this.#room(kept))) return "full";
     // (`until`: a time it was already to be done by when it was asked, which asking does not put off.)
     const deadline = Math.min(now + LIMIT_MS, until ?? Infinity);
     const op: Op = { ...what, stage: "asked", created_at: now, deadline, generation: stored.generation, brain, v: 2, ...(run !== undefined ? { run } : {}), ...(session !== undefined ? { session } : {}) };
@@ -1007,6 +1636,14 @@ async function markOf(grant: string, call: string, kind?: Op["kind"]): Promise<s
   return `<!-- always-on-agent:request:${(await hex(JSON.stringify([`github ${kind ?? "issue"}`, grant, call]))).slice(0, 32)} -->`;
 }
 
+/**
+ * What a pull request opened from one line of work carries so that it can be found again: a neutral name and a digest
+ * made from the grant and the line alone, which shows nothing in the page and says nothing of who or what made it.
+ */
+export async function pullMark(grant: string, line: string): Promise<string> {
+  return `<!-- ref:${(await hex(JSON.stringify(["github pull", grant, line]))).slice(0, 32)} -->`;
+}
+
 /** The name of the object that holds this person's grant: theirs in that tenant, under that chat app. */
 export function grantName(who: Who): Promise<string> {
   return hex(JSON.stringify(["github", who.tenant, who.chat_app_id, who.tenant_key, who.open_id]));
@@ -1402,7 +2039,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
 export const githubUndo: ConnectorTool = {
   name: "github_undo",
   description:
-    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed); anything no longer kept, or anything else, they close or delete on GitHub themselves. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
+    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted. For a draft pull request opened from their work, the latest step not yet taken back is: being marked ready (it is a draft again), a change of its title and text (put back), or its opening (it is closed); each only while it is as that step left it. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed); anything no longer kept, or anything else, they close or delete on GitHub themselves. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
   effect: "act",
   asAsker: true,
   optional: true,
@@ -1413,10 +2050,13 @@ export const githubUndo: ConnectorTool = {
 
 const NOT_RECALLED = "What GitHub already sent about it (notifications, emails, webhooks) and anything someone has already read cannot be taken back: tell them so.";
 
-async function undoAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+/**
+ * Whose grant a step in a person's name is taken from, where they ask for it: theirs, through this chat app of this
+ * organisation; where several people talk, only in a chat of the organisation's own with them still in it, asked now.
+ * An error (with what was not done) otherwise.
+ */
+async function personHere(context: ToolContext, nothing: string): Promise<{ who: Who } | { error: string }> {
   const { env, origin, scope } = context;
-  const url = String(args.url ?? "").trim();
-  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+(#issuecomment-\d+)?$/.test(url)) return { error: "give the link of the issue or comment, as it was given when it was made" };
   if (scope.kind !== "user" && scope.kind !== "chat") return { error: "this can only be done for one person, where they talk to the agent" };
   if (!setUp(env)) return { error: "acting on GitHub as a person is not set up on this deployment" };
   const app = await registry(env).feishuApp(origin.app_id ?? "");
@@ -1430,22 +2070,108 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     } catch {
       // Not known.
     }
-    if (is !== "internal") return { error: `${is === "external" ? "this chat includes people from outside the organisation" : "it could not be confirmed that this chat is the organisation's own"}, so nothing is done on GitHub in a person's name from here; nothing was taken back` };
+    if (is !== "internal") return { error: `${is === "external" ? "this chat includes people from outside the organisation" : "it could not be confirmed that this chat is the organisation's own"}, so nothing is done on GitHub in a person's name from here; ${nothing}` };
     const there = await personInChat(env, app.app_id, scope.id, who.open_id).catch(() => "unknown" as const);
-    if (there === "unknown") return { error: "it could not be found out just now whether the person is still in this chat; nothing was taken back. They can ask again in a little while" };
-    if (!there) return { error: "the person is no longer in this chat, so nothing is done here in their name; nothing was taken back" };
+    if (there === "unknown") return { error: `it could not be found out just now whether the person is still in this chat; ${nothing}. They can ask again in a little while` };
+    if (!there) return { error: `the person is no longer in this chat, so nothing is done here in their name; ${nothing}` };
   }
+  return { who };
+}
+
+async function undoAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+  const { env, scope } = context;
+  const url = String(args.url ?? "").trim();
+  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+(#issuecomment-\d+)?$/.test(url)) return { error: "give the link of the issue, comment or pull request, as it was given when it was made" };
+  const here = await personHere(context, "nothing was taken back");
+  if ("error" in here) return here;
+  const { who } = here;
   const grant = env.GITHUB_GRANTS.getByName(await grantName(who));
-  const { state, op } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user");
+  const { state, op, why, detail, check, kind } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId);
+  if (state === "nothing_left") return { error: "nothing of that pull request is left that was done from here and can be taken back (each step is taken back once, and only one that changed something and was seen done as written); nothing was changed. They can change it on GitHub themselves" };
+  // A step of a draft pull request: the latest one done from here that can be taken back, and said as what it was.
+  const stepKind = kind ?? op?.kind;
+  // (A step of a pull request whose kind is not kept with it: said as a step of the pull request, never as an issue.)
+  if ((stepKind && PULL_KINDS.has(stepKind)) || (!stepKind && /\/pull\/\d+$/.test(url) && state !== "none")) {
+    const step = !stepKind ? "its latest step done from here" : stepKind === "pull" ? "its opening (it is closed)" : stepKind === "pull_edit" ? "the last change of its title and text (they are put back as they were)" : "its marking ready for review (it is a draft again)";
+    const bare = step.replace(/ \(.*\)$/, "");
+    if (state === "undone") return { undone: true, url, note: `Of the pull request, ${step} was taken back, as the person. Asked again, the step before it is taken back, if there is one. ${NOT_RECALLED}` };
+    if (state === "already") return { undone: true, already: true, url, note: `Of the pull request, ${bare} was already as it is taken back to; nothing more was done.` };
+    if (state === "refused") return { error: `${pullWhy(why, detail)}, so ${bare} was not taken back; nothing was changed. They can change it on GitHub themselves` };
+    if (state === "abandoned") return { error: `the taking back of ${bare} was never done (it could not be gone on with at the time, and was not since); nothing was changed. They can ask again` };
+    if (state === "presumed_unwritten") return { error: `the taking back of ${bare} was never confirmed, and long after it was sent the pull request was still as before, so it is taken as not done; nothing more was changed. They can ask again, or change it on GitHub themselves` };
+    if (state === "unconfirmed") return { error: check === "differs" ? `GitHub took the taking back of ${bare}, but reading it back just after, its ${detail || "state"} was not as it was put back (someone changed it just then): it is not said to be taken back. Say so; they can look at it on GitHub` : `GitHub took the taking back of ${bare}, but it could not be read back just after to see it so: it is not said to be taken back. They can look at it on GitHub, or ask again` };
+  }
   const what = op?.kind === "comment" ? "comment" : "issue";
   if (state === "undone" || state === "already") return { undone: true, ...(state === "already" ? { already: true } : {}), url, note: `${state === "already" ? `The ${what} was already ${what === "comment" ? "deleted" : "closed"}; nothing more was done.` : `The ${what} was ${what === "comment" ? "deleted" : "closed, as not planned"}, as the person.`} ${NOT_RECALLED}` };
-  if (state === "none") return { error: `that is not one made for this person through this, in this conversation (or it is no longer kept: a limited number is, up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed), so nothing was taken back. Only what was made here for them can be; anything else they can close or delete on GitHub themselves` };
+  if (state === "none") return { error: `that is not one made for this person through this, in this conversation (or it is no longer kept: a limited number is, up to ${MAX_OPS} issues, comments and steps of pull requests asked for this person in all, the oldest finished ones cleared as room is needed), so nothing was taken back. Only what was made here for them can be; anything else they can close or delete on GitHub themselves` };
   if (state === "unknown") return { error: "it could not be confirmed that it was taken back (GitHub did not find it just now, or did not answer whole); it is not said to be done. They can ask again in a little while, or close or delete it on GitHub themselves" };
   if (state === "changed" || state === "unauthorised") return { error: "the person's GitHub authorisation is not the authorisation it was made under any more (it was given up, or given anew, perhaps as another account), so it is not taken back from here; nothing was done. They can close or delete it on GitHub themselves" };
   if (state === "no_access") return { error: "the person cannot see that repository (or change it) any more, so nothing was taken back. They can ask whoever runs it" };
   if (state === "moved") return { error: "that name no longer means the repository it was made in; nothing was taken back" };
   if (state === "later") return { error: "GitHub could not be asked just now whether the person's authorisation still stands; nothing was taken back. They can ask again in a little while" };
   return { error: "GitHub could not be asked to take it back just now; nothing is known to have changed. They can ask again in a little while" };
+}
+
+/** Why a step of a draft pull request was not done, in words: what is not as it was (see github-pulls.ts). */
+export function pullWhy(why: Why | undefined, detail?: string): string {
+  switch (why) {
+    case "author":
+      return "that pull request was opened by someone else";
+    case "mark":
+      return "that pull request was not opened from this person's work through this";
+    case "branch":
+      return "that pull request is no longer from the work's branch";
+    case "base":
+      return "the branch that pull request goes into was changed";
+    case "merged":
+      return "that pull request has been merged";
+    case "closed":
+      return "that pull request has been closed";
+    case "moved":
+      return "someone else has pushed to that pull request's branch since the work did";
+    case "taken":
+      return "another pull request is already open from that branch";
+    case "changed":
+      return `someone else has changed that pull request's ${detail || "title or text"} since`;
+    case "not_accepted":
+      return `GitHub did not accept it${detail ? ` (${detail})` : ""}`;
+    default:
+      return "that pull request is not as it was left";
+  }
+}
+
+export const githubReadyPr: ConnectorTool = {
+  name: "github_ready_pr",
+  description:
+    "Marks ready for review a draft pull request that was opened as the person who asked, from work they had done here, when they say so (\"可以 review 了\", \"转成正式 PR\"). `url` is its link, as the work gave it. Only one opened for this same person in this very conversation (anywhere, where this is their own chat with the agent), and only while it is as the work left it (nobody else has pushed to it, closed it or changed what it goes into). It can be taken back (back to a draft) with github_undo and its link.",
+  effect: "act",
+  asAsker: true,
+  optional: true,
+  shared: true,
+  parameters: { url: { type: "string" } },
+  run: readyAct,
+};
+
+async function readyAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
+  const { env, scope } = context;
+  const url = String(args.url ?? "").trim();
+  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url)) return { error: "give the link of the pull request, as the work gave it" };
+  const here = await personHere(context, "it was not marked ready");
+  if ("error" in here) return here;
+  const grant = env.GITHUB_GRANTS.getByName(await grantName(here.who));
+  const done = await grant.pullReady(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId);
+  if (done.state === "done" && done.already) return { ready: true, url, already: true, note: "It was already ready for review (someone marked it so); nothing was done, and there is nothing of this to take back." };
+  if (done.state === "done" && done.check === "confirmed") return { ready: true, url, note: "It is marked ready for review, as the person. It can be made a draft again with github_undo and its link." };
+  if (done.state === "done" && done.check === "unconfirmed") return { error: "GitHub took it, but it could not be read back just after to see it so: it is not said to be done yet. They can look at it on GitHub, or ask again in a little while" };
+  if (done.state === "done") return { error: "GitHub took it, but reading it back, it was not as it was asked to be (someone changed it just then): it is not said to be done, and it is not something to take back from here. Say so; they can look at it on GitHub" };
+  if (done.state === "refused") return { error: `${pullWhy(done.why, done.detail)}, so it was not marked ready; nothing was changed. They can mark it ready on GitHub themselves` };
+  if (done.state === "abandoned") return { error: "it was never done (it could not be gone on with at the time, and was not since); nothing was changed. They can ask again" };
+  if (done.state === "presumed_unwritten") return { error: "it was never confirmed, and long after it was sent it was still a draft, so it is taken as not done. They can ask again, or mark it ready on GitHub themselves" };
+  if (done.state === "none") return { error: "that is not a pull request opened for this person from their work in this conversation (or it is no longer kept), so nothing was done. They can mark it ready on GitHub themselves" };
+  if (done.state === "changed" || done.state === "unauthorised") return { error: "the person's GitHub authorisation is not the one it was opened under any more, so nothing is done to it from here. They can mark it ready on GitHub themselves" };
+  if (done.state === "no_access") return { error: "the person cannot write to that repository any more, so it was not marked ready" };
+  if (done.state === "full") return { error: `too much is kept for this person just now (up to ${MAX_OPS} issues, comments and steps of pull requests); it was not marked ready. They can ask again later, or mark it ready on GitHub themselves` };
+  return { error: "it could not be confirmed that it was marked ready (it could not be read back just now, or something done to it just before is not settled yet); it is not said to be done. They can ask again in a little while" };
 }
 
 export const githubDisconnect: ConnectorTool = {
@@ -1513,7 +2239,7 @@ export async function grantOffers(env: Env, event: InboundEvent): Promise<string
   const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
   if ((event.data?.direct !== true && event.data?.group !== true) || typeof appId !== "string" || !setUp(env)) return [];
   // (Reading a repository's issues and files too: see github-read.ts.)
-  return (await registry(env).feishuApp(appId)) ? ["github_read", githubCreateIssue.name, githubComment.name, githubUndo.name, githubDisconnect.name] : [];
+  return (await registry(env).feishuApp(appId)) ? ["github_read", githubCreateIssue.name, githubComment.name, githubUndo.name, githubReadyPr.name, githubDisconnect.name] : [];
 }
 
 export async function grantInvitation(env: Env, interaction: string): Promise<Invitation | null | undefined> {

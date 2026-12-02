@@ -99,7 +99,7 @@ export class FakeTask extends DurableObject {
     return { ok: true };
   }
   // --- the side the outbound proxy talks to; answers are whatever the test configured ---
-  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean }) {
+  async configure(policy: { pushTokens?: Record<string, string>; pushWithdrawn?: boolean; branch?: string; answerDelayMs?: number; answerUnheard?: boolean; forgotten?: boolean; repository?: string; verdicts?: { state: string; reason: string }[]; modelCalls?: number; ended?: boolean; running?: boolean; tokenWithdrawnAfter?: number; unlent?: boolean; lendingFails?: boolean; endsWhileLending?: boolean; noPublicToken?: boolean; others?: string[]; pullAnswer?: { status: number; body: unknown } }) {
     this.ctx.storage.kv.put("policy", policy);
   }
   #policy() {
@@ -143,6 +143,11 @@ export class FakeTask extends DurableObject {
   }
   async pushed(repo: string, attempt: string, said: "ok" | "ng" | "unknown") {
     this.#record("pushed", { repo, attempt, said });
+  }
+  /** As the real task: a pull request the agent asked for, kept to be looked at, and answered as the test says (201 with number 7 otherwise). */
+  async pullRequest(repo: string, asked: unknown, given: unknown) {
+    this.#record("pullRequest", { repo, asked, given });
+    return (this.#policy() as { pullAnswer?: { status: number; body: unknown } }).pullAnswer ?? { status: 201, body: { number: 7, html_url: `https://github.com/${repo}/pull/7`, draft: true } };
   }
   async tokenAsks() {
     return (this.ctx.storage.kv.get("token_asks") as number | undefined) ?? 0;

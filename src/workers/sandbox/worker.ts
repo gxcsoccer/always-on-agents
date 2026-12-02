@@ -2,8 +2,8 @@
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
 import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
-import { handedOver, merge, narrow, planFor, readPlan } from "./plan";
-import type { Published } from "./task";
+import { handedOver, merge, narrow, planFor, readPlan, unpublished } from "./plan";
+import type { Published, Pulled } from "./task";
 import type { Started, Worker } from "../types";
 
 /** The repositories given beside the first, each once by its name (whatever case or ending), and not the first again: one list, for starting and for going on. */
@@ -99,10 +99,11 @@ export const sandboxWorker: Worker = {
     const outside = (on: string[]) => publish.filter((each) => !on.map(repositoryNamed).includes(repositoryNamed(each)));
     let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain, publish });
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string> } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> } | undefined;
     /** What earlier work this goes on from anew had pushed, and the branch it was given in each repository: this one's too. */
     let published: Record<string, Published> | undefined;
     let branches: Record<string, string> | undefined;
+    let pulls: Record<string, Pulled> | undefined;
     let added: string[] = [];
     if (work.continue_from !== undefined) {
       // A start made again: one that was already taken answers for itself. What the earlier task
@@ -126,6 +127,7 @@ export const sandboxWorker: Worker = {
       if ("lent" in left || person) {
         published = left.published;
         branches = left.branches;
+        pulls = left.pulls;
         // Read with the asker's own authorisation (the earlier work was, or something newly asked for needs it): started
         // anew over all of them, with nothing of what was left (work so read keeps no files, and a person's lend never
         // goes with files of other work). Its preparation said so to the model. Lent nothing now (every one is one anyone
@@ -159,7 +161,7 @@ export const sandboxWorker: Worker = {
         plan = merge(readPlan(left.plan, earlier), planFor(added, [], undefined, publish));
         // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
         // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
-        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}) };
+        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}), ...(left.pulls ? { pulls: left.pulls } : {}) };
       }
     }
     // Handed over by what a timer was given to do in someone's name (RFC #228): only while that stands, only on what they
@@ -171,7 +173,7 @@ export const sandboxWorker: Worker = {
       if (beyond.length > 0) return notStarted(`whoever set this reminder did not name ${beyond.join(", ")} in setting it, so nothing is read there in their name; nothing was started`);
       const kept = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map((each) => repositoryNamed(each)).filter(Boolean) : [];
       if (kept.some((each) => !names.includes(each))) return notStarted("what that earlier piece of work left holds repositories whoever set this reminder did not name in setting it, so it is not gone on from in their name; hand this over as something new on what they named");
-      plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, source.by === "person" ? { by: "person" as const } : source])), push: false };
+      plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, unpublished(source)])) };
     }
     // What is to be read with nobody's credential lent with it, anew (not what earlier work left): only where anyone can read it now. Where that cannot
     // be found out just now, not known: started as before; where it cannot, nothing is started, and nothing more is said
@@ -193,7 +195,7 @@ export const sandboxWorker: Worker = {
     // (Its commits by the person who asked, as GitHub knows them, where their authorisation is lent to it.)
     const who = person ? await (async () => env.GITHUB_GRANTS.getByName(person.grant).status())().catch(() => undefined) : undefined;
     const author = who?.account !== undefined && who.login && who.account === person?.account ? { name: who.login, email: `${who.account}+${who.login}@users.noreply.github.com` } : undefined;
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),
