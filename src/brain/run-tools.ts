@@ -1331,7 +1331,8 @@ export class RunTools {
           if (own === "no basis") throw new Error("this request was kept from before what it rests on was kept with it, so it is not gone on with; nothing was handed over. The person can ask again");
           if (own === "later") {
             if (carried && this.#b.requests.continuationOf(run.id)?.id === key) {
-              this.#b.requests.putOff(carried.id, run.id);
+              // (A little later, not at once: nothing that is said clears it, only a moment's wait.)
+              this.#b.requests.putOff(carried.id, run.id, Date.now() + NOT_YET_RETRY_MS);
               this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
               return { waiting: true, note: "it could not be found out just now whether this can be started; it waits as it did, and is looked at again by itself" };
             }
@@ -1418,7 +1419,8 @@ export class RunTools {
           // Made again for a request that waited, and whether what it waited for still holds could not be found out
           // just now: the request goes back to waiting as it was, and is taken up again by itself. Nothing is said.
           if (!(err instanceof NotKnownYet) || !carried || this.#b.requests.continuationOf(run.id)?.id !== key) throw err;
-          this.#b.requests.putOff(carried.id, run.id);
+          // (A little later, not at once: taken up again at once, it would only be asked the same again.)
+          this.#b.requests.putOff(carried.id, run.id, Date.now() + NOT_YET_RETRY_MS);
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
           return { waiting: true, note: "it could not be found out just now whether this can be started; it waits as it did, and is looked at again by itself" };
         }

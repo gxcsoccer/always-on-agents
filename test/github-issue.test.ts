@@ -12153,9 +12153,9 @@ describe("one acting basis per request, every path through the same scenarios (R
         try {
           model.replies(...done("好"));
           await consent(linkOn(alone.cards().at(-1)), ann.account);
-          // (Not confirmed yet is not known yet: the request is kept to be tried again, so settling it does not end here.)
-          if (scenario === "unconfirmed") await Promise.race([alone.settle(), new Promise((resolve) => setTimeout(resolve, 1500))]);
-          else await alone.settle();
+          // (Not confirmed yet is not known yet: the request is put off to be tried again a little later, by its check time,
+          // not at once: settling ends, with nothing waited for in real time.)
+          await alone.settle();
         } finally {
           down = false;
           spy.mockRestore();
