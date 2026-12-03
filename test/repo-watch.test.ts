@@ -619,12 +619,15 @@ describe("handed to every chat that watches, page by page", () => {
 });
 
 describe("setting it, by someone in the chat", () => {
-  it("is an act a run that read outside text may not do, offered in a group, on a repository the person named", async () => {
+  it("is an act a run that read outside text may not do, offered in a group, on the repository the model resolves (RFC #257 §24.2)", async () => {
     expect(githubWatchRepo).toMatchObject({ effect: "act", shared: true });
     const chat = newChat();
-    const refused = await githubWatchRepo.run(context(chat, "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "acme/site", kinds: null, updates: [] });
-    expect(refused).toMatchObject({ error: expect.stringContaining("name the repository") });
-    expect(await registry().repoWatches(TENANT, chat)).toEqual([]);
+    // Not written out by them: set all the same, the chat being able to see it.
+    const set = await githubWatchRepo.run(context(chat, "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "acme/site", kinds: null, updates: [] });
+    expect(set).toMatchObject({ ok: true });
+    // Only its form is looked at here.
+    const refused = await githubWatchRepo.run(context(newChat(), "@bot 关注一下仓库的新 issue"), { action: "watch", repository: "site", kinds: null, updates: [] });
+    expect(refused).toMatchObject({ error: expect.stringContaining("owner/name") });
   });
 
   it("is refused in the same words for a private repository the chat is not linked to and for one that is not there", async () => {

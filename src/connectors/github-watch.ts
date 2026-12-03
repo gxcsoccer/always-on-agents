@@ -1033,7 +1033,9 @@ export const githubWatchRepo: ConnectorTool = {
     const name = watchedName(args.repository);
     const app = await registry(env).feishuApp(origin.app_id ?? "");
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
-    if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
+    // (Which repository is meant is the model's to resolve (RFC #257 §24.2 item 2): only its form is looked at here; whether
+    // this chat may see it, and the rest, below.)
+    if (!/^[\w.-]+\/[\w.-]+$/.test(name)) return { error: "name the repository as owner/name; nothing was set" };
     // Whether this chat may see it now comes first, for watching and stopping alike, and is the same answer every way it
     // is not shown: what is said after it (stopped or not, what reaches here, the places left) is only of one it may see.
     const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };

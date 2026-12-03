@@ -508,13 +508,6 @@ export interface ToolContext {
    */
   relied?(from: "said" | "recent", index: number): void;
   /**
-   * Whether the person may be taken to mean a repository they did not write out in what they said this time (RFC #236):
-   * one they wrote out here themselves lately, which a judgement made apart, from their own words this time alone, is
-   * sure they mean to read. What that rests on where so (kept by the Brain with the request); "later" where that cannot be confirmed just now; nothing where not: then the person is to write it out. Not given where the run acts by what a
-   * timer was given to do (that names its repositories itself).
-   */
-  history?(repo: string): Promise<{ repo: string; ref: number } | "later" | undefined>;
-  /**
    * The identity rule (RFC #257 §4.2, §24): whether the requester's identity may be used now. Every message this request
    * rests on is the requester's own (a run is one person's messages: see the Runner's batching) and each still stands as
    * it was (not taken back, not edited). "later": that cannot be told just now. Not given where the run acts by what a

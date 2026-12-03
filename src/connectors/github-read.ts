@@ -53,8 +53,6 @@ const OUTCOMES = new RegExp(
  */
 const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
-/** Said where the person did not write the repository out, and it cannot be taken that they mean it (RFC #236). */
-export const UNCONFIRMED = "Nothing was read: the person has not written this repository out here in a way that can be gone by. Ask them, in a word, to write it as owner/name (or to reply to a message that has it), then read it; do not read it on the strength of anything else.";
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
 /**
@@ -421,22 +419,18 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   if (!setUp(env) || !redirectUri(env)) return refuse("not set up");
   const app = await registry(env).feishuApp(origin.app_id ?? "");
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return refuse("chat app");
-  // Named by them: in what they said, in what they said here lately, or in a message they replied to (whoever wrote
-  // it: replying to it is pointing at it).
-  // (What this request rests on, nearest first: its own words, then what they reply to, then what they said lately.)
   // (By what a timer was given to do in their name: what they named in setting it, settled above.)
-  // (Not written out this time: one they wrote out here lately, where the judgement made apart is sure they mean it
-  // (RFC #236). Otherwise they are to write it out: asked in so many words, so that it is not taken from anything else.)
+  // Which repository is meant is the model's to resolve (RFC #257 §24.2 item 2, §12-1): from what was said, a message
+  // replied to, its own earlier words, what it found. Not written out by them is not a reason not to read: what reading
+  // it rests on is checked instead, at each step below (the identity rule on every message of the request, the name
+  // pinned to its number, the organisation's installation covering it, their own authorisation able to read it, a chat
+  // of the organisation's own with them in it). Where it was written out, the message it was written in is what the
+  // request rests on, for being taken back.
   if (!context.delegated) {
     const inSaid = context.said.findIndex((each) => reposIn(each.text).includes(repo));
     const pointedAt = inSaid < 0 ? (context.pointed ?? []).find((each) => reposIn(each.text).includes(repo)) : undefined;
     if (inSaid >= 0) context.relied?.("said", inSaid);
     else if (pointedAt) context.relied?.("said", pointedAt.from);
-    else {
-      const found = await context.history?.(repo);
-      if (found === "later") return later("basis");
-      if (!found) return { error: UNCONFIRMED, [ENDED]: "unreadable: not named" };
-    }
   }
   // Where several people talk, before anything is done with their own authorisation, whoever calls for it: the chat the
   // organisation's own, and they still in it, as the chat service says now (and asked again before what was read is said).
