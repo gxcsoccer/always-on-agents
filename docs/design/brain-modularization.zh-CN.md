@@ -4,7 +4,7 @@
 
 > **实施结果**
 >
-> - 实际拆出的文件：`store.ts`、`timers.ts`、`requests.ts`（即草案中的 `continuations.ts`）、`outbox.ts`、`revisions.ts`、`tasks.ts`、`approval.ts`（即草案中的 `approval-rules.ts`）、`run-tools.ts`、`runner.ts`。每一步一个 PR，均经 Codex 复核。第一步 #19（`requests.ts`）没有改测试，靠规整后逐行比对和当时已有的 339 个测试保证行为不变，`Requests` 的专门测试是之后补的；从 #20 起，每一步先写该部件的单元测试并确认失败，再搬代码，并用变异检查确认测试能抓住被搬动的行为。
+> - 实际拆出的文件：`store.ts`、`timers.ts`、`requests.ts`（即草案中的 `continuations.ts`）、`outbox.ts`、`revisions.ts`、`tasks.ts`、`approval.ts`（即草案中的 `approval-rules.ts`）、`run-tools.ts`、`runner.ts`。每一步一个 PR，均经复核。第一步 #19（`requests.ts`）没有改测试，靠规整后逐行比对和当时已有的 339 个测试保证行为不变，`Requests` 的专门测试是之后补的；从 #20 起，每一步先写该部件的单元测试并确认失败，再搬代码，并用变异检查确认测试能抓住被搬动的行为。
 > - 多数部件是 `new Part(store, host)`，依赖通过显式 `host` 接口传入；`Timers` 只接收 `store`，`Tasks` 另外直接接收 `Revisions`；唤醒时间由 `Timers`、`Requests`、`Outbox`、`Tasks` 实现 `Wakes.nextWakeAt(now)` 报告（4.3 的调度部分已做）。
 > - **未做**（纯搬移以外的改动，留待需要时再单独做）：4.1 的 JSON 列类型化解析（`Row` 仍是 `Record<string, any>`）；4.3 的清理声明化（`#housekeeping` 仍在 `agent.ts`）；4.4 的 `RunContext`（`outside` 集合由 `BrainAgent` 持有、各部件共用）；4.5 的 `notices.ts` 与会话 `locale`（`NOTICES` 在 `outbox.ts`，仍按最后一条消息是否含汉字判定语言）。
 > - **之后的变化（2026-11-23）**：就保存的答复追问的做法已经下线，`src/brain/follow-up.ts`、`answers` 表和 `reopen_answer` 都已删除，取代它的设计见 [follow-up-history.zh-CN.md](follow-up-history.zh-CN.md)。下文提到它们的地方，描述的是当时的情况。

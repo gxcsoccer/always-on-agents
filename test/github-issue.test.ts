@@ -7408,7 +7408,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await startOf("plan_next")).toBeUndefined();
   });
 
-  it("stops work only on a plain no from a fresh look as a stranger: not on a limit, a move, or for work already started (Codex's review of faf9f2d, 1)", async () => {
+  it("stops work only on a plain no from a fresh look as a stranger: not on a limit, a move, or for work already started (review of faf9f2d, 1)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_probe" });
     const start = (id: string) => sandboxWorker.start!(env as any, { id, brief: "看看", options: { repository: `https://github.com/${VAULT}` }, brain: scope } as never);
     world.gitAnswers.set(VAULT, () => new Response("", { status: 403, headers: { "retry-after": "60" } }));
@@ -7425,7 +7425,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await start("probe_no")).toMatchObject({ state: "refused" });
   });
 
-  it("reads, in a timer's run, with her authorisation nothing outside what she named; what anyone may read, or the chat is linked to, is read within the place as ever (RFC #236 §5, revising Codex's review of faf9f2d, 2)", async () => {
+  it("reads, in a timer's run, with her authorisation nothing outside what she named; what anyone may read, or the chat is linked to, is read within the place as ever (RFC #236 §5, revising the review of faf9f2d, 2)", async () => {
     const { group } = await member("oc_timer_bounds");
     await registry().linkChatRepo(TENANT, "oc_timer_bounds", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
     reported(PUBLIC, 3, "公开的");
@@ -7438,7 +7438,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     }
   });
 
-  it("stops borrowing when the chat service says what she set it with was recalled, as it does for a message (Codex's review of faf9f2d, 3)", async () => {
+  it("stops borrowing when the chat service says what she set it with was recalled, as it does for a message (review of faf9f2d, 3)", async () => {
     const { group } = await member("oc_timer_recall");
     model.replies([sets()], [say("")]);
     const said = await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
@@ -7451,7 +7451,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(offered(modelCalls.at(-2))).not.toContain("github_read");
   });
 
-  it("stops at use, and keeps from the chat, what was read or lent by a delegation called off meanwhile (Codex's review of faf9f2d, 4)", async () => {
+  it("stops at use, and keeps from the chat, what was read or lent by a delegation called off meanwhile (review of faf9f2d, 4)", async () => {
     const { group } = await member("oc_timer_use");
     model.replies([sets()], [say("")]);
     await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
@@ -7470,7 +7470,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await group.stub.delegationLive("no-such-task", { timer, made: 1 })).toBe(false);
   });
 
-  it("holds what work a timer handed over says, once taken in, to that delegation each time it goes out: its question and what is said of its end (Codex's review of 98ec9df, 1)", async () => {
+  it("holds what work a timer handed over says, once taken in, to that delegation each time it goes out: its question and what is said of its end (review of 98ec9df, 1)", async () => {
     const { group } = await member("oc_timer_derived_out");
     model.replies([sets()], [say("")]);
     await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
@@ -7502,7 +7502,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(String(card?.guard ?? "")).toContain(`delegation|${timer}|`);
   });
 
-  it("tells a delegation made in her own chat that what she said was recalled, and is told again where writing it down failed (Codex's review of 98ec9df, 2)", async () => {
+  it("tells a delegation made in her own chat that what she said was recalled, and is told again where writing it down failed (review of 98ec9df, 2)", async () => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
     reported(PRIVATE, 7, "第七个");
@@ -7522,7 +7522,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(offered(modelCalls.at(-2))).not.toContain("github_read");
   });
 
-  it("answers a start made again with what it was, once it was taken, though the reminder was called off since (Codex's review of 98ec9df, 3)", async () => {
+  it("answers a start made again with what it was, once it was taken, though the reminder was called off since (review of 98ec9df, 3)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_timer_replay" });
     const work = (live: boolean) => ({ id: "replayed", brief: "看看", options: { repository: `https://github.com/${PUBLIC}` }, brain: scope, delegation: { names: [PUBLIC], live } }) as never;
     expect(await sandboxWorker.start!(env as any, work(true))).toMatchObject({ state: "started" });
@@ -7531,7 +7531,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await sandboxWorker.start!(env as any, { ...(work(false) as object), id: "never_taken" } as never)).toMatchObject({ state: "refused" });
   });
 
-  it("ends the same whichever comes first, her recall or where it is told her conversation holds what was made from it; and borrows nothing until that is known (Codex's review of 468107c, 1)", async () => {
+  it("ends the same whichever comes first, her recall or where it is told her conversation holds what was made from it; and borrows nothing until that is known (review of 468107c, 1)", async () => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
     reported(PRIVATE, 7, "第七个");
@@ -7565,7 +7565,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     }
   });
 
-  it("keeps owed what the registry did not write down of a long list, and tells it the rest after (Codex's review of 468107c, 2)", async () => {
+  it("keeps owed what the registry did not write down of a long list, and tells it the rest after (review of 468107c, 2)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_long" });
     const subjects = Array.from({ length: 60 }, (_, at) => `feishu:message:om_long_${at}`);
     // (Told directly by another conversation, numbered as that one numbers its settlings.)
@@ -7622,7 +7622,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await rowsOf(stub, "SELECT value FROM meta WHERE key = 'holders_sync'")).toEqual([]);
   });
 
-  it("never loses a recall to time: a conversation first telling, long after, that it holds something made from the message is told it was taken back (Codex's review of adcd529, 1)", async () => {
+  it("never loses a recall to time: a conversation first telling, long after, that it holds something made from the message is told it was taken back (review of adcd529, 1)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_late" });
     const subject = "feishu:message:om_late_recall";
     await registry().noteRecalled(subject);
@@ -7635,7 +7635,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().syncHolders(scope, [{ subject, present: true, seq: 2 }])).toEqual({ recorded: [subject], recalled: [subject] });
   });
 
-  it("folds rows saying no longer held into floors at a start only where there are any, all or nothing; and a hold told after one is seen (Codex's reviews of ca97c8b, P3, and eb78e41)", async () => {
+  it("folds rows saying no longer held into floors at a start only where there are any, all or nothing; and a hold told after one is seen (reviews of ca97c8b, P3, and eb78e41)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_fold" });
     const subject = "feishu:message:om_fold";
     const legacy = (state: DurableObjectState, seq: number) => state.storage.sql.exec("INSERT INTO message_holders (subject, scope, present, seq, at) VALUES (?, ?, 0, ?, 1) ON CONFLICT (subject, scope) DO UPDATE SET present = 0, seq = excluded.seq", subject, scope, seq);
@@ -7673,7 +7673,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await registry().holdersOf(subject)).toEqual([scope]);
   });
 
-  it("never lets an older word that a conversation holds a message undo a newer one that it does not, however late it comes (Codex's review of adcd529, 2)", async () => {
+  it("never lets an older word that a conversation holds a message undo a newer one that it does not, however late it comes (review of adcd529, 2)", async () => {
     const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_holders_floor" });
     const subject = "feishu:message:om_floor";
     await registry().syncHolders(scope, [{ subject, present: true, seq: 10 }]);
@@ -8823,7 +8823,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(JSON.stringify(modelCalls.slice(after))).not.toContain("carried your proposal");
     });
 
-    it("the same number in two repositories: each item carried out as it was shown, by its number; proposing and carrying out at once is refused (Codex on 3a7f5d6)", async () => {
+    it("the same number in two repositories: each item carried out as it was shown, by its number; proposing and carrying out at once is refused (review on 3a7f5d6)", async () => {
       const { ann, group } = await member("oc_col_two");
       world.repos.set(PUBLIC, { ...world.repos.get(PUBLIC)!, members: [ann.account] });
       world.rpulls.set(`${PUBLIC}#5`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
@@ -8895,7 +8895,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(posts()).toHaveLength(1);
     });
 
-    it("of an ordinary message replied to, only the repositories it names reach the judgement; and what is held is that very message (Codex on 49eb073)", async () => {
+    it("of an ordinary message replied to, only the repositories it names reach the judgement; and what is held is that very message (review on 49eb073)", async () => {
       const { group } = await member("oc_col_input");
       model.replies(...done(`${PRIVATE} 的 PR 可以请 @dave 和 @eve 看看`));
       await group.says("看看那个仓库");
@@ -9335,7 +9335,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     });
   });
 
-  describe("the outside review of #247 and Codex's round on d9b1075", () => {
+  describe("the outside review of #247 and the review round on d9b1075", () => {
     const opAt = (grant: any, key: string) => runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.get<any>(key));
 
     it("asked before she authorised, it is done after, with everything it was asked with; taken back meanwhile, it is not done", async () => {
@@ -9485,7 +9485,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     });
   });
 
-  it("a reminder that only writes guards what its run says by its writing, never by a reading it was never given (Codex on a1155d4)", async () => {
+  it("a reminder that only writes guards what its run says by its writing, never by a reading it was never given (review on a1155d4)", async () => {
     const { group } = await member("oc_rv_wguard");
     const set = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
     model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
@@ -9499,7 +9499,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'delegated_reads:%'")).map((each: any) => each.value)).toEqual(["0"]);
   });
 
-  it("a taking back asked of a pull request with nothing of hers here keeps that answer, and a later request is never taken back by it (Codex on ecc69de)", async () => {
+  it("a taking back asked of a pull request with nothing of hers here keeps that answer, and a later request is never taken back by it (review on ecc69de)", async () => {
     const { ann, group } = await member("oc_rv_cold_undo");
     const grant = await ann.grant();
     const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_cold_undo" });
@@ -9550,7 +9550,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(await grant.undo("https://github.com/acme/core/pull/98", brain, "chat", false, "undo_planned", async () => "yes")).toMatchObject({ state: "none" });
   });
 
-  describe("Codex's review of 3d22f72: an answer not read is not an empty list", () => {
+  describe("Review of 3d22f72: an answer not read is not an empty list", () => {
     it("a team asked for and not in the list GitHub answered with: the receipt does not open by saying nobody was asked", async () => {
       const { group } = await member("oc_rv_listed_empty");
       world.reviewerAnswerBody = '{"requested_reviewers":[],"requested_teams":[]}';
@@ -9587,7 +9587,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
 });
 
 
-describe("the shadow log at github_read's real call sites (RFC #257 step 1, Codex's re-review of a55a1fa)", () => {
+describe("the shadow log at github_read's real call sites (RFC #257 step 1, the re-review of a55a1fa)", () => {
   const installation = "79";
   useGithubInstallation(installation);
 
