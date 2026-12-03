@@ -7,9 +7,23 @@ const MAX_DETAILED_CHECKS = 8;
 const normalSha = (value: unknown) => typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : undefined;
 const gone = (status: number) => status === 404 || status === 410;
 
-function temporary(response: Exclude<Awaited<ReturnType<Get>>, "unreachable">) {
-  if (response.status === 403 && isRecord(response.body) && /rate limit/i.test(String(response.body.message))) return true;
+type GithubResponse = Exclude<Awaited<ReturnType<Get>>, "unreachable">;
+function rateLimited(response: GithubResponse) {
+  return response.status === 429 || (response.status === 403 && isRecord(response.body) && /rate limit/i.test(String(response.body.message)));
+}
+
+function temporary(response: GithubResponse) {
+  if (rateLimited(response)) return true;
   return response.status !== 200 && response.status !== 403 && !gone(response.status);
+}
+
+// A missed Actions detail can coexist with a verified check conclusion. Unexpected responses
+// (including a rejected credential) still end the read.
+function unavailableDetails(answer: Awaited<ReturnType<Get>>) {
+  if (answer === "unreachable" || rateLimited(answer) || answer.status === 408 || answer.status >= 500) {
+    return { steps_unavailable: true, steps_retryable: true };
+  }
+  return temporary(answer) ? "unreachable" as const : { steps_unavailable: true };
 }
 
 // Treat the check author's link as data. Only numeric IDs from a GitHub Actions link for this
@@ -26,11 +40,11 @@ const partialPage = (body: JsonObject, count: number, link?: string | null) =>
 async function failedJobs(get: Get, root: string, sha: string, ids: { run: string; job?: string }) {
   const unknown = { steps_unavailable: true };
   const run = await get(root + "/actions/runs/" + ids.run);
-  if (run === "unreachable" || temporary(run)) return "unreachable" as const;
-  if (run.status !== 200 || !isRecord(run.body) || normalSha(run.body.head_sha) !== sha || String(run.body.id) !== ids.run) return unknown;
+  if (run === "unreachable" || run.status !== 200) return unavailableDetails(run);
+  if (!isRecord(run.body) || normalSha(run.body.head_sha) !== sha || String(run.body.id) !== ids.run) return unknown;
   const jobs = await get(ids.job ? root + "/actions/jobs/" + ids.job : root + "/actions/runs/" + ids.run + "/jobs?filter=latest&per_page=100");
-  if (jobs === "unreachable" || temporary(jobs)) return "unreachable" as const;
-  if (jobs.status !== 200 || !isRecord(jobs.body)) return unknown;
+  if (jobs === "unreachable" || jobs.status !== 200) return unavailableDetails(jobs);
+  if (!isRecord(jobs.body)) return unknown;
   const list: unknown = ids.job ? [jobs.body] : jobs.body.jobs;
   if (!Array.isArray(list)) return unknown;
   const failed: { name: string; failed_steps: string[] }[] = [];
@@ -82,7 +96,7 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
     }
     return answer;
   };
-  let details = 0;
+  let checksWithActionsLinks = 0;
   let partial = partialPage(page.body, page.body.check_runs.length, page.link);
   for (const check of page.body.check_runs) {
     if (!isRecord(check) || normalSha(check.head_sha) !== sha || typeof check.name !== "string" || typeof check.status !== "string" || !(check.conclusion === null || typeof check.conclusion === "string")) {
@@ -92,7 +106,8 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
     const summary = { name: check.name, status: check.status, conclusion: check.conclusion };
     if (failedConclusions.has(String(check.conclusion))) {
       const ids = actionsIds(check.details_url, repo);
-      const jobs = ids && details++ < MAX_DETAILED_CHECKS ? await failedJobs(cachedActions, root, sha, ids) : { steps_unavailable: true };
+      if (ids) checksWithActionsLinks++;
+      const jobs = ids && checksWithActionsLinks <= MAX_DETAILED_CHECKS ? await failedJobs(cachedActions, root, sha, ids) : { steps_unavailable: true };
       if (jobs === "unreachable") return jobs;
       checks.push({ ...summary, ...jobs });
     } else checks.push(summary);
@@ -103,5 +118,9 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
   if (current.status !== 200 || !isRecord(current.body) || current.body.number !== number || !isRecord(current.body.head) || normalSha(current.body.head.sha) !== sha) {
     return { error: "the PR head changed or could not be confirmed; read its CI again before reporting" };
   }
-  return { repo, number, head_sha: sha, checks, complete_check_list: !partial };
+  const skipped = checksWithActionsLinks - MAX_DETAILED_CHECKS;
+  return {
+    repo, number, head_sha: sha, checks, complete_check_list: !partial,
+    ...(skipped > 0 ? { step_details_note: `Step details are limited to the first ${MAX_DETAILED_CHECKS} failed checks with Actions links. Additional checks skipped: ${skipped}.` } : {}),
+  };
 }

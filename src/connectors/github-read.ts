@@ -351,36 +351,31 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     };
   }
   if (repository === "not_connected") return refuse("not the organisation's");
-  // (As the grant answers it: the RPC stub's own typing loses the shape of what GitHub said.)
   if (delegationOver()) return refuse("delegation over");
-  if (asked.what === "reviewers" || asked.what === "ci") {
-    const got = (await grant.readPullFacts(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["readPullFacts"]>> | "unreachable";
-    if (got === "later" || got === "unreachable") return later(`grant ${got}`);
-    if (got === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
-    if (got === "no_access" || got === "unauthorised") return refuse(got);
-    context.delegated?.used?.();
-    context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, got.account, got.mark), generation: got.generation });
-    return bounded(got.facts);
-  }
-  const done = (await grant.read(repo, repository.id, asked).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read"]>> | "unreachable";
+  const request = asked.what === "reviewers" || asked.what === "ci"
+    ? grant.readPullFacts(repo, repository.id, asked)
+    : grant.read(repo, repository.id, asked);
+  // The RPC stub loses the shape of the facts and answers returned by the grant.
+  const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
-  // (By what a timer was given to do: GitHub refusing the authorisation itself, and the grant then standing as lapsed, is
-  // the lapse it is, said as one. No access to this repository, or not reached just now, is not.)
-  if (done === "unauthorised" && context.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+  if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) {
+    if (context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+    return { ...refuse(done), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
+  }
   if (done === "no_access" || done === "unauthorised") return refuse(done);
   // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
   context.delegated?.used?.();
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
-  return bounded(shaped(repo, asked, done.answers, "person"));
+  return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
 }
 
 export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; an empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; complete_check_list covers check enumeration only. A check with steps_retryable can be read again later for missing step details. An empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. A repository anyone may read is read as anyone. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.
