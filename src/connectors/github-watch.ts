@@ -1047,6 +1047,8 @@ export const githubWatchRepo: ConnectorTool = {
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
     if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason, before?.seen ?? []);
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
+    // (The name pinned to its number for this request: RFC #257 §2.2.)
+    if (context.pin?.(name, found.id) === "mismatch") return { error: "that name now means a different repository than it did earlier in this request; nothing was set. Ask which repository is meant" };
     const id = found.id;
     if (args.action === "unwatch") {
       // By GitHub's number for what the name means now, and by nothing else (the chat may have watched it under the name it

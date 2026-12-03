@@ -8,7 +8,7 @@
  * from the systems outside it, it is handed (TasksHost).
  */
 import { standingOfMark } from "./revisions";
-import { anchorsStand, delegationOf, delegationStands, usedWell } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, markOf, toSync, usedWell } from "./delegation";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -620,6 +620,12 @@ export class Tasks implements Wakes {
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
+        // (Its own messages held while the work runs and what follows it waits, so that word of one being taken back reaches here: RFC #257 §4.3.)
+        if (then && then.tools.length > 0 && requestedBy !== null) {
+          const ids = (then.events as { said?: number[] }).said ?? [];
+          const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids) : [];
+          toSync(this.#s, rows.flatMap((each) => markOf(each)?.subject ?? []));
+        }
       });
       // (One that waits is watched from when it is let through to be started, not while it waits.)
       if (!waits) this.#watch(id, sessionKey, title, now, this.#limits().task_minutes * 60_000);

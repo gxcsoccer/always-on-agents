@@ -22,7 +22,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { collectAnchors, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -31,7 +31,7 @@ import { BrainStore, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
 import { Reminders } from "./reminders";
-import { Revisions } from "./revisions";
+import { Revisions, standingOfMark } from "./revisions";
 import { quotes } from "./approval";
 import { Tasks } from "./tasks";
 import { Marks } from "./marks";
@@ -40,7 +40,7 @@ import { Timers } from "./timers";
 import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
-import { RunTools, unheard } from "./run-tools";
+import { pinsOf, RunTools, unheard } from "./run-tools";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -253,7 +253,7 @@ export class BrainAgent extends DurableObject<Env> {
         if (record.tool !== HAND_OVER) return undefined;
         const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
         if (!session) return undefined;
-        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] };
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , ...(Object.keys(pinsOf(this.#store, `pins:${record.id}`)).length ? { pins: pinsOf(this.#store, `pins:${record.id}`) } : {}) };
         const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
         if (prepared === undefined || prepared instanceof Error) return undefined;
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
@@ -775,6 +775,12 @@ export class BrainAgent extends DurableObject<Env> {
   async aboutToSend(call: string): Promise<"go" | "held" | "withdrawn"> {
     const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
     if (kept && kept.status !== "resuming") return "withdrawn";
+    // (The last check before anything is sent for a request carried on: its own messages still as they were when it began
+    // to wait, revision and holder (RFC #257 §4.2, §24). One taken back or edited meanwhile: nothing is sent.)
+    if (kept) {
+      const frozen = JSON.parse(this.#store.meta(`frozen:${call}`) ?? "null") as { marks: Mark[]; gone?: true } | null;
+      if (frozen && (frozen.gone || frozen.marks.some((mark) => standingOfMark(this.#store, mark) !== "stands"))) return "withdrawn";
+    }
     if (kept?.person && unheard(this.#store, kept.session_key, kept.person)) return "held";
     if (!call.startsWith("then:")) return "go";
     const request = call.slice("then:".length);

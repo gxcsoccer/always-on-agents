@@ -10,7 +10,7 @@ import type { Item } from "../model/openai";
 import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
-import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, firingOf, markNow, toSync, writesStand } from "./delegation";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -237,6 +237,26 @@ export class Requests implements Wakes {
     return rows.length === ids.length && rows.every((each) => each.text !== null) ? rows : [];
   }
 
+  /**
+   * What a request that waits keeps of its own (RFC #257 §4.2, §2.2, §24): the revisions of the person's messages it
+   * rests on as they are now (`frozen:<id>`, gone by strictly, revision and holder, when it is carried on), held with the
+   * registry so that word of one being taken back or edited meanwhile reaches here; and its repositories as pinned so far
+   * (`pins:<id>`), from the run it waits from. Only its own messages: those the call said it rests on, else those it was made in.
+   */
+  #keepRequest(run: RunRow, events: { said: number[]; recent: number[]; bound?: number[] }, id: string, made?: InboxRow[]): void {
+    const own = (events.bound ?? []).filter((each) => events.said.includes(each) || events.recent.includes(each));
+    const ids = own.length > 0 ? own : made ? made.map((each) => each.id) : events.said;
+    const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
+    const marks = rows.flatMap((each) => markNow(this.#s, each) ?? []);
+    // (A message already taken back or edited past what it was: kept as gone, so that carrying it on stops.)
+    if (marks.length < rows.length) this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `frozen:${id}`, JSON.stringify({ marks, gone: true }));
+    else this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `frozen:${id}`, JSON.stringify({ marks }));
+    toSync(this.#s, marks.map((each) => each.subject));
+    const from = this.continuationOf(run.id)?.id;
+    const pins = this.#s.meta(from ? `pins:${from}` : `pins:run:${run.id}`);
+    if (pins !== undefined && from !== id) this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `pins:${id}`, pins);
+  }
+
   /** One request by its id, whatever has become of it. */
   record(id: string): Continuation | undefined {
     return this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
@@ -373,6 +393,7 @@ export class Requests implements Wakes {
       // The condition may already hold (the person used an earlier invitation a moment ago): ask.
       this.hint(now, `asked:${waiting.interaction}`);
     });
+    this.#keepRequest(run, acting.events, id, made);
     return { waiting: true, request: id, note: shows ? WAITING_NOTE : UNDER_WAY_NOTE };
   }
 

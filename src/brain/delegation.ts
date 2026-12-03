@@ -185,18 +185,20 @@ export function heldNow(store: BrainStore, subject: string): boolean {
  * request that waits, what is to follow work, and work handed over that has not ended. Held while so; let go after.
  */
 export function anchorsInUse(store: BrainStore): string[] {
+  // (The person's own messages something rests on, by their ids as kept with it: RFC #257 §4.3.)
+  const ownOf = (json: string | null) => {
+    const ids = (JSON.parse(json ?? "{}") as { said?: number[] }).said ?? [];
+    return ids.length === 0 ? [] : store.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).flatMap((each) => markOf(each)?.subject ?? []);
+  };
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (A request that waits holds what it went by: its anchors, and what a write it is to make was bound to.)
-  // (And the person's own messages a waiting request rests on, whether or not it went by a repository taken as someone's: RFC #257 §4.3.)
-  const waitingOwn = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => {
-    const ids = (JSON.parse(row.events) as { said?: number[] }).said ?? [];
-    return ids.length === 0 ? [] : store.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).flatMap((each) => markOf(each)?.subject ?? []);
-  });
+  // (And the person's own messages a waiting request rests on, as frozen when it began to wait: RFC #257 §4.3.)
+  const waitingOwn = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN continuations c ON m.key = 'frozen:' || c.id WHERE m.key LIKE 'frozen:%' AND c.status IN ('waiting', 'resuming', 'answering')").flatMap((row) => ((JSON.parse(row.value) as { marks?: Mark[] }).marks ?? []).map((mark) => mark.subject));
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)
-  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => of(row.events));
+  const following = store.rows<{ events: string }>("SELECT n.events FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).flatMap((row) => [...of(row.events), ...ownOf(row.events)]);
   // (Work handed over: for as long as it is kept, since its results may be read, and work gone on from it, until then.)
   const handed = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN tasks t ON m.key = 'task_anchors:' || t.id WHERE m.key LIKE 'task_anchors:%'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (And one being tried by a run, before it is gone by: see historyFor.)

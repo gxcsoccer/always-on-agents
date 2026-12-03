@@ -3254,6 +3254,12 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     const number = kept?.number ?? fresh?.number;
     if (!asked || number === undefined) return changed(kind);
     const recheck = async (): Promise<"yes" | "no" | "later"> => {
+      // (The identity rule again, at the last step before the change is sent: RFC #257 §4.2, §24.)
+      if (context.unsteered) {
+        const own = await context.unsteered().catch(() => "later" as const);
+        if (own === "later") return "later";
+        if (!own) return "no";
+      }
       const again = await personHere(context, none).catch(() => ({ error: "later" }));
       return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
     };
@@ -3468,6 +3474,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
     const repository = await repositoryOf(env, scope.tenant, repo);
     if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; nothing was proposed` };
     if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; nothing was proposed` };
+    if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; nothing was proposed. Ask the person which repository they mean` };
     const made = context.propose({ repo: repository.name.toLowerCase(), repo_id: repository.id, number, users, teams, condition });
     if ("error" in made) return { error: `${made.error}; nothing was proposed` };
     return { proposed: true, proposal: made.id, items: made.items, ...(made.replaced ? { replaced: made.replaced, replaced_note: `This replaced what the proposal had for ${repo}#${number} (under the other condition): ${[...made.replaced.users, ...made.replaced.teams].join(", ")}. Say so if it matters to them.` } : {}), note: `Nothing was asked yet: this is a proposal of ${made.items} pull request(s). Send it in one message: send_message with proposal "${made.id}" and a sentence of your own; the system adds the numbered list to it, so do not list it yourself. They accept it by replying to that message ("确认", "好"), or narrow it ("只要第一个").` };
@@ -3491,6 +3498,13 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   const repository = await repositoryOf(env, scope.tenant, repo);
   if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${NOTHING_ASKED}. They can ask again in a little while`, ...told("delegationUnknown") };
   if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; ${NOTHING_ASKED}` };
+  if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; ${NOTHING_ASKED}. Ask the person which repository they mean` };
+  // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
+  if (context.unsteered) {
+    const own = await context.unsteered();
+    if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${NOTHING_ASKED}. They can ask again in a little while` };
+    if (!own) return { error: `the message this request rests on was taken back or changed since; ${NOTHING_ASKED} in their name. If they still want it, they can ask again` };
+  }
   const frozen = context.resuming ? (Number.isSafeInteger(args.repo_id) ? Number(args.repo_id) : undefined) : tuple.repo_id;
   if (context.resuming && frozen === undefined) return { error: `which repository this was to be done in was not kept with it; ${NOTHING_ASKED}. They can ask again` };
   if (frozen !== undefined && frozen !== repository.id) return { error: `the repository going by ${repo} is no longer the one this was asked for; ${NOTHING_ASKED}`, ...told("repoReplaced") };
@@ -3515,6 +3529,12 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   let why: "withdrawn" | "gone" | "outside" | undefined;
   const recheck = async (): Promise<"yes" | "no" | "later"> => {
     if (context.writesStand && !context.writesStand(tuple)) return (why = "withdrawn"), "no";
+    // (The identity rule again, at the last step before the request is sent: RFC #257 §4.2, §24.)
+    if (context.unsteered) {
+      const own = await context.unsteered().catch(() => "later" as const);
+      if (own === "later") return "later";
+      if (!own) return (why = "withdrawn"), "no";
+    }
     const again = await personHere(context, NOTHING_ASKED).catch(() => ({ error: "later" }));
     if (!("error" in again)) return "yes";
     if (/just now|could not be confirmed/.test(again.error) || again.error === "later") return "later";

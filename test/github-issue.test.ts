@@ -4054,6 +4054,15 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       actor: { person: person.openId, connector: "feishu", origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ ref: 7, text: `看下 ${repo} 的测试为什么挂了` }], recent: [], ...actor },
       ...over,
     }) as Parameters<typeof lendForStart>[1];
+  it("hands no work over on a name that means another repository now than the request pinned (RFC #257 §2.2, §24)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    await authorised(ann);
+    const id = world.repos.get(PRIVATE)!.id;
+    expect(await lendForStart(env as any, about(ann, PRIVATE, {}, { pins: { [PRIVATE]: id + 1 } }))).toMatchObject({ kind: "refused", reason: expect.stringContaining("now means a different repository") });
+    expect((await lendForStart(env as any, about(ann, PRIVATE, {}, { pins: { [PRIVATE]: id } }))).kind).toBe("bound");
+  });
+
   const lent = async (person: ReturnType<typeof someone>) => {
     const prepared = await lendForStart(env as any, about(person));
     expect(prepared.kind).toBe("bound");
@@ -10446,6 +10455,76 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
 
 describe("the identity rule and a request's repositories pinned (RFC #257 step 4, §24)", () => {
   const reads = (args: Record<string, unknown>) => call("github_read", args);
+
+  /** The registry, as this conversation reaches it, its syncHolders failing while `down()` says so. */
+  const registryDown = (down: () => boolean) => {
+    const real = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    return vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const target = real(name);
+      return new Proxy(target, { get: (t, key) => (key === "syncHolders" ? async (...args: unknown[]) => { if (down()) throw new Error("registry unreachable"); return (t as any).syncHolders(...args); } : (t as any)[key]) });
+    });
+  };
+
+  it("does not read in the person's name while it cannot be confirmed that their messages are held; asked again once the registry answers, it reads", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "要等确认之后才读");
+    let down = true;
+    const spy = registryDown(() => down);
+    try {
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await alone.says(`看看 ${PRIVATE}#7 说了什么`);
+      model.replies(...done("等一下"));
+      await consent(linkOn(alone.cards().at(-1)), ann.account);
+      await alone.settle();
+      const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
+      expect(first).not.toContain("要等确认之后才读");
+      expect(first).toContain("could not be asked just now");
+    } finally {
+      down = false;
+      spy.mockRestore();
+    }
+    // The registry answers again: asked again, it reads.
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
+    await alone.says(`再看看 ${PRIVATE}#7`);
+    expect(toolOutputs()[0]).toMatchObject({ title: "要等确认之后才读" });
+  });
+
+  it("holds a waiting request's own messages whether or not they name a repository: one recalled while it waited creates nothing", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    // Her words name no repository (the model works out which): nothing anchors them, only the request's own hold.
+    model.replies([opens(PUBLIC)], [say("")]);
+    const said = await alone.says("在我们那个仓库提个 issue：重连后消息重复");
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: said, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    model.replies(...done("好"));
+    await consent(linkOn(alone.cards().at(-1)), ann.account);
+    await alone.settle();
+    expect(world.writes.filter((each) => each.repo === PUBLIC.toLowerCase() || each.repo === PUBLIC)).toHaveLength(0);
+  });
+
+  it("stops only the request whose own message was recalled: another request made in the same batch goes on", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    // Two requests in one batch, each resting on its own message.
+    await alone.stub.ingest(alone.event(`在 ${PUBLIC} 提个 issue：第一件`));
+    await alone.stub.ingest(alone.event(`在 ${PRIVATE} 提个 issue：第二件`));
+    model.replies([opens(PUBLIC, "第一件"), opens(PRIVATE, "第二件")], [say("")]);
+    await rest(alone.stub);
+    expect(toolOutputs()).toMatchObject([{ waiting: true }, { waiting: true }]);
+    // The second message is recalled while both wait.
+    await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: `om_${ann.openId}_2`, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    model.replies(...done("好"), ...done("好"));
+    await consent(linkOn(alone.cards().at(-1)), ann.account);
+    await alone.settle();
+    await alone.settle().catch(() => undefined);
+    const titles = world.writes.map((each: any) => each.body?.title ?? each.title);
+    expect(titles).toContain("第一件");
+    expect(titles).not.toContain("第二件");
+  });
 
   it("reads nothing in the person's name once the message the request rests on was recalled while it waited", async () => {
     const ann = someone();

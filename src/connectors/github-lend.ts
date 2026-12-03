@@ -275,10 +275,14 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       if (repository !== "not_connected" && !repository.private && !changes.includes(repo)) return "open" as const;
       // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
       // read it is not held up by that.)
+      // (The name pinned to its number for this request, also as work is handed over: RFC #257 §2.2.)
+      const pinned = about.actor?.pins?.[repo.toLowerCase()];
+      if (repository !== "not_connected" && pinned !== undefined && pinned !== repository.id) return "moved" as const;
       return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open[at] === "unknown" } : open[at] === "unknown" ? ("unsure" as const) : ("unreadable" as const);
     }),
   );
   if (looked.includes("later")) return refused(LATER);
+  if (looked.includes("moved")) return refused("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
   const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
   // (Every one anyone may read after all: as ever.)
   if (looked.every((each) => each === "open")) return ORDINARY;

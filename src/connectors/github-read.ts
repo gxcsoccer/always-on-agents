@@ -251,7 +251,7 @@ export function canonicalPath(given: unknown): string | undefined {
  * answer for a read here, a reminder being set, and work being handed over.
  */
 export type ReadingIdentity =
-  | { kind: "public"; repository: Awaited<ReturnType<typeof repositoryOf>> }
+  | { kind: "public"; repository: Awaited<ReturnType<typeof repositoryOf>>; /** GitHub's number for it, as a stranger's look found it, where it is no installation's. */ id?: number }
   | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number } }
   | { kind: "chat-elsewhere"; repository: Awaited<ReturnType<typeof repositoryOf>> }
   | { kind: "personal"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown"> }
@@ -261,6 +261,7 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
   // (Looked up with what only reads, where there is such a thing: reading does not rest on being let write.)
   const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write").catch(() => "unknown" as const);
   if (repository === "unknown") return { kind: "undetermined", step: "repository" };
+  let probedId: number | undefined;
   // One anyone may read: read as anyone, whoever asks, wherever.
   const open =
     repository !== "not_connected"
@@ -269,11 +270,15 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
           const probe = await readWith(undefined, [`/repos/${repo}`]);
           if (probe === "unreachable") return "later" as const;
           const [answer] = probe;
-          if (answer.status === 200) return (answer.body as { private?: unknown } | null)?.private === false;
+          if (answer.status === 200) {
+            const body = answer.body as { private?: unknown; id?: unknown } | null;
+            if (typeof body?.id === "number") probedId = body.id;
+            return body?.private === false;
+          }
           return answer.status === 404 || answer.status === 401 ? false : ("later" as const);
         })();
   if (open === "later") return { kind: "undetermined", step: "public probe" };
-  if (open) return { kind: "public", repository };
+  if (open) return { kind: "public", repository, ...(probedId !== undefined ? { id: probedId } : {}) };
   // Not public. A chat set up for it reads under that very link, and only where it stands; only one with no link at all goes on to the person's own.
   if (scope.kind === "chat" && repository !== "not_connected") {
     const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
@@ -316,7 +321,9 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const identity = await readingIdentity(env, scope, repo);
   if (identity.kind === "undetermined") return later(identity.step);
   // (The name pinned to its number for this request: the same name meaning another repository than earlier in it is not gone on with.)
-  const pinned = typeof identity.repository === "object" ? context.pin?.(repo, identity.repository.id) : undefined;
+  // (Of one no installation covers, by the number a stranger's look found: a public read too goes by the one repository.)
+  const pinId = typeof identity.repository === "object" ? identity.repository.id : identity.kind === "public" ? identity.id : undefined;
+  const pinned = pinId !== undefined ? context.pin?.(repo, pinId) : undefined;
   if (pinned === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
   if (identity.kind === "public") {
     if (reminderOver()) return refuse("delegation over");
@@ -403,12 +410,6 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (now === "gone") return { error: "the person is no longer in this chat, so nothing is read here with their own authorisation; nothing was read" };
   }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
-  // The identity rule (§4.2): with the person's own authorisation only while every message this rests on is theirs and still stands.
-  if (context.unsteered) {
-    const own = await context.unsteered();
-    if (own === "later") return later("identity");
-    if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
-  }
   const name = await grantName(who);
   const grant = env.GITHUB_GRANTS.getByName(name);
   // Whether they have authorised is asked of every such name alike, before anything of which repository it is: so
@@ -437,6 +438,13 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   }
   if (repository === "not_connected") return refuse("not the organisation's");
   if (delegationOver()) return refuse("delegation over");
+  // The identity rule (§4.2), at the last step before the read itself: with the person's own authorisation only while
+  // every message this request rests on is theirs and still stands (after every wait above).
+  if (context.unsteered) {
+    const own = await context.unsteered();
+    if (own === "later") return later("identity");
+    if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
+  }
   const request = asked.what === "reviewers" || asked.what === "ci"
     ? grant.readPullFacts(repo, repository.id, asked)
     : grant.read(repo, repository.id, asked);

@@ -35,6 +35,8 @@ export interface Actor {
   anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
   delegated?: { names: string[]; timer: string; made: number };
+  /** The request's repositories as pinned so far, by name to number (RFC #257 §2.2): work handed over goes by the same ones. */
+  pins?: Record<string, number>;
 }
 
 /**
