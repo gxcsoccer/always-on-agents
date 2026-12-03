@@ -1118,7 +1118,7 @@ export class GithubGrant extends DurableObject<Env> {
    * for the same pull request is turned down. `recheck`: what the caller checks again just before anything is sent
    * (§2 I3a): the place, the person there, and what a timer was given to do; "later" leaves it to be gone on with.
    */
-  async requestReviewers(call: string, batch: string, what: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer"; brain: string; session?: string; place?: string; timer?: string }, recheck: () => Promise<"yes" | "no" | "later">): Promise<ReviewersAnswer> {
+  async requestReviewers(call: string, batch: string, what: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer"; brain: string; session?: string; place?: string; timer?: string; /** The one account it may be done as (a reminder's, as set). */ account?: number }, recheck: () => Promise<"yes" | "no" | "later">): Promise<ReviewersAnswer> {
     const key = `op:${call}`;
     let kept = await this.ctx.storage.get<Op>(key);
     if (!kept) {
@@ -1134,6 +1134,8 @@ export class GithubGrant extends DurableObject<Env> {
         await this.ctx.storage.put("grant", stored);
       }
       const of = { generation: stored.generation, mark: stored.grant.mark, account: stored.grant.account };
+      // (A reminder's: as the account it was set with, and no other; a new giving of the same account serves.)
+      if (what.account !== undefined && of.account !== what.account) return { state: "changed" };
       // Room (its own, apart from issues, comments and steps of drafts), and the batch, and the record: in one step.
       await this.#reviewersRoom();
       const now = Date.now();
@@ -3655,6 +3657,8 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   // The repository: one this organisation connected, checked with its own credentials before anything waits, its GitHub id
   // frozen with what is kept and compared again as it goes on (design §2 R5). A name that now goes to another repository
   // than the one bound (or one kept before ids were): nothing.
+  // (A reminder's, kept before what it does was kept with the account it is done as: not done; set again.)
+  if (context.delegated && tuple.repo_id !== undefined && tuple.basis === undefined) return { error: `this reminder was set before it kept which account of whoever set it it asks as; ${NOTHING_ASKED}. Whoever set it can set it again`, ...told("timerWritesUnbound") };
   if (context.delegated && tuple.repo_id === undefined) return { error: `this reminder was set before it kept which repository it asks in; ${NOTHING_ASKED}. Whoever set it can set it again`, ...told("timerWritesAgain") };
   const repository = await repositoryOf(env, scope.tenant, repo);
   if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${NOTHING_ASKED}. They can ask again in a little while`, ...told("delegationUnknown") };
@@ -3703,7 +3707,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
     why = /outside the organisation/.test(again.error) ? "outside" : "gone";
     return "no";
   };
-  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams: teams.map((each) => each.split("/")[1]!), condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}), ...(context.place ? { place: context.place } : {}), ...(context.delegated ? { timer: context.delegated.timer } : {}) }, recheck)) as ReviewersAnswer;
+  const answer = (await grant.requestReviewers(context.callId, context.batch ?? context.callId, { repo, repo_id: repository.id, number, users, teams: teams.map((each) => each.split("/")[1]!), condition, brain: scopeName(scope), ...(context.sessionKey ? { session: context.sessionKey } : {}), ...(context.place ? { place: context.place } : {}), ...(context.delegated ? { timer: context.delegated.timer } : {}), ...(context.delegated && tuple.basis ? { account: tuple.basis.account } : {}) }, recheck)) as ReviewersAnswer;
   const said = reviewersSaid(answer, repository.name, number);
   // (GitHub no longer taking the authorisation of whoever set the reminder: the lapse it is, said as one.)
   if (context.delegated && (answer.state === "changed" || answer.state === "unauthorised") && (await grant.standing().catch(() => undefined))?.authorised === false) return { ...said, lapsed: "authorisation" };

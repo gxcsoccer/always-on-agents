@@ -4123,14 +4123,15 @@ describe("reminding people where several talk", () => {
     const keptWith = async (id: string) => (await rowsOf(here.stub, "SELECT t.requested_by, a.asked FROM tasks t LEFT JOIN task_asked a ON a.task_id = t.id WHERE t.id = ?", id))[0];
 
     // She asks; a timer is set; when it fires, the work is handed over; when that ends, she is told.
-    model.replies([call("set_timer", { delay_seconds: 60, note: "到点去查", repeat_every_seconds: null, stop_after_reminding: null })], [say("")]);
-    await here.says("一分钟后查一下构建，查完提醒我");
+    // (Set to read the repository the work is on: a reminder hands over work only on what it was set to read, RFC #257 §24.5.)
+    model.replies([call("set_timer", { delay_seconds: 60, note: "到点去查", repeat_every_seconds: null, stop_after_reminding: null, reads: [PUBLIC] })], [say("")]);
+    await here.says(`一分钟后查一下 ${PUBLIC} 的构建，查完提醒我`);
     model.replies([handOver("到点查")], [say("")]);
     await rowsOf(here.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(here.stub);
     const later = toolOutputs()[0].work_id as string;
-    // Nobody wrote in the run that handed it over: it is credited to nobody, as before, and who is told at its end is kept all the same.
-    expect(await keptWith(later)).toMatchObject({ requested_by: null });
+    // Handed over by what the timer was given to do in her name: credited to her, whom it acts for, and who is told at its end is kept.
+    expect(await keptWith(later)).toMatchObject({ requested_by: ann.openId });
     expect(JSON.parse((await keptWith(later)).asked)).toMatchObject({ by: ann.openId });
     model.replies([call("send_message", { text: "到点查完了。", notify: [ann.openId] })], [say("")]);
     await here.stub.taskEvent(later, 1, "result", { text: "构建通过。" });
@@ -8414,6 +8415,35 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'reminder_pause:%'")).toEqual([]);
     });
 
+    it("a reminder kept with nothing of what it reads reads nothing, and hands over no work on any repository either", async () => {
+      const { group } = await member("oc_rem_null");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([sets("看", 86_400, [PUBLIC])], [say("")]);
+      await group.says(`每天帮我盯着 ${PUBLIC}`);
+      await rowsOf(group.stub, "UPDATE timers SET delegation = NULL");
+      model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], ...done("没法看"));
+      await fire(group.stub);
+      expect(offered(modelCalls.at(-2))).not.toContain("github_read");
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toContain("这次未能读取，工作没有开始");
+      expect(await rowsOf(group.stub, "SELECT id FROM tasks")).toEqual([]);
+    });
+
+    it("what a firing read by an item goes out only while that item stands as granted: paused before it is sent, it is not sent", async () => {
+      const { group } = await member("oc_rem_send");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      const timer = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], [call("send_message", { text: "有一条：第七个" })], [say("")]);
+      await fire(group.stub);
+      // Paused meanwhile (a difference found by another use, say): what was read by it goes no further.
+      await rowsOf(group.stub, "INSERT INTO meta (key, value) VALUES (?, '{}')", `reminder_pause:${timer}:${PRIVATE}`);
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect(group.heard().join("\n")).not.toContain("第七个");
+    });
+
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {
       const { group } = await member("oc_rem_off");
       model.replies([sets("看一次", null, [VAULT])], [say("")]);
@@ -10066,6 +10096,37 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     expect(offered(modelCalls.at(-2))).not.toContain("github_create_issue");
     expect(posts()).toHaveLength(1);
     expect(group.heard().some((each) => each.includes("已用设置人的 GitHub 授权") && each.includes("@bob"))).toBe(true);
+  });
+
+  it("a timer's write is done as the account it was set with: a new giving of the same account does it; another account, or one kept without its account, asks nothing (RFC #257 §24.5)", async () => {
+    const { ann, group } = await member("oc_rv_timer_account");
+    const sets = (acts: unknown[]) => call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts });
+    model.replies([sets([{ action: "request_reviewers", repo: PRIVATE }])], writesJudged({ when: "when_it_fires" }), [say("")]);
+    await group.says(`每天给 ${PRIVATE} 的 PR 安排 reviewer`);
+    const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation);
+    expect(d.writes[0].basis).toMatchObject({ kind: "personal", account: ann.account });
+    const grant = await ann.grant();
+    const regive = (change: (kept: any) => any) => runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.put("grant", change(await state.storage.get<any>("grant"))));
+    const firing = async (reply: string) => {
+      model.replies([requests({ reviewers: ["bob"] })], ...done(reply));
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+      await rest(group.stub);
+    };
+    // A new giving of the same account: done.
+    await regive((kept) => ({ ...kept, generation: kept.generation + 1, grant: { ...kept.grant, mark: "given-anew" } }));
+    await firing("安排好了");
+    expect(posts()).toHaveLength(1);
+    // Another account: nothing.
+    world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    await regive((kept) => ({ ...kept, grant: { ...kept.grant, account: ann.account + 1000, mark: "another" } }));
+    await firing("没做");
+    expect(posts()).toHaveLength(1);
+    // Kept as before what it does was kept with its account: nothing, and set again, said once.
+    await regive((kept) => ({ ...kept, grant: { ...kept.grant, account: ann.account } }));
+    await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.writes[0].basis')");
+    await firing("没做");
+    expect(posts()).toHaveLength(1);
+    expect(group.heard().some((each) => each.includes("没有记下用设置人的哪个账号"))).toBe(true);
   });
 
   it("a timer's write goes by the repository it was set for: another by that name, or one kept without its id, asks nothing, and says so once (§5.8, §5.20)", async () => {

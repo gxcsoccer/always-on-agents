@@ -501,6 +501,21 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
 }
 
 /**
+ * The setter's own authorisation as able to read a repository now (sees), for a reminder's write to be done with
+ * (RFC #257 §24.5): its account, generation and mark. "later": not to be found out just now; "no": not able to.
+ */
+export async function personalProof(env: Env, scope: Scope, origin: Record<string, string>, setter: string, repo: string, repoId: number): Promise<Extract<GrantBasis, { kind: "personal" }> | "later" | "no"> {
+  const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
+  if (app === "unreachable") return "later";
+  if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return "no";
+  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter }));
+  const sees = await grant.sees(repo, repoId).catch(() => "unreachable" as const);
+  if (sees === "later" || sees === "unreachable") return "later";
+  if (typeof sees !== "object") return "no";
+  return { kind: "personal", account: sees.account, generation: sees.generation, mark: sees.mark };
+}
+
+/**
  * Whether what a notice of a reminder's item would show (the repository's name and number, and the account) may still be
  * shown where it was set (RFC #257 §4.5): the item as it would be granted now is the very one shown, by its own identity
  * (anyone may still read it; the chat's link to it still stands as it was; the setter can still read it with the same

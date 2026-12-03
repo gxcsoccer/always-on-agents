@@ -13,7 +13,7 @@ import { type Anchor, type Bound, type Judgement, type ProposalItem, bindWrites,
 import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
-import { readingIdentity, reminderGrant } from "../connectors/github-read";
+import { personalProof, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { answered, openHere, ask as askConfirm, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
@@ -676,7 +676,12 @@ export class RunTools {
         const repository = await repositoryOf(this.#b.env, this.#s.scope().tenant, act.repo);
         if (repository === "unknown") return { writesLater: true };
         if (repository === "not_connected") return { writesWhy: `${act.repo} is not a repository this organisation has connected here` };
-        for (const each of bound) writes.push({ ...each, repo_id: each.repo_id ?? repository.id, marks: got.marks });
+        // And the setter's own authorisation it is done with, proved able to read it now: what every time it is done is
+        // compared with (the same account; another, and it is not done) (RFC #257 §24.5).
+        const basis = await personalProof(this.#b.env, this.#s.scope(), acting.origin, acting.person, act.repo, repository.id).catch(() => "later" as const);
+        if (basis === "later") return { writesLater: true };
+        if (basis === "no") return { writesWhy: `${act.repo} cannot be read with their own GitHub authorisation now` };
+        for (const each of bound) writes.push({ ...each, repo_id: each.repo_id ?? repository.id, basis, marks: got.marks });
       }
       return { writes };
     };
@@ -1410,6 +1415,13 @@ export class RunTools {
             }
           : undefined;
         let started: { task_id: string; status: string; note?: string; attached?: string[] } | { waiting: Omit<Waiting["waiting"], "request"> };
+        // A reminder's firing that acts for nobody (kept with nothing it reads; RFC #257 §24.5): no work on any repository
+        // is handed over from it, not even one anyone may read; said as one it could not read is.
+        const firing = firingOf(this.#b.requests.basis(run.id));
+        if (firing && !acting && !delegationOf(this.#s, firing) && (reposOf(own).length > 0 || continueFrom !== null)) {
+          sayOnScope(this.#s, this.#b.outbox, run.session_id, firing, "timerNoScope");
+          throw new Error("这次未能读取，工作没有开始。(This reminder was set without saying which repository it reads, so it reads none in anyone's name, and no work on one is handed over from it; to read one it has to be set again, writing it out. The system has said so where it was set: do not repeat it.)");
+        }
         try {
           started = (await (carried && acting && stillWaited
             ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, acting.person, stillWaited, attach)
