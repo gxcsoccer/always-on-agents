@@ -307,16 +307,20 @@ export function WorkPage({
               value,
             }))}
           />
-          <div className="narrow-work-status">
-            <WorkStatus work={work} variant="badge" />
+          <div className="work-context">
+            {work.state === "已完成" ? (
+              <small className="completed-caption">已完成</small>
+            ) : (
+              <div className="narrow-work-status">
+                <WorkStatus work={work} variant="badge" />
+              </div>
+            )}
+            <small className="work-meta">
+              <WorkbenchIcon name="person" />
+              {[work.author, work.place, work.worker, work.repository].filter(Boolean).join(" · ")}
+              <span title={work.id}>#{work.id.slice(0, 8)}</span>
+            </small>
           </div>
-          <small className="work-meta">
-            <WorkbenchIcon name="person" />
-            {[work.author, work.place, work.worker, work.repository]
-              .filter(Boolean)
-              .join(" · ")}{" "}
-            <span title={work.id}>#{work.id.slice(0, 8)}</span>
-          </small>
         </div>
       </header>
       <Tabs.Content
@@ -342,7 +346,7 @@ export function WorkPage({
                 </small>
                 <p>{work.request}</p>
               </div>
-              <WorkTimeline compact={compact} steps={work.steps} active={pos} select={inspect} />
+              <WorkTimeline steps={work.steps} active={pos} select={inspect} />
             </div>
             {work.decision && (
               <Decision key={work.decision.id} decision={work.decision} submit={submit} />

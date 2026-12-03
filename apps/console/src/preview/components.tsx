@@ -8,6 +8,7 @@ import "../components/components.css";
 import "./preview.css";
 import { OverflowTitle } from "../components/OverflowTitle";
 import { Composer } from "../components/Composer";
+import { SidebarToggle } from "../components/SidebarToggle";
 import { IconButton } from "../components/IconButton";
 import { SectionTabs } from "../components/SectionTabs";
 import { TraceView } from "../components/TraceView";
@@ -77,7 +78,7 @@ function ShellExample() {
     );
   return (
     <div className={"preview-shell" + (compact ? " collapsed" : "")}>
-      <aside data-compact={compact} aria-label="示例导航">
+      <aside id="preview-sidebar" data-compact={compact} aria-label="示例导航">
         <WorkspaceSidebar
           viewer={demoViewer}
           agent={agent}
@@ -94,17 +95,11 @@ function ShellExample() {
           title={title}
           context={agent?.name}
           navigation={
-            <IconButton
-              label={compact ? "展开侧栏" : "收起侧栏"}
-              aria-expanded={!compact}
-              onClick={() => collapse(!compact)}
-            >
-              {compact ? (
-                <WorkbenchIcon name="sidebarOpen" />
-              ) : (
-                <WorkbenchIcon name="sidebarClose" />
-              )}
-            </IconButton>
+            <SidebarToggle
+              controls="preview-sidebar"
+              expanded={!compact}
+              onToggle={() => collapse((value) => !value)}
+            />
           }
         />
       </div>

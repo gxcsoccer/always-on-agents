@@ -22,7 +22,7 @@ button {
   padding: 6px 10px;
 }
 button:hover,
-.menu [data-highlighted] {
+:root[data-pointer-input] .menu [data-highlighted] {
   background: var(--aoa-hover);
 }
 button:active {
@@ -192,29 +192,17 @@ small,
   height: var(--aoa-space-row);
   padding-block: 0;
 }
-:is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
-  outline: none;
-}
-:root:not([data-pointer-input]) :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
-  background: var(--aoa-hover);
-}
-:root:not([data-pointer-input]) :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: 1px;
-  top: 50%;
-  width: 3px;
-  height: 18px;
-  transform: translateY(-50%);
-  border-radius: var(--aoa-radius-pill);
-  background: var(--aoa-focus);
+:is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"], .sidebar-toggle, .drawer-close):focus-visible {
+  outline: var(--aoa-focus-ring) solid var(--aoa-ink);
+  outline-offset: calc(-1 * var(--aoa-focus-ring));
 }
 @media (forced-colors: active) {
-  .menu:focus-visible,
-  :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
-    outline: var(--aoa-focus-ring) solid Highlight;
-    outline-offset: -2px;
+  :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"], .sidebar-toggle, .drawer-close):focus-visible {
+    outline-color: Highlight;
   }
+}
+:root[data-pointer-input] :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"], .sidebar-toggle, .drawer-close):focus-visible {
+  outline: none;
 }
 .nav[aria-current="page"] {
   font-weight: 500;
@@ -964,7 +952,7 @@ blockquote {
 .meta-row {
   justify-content: space-between;
 }
-.meta-row > small {
+.work-meta {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

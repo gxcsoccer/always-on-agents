@@ -87,12 +87,17 @@ export function WorkView({
         navigation={navigation}
         title={data?.title ?? "工作详情"}
         leading={
-          <button className="work-crumb" onClick={all} title="全部工作" aria-label="全部工作">
-            <WorkbenchIcon name="back" />
-            <span>工作</span>
-          </button>
+          <>
+            <button className="work-crumb" onClick={all} aria-label="全部工作" title="全部工作">
+              <WorkbenchIcon name="back" />
+              <span>全部工作</span>
+            </button>
+            <span className="crumb-separator" aria-hidden="true">
+              /
+            </span>
+          </>
         }
-        status={data && <WorkStatus work={data} variant="badge" />}
+        status={data && data.state !== "已完成" && <WorkStatus work={data} variant="badge" />}
         action={
           <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
             <WorkbenchIcon name="chat" size={16} />

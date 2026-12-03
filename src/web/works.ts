@@ -1,4 +1,5 @@
 import type { ApprovalQuestion } from "../connectors/types";
+import { resultLead } from "./work-result";
 import type { WorkSpan } from "../work-trace";
 import { type BrainStore } from "../brain/store";
 import { ensureWebTimeline, webSessionKey } from "./history";
@@ -63,6 +64,14 @@ interface WorkRow {
   question: string | null;
   closed: string | null;
 }
+interface WorkStep {
+  id: string;
+  label: string;
+  actor: string;
+  at: number;
+  text: string;
+  summary?: string;
+}
 function summary(row: WorkRow) {
   return {
     id: row.id,
@@ -110,7 +119,7 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
       "SELECT seq,kind,body,at FROM (SELECT seq,kind,body,at FROM task_events WHERE task_id=? ORDER BY seq DESC LIMIT 200) ORDER BY seq",
       row.id,
     )
-    .map((e) => {
+    .map((e): WorkStep => {
       const b = readOutput ? JSON.parse(e.body ?? "{}") : {};
       const value = b.message ?? b.text ?? b.error;
       return {
@@ -124,6 +133,18 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
             : (events[e.kind] ?? "进展"),
       };
     });
+  const result = steps.filter((step) => step.label === "结果").at(-1);
+  if (readOutput && result && row.resultMessage && row.status === "succeeded") {
+    // A single delivery may answer several inputs. Only reuse it when this task owned the run.
+    const report = s.rows<{ text: string }>(
+      `SELECT msg.text FROM outbox msg WHERE msg.id=? AND msg.status='sent'
+       AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.run_id=msg.run_id
+         AND (i.source!='worker' OR json_extract(i.principal,'$.id') IS NOT ?))`,
+      Number(row.resultMessage.slice(2)),
+      row.id,
+    )[0];
+    if (report?.text) result.summary = resultLead(report.text) || undefined;
+  }
   for (const n of s.rows<{ id: string; text: string; at: number }>(
     `SELECT w.id,w.text,w.at FROM web_work_notes w JOIN task_notes n ON n.call_id=w.id
  WHERE w.task_id=? AND n.state='taken' ORDER BY w.at DESC LIMIT 200`,

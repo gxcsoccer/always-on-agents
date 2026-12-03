@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { WorkbenchIcon, type WorkbenchIconName } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
+import { resultLead } from "../../../src/web/work-result";
 import { timeOf, type Step } from "./work";
 
 const eventIcons: Record<string, WorkbenchIconName> = {
@@ -63,12 +64,10 @@ function Progress({
 }
 
 export function WorkTimeline({
-  compact,
   steps,
   active,
   select,
 }: {
-  compact: boolean;
   steps: Step[];
   active: number;
   select: (index: number) => void;
@@ -115,14 +114,8 @@ export function WorkTimeline({
             </button>
           );
         const result = step.label === "结果";
-        const firstParagraph = step.text.split(/\n\s*\n/, 1)[0];
-        const preview =
-          result &&
-          !compact &&
-          step.text.length > 300 &&
-          firstParagraph.length < step.text.length &&
-          !firstParagraph.startsWith("```") &&
-          !firstParagraph.startsWith("~~~");
+        const text = step.text || step.label;
+        const lead = result ? step.summary || resultLead(text) : text;
         return (
           <article className="event" key={step.id}>
             <span className="event-icon">
@@ -133,13 +126,13 @@ export function WorkTimeline({
                 <strong>{result ? step.label : step.actor}</strong>
                 <small>{timeOf(step.at)}</small>
               </div>
-              <Prose text={preview ? firstParagraph : step.text || step.label} />
+              {lead && <Prose text={lead} />}
               <button
                 className="step-link"
                 aria-pressed={active === start}
                 onClick={() => select(start)}
               >
-                {preview ? "查看完整结果" : "查看步骤"}
+                {result ? "查看完整结果" : "查看步骤"}
                 <WorkbenchIcon name="disclosure" />
               </button>
             </div>

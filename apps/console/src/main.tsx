@@ -15,6 +15,7 @@ import { api, ApiError } from "./api";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
+import { SidebarToggle } from "./components/SidebarToggle";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
 import { WorkView, useWorkFeed } from "./WorkFeed";
@@ -335,18 +336,15 @@ function App() {
   );
   const navigation = (
     <>
-      <IconButton
+      <SidebarToggle
         className="desktop-toggle"
-        label={collapsed ? "展开侧栏" : "收起侧栏"}
-        aria-expanded={!collapsed}
-        aria-controls="workspace-sidebar"
-        onClick={() => collapse(!collapsed)}
-      >
-        {collapsed ? <WorkbenchIcon name="sidebarOpen" /> : <WorkbenchIcon name="sidebarClose" />}
-      </IconButton>
+        controls="workspace-sidebar"
+        expanded={!collapsed}
+        onToggle={() => collapse((value) => !value)}
+      />
       <Dialog.Trigger asChild>
-        <IconButton className="mobile-toggle" label="打开导航">
-          <WorkbenchIcon name="sidebarOpen" />
+        <IconButton className="sidebar-toggle mobile-toggle" label="打开导航">
+          <WorkbenchIcon name="sidebar" />
         </IconButton>
       </Dialog.Trigger>
     </>

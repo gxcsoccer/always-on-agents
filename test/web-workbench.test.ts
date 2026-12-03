@@ -524,7 +524,7 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   const detail = async () =>
     (await (await request(url, undefined, owner)).json()) as {
       decision?: { id: string };
-      steps: { text: string }[];
+      steps: { text: string; summary?: string }[];
       state: string;
     };
   expect(await detail()).toMatchObject({ title: "Check tests" });
@@ -613,6 +613,7 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   expect(done.state).toBe("已完成");
   expect(done.steps.at(-1)?.text).toBe("Checked the public test fixture.");
   expect(done).toMatchObject({ resultMessage: null });
+  expect(done.steps.at(-1)?.summary).toBeUndefined();
   model.replies([call("send_message", { text: "Here is the final test report." })], [say("")]);
   await wake(brain);
   const conversation = (await (await request(root + "/messages", undefined, owner)).json()) as {
@@ -623,6 +624,18 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   );
   expect(report).toBeDefined();
   expect((await list()).works[0]).toMatchObject({ resultMessage: report!.id });
+  expect((await detail()).steps.at(-1)).toMatchObject({
+    summary: report!.text,
+    text: "Checked the public test fixture.",
+  });
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?,?)", guard, "[]");
+  });
+  expect((await detail()).steps.at(-1)?.summary).toBeUndefined();
+  expect((await detail()).steps.at(-1)?.text).toBe("结果");
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
+  });
   expect((await list(guest)).works).toHaveLength(0);
   expect(
     (

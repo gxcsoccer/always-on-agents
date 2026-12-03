@@ -16,6 +16,7 @@ export interface WorkSummary {
 }
 
 export interface Step {
+  summary?: string;
   id: string;
   label: string;
   text: string;
