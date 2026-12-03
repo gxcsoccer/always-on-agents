@@ -212,7 +212,12 @@ export function openHere(store: BrainStore, person: string, session: string, pla
   const here = placeOf(place);
   return pendings(store)
     .filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS && at !== undefined && at >= each.delivered.at)
-    .sort((a, b) => a.delivered!.at - b.delivered!.at || a.at - b.at || a.id.localeCompare(b.id));
+    .sort((a, b) => a.delivered!.at - b.delivered!.at || sent(store, a) - sent(store, b));
+}
+
+/** Its place in the outbox's own order (the order things are written to be sent in). */
+function sent(store: BrainStore, pending: PendingConfirm): number {
+  return store.rows<{ id: number }>("SELECT id FROM outbox WHERE idem = ?", noticeIdem(pending.id))[0]?.id ?? Number.MAX_SAFE_INTEGER;
 }
 
 /** Whether an item as it would be granted now is the one a notice showed: the same repository, the same identity. */
@@ -233,9 +238,9 @@ const STRANDED_EVERY_MS = 10 * 60_000;
  * without details, that it did not run and is to be set again. Nothing that already ran is run again. `asks`: what to
  * ask again (the last notice's item, shown as it was); `ends`: the reminders to end.
  */
-export function stranded(store: BrainStore, now = Date.now()): { asks: PendingConfirm[]; ends: { timer: string; session_id: string; place: string | null }[] } {
+export function stranded(store: BrainStore, now = Date.now()): { asks: PendingConfirm[]; ends: { timer: string; session_id: string; place: string | null; unverified: boolean }[] } {
   const asks: PendingConfirm[] = [];
-  const ends: { timer: string; session_id: string; place: string | null }[] = [];
+  const ends: { timer: string; session_id: string; place: string | null; unverified: boolean }[] = [];
   const paused = store.rows<{ key: string }>("SELECT key FROM meta WHERE key >= ? AND key < ?", PAUSE, `${PAUSE}\uffff`).map((row) => row.key.slice(PAUSE.length));
   for (const at of paused) {
     const split = at.indexOf(":");
@@ -247,7 +252,8 @@ export function stranded(store: BrainStore, now = Date.now()): { asks: PendingCo
     if (!last || last.state !== "undelivered") continue;
     // (Every notice asked of it counts, whatever became of it since: as many as that, and it is ended.)
     if (tried.length >= STRANDED_TRIES) {
-      if (!ends.some((each) => each.timer === timer)) ends.push({ timer, session_id: last.session_id, place: last.place });
+      // (Where one may have arrived after all, that is what is said: not that it did not.)
+      if (!ends.some((each) => each.timer === timer)) ends.push({ timer, session_id: last.session_id, place: last.place, unverified: tried.some((each) => (each as { perhaps_arrived?: boolean }).perhaps_arrived === true) });
     } else if (now >= last.at + STRANDED_EVERY_MS) asks.push(last);
   }
   return { asks, ends };

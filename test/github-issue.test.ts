@@ -8054,7 +8054,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       // its reading is taken; who, where, when and what is open are checked. A notice that is not one of hers here: nothing.
       const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as { notice: string; repo: string; position: number }[];
       // (In the order they were delivered: the second is the second she saw.)
-      const order = pendings.filter((each: any) => each.delivered).sort((a: any, b: any) => a.delivered.at - b.delivered.at || a.at - b.at).map((each: any) => each.id);
+      // (Delivered in the outbox's own order: what that order is, read from the outbox itself.)
+      const order = (await rowsOf(group.stub, "SELECT idem FROM outbox WHERE idem LIKE 'reminder_confirm:%' ORDER BY id")).map((row: any) => String(row.idem).slice("reminder_confirm:".length));
       expect(shown.map((each) => each.notice)).toEqual(order);
       expect(shown.map((each) => each.position)).toEqual([1, 2]);
       expect(shown.map((each) => each.repo).sort()).toEqual([PRIVATE, VAULT].sort());
@@ -8355,10 +8356,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.says("好");
       const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as Record<string, unknown>[];
       expect(shown).toHaveLength(2);
-      expect(shown.find((each) => each.repo === PUBLIC.toLowerCase())).toBeDefined();
-      expect(JSON.stringify(shown)).not.toContain(PRIVATE);
-      expect(JSON.stringify(shown)).not.toContain("918");
-      expect(shown.filter((each) => each.details === "hidden")).toHaveLength(1);
+      const visible = shown.filter((each) => each.details === undefined);
+      const hidden = shown.filter((each) => each.details === "hidden");
+      expect(visible).toEqual([expect.objectContaining({ repo: PUBLIC.toLowerCase(), repo_id: 917, notice: expect.any(String), position: expect.any(Number) })]);
+      expect(hidden).toHaveLength(1);
+      expect(Object.keys(hidden[0]!).sort()).toEqual(["details", "notice", "position"]);
     });
 
     it("a notice sent perhaps but never heard of: it confirms nothing, whether it arrived stays unknown, and a reminder that fired once asks again", async () => {
@@ -8371,6 +8373,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       // (An attempt begun and never heard of, long past the time a repeat is dropped.)
       await rowsOf(group.stub, "UPDATE outbox SET uncertain = 1, started = 1, first_attempt_at = 1, next_at = 0 WHERE idem LIKE 'reminder_confirm:%'");
+      // (And past its own time to be delivered, which is looked at first: the uncertainty is kept all the same.)
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
       world.messagesHeld = false;
       await rest(group.stub);
       const [ended] = await pendingsOf(group.stub);
@@ -8380,6 +8384,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await wake(group.stub);
       await rest(group.stub);
       expect((await pendingsOf(group.stub)).map((each: any) => each.state).sort()).toEqual(["asked", "undelivered"]);
+      // (Said as not verified, not as not having got there.)
+      expect(group.heard().some((each) => each.includes("could not be verified that its earlier notice got there"))).toBe(true);
     });
 
     it("a reminder that fired once, its item still to be asked again, may still be called off: nothing more goes out", async () => {

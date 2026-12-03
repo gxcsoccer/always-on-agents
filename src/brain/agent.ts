@@ -827,7 +827,8 @@ export class BrainAgent extends DurableObject<Env> {
       const note = this.#store.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", last.timer)[0]?.note ?? "";
       this.#store.transaction(() => {
         const again = askConfirm(this.#store, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing });
-        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, "its earlier notice did not get there"), undefined, last.place ? { target: last.place } : undefined);
+        const why = (last as { perhaps_arrived?: boolean }).perhaps_arrived ? "it could not be verified that its earlier notice got there" : "its earlier notice did not get there";
+        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, why), undefined, last.place ? { target: last.place } : undefined);
       });
     }
     for (const end of ends) {
@@ -835,7 +836,7 @@ export class BrainAgent extends DurableObject<Env> {
         if (this.#store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", end.timer)[0]?.status !== "done") return;
         this.#store.sql.exec("UPDATE timers SET status = 'cancelled' WHERE id = ?", end.timer);
         confirmCalledOff(this.#store, end.timer);
-        this.#outbox.notify(`reminder_not_run:${end.timer}`, end.session_id, null, this.#outbox.notice("reminderNotRun", end.session_id), undefined, end.place ? { target: end.place } : undefined);
+        this.#outbox.notify(`reminder_not_run:${end.timer}`, end.session_id, null, this.#outbox.notice(end.unverified ? "reminderNotVerified" : "reminderNotRun", end.session_id), undefined, end.place ? { target: end.place } : undefined);
       });
     }
   }
