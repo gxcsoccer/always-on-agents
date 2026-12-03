@@ -272,6 +272,13 @@ function installWorld() {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     if (url.host === "model.test") return modelFetch(input, init);
+    // A repository asked for by its number, as GitHub answers it: the one of that number, whatever it is called.
+    const byNumber = url.host === "api.github.com" ? /^\/repositories\/(\d+)(\/.*)?$/.exec(url.pathname) : null;
+    if (byNumber) {
+      const named = [...world.repos.values()].find((each) => each.id === Number(byNumber[1]));
+      if (!named) return Response.json({ message: "Not Found" }, { status: 404 });
+      url.pathname = `/repos/${named.full_name.toLowerCase()}${byNumber[2] ?? ""}`;
+    }
     const bearer = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "").replace(/^Bearer /, "");
     if (url.host === "open.feishu.cn") {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -463,12 +470,13 @@ function installWorld() {
     const edits = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/(labels|assignees)(?:\/([^/]+))?$/.exec(url.pathname);
     if (edits && init?.method && init.method !== "GET") {
       const key = `${edits[1].toLowerCase()}#${edits[2]}`;
-      const log = (event: string, item: string, by: number) => {
+      // (Made through the app the person authorised, as GitHub records a write made with its token; anything else through none.)
+      const log = (event: string, item: string, by: number, viaApp = true) => {
         const list = world.issueEvents.get(key) ?? [];
-        list.push({ id: nextEvent++, event, actor: { id: by }, ...(event.endsWith("labeled") ? { label: { name: item } } : { assignee: { login: item } }), created_at: new Date().toISOString() });
+        list.push({ id: nextEvent++, event, actor: { id: by }, performed_via_github_app: viaApp ? { client_id: (env as any).GITHUB_CLIENT_ID } : null, ...(event.endsWith("labeled") ? { label: { name: item } } : { assignee: { login: item } }), created_at: new Date().toISOString() });
         world.issueEvents.set(key, list);
       };
-      if (world.interleave) (log(world.interleave.event, world.interleave.item, world.interleave.by), (world.interleave = undefined));
+      if (world.interleave) (log(world.interleave.event, world.interleave.item, world.interleave.by, false), (world.interleave = undefined));
       const hooked = world.editHook?.(init.method, url.pathname);
       if (hooked) return hooked;
       // (A change by someone else, made in the world directly, is logged as theirs.)
@@ -10024,6 +10032,89 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
   it("matches a label by its whole name, an @ and all", async () => {
     const { call } = await person();
     expect(await call("at-label", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["@ops"] } })).toMatchObject({ added: ["@ops"] });
+  });
+
+  it("a taking back whose answer was lost, and that someone has undone since, is not sent again over theirs", async () => {
+    const { ann, call } = await person();
+    const key = `${PUBLIC}#5`;
+    const result = (await call("lost-undo", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    // The taking back goes through, its answer lost.
+    world.editAnswer = "lost";
+    const first = (await undo(ann, result.undo.url)) as any;
+    expect(world.labels.get(key)).toEqual([]);
+    expect(JSON.stringify(first)).not.toContain("taken off again");
+    world.editAnswer = undefined;
+    // Someone puts it back; long after, the person asks again.
+    byOther(key, "labeled", "p1");
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) await state.storage.put(k, { ...op, steps: Object.fromEntries(Object.entries(op.steps).map(([n, st]: [string, any]) => [n, { ...st, sent_at: st.sent_at - 10 * 60_000 }])) });
+    });
+    const writes = world.editWrites.length;
+    const again = (await undo(ann, result.undo.url, "again")) as any;
+    expect(world.editWrites.length).toBe(writes);
+    expect(world.labels.get(key)).toEqual(["p1"]);
+    expect(JSON.stringify(again)).toContain("changed again since");
+  });
+
+  it("says what a change came to again only under the authorisation it was made under: otherwise only how it stands", async () => {
+    const { ann, call } = await person();
+    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } };
+    expect(await call("replay", asked)).toMatchObject({ added: ["p1"], on: "重连后消息重复" });
+    await (await ann.grant()).drop();
+    const again = (await call("replay", asked)) as any;
+    expect(JSON.stringify(again)).not.toContain("重连后消息重复");
+    expect(again.added).toBeUndefined();
+    expect(world.editWrites).toHaveLength(1);
+  });
+
+  it("does not offer to take back what the person's account did in that window by another way", async () => {
+    const { ann, call } = await person();
+    // The same account adds it by hand (not through this service) just as the request is in flight; the request itself then adds nothing.
+    world.interleave = { by: ann.account, event: "labeled", item: "p1" };
+    world.editHook = (method, path) => {
+      if (method === "POST" && path.endsWith("/labels")) world.labels.set(`${PUBLIC}#5`, ["p1"]);
+      return undefined;
+    };
+    const result = (await call("by-hand", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(result.added).toBeUndefined();
+    expect(result.undo).toBeUndefined();
+    expect(result.account_acted ?? result.so_now).toEqual(["p1"]);
+  });
+
+  it("says each name is not known where GitHub could not be read to settle it", async () => {
+    const { ann, call } = await person();
+    world.editAnswer = "lost";
+    await call("unread", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } });
+    world.editAnswer = undefined;
+    world.looked.set(`${PUBLIC}#5`, 502);
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:" })) if (op.kind === "labels") await state.storage.put(k, { ...op, sent_at: op.sent_at - 25 * 3_600_000 });
+    });
+    await runDurableObjectAlarm(grant);
+    world.looked.delete(`${PUBLIC}#5`);
+    const result = (await call("unread", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(result).toMatchObject({ unknown: ["p1"] });
+    expect(result.note).toContain("Not known");
+  });
+
+  it("says a label it added is taken off again, not put back", async () => {
+    const { ann, call } = await person();
+    const result = (await call("direction", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(((await undo(ann, result.undo.url)) as any).note).toContain("taken off again");
+  });
+
+  it("lets go of settled changes long past, never one under way: the person is not stopped by old ones", async () => {
+    const { ann, call } = await person();
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (let i = 0; i < 30; i++) await state.storage.put(`op:old-${i}`, { kind: "labels", repo: PUBLIC, repo_id: 101, private: false, title: "", body: "", number: 900 + i, log: "confirmed", stage: "posted", edit: { verb: "add", items: ["x"], targets: ["x"], attributed: {} }, created_at: 1, deadline: 2, generation: 1, v: 2 });
+      await state.storage.put("intent:r:101#900:x", "old-0");
+    });
+    expect(await call("room", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })).toMatchObject({ added: ["p1"] });
+    const left = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [(await state.storage.get("op:old-0")) === undefined, (await state.storage.get("intent:r:101#900:x")) === undefined]);
+    expect(left).toEqual([true, true]);
   });
 
   it("makes a comment by the same path as github_comment", async () => {
