@@ -1984,7 +1984,13 @@ export class GithubGrant extends DurableObject<Env> {
     // Claimed by this call, at once (one transaction): planned → maybe_sent, or nothing. Let go meanwhile (settled as
     // never done), or moved on by anything else: never sent.
     const claim = (txn: DurableObjectTransaction, at: number) => claimPlanned(txn, key, at);
-    const out = await this.#claimAndSend({ recheck, of, deadline: { of: key }, brain: null, claim }, send);
+    // The time limit: a step the person asked for here (marking ready, a taking back) is bound by its record's. A step
+    // of the sandbox work itself (opening its draft pull request, changing its text) is not: it follows work the person
+    // asked for, is sent when the work asks for it (however long the work ran, and asked again the same way after a
+    // pause), and is bound by the work's own lend, its giving checked at the claim; dropping it as late would silently
+    // lose a draft pull request they asked for.
+    const deadline = recheck === "work" ? { none: "a step of the work the person asked for, bound by the work's lend and its giving, not by when its record was first written" } : { of: key };
+    const out = await this.#claimAndSend({ recheck, of, deadline, brain: null, claim }, send);
     // (Not confirmable just now: left planned, nothing claimed; the same call asked again goes on from there.)
     if ("not" in out) return out.not === "not_yet" ? "not_yet" : out.not === "claimed" || out.not === "held" || out.not === "late" ? undefined : void (await this.#end(key, out.not));
     const wrote = out.sent;

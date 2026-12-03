@@ -4968,6 +4968,22 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS)).toEqual(answer);
         });
 
+        it("a step of the work itself is never dropped as late: a change of its draft's text left planned, its record past its time, asked again by the work, is sent once (RFC #257 §4.3, §24.4)", async () => {
+          // (Each asking of the work writes its step's record afresh: an opening rewrites its planned record, a change of
+          // text has a call of its own. Its claim declares no time limit besides: a long run never drops it.)
+          const { ann, work } = await ready();
+          await work.open();
+          pullReadsDown = 1;
+          expect((await work.edit(500, { title: "Later title", body: "Later body" })).status).not.toBe(200);
+          expect(await logOf(ann, (row) => row.kind === "pull_edit")).toBe("planned");
+          await expire(ann, (row) => row.kind === "pull_edit");
+          // The work asks again (a long run, a pause): the same step, gone on with, and sent once.
+          const writes = world.mutations.length;
+          expect((await work.edit(500, { title: "Later title", body: "Later body" })).status).toBe(200);
+          expect(world.pulls[0].title).toBe("Later title");
+          expect(world.mutations.length - writes).toBe(1);
+        });
+
         it("a step whose record was let go before it was claimed is never sent: it and every asking again say it was never done", async () => {
           const { ann, work } = await ready();
           await work.open();
