@@ -267,9 +267,16 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["jia"], teams: [] }] })], ["只请 jia"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } })]);
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["bing"], teams: [] }] })], ["#32 请 bing"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 3, users: ["x"], teams: [] }] })], ["第三个"], reposIn, "now", { proposal })).toHaveProperty("why");
-    // Accepted only under the condition that can be kept: held to, item by item; a proposal already so, accepted.
-    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "none" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
-    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "no_reviewer" })], ["可以，但只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // Accepted under the condition that can be kept, as judged from their words (no wording looked for): held to as a
+    // ceiling on every item, the stricter of it and the item's own (RFC #257 §24.3 condition 4).
+    const strict = bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "no_reviewer" })], ["好，只处理还没人评审的 PR"], reposIn, "now", { proposal }) as any[];
+    expect(strict).toEqual([expect.objectContaining({ prs: [32], condition: "no_reviewer", exact: true }), expect.objectContaining({ prs: [29], condition: "no_reviewer" })]);
+    expect(within(strict, { repo: "acme/a", number: 32, users: ["jia", "yi"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(strict, { repo: "acme/a", number: 32, users: ["jia", "yi"], teams: [], condition: "no_reviewer" })).not.toHaveProperty("why");
+    // An item's own condition is never loosened by an acceptance without one; a condition that cannot be kept: not done.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "none" })], ["好"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], condition: "none" }), expect.objectContaining({ prs: [29], condition: "no_reviewer" })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "other" })], ["好，只处理周一提的"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", condition: "unclear" })], ["好，看情况"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }], condition: "no_reviewer" })], ["可以，只在还没有 reviewer 时请"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], condition: "no_reviewer" })]);
     // Narrowing by an exclusion written beside a number ("#32 不用") is not read by rote: they are asked to say it positively.
     expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 2, users: ["bing"], teams: [] }] })], ["#32 不用"], reposIn, "now", { proposal })).toHaveProperty("why");

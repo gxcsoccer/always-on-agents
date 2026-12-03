@@ -7408,6 +7408,23 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(logged.filter((each) => each.includes("github_read_later")).map((each) => JSON.parse(each).step)).toEqual([expect.any(String)]);
   });
 
+  it("says, where this system stopped before asking GitHub, that it stopped, not that GitHub refused (#256 R7.3)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    await authorised(ann);
+    world.chatsDown = true;
+    try {
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("稍后"));
+      await ann.at("oc_read_stopped").says("看下第 7 个 issue");
+    } finally {
+      world.chatsDown = false;
+    }
+    const said = String(toolOutputs(modelCalls.at(-2))[0].error);
+    expect(said).toContain("This system stopped before reading anything");
+    expect(said).toContain("GitHub was not asked and did not refuse");
+    expect(said).not.toContain("GitHub could not be asked");
+  });
+
   it("keeps for the operator how each read ended, with the step where it was not known just now, and nothing of what was asked or read", async () => {
     const endings = async (stub: any) => (await rowsOf(stub, "SELECT detail FROM audit WHERE action = 'tool.ended' ORDER BY id")).map((each) => JSON.parse(each.detail));
     const ann = someone();
@@ -9935,6 +9952,48 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(writes.at(-1).marks).toHaveLength(1);
     });
 
+    it("好，只处理还没人评审的 PR, to a proposal with no condition: held to as she said it, in plain words (RFC #257 §24.3 condition 4)", async () => {
+      const { group } = await member("oc_col_cond");
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_cond")], [carries("proposal_rv_cond")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁 review 合适`);
+      const proposal = lastSent();
+      // #5 has someone reviewing it by now.
+      world.rpulls.set(KEY, { ...world.rpulls.get(KEY)!, users: [{ login: "carol", id: 77 }] as never });
+      model.replies([fromProposal("proposal_rv_cond", 1)], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE, condition: "no_reviewer" }), ...done("好"));
+      await group.replies(proposal, "好，只处理还没人评审的 PR");
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("a reminder that reads in her name proposes the reviewers it suggests; she accepts by replying, and another's 按你的建议 writes nothing (#256 R7.2)", async () => {
+      const { group } = await member("oc_col_remind");
+      const bo = someone();
+      // A reminder to read, set in her name; nothing to write.
+      model.replies([call("set_timer", { delay_seconds: 60, note: "看看没有 reviewer 的 PR", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [] })], [say("")]);
+      await group.says(`每天看看 ${PRIVATE} 没有 reviewer 的 PR`);
+      // It fires, and suggests: a proposal, nothing asked; not on a repository it does not read in her name.
+      const before = modelCalls.length;
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_remind"), requests({ repo: PUBLIC, reviewers: ["bob"], propose: true }, "rv_remind_x")], [carries("proposal_rv_remind", "#5 还没有 reviewer，建议：")], [say("")]);
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+      await rest(group.stub);
+      expect(offered(modelCalls[before])).toContain("github_request_reviewers");
+      expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ proposed: true });
+      expect(String(toolOutputs(modelCalls[before + 1])[1].error)).toContain("only on the repositories it reads");
+      expect(posts()).toHaveLength(0);
+      const proposal = lastSent();
+      expect(JSON.stringify(world.sent.at(-1))).toContain("1. acme/core #5");
+      // Someone else replies 按你的建议: nothing written, and not taken as a request of his own.
+      // (Turned down before anything is judged: nothing of his words is read for what to write.)
+      model.replies([fromProposal("proposal_rv_remind", 1)], ...done("不行"));
+      await bo.at("oc_col_remind").replies(proposal, "按你的建议分配 reviewer");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("a proposal made to someone else");
+      expect(posts()).toHaveLength(0);
+      // She replies: carried out as shown.
+      model.replies([fromProposal("proposal_rv_remind", 1)], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请"));
+      await group.replies(proposal, "按你的建议分配 reviewer");
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+    });
+
     it("a proposal she accepts by replying to it: carried out from the record, as the system showed it, the model given its items (§5.2, §5.4, §5.10)", async () => {
       const { group } = await member("oc_col_prop");
       model.replies([proposes({ reviewers: ["bob"] }, "rv_p"), proposes({ reviewers: ["carol"] }, "rv_p2")], [carries("proposal_rv_p")], [say("")]);
@@ -11662,7 +11721,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
       await alone.settle();
       const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
       expect(first).not.toContain("要等确认之后才读");
-      expect(first).toContain("could not be asked just now");
+      expect(first).toContain("This system stopped before reading anything");
     } finally {
       down = false;
       spy.mockRestore();
@@ -11711,7 +11770,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     expect(sent[0]).not.toContain(`feishu:message:om_${ann.openId}_1`);
     const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
     expect(first).not.toContain("排在第五十一个");
-    expect(first).toContain("could not be asked just now");
+    expect(first).toContain("This system stopped before reading anything");
     // Asked again once the registry answers: a new request, which reads. (Not the original request carried on: that ended at "later".)
     model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
     await alone.says(`再看看 ${PRIVATE}#7`);

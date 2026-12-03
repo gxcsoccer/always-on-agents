@@ -169,7 +169,7 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
  * (Since RFC #257 §12-5, only of a reply accepting a proposal: it narrows what was frozen. A request in their own words
  * goes by the judgement, held to as a ceiling.)
  */
-export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean; noReviewer: boolean };
+export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean };
 // (Deliberately coarse, not a parser (design §2 R2, as revised in review). Written-out pull requests and handles only ever
 // narrow what may be done. It is not plain, and they are asked to say it plainly, where, beside something written out: a
 // marker of exclusion or choice stands anywhere (but in the one condition that can be kept); or handles stand with more
@@ -186,13 +186,12 @@ export function itemsOf(words: string[], handles: string[], reposIn: (text: stri
   // (Only what was typed as a handle: a chat's own @ of someone shows their display name, not a login.)
   const people = [...new Set([...text.matchAll(HANDLE)].map((m) => m[1].toLowerCase()).filter((name) => known.has(name)))].map((name) => ({ name, team: name.includes("/") }));
   const repos = new Set(reposIn(text));
-  const noReviewer = new RegExp(CONDITION.source, "i").test(text);
   // (Markers count only where something is written out to cap by: that is where a cap could be turned round. With
   // nothing written out, what they meant is the judgement's, as any limit in plain words is: design §3.)
   const tokens = prs.length > 0 || people.length > 0;
   const marked = tokens && MARKERS.test(text.replace(CONDITION, " "));
   const plain = !marked && !(people.length > 0 && (prs.length > 1 || repos.size > 1)) && !(prs.length > 0 && repos.size > 1);
-  return { prs, people, plain, noReviewer };
+  return { prs, people, plain };
 }
 
 /** A tuple a write may be made within, and what its repository was tied to the person by. */
@@ -246,8 +245,9 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
       // (An item left with no one is no longer kept: it is not held to anything, and nothing of it is done.)
       keep.splice(0, keep.length, ...capped.filter((k) => k.users.length + k.teams.length > 0));
       if (keep.length === 0) return { why: "they kept nothing of the proposal: nothing is to be done" };
-      // The one condition that can be kept, written in their reply: held to, item by item; a proposal not under it is redrawn.
-      if (items.noReviewer && (each.condition !== "no_reviewer" || keep.some((k) => proposal[k.item - 1]?.condition !== "no_reviewer"))) return { why: "they accept it only for pull requests with no reviewer yet, and the proposal is not so: propose it again under that condition" };
+      // The condition they set in accepting, as judged from their words (not by any wording): held to as a ceiling, the
+      // stricter of it and the item's own (RFC #257 §24.3 condition 4). One that cannot be kept here: not done.
+      if (each.condition === "other" || each.condition === "unclear") return { why: "they set a condition on it that cannot be kept here (only \"pull requests with no reviewer yet\" can); nothing is done in their name. Say so" };
       // Their explicit limits, on the items as proposed, before anything is minted (RFC #257 §24.3 condition 4): only
       // those pull requests and people, never those excluded; an item left with nobody is not kept.
       const lim = each.limit;
@@ -278,7 +278,7 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
         if (!item || !Number.isSafeInteger(k.item)) return { why: "what they kept is not an item of the proposal; ask them which" };
         if (k.users.some((u) => !item.users.includes(u)) || k.teams.some((t) => !item.teams.includes(t))) return { why: "they named someone the proposal did not have for that pull request; ask them to say it again" };
         if (k.users.length + k.teams.length === 0) continue;
-        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition, people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, ...(item.id ? { from: item.id } : {}), item: k.item, by: "proposal" });
+        tuples.push({ action: "request_reviewers", repo: item.repo, repo_id: item.repo_id, prs: [item.number], condition: item.condition === "no_reviewer" || each.condition === "no_reviewer" ? "no_reviewer" : "none", people: { users: [...k.users], teams: [...k.teams] }, per_pr_max: k.users.length + k.teams.length, exact: true, ...(item.id ? { from: item.id } : {}), item: k.item, by: "proposal" });
       }
       continue;
     }

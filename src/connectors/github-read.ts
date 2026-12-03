@@ -24,8 +24,13 @@ import type { ConnectorTool, GrantBasis, ReminderGrant, ToolContext } from "./ty
 
 const API = "https://api.github.com";
 const LATER = "GitHub could not be asked just now; nothing was read. The person can ask again in a little while";
+// (Where this system stopped before asking GitHub anything (RFC #257 / #256 R7.3): said as that, never as GitHub's refusal.)
+const STOPPED_HERE =
+  "This system stopped before reading anything: it could not confirm just now everything a read in the person's name needs (that the request still stands as theirs, that they are still in this chat, how their authorisation stands). GitHub was not asked and did not refuse. Tell them so in those terms, e.g. \"我这边暂时没能确认，还没去读；过一会儿再试一次\", not that GitHub refused or that they lack access";
+// (The steps that are this system's own, before GitHub is asked.)
+const OWN_STEPS = new Set(["authorisation", "chat app", "chat link", "chat", "identity", "invitation"]);
 /** Said the same of every repository that cannot be read here, whatever the reason: whether there is such a repository, and whether it is the organisation's, is not told this way. */
-const UNREADABLE = "that repository cannot be read from here: it is not public, and it cannot be read here with anything the person has (or they did not name it themselves). Nothing was read";
+const UNREADABLE = "that repository cannot be read from here: it is not public, and it cannot be read here with anything the person has. Nothing was read";
 /** How much of a body, a comment or a file is given back, and of the whole answer. */
 const MAX_TEXT = 20_000;
 /** Said where a repository's name means another repository now than it did earlier in the same request (RFC #257 §2.2). */
@@ -51,7 +56,7 @@ const OUTCOMES = new RegExp(
  * that one "not just now" can be told from another; the model is told only what it was told before, since a step
  * can say something of a repository the asker has not yet been shown to be able to read.
  */
-const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
+const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: OWN_STEPS.has(step) ? STOPPED_HERE : LATER, [ENDED]: `later: ${step}` });
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
