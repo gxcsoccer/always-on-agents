@@ -401,7 +401,8 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
       return { refuse: "nothing private and no writes in a chat with people from outside" };
     case "repo_conversation":
       if (anyRepo && repo !== place.repo.toLowerCase()) return { refuse: "a repository conversation acts only on its own repository" };
-      if (op.tier === "low") {
+      // Any write there (low, or high under §6(b)) needs whoever asked to have write access to the repository, checked now.
+      if (op.tier === "low" || op.tier === "high") {
         if (facts.writer === false) return { refuse: "whoever asked cannot write to this repository" };
         if (facts.writer === undefined) return { unknown: "whether whoever asked can write to this repository is not known" };
       }

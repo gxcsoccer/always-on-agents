@@ -28,7 +28,10 @@ function record(input: string | URL | Request, init: RequestInit | undefined, me
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
   const credential = meta.credential ?? (headers.has("authorization") ? "token" : "anonymous");
   let body: unknown;
-  // Read only to tell what the request does (a review's event, a GraphQL document); never logged.
+  // Read only to tell what the request does (a review's event, a GraphQL document); never logged. Only a string body
+  // given in `init` is read: a body inside a Request given as `input` is not (it could be read once only), so such a
+  // write is classified by its method and path alone, and one whose effect is in its body logs as not classified.
+  // Every caller passes its body in `init`.
   if (typeof init?.body === "string") {
     try {
       body = JSON.parse(init.body);
