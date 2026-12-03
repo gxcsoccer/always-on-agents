@@ -3,7 +3,7 @@ import type { Get } from "./github-reviewers";
 type JsonObject = Record<string, unknown>;
 const isRecord = (value: unknown): value is JsonObject => typeof value === "object" && value !== null && !Array.isArray(value);
 const failedConclusions = new Set(["failure", "timed_out", "action_required", "startup_failure"]);
-const MAX_DETAILED_CHECKS = 8;
+const MAX_DETAIL_TARGETS = 8;
 const normalSha = (value: unknown) => typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : undefined;
 const gone = (status: number) => status === 404 || status === 410;
 
@@ -30,19 +30,30 @@ function unavailableDetails(answer: Awaited<ReturnType<Get>>) {
 // exact repository can be used to construct API requests with the reader's credential.
 function actionsIds(details: unknown, repo: string) {
   if (typeof details !== "string") return;
-  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/([1-9]\d*)(?:\/job\/([1-9]\d*))?\/?(?:[?#].*)?$/i.exec(details);
-  if (match && match[1].toLowerCase() === repo.toLowerCase()) return { run: match[2], job: match[3] };
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/([1-9]\d*)(?:\/attempts\/([1-9]\d*))?(?:\/job\/([1-9]\d*))?\/?(?:[?#].*)?$/i.exec(details);
+  if (!match || match[1].toLowerCase() !== repo.toLowerCase()) return;
+  const [, , run, attempt, job] = match;
+  const runPath = "/actions/runs/" + run + (attempt ? "/attempts/" + attempt : "");
+  return { run, attempt, job, runPath };
 }
 
 const partialPage = (body: JsonObject, count: number, link?: string | null) =>
   !Number.isSafeInteger(body.total_count) || body.total_count !== count || Boolean(link?.includes('rel="next"'));
 
-async function failedJobs(get: Get, root: string, sha: string, ids: { run: string; job?: string }) {
+type StepDetails = {
+  failed_jobs?: { name: string; failed_steps: string[] }[];
+  steps_unavailable?: boolean;
+  steps_retryable?: boolean;
+};
+
+async function failedJobs(get: Get, root: string, sha: string, ids: NonNullable<ReturnType<typeof actionsIds>>): Promise<StepDetails | "unreachable"> {
   const unknown = { steps_unavailable: true };
-  const run = await get(root + "/actions/runs/" + ids.run);
+  const run = await get(root + ids.runPath);
   if (run === "unreachable" || run.status !== 200) return unavailableDetails(run);
   if (!isRecord(run.body) || normalSha(run.body.head_sha) !== sha || String(run.body.id) !== ids.run) return unknown;
-  const jobs = await get(ids.job ? root + "/actions/jobs/" + ids.job : root + "/actions/runs/" + ids.run + "/jobs?filter=latest&per_page=100");
+  if (ids.attempt && String(run.body.run_attempt) !== ids.attempt) return unknown;
+  const listQuery = ids.attempt ? "?per_page=100" : "?filter=latest&per_page=100";
+  const jobs = await get(root + (ids.job ? "/actions/jobs/" + ids.job : ids.runPath + "/jobs" + listQuery));
   if (jobs === "unreachable" || jobs.status !== 200) return unavailableDetails(jobs);
   if (!isRecord(jobs.body)) return unknown;
   const list: unknown = ids.job ? [jobs.body] : jobs.body.jobs;
@@ -50,7 +61,8 @@ async function failedJobs(get: Get, root: string, sha: string, ids: { run: strin
   const failed: { name: string; failed_steps: string[] }[] = [];
   let partial = !ids.job && partialPage(jobs.body, list.length, jobs.link);
   for (const job of list) {
-    if (!isRecord(job) || String(job.run_id) !== ids.run || (ids.job && String(job.id) !== ids.job) || (job.head_sha !== undefined && normalSha(job.head_sha) !== sha)) {
+    if (!isRecord(job) || String(job.run_id) !== ids.run || (ids.job && String(job.id) !== ids.job)
+      || (ids.attempt && String(job.run_attempt) !== ids.attempt) || (job.head_sha !== undefined && normalSha(job.head_sha) !== sha)) {
       partial = true;
       continue;
     }
@@ -96,7 +108,25 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
     }
     return answer;
   };
-  let checksWithActionsLinks = 0;
+  // Repeated links keep the original check's evidence available even after the read budget is full.
+  const repeatedDetails = new Map<string, JsonObject>();
+  let skipped = 0;
+  const detailsFor = async (url: unknown, checkIndex: number) => {
+    const ids = actionsIds(url, repo);
+    if (!ids) return { steps_unavailable: true };
+    const key = ids.runPath + (ids.job ? "/job/" + ids.job : "");
+    const repeated = repeatedDetails.get(key);
+    if (repeated) return repeated;
+    if (repeatedDetails.size >= MAX_DETAIL_TARGETS) {
+      skipped++;
+      return { steps_unavailable: true };
+    }
+    const jobs = await failedJobs(cachedActions, root, sha, ids);
+    if (jobs === "unreachable") return jobs;
+    const { failed_jobs, ...availability } = jobs;
+    repeatedDetails.set(key, failed_jobs ? { ...availability, step_details_ref: "/checks/" + checkIndex } : availability);
+    return jobs;
+  };
   let partial = partialPage(page.body, page.body.check_runs.length, page.link);
   for (const check of page.body.check_runs) {
     if (!isRecord(check) || normalSha(check.head_sha) !== sha || typeof check.name !== "string" || typeof check.status !== "string" || !(check.conclusion === null || typeof check.conclusion === "string")) {
@@ -105,9 +135,7 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
     }
     const summary = { name: check.name, status: check.status, conclusion: check.conclusion };
     if (failedConclusions.has(String(check.conclusion))) {
-      const ids = actionsIds(check.details_url, repo);
-      if (ids) checksWithActionsLinks++;
-      const jobs = ids && checksWithActionsLinks <= MAX_DETAILED_CHECKS ? await failedJobs(cachedActions, root, sha, ids) : { steps_unavailable: true };
+      const jobs = await detailsFor(check.details_url, checks.length);
       if (jobs === "unreachable") return jobs;
       checks.push({ ...summary, ...jobs });
     } else checks.push(summary);
@@ -118,9 +146,8 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
   if (current.status !== 200 || !isRecord(current.body) || current.body.number !== number || !isRecord(current.body.head) || normalSha(current.body.head.sha) !== sha) {
     return { error: "the PR head changed or could not be confirmed; read its CI again before reporting" };
   }
-  const skipped = checksWithActionsLinks - MAX_DETAILED_CHECKS;
   return {
     repo, number, head_sha: sha, checks, complete_check_list: !partial,
-    ...(skipped > 0 ? { step_details_note: `Step details are limited to the first ${MAX_DETAILED_CHECKS} failed checks with Actions links. Additional checks skipped: ${skipped}.` } : {}),
+    ...(skipped > 0 ? { step_details_note: `Step details are limited to the first ${MAX_DETAIL_TARGETS} distinct Actions targets. Additional checks skipped: ${skipped}.` } : {}),
   };
 }

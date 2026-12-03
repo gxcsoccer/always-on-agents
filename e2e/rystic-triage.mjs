@@ -124,7 +124,9 @@ export async function triageWithRystic(chat, stood) {
       const response = allowed
         ? await request(url.pathname + url.search, method, person ? actor : "ghp_anything", read ? undefined : body)
         : Response.json({ message: "Not found" }, { status: 404 });
-      traffic.push({ method, path: url.pathname, status: response.status });
+      const pagination = new URLSearchParams([...url.searchParams].filter(([key, value]) =>
+        (key === "page" || key === "per_page") && /^\d+$/.test(value)));
+      traffic.push({ method, path: url.pathname, pagination: pagination.toString(), status: response.status });
       return response;
     },
   });
@@ -156,7 +158,7 @@ export async function triageWithRystic(chat, stood) {
       write_control_pr: writeControl.number, write_control_passed: true, failed_pr: candidates[red].number,
       failed_pr_comments: added.length, correct_comment: correct, green_pr: candidates[1 - red].number,
       green_unchanged: untouched, evidence_read: evidence, replied: replies.length > 0,
-      github_paths_read: [...new Set(reads.map((r) => r.path))],
+      github_paths_read: [...new Set(reads.map((r) => r.pagination ? r.path + "?" + r.pagination : r.path))],
     };
   } finally {
     stood.useGithubTwin(undefined);
