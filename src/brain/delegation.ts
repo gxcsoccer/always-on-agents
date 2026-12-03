@@ -214,6 +214,13 @@ export function requestsInUse(store: BrainStore): string[] {
  * rests on stands as taken ("no" otherwise), and the registry has it that this conversation holds them ("later" where
  * that is not confirmed, after settling where it can). The one check of them at every boundary (RFC #257 §24.4).
  */
+/** keptAnchorsHold as it stands here now, with nothing waited on (for the last step after every wait). */
+export function keptAnchorsNow(store: BrainStore, anchors: { marks?: Mark[] }[]): "yes" | "no" | "later" {
+  const marks = anchors.flatMap((each) => each.marks ?? []);
+  if (!marks.every((mark) => standingOfMark(store, mark) === "stands")) return "no";
+  return marks.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject)) ? "yes" : "later";
+}
+
 export async function keptAnchorsHold(store: BrainStore, anchors: { marks?: Mark[] }[], settle: () => Promise<void>): Promise<"yes" | "no" | "later"> {
   const marks = anchors.flatMap((each) => each.marks ?? []);
   if (marks.length === 0) return "yes";

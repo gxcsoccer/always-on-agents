@@ -239,6 +239,10 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ none: true }) })], ["算了，都不要"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: "unclear" })], ["好，但周末的别动"], reposIn, "now", { proposal })).toHaveProperty("why");
     expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ only_prs: [99] }) })], ["只要 99"], reposIn, "now", { proposal })).toHaveProperty("why");
+    // How many a pull request, said in accepting: held to; where more are proposed and it is not plain whom, asked.
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", per_pr_max: 1 })], ["好，每个 PR 最多一个人"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: [{ item: 1, users: ["jia"], teams: [] }, { item: 2, users: ["bing"], teams: [] }], per_pr_max: 1 })], ["好，32 请 jia，每个最多一个"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } }), expect.objectContaining({ prs: [29] })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", per_pr_max: "unclear" })], ["好，少请几个"], reposIn, "now", { proposal })).toHaveProperty("why");
   });
 
   it("a reply to a proposal delivered is bound to that proposal, whatever the judgement called it", () => {

@@ -164,6 +164,18 @@ export async function requestsHold(store: BrainStore, ids: string[], settle: () 
   return later ? "later" : "yes";
 }
 
+/**
+ * basisHolds as it stands here now, with nothing waited on: for the last step after every wait, read in the same step
+ * as what is done on it.
+ */
+export function basisHoldsNow(store: BrainStore, id: string): "yes" | "later" | "no" | "none" {
+  const basis = basisOf(store, resolveBasis(store, id));
+  if (basis.marks === undefined) return "none";
+  if (!standsNow(store, id)) return "no";
+  if (basis.held && !basis.marks.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject))) return "later";
+  return "yes";
+}
+
 /** Whether a basis's frozen messages stand here now, read afresh (after any wait). */
 function standsNow(store: BrainStore, id: string): boolean {
   const basis = basisOf(store, resolveBasis(store, id));

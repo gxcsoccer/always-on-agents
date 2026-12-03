@@ -10088,6 +10088,10 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
         await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
         expect(posts()).toHaveLength(0);
       }
+      // (Names in them as GitHub's are compared: " @Bob " is bob, and never asked.)
+      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ exclude_users: [" @Bob "] }) }), ...done("不行"));
+      await group.says(`给 ${PRIVATE} 的 PR 安排 reviewer，别请 @bob`);
+      expect(posts()).toHaveLength(0);
       // (And with them as asked: done, on #5.)
       model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ only_prs: [5] }) }), ...done("好"));
       await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);

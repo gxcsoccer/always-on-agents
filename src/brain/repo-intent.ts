@@ -114,7 +114,8 @@ const WRITE_SCHEMA = {
   additionalProperties: false,
 };
 
-const lowerName = (each: unknown) => String(each).replace(/^@/, "").toLowerCase();
+// (As GitHub's names are compared everywhere else: trimmed, without a leading @, in lower case.)
+const lowerName = (each: unknown) => String(each ?? "").trim().replace(/^@/, "").toLowerCase();
 
 /** The judgement made apart, of writes. Nothing where it could not be made: then nothing is written, never assumed. */
 export async function judgeWrites(env: Env, words: string[], replied: string | undefined, reminder?: { note: string; repeats: boolean }, more?: { candidates?: string[]; proposal?: ProposalItem[]; parentRepos?: string[] }): Promise<WriteJudgement[] | undefined> {
@@ -262,6 +263,14 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
         }))
         .filter((k) => k.users.length + k.teams.length > 0);
       if (limited.length === 0) return { why: "nothing of the proposal is left within what they limited it to: nothing is to be done" };
+      // How many a pull request, where they said: held to on the proposal too. An item with more people than that, where
+      // it is not plain which of them to keep, is asked about, never all of them.
+      if (each.per_pr_max === "unclear") return { why: "it is not plain how many they want on each pull request; ask them to say" };
+      if (each.per_pr_max !== null) {
+        if (each.per_pr_max < 1) return { why: "it is not plain how many they want on each pull request; ask them to say" };
+        const over = limited.find((k) => k.users.length + k.teams.length > (each.per_pr_max as number));
+        if (over) return { why: `they want at most ${each.per_pr_max} on each pull request, and the proposal has more for #${proposal[over.item - 1]?.number}; ask them which to keep` };
+      }
       keep.splice(0, keep.length, ...limited);
       for (const k of keep) {
         const item = proposal[k.item - 1];

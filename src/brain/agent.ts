@@ -23,7 +23,7 @@ import { type InboundEvent, type Principal, isPrivateSession, type Target, type 
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { stillShowable } from "../connectors/github-read";
-import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold } from "./delegation";
+import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
 import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
@@ -43,7 +43,7 @@ import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
-import { basisHolds, collectBases, pinsOf, resolveBasis } from "./basis";
+import { basisHolds, basisHoldsNow, collectBases, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -803,8 +803,19 @@ export class BrainAgent extends DurableObject<Env> {
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
     // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)
+    // (Every wait first: settling with the registry, asking it of recalls, settling what a request kept from before went
+    // by. Then, with nothing waited on between, everything read as it stands now and gone by in one step: an edit or a
+    // recall that came during a wait is seen.)
     const basisId = resolveBasis(this.#store, call);
-    const holds = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+    const anchorsOf = () =>
+      call.startsWith("then:")
+        ? this.#store.rows<{ events: string }>("SELECT events FROM task_then WHERE request = ?", call.slice("then:".length)).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? [])
+        : this.#store.rows<{ events: string }>("SELECT events FROM continuations WHERE id = ?", call).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? []);
+    const asked = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+    await keptAnchorsHold(this.#store, anchorsOf(), () => this.#holdersOwed());
+    // — From here on nothing is waited on. —
+    const now = basisHoldsNow(this.#store, basisId);
+    const holds = asked === "no" || now === "no" ? "no" : asked === "none" || now === "none" ? "none" : asked === "later" || now === "later" ? "later" : "yes";
     const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
     if (kept && kept.status !== "resuming") return "withdrawn";
     if (holds === "no") return "withdrawn";
@@ -813,10 +824,7 @@ export class BrainAgent extends DurableObject<Env> {
     // run with none is one that never acted in a person's name through the identity rule, and is left as it was.)
     if (holds === "none" && (kept || call.startsWith("then:"))) return "withdrawn";
     // (And what a request kept from before went by, carried with it: as kept with the request, or with what follows work.)
-    const carriedAnchors = call.startsWith("then:")
-      ? this.#store.rows<{ events: string }>("SELECT events FROM task_then WHERE request = ?", call.slice("then:".length)).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? [])
-      : this.#store.rows<{ events: string }>("SELECT events FROM continuations WHERE id = ?", call).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? []);
-    const anchorsNow = await keptAnchorsHold(this.#store, carriedAnchors, () => this.#holdersOwed());
+    const anchorsNow = keptAnchorsNow(this.#store, anchorsOf());
     if (anchorsNow === "no") return "withdrawn";
     if (anchorsNow === "later") return "held";
     if (kept?.person && unheard(this.#store, kept.session_key, kept.person)) return "held";
