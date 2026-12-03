@@ -9883,7 +9883,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     events.push({ id: 900001, event: "unlabeled", actor: { id: 31337 }, label: { name: "p1" }, created_at: new Date(Date.now() + 1000).toISOString() });
     events.push({ id: 900002, event: "labeled", actor: { id: 31337 }, label: { name: "p1" }, created_at: new Date(Date.now() + 2000).toISOString() });
     const before = world.editWrites.length;
-    expect(await undo(ann, result.undo.url)).toMatchObject({ error: expect.stringContaining("changed again since") });
+    expect(await undo(ann, result.undo.url)).toMatchObject({ undone: false, note: expect.stringContaining("changed again since") });
     expect(world.editWrites.length).toBe(before);
     expect(world.labels.get(key)).toEqual(["p1"]);
   });
@@ -10002,7 +10002,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     };
     const undone = (await undo(ann, result.undo.url)) as any;
     expect(undone.note).toContain("p1");
-    expect(undone.note).toContain("p2 was changed again since");
+    expect(undone.note).toContain("p2 (changed again since");
     expect(world.labels.get(key)).toEqual(["p2"]);
   });
 
@@ -10032,7 +10032,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     // bob can no longer be assigned: GitHub answers 2xx, without him.
     world.unassignable.add("bob");
     const undone = (await undo(ann, result.undo.url)) as any;
-    expect(undone).toMatchObject({ error: expect.stringContaining("bob") });
+    expect(undone).toMatchObject({ undone: false, note: expect.stringContaining("bob (GitHub's answer does not show it changed back)") });
     expect(world.assignees.get(`${PUBLIC}#5`)).toEqual([]);
   });
 
@@ -10210,8 +10210,8 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
       for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) void k, void op;
     });
     const again = (await undo(ann, result.undo.url, "again")) as any;
-    expect(again.undone).toBeUndefined();
-    expect(JSON.stringify(again)).toContain("whose doing that was is not known");
+    expect(again.undone).toBe(false);
+    expect(JSON.stringify(again)).toContain("whose doing not known");
   });
 
   it("names a label once, as GitHub matches it, whatever spellings were given", async () => {
@@ -10269,7 +10269,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
       for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) await state.storage.put(k, { ...op, steps: Object.fromEntries(Object.entries(op.steps).map(([n, st]: [string, any]) => [n, { ...st, sent_at: st.sent_at }])) });
     });
     const again = (await undo(ann, result.undo.url, "again")) as any;
-    expect(again.undone).toBeUndefined();
+    expect(again.undone).toBe(false);
   });
 
   it("a taking back made at once, whose answer was lost, is told by its own event, not taken for someone else's", async () => {
@@ -10309,7 +10309,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     world.eventsLag = true;
     const early = (await undo(ann, result.undo.url, "early")) as any;
     expect(JSON.stringify(early)).not.toContain("someone else");
-    expect(early.undone).toBeUndefined();
+    expect(early.undone).toBe(false);
     world.eventsLag = false;
     expect(await undo(ann, result.undo.url, "later")).toMatchObject({ undone: true });
   });
@@ -10352,11 +10352,12 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     await grant.drop();
     await runDurableObjectAlarm(grant);
     const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps, alarm: await state.storage.getAlarm() }));
-    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable" });
+    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable", cause: "authorisation" });
     expect(after.alarm).toBeNull();
     // Asked again: that its result cannot be confirmed, never that nothing changed.
     const again = (await undo(ann, result.undo.url, "reopened")) as any;
-    expect(again.error).toContain("cannot be confirmed");
+    expect(again.note).toContain("cannot be confirmed");
+    expect(again.note).toContain("no longer the one in place");
     expect(JSON.stringify(again)).not.toMatch(/nothing was changed|p1/);
   });
 
@@ -10377,7 +10378,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const writes = world.editWrites.length;
     await runDurableObjectAlarm(grant);
     const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps, alarm: await state.storage.getAlarm() }));
-    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable" });
+    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable", cause: "evidence" });
     expect(after.alarm).toBeNull();
     expect(world.editWrites.length).toBe(writes);
   });
