@@ -14,6 +14,7 @@ import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity, reminderGrant } from "../connectors/github-read";
+import { standsInChat } from "../connectors/feishu-docs";
 import { answered, ask as askConfirm, calledOff, confirm as confirmItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
@@ -329,6 +330,12 @@ export class RunTools {
     if (found === "which") return { ok: false, note: `More than one notice of a reminder here waits for this person's confirmation: ask them to reply directly to the one they mean; ${nothing}.` };
     const mark = markNow(this.#s, own);
     if (!mark) return { ok: false, note: `The message this would rest on was taken back or changed; ${nothing}.` };
+    // Where several people talk: a chat of the organisation's own, with them still in it, now (as the notice was shown).
+    if (this.#s.scope().kind === "chat") {
+      const there = acting.connector === "feishu" && acting.origin.app_id && acting.origin.tenant_key ? await standsInChat(this.#b.env, acting.origin.app_id, this.#s.scope().id, acting.person, acting.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
+      if (there === "unknown") return { ok: false, note: `It could not be confirmed just now that this chat is still the organisation's own with them in it; ${nothing}. They can confirm again in a little while.` };
+      if (there !== "yes") return { ok: false, note: `This chat is no longer one where it can be confirmed (it includes people from outside the organisation, or they are no longer in it); ${nothing}.` };
+    }
     // As it would be read now: exactly as shown, or nothing (and a new notice, where it would be read another way now).
     const identity = await readingIdentity(this.#b.env, this.#s.scope(), found.item.repo);
     const now = await reminderGrant(this.#b.env, this.#s.scope(), acting.origin, acting.person, found.place, found.item.repo, identity).catch(() => "later" as const);

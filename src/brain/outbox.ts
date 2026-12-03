@@ -83,6 +83,7 @@ const NOTICES = {
   repoReplaced: { en: "This reminder did not ask for reviews this time: the repository going by that name is no longer the one it was set for.", zh: "这次提醒没有请求 review：这个名字对应的仓库已经不是设置提醒时的那一个。" },
   timerNoAccess: { en: "This reminder did not ask for reviews this time: whoever set it may no longer ask for reviews in that repository.", zh: "这次提醒没有请求 review：设置人已经不能在那个仓库请求 review。" },
   timerReviewers: { en: "Asked {who} to review {url} with the GitHub authorisation of whoever set this reminder. To take it back, whoever set it can say \"撤销 {url}\".", zh: "已用设置人的 GitHub 授权在 {url} 请求 {who} review。要撤回，请设置人说“撤销 {url}”。" },
+  reminderNeedsSetter: { en: "A reminder set here needs whoever set it to look at it again; the details are not shown here now. They can set it again where it can be shown.", zh: "这里设置的一个定时提醒需要设置人重新处理；现在不适合在这里显示细节。设置人可以在合适的地方重新设置它。" },
   timerOutOfScope: { en: "This reminder reads only the repositories confirmed when it was set, and what it was to read this time is not one of them.", zh: "这个提醒只读设置时确认过的仓库，这次要读的不在其中。" },
 } as const;
 /** How often a way in is tried before it is given up. */
@@ -110,6 +111,12 @@ export interface OutboxHost {
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
   /** A notice of the system's was sent (see reminder-confirm.ts): as delivered, with its own name. */
   noticeSent(idem: string, subject: string | undefined, at: number): void;
+  /**
+   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): "send" where it may be
+   * shown as written (still open, the setter still there, the chat the organisation's own); "plain" where only the
+   * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
+   */
+  confirmGate(idem: string): Promise<"send" | "plain" | "void">;
   /** One of those given up on: called in the step that gives it up (see Watch.failed). */
   watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
@@ -342,6 +349,21 @@ export class Outbox implements Wakes {
         }
         // An earlier attempt whose outcome was never heard, in a system that would no longer
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
+        // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
+        // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
+        if (String(row.idem).startsWith("reminder_confirm:")) {
+          const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
+          if (how === "void") {
+            this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', error = NULL WHERE id = ? AND status = 'pending'", row.id);
+            continue;
+          }
+          if (how === "plain") {
+            // (Its name kept where an attempt was begun already: a repeat of it is still dropped as one.)
+            const text = this.notice("reminderNeedsSetter", String(row.session_id));
+            this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+            row.text = text;
+          }
+        }
         const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
         const stale = Boolean(row.uncertain) && window !== undefined && row.first_attempt_at != null && Date.now() - row.first_attempt_at >= window;
         if (gate === "void" || unasked || stale) {

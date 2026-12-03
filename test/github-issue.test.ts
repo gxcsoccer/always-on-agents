@@ -8106,6 +8106,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.item.basis.kind])).toEqual([[PUBLIC.toLowerCase(), "personal"]]);
     });
 
+    it("looks again at who would see a notice just before it is sent: the setter gone from the chat by then, only the fixed line goes, without details, and it answers nothing", async () => {
+      const { group } = await member("oc_rem_gone");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 905);
+      // The notice waits to be sent; meanwhile she leaves the chat.
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("没读"));
+      await fire(group.stub);
+      world.left.add("oc_rem_gone");
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect(group.heard().some((each) => /905/.test(each))).toBe(false);
+      expect(group.heard().some((each) => each.includes("needs whoever set it to look at it again") || each.includes("需要设置人重新处理"))).toBe(true);
+      const [pending] = await pendingsOf(group.stub);
+      expect(pending.state).toBe("void");
+      expect(pending.delivered).toBeUndefined();
+    });
+
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {
       const { group } = await member("oc_rem_off");
       model.replies([sets("看一次", null, [VAULT])], [say("")]);

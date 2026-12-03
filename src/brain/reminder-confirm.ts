@@ -62,6 +62,13 @@ export function ask(store: BrainStore, pending: Omit<PendingConfirm, "id" | "sta
   return made;
 }
 
+/** A pending confirmation by its notice's outbox name. */
+export function pendingOf(store: BrainStore, idem: string): PendingConfirm | undefined {
+  if (!idem.startsWith(KEY)) return undefined;
+  const kept = store.meta(pendingKey(idem.slice(KEY.length)));
+  return kept ? (JSON.parse(kept) as PendingConfirm) : undefined;
+}
+
 /** The notice's outbox name. */
 export const noticeIdem = (id: string) => `${KEY}${id}`;
 
@@ -71,7 +78,8 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
   const kept = store.meta(pendingKey(idem.slice(KEY.length)));
   if (!kept) return;
   const pending = JSON.parse(kept) as PendingConfirm;
-  if (!pending.delivered) put(store, { ...pending, delivered: { subject: subject ?? null, at } });
+  // (Only one still to be confirmed, shown as written: one sent without its details answers nothing.)
+  if (!pending.delivered && pending.state === "asked") put(store, { ...pending, delivered: { subject: subject ?? null, at } });
 }
 
 /**

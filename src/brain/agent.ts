@@ -22,8 +22,8 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { collectAnchors, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
-import { delivered as confirmDelivered } from "./reminder-confirm";
+import { collectAnchors, delegationOf, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { CONFIRM_FOR_MS, delivered as confirmDelivered, pendingOf as confirmPending } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -231,6 +231,7 @@ export class BrainAgent extends DurableObject<Env> {
       watchGate: (row, window) => this.#watch.gate(row, window),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
       noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
+      confirmGate: (idem) => this.#confirmGate(idem),
       watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
@@ -806,6 +807,21 @@ export class BrainAgent extends DurableObject<Env> {
       if (attempt) this.#store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `${SEND_ATTEMPT}${request}`, JSON.stringify(attempt));
     });
     return "go";
+  }
+
+  /** See OutboxHost.confirmGate. */
+  async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
+    const pending = confirmPending(this.#store, idem);
+    if (!pending || pending.state !== "asked" || Date.now() >= pending.at + CONFIRM_FOR_MS) return "void";
+    const d = delegationOf(this.#store, pending.timer);
+    if (!d || d.created_at !== pending.made) return "void";
+    // (A person's own chat with the agent: theirs alone. A chat: of the organisation's own, with them still in it, now.)
+    if (this.#store.scope().kind !== "chat") return "send";
+    const now = d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
+    if (now === "yes") return "send";
+    // (Shown without details, it answers nothing: the notice is no longer one to confirm.)
+    this.#store.sql.exec("UPDATE meta SET value = json_set(value, '$.state', 'void') WHERE key = ?", `reminder_confirm:${pending.id}`);
+    return "plain";
   }
 
   /**
