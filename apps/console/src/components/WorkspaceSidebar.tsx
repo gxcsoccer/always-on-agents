@@ -115,14 +115,31 @@ export function WorkspaceSidebar({
               <WorkbenchIcon name="chat" />
               {!compact && "对话"}
             </button>
+            <button
+              className={"nav" + (area === "works" && !workId ? " selected" : "")}
+              aria-current={area === "works" && !workId ? "page" : undefined}
+              aria-label="全部工作"
+              aria-description={works && `共 ${works.length} 件工作，${attention} 件需要你`}
+              title="全部工作"
+              onClick={() => navigate(base + "/works")}
+            >
+              <WorkbenchIcon name="works" />
+              {!compact && (
+                <>
+                  <span>全部工作</span>
+                  {works && (
+                    <span className="nav-count">
+                      {attention > 0 && <small className="attention">{attention} 待确认</small>}
+                      <small>{works.length}</small>
+                    </span>
+                  )}
+                </>
+              )}
+            </button>
             {!compact && !!works?.length && (
-              <div className="side-work">
-                <div className="work-group">
-                  <span>工作</span>
-                  {attention > 0 && <small className="attention">{attention} 件需要你</small>}
-                </div>
+              <ul className="side-work" aria-label="工作快捷入口">
                 {works.slice(0, WORK_PAGE_SIZE).map((w) => (
-                  <div key={w.id}>
+                  <li key={w.id}>
                     <button
                       title={w.state + " · " + w.title}
                       aria-label={w.title + "，" + w.state}
@@ -135,22 +152,10 @@ export function WorkspaceSidebar({
                         {w.needsMe ? w.state : updatedLabel(w.updatedAt)}
                       </small>
                     </button>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
-            <button
-              className={"nav" + (area === "works" && !workId ? " selected" : "")}
-              aria-current={area === "works" && !workId ? "page" : undefined}
-              aria-label="全部工作"
-              title="全部工作"
-              onClick={() => navigate(base + "/works")}
-            >
-              <WorkbenchIcon name="works" />
-              {!compact && (
-                <>全部工作{works && <small className="nav-count">{works.length}</small>}</>
-              )}
-            </button>
           </>
         ))}
       <div className="sidebar-footer">

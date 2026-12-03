@@ -6,7 +6,7 @@ Run `pnpm --filter @aoa/console dev` from the repository root and open `/compone
 
 | Component | Used in | Contract |
 | --- | --- | --- |
-| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. Workspace settings belong above the account. The account menu shows the full address. The same component serves the desktop sidebar, icon rail and mobile drawer. Work titles share one leading edge. Completed rows show their timestamp, and other rows also show their status icon at the trailing edge. |
+| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. Workspace settings belong above the account. The account menu shows the full address. The same component serves the desktop sidebar, icon rail and mobile drawer. Conversation and All work are the two primary destinations. The total stays with All work. Shortcuts follow underneath, with pending decisions first, then the latest updates. Work titles share one leading edge. Completed rows show their timestamp, and other rows also show their status icon at the trailing edge. |
 | WorkspaceToolbar | All signed-in pages | Place the navigation toggle first. Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SidebarToggle | Desktop toolbar and component gallery | A single Tabler split-pane glyph uses a circular keyboard outline. Its tooltip names the current action and shows ⇧⌘S on Mac or Ctrl+Shift+S on other desktop platforms. |
 | SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
