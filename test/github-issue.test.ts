@@ -8621,8 +8621,12 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(plain).not.toBe(old);
       await rowsOf(group.stub, "DELETE FROM meta WHERE key IN (?, ?)", `task_basis:${plain}`, `firing_basis:task:${plain}`);
       expect(await group.stub.delegationLive(plain)).toBe(true);
-      model.replies([say("")], [say("")]);
-      await group.stub.taskEvent(plain, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+      // What it found, asked for afresh: read and said, as before (the repository work's was not, above).
+      model.replies([call("work_status", { work_id: plain })], [call("send_message", { text: "无仓库的工作：想完了" })], [say("")]);
+      await group.stub.taskEvent(plain, 1, "result", { text: "想完了" });
+      await rest(group.stub);
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("想完了");
+      expect(group.heard().join("\n")).toContain("无仓库的工作：想完了");
     });
 
     it("a reply written before this, held to a reminder as a whole, is never sent, by the upgrade's own step and at every attempt; what else waits goes", async () => {

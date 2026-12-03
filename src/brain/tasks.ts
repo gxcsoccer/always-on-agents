@@ -337,6 +337,9 @@ export class Tasks implements Wakes {
     if (basis) delegated.push({ connector: "brain", condition: `basis|${basis}` });
     // (Repository work from before plans were kept: held to a plan that is not there, so nothing of it goes out.)
     else if (this.#unbound(taskId)) delegated.push({ connector: "brain", condition: `basis|task:${taskId}` });
+    // (Work on no repository from before plans were kept: nothing of a repository to hold it to; it goes by the
+    // reminder as a whole, as it always did, and is said so in what it is held to.)
+    else if (by) delegated.push({ connector: "brain", condition: `basis|free:${taskId}` });
     // (And what it goes by, by repositories taken as the person's (RFC #236): a guard the Brain answers itself too.)
     const anchored = this.#s.meta(`task_anchors:${taskId}`) !== undefined ? [{ connector: "brain", condition: `anchors|task_anchors:${taskId}` }] : [];
     const own = await this.#workerGuard(taskId);

@@ -1180,6 +1180,12 @@ export class Requests implements Wakes {
         }
         // (A reminder's firing's acting basis: every item it went by still as granted; and, where what it shows was read
         // under the chat's link or with the setter's own, the setter still in the chat, the chat the organisation's own.)
+        // (Work a reminder handed over on no repository, from before plans were kept: still on none.)
+        const free = /^basis\|free:(.+)$/.exec(each.condition);
+        if (free) {
+          if (this.#s.rows("SELECT 1 FROM task_on WHERE task_id = ?", free[1]).length > 0) return "what it went by was work on a repository, with nothing it is to be held to kept";
+          continue;
+        }
         const fired = /^basis\|((?:firing|task):.+)$/.exec(each.condition);
         if (fired) {
           // (A task's own plan, named and gone: not standing. A firing's with nothing gone by yet: nothing to hold.)
