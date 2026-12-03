@@ -440,6 +440,14 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (now === "outside") return { error: "this chat includes people from outside the organisation, so nothing is read here with a person's own authorisation; nothing was read" };
     if (now === "gone") return { error: "the person is no longer in this chat, so nothing is read here with their own authorisation; nothing was read" };
   }
+  // The identity rule (§4.2), first too: nothing is done with their own authorisation, not even asking them for it, for a
+  // request that does not stand as theirs. (Asked again at the last step, after every wait.)
+  if (context.unsteered) {
+    const own = await context.unsteered();
+    if (own === "no basis") return { error: "this request was kept from before what it rests on was kept with it, so nothing is read in the person's name for it; they can ask again", [ENDED]: "unreadable: withdrawn" };
+    if (own === "later") return later("identity");
+    if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
+  }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
   const name = await grantName(who);
   const grant = env.GITHUB_GRANTS.getByName(name);

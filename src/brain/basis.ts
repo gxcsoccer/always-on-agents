@@ -12,7 +12,7 @@
  * The request's id: the call that first acted (a call that waits keeps that id as its request); what follows work
  * refers to the hand-over call's id (`then_basis:<request>`). Every last boundary asks `basisHolds`.
  */
-import { type Mark, followsLive, heldNow, markNow, syncing, toSync } from "./delegation";
+import { type Mark, followsLive, heldNow, markNow, requestsInUse, syncing, toSync } from "./delegation";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
 
@@ -127,6 +127,27 @@ export async function basisHolds(store: BrainStore, id: string, settle: () => Pr
   return confirmed() ? "yes" : "later";
 }
 
+/**
+ * Work lent a person's own authorisation, by the requests it rests on (RFC #257 §24.4): their ids, kept with the work
+ * (`task_requests:<task>`), the request it was handed over in and those of the work it goes on from. Nothing kept:
+ * undefined (work lent no person's own, or handed over before this was kept).
+ */
+export function taskRequests(store: BrainStore, task: string): string[] | undefined {
+  const raw = store.meta(`task_requests:${task}`);
+  return raw === undefined ? undefined : (JSON.parse(raw) as string[]);
+}
+
+/** The one check over every request such work rests on: "yes" only where each holds; "later" where one is not known yet. */
+export async function requestsHold(store: BrainStore, ids: string[], settle: () => Promise<void>): Promise<"yes" | "later" | "no"> {
+  let later = false;
+  for (const id of ids) {
+    const now = await basisHolds(store, id, settle);
+    if (now === "no" || now === "none") return "no";
+    if (now === "later") later = true;
+  }
+  return later ? "later" : "yes";
+}
+
 /** Whether a basis's frozen messages stand here now, read afresh (after any wait). */
 function standsNow(store: BrainStore, id: string): boolean {
   const basis = basisOf(store, resolveBasis(store, id));
@@ -143,6 +164,7 @@ export function collectBases(store: BrainStore): number {
   for (const row of store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')")) live.add(resolveBasis(store, row.id));
   for (const request of followsLive(store)) live.add(thenBasis(store, request));
   for (const row of store.rows<{ id: string }>("SELECT id FROM runs WHERE status = 'running'")) live.add(`run:${row.id}`);
+  for (const id of requestsInUse(store)) live.add(resolveBasis(store, id));
   let gone = 0;
   store.transaction(() => {
     for (const row of store.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'basis:%'")) {

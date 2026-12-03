@@ -488,11 +488,15 @@ export class RunTools {
       return told;
     };
 
-    // Which repository the person means where their words this time do not write it out (RFC #236): one they wrote out
-    // here lately, taken as meant only where the judgement made apart, from their own words this time alone, is sure.
-    // What is decided is kept with the run (`intent:<run>`, `anchors:<run>`), so that every tool of the run, and the run
-    // made again after an interruption, goes by the one decision: judged once a run, never again.
+    // What a request kept from before RFC #257 §24.2 went by, by repositories once taken as the person's (RFC #236): the
+    // anchors a run decided (`anchors:<run>`, from before), and those kept with a request carried on or with what follows
+    // work. Nothing new is decided so; what was is carried with the request (every wait, every hand-over) and gone by as
+    // extra marks of its basis, revalidated at each use.
     const anchorsOf = (): Anchor[] => JSON.parse(this.#s.meta(`anchors:${run.id}`) ?? "[]") as Anchor[];
+    const legacyOf = (acting?: Acting): Anchor[] => {
+      const decided = anchorsOf();
+      return [...decided, ...((acting?.anchors ?? []) as Anchor[]).filter((each) => !decided.some((one) => one.repo === each.repo))];
+    };
     const keepAnchor = (anchor: Anchor) => {
       const all = anchorsOf();
       if (!all.some((each) => each.repo === anchor.repo)) this.#s.setMeta(`anchors:${run.id}`, JSON.stringify([...all, anchor]));
@@ -717,7 +721,15 @@ export class RunTools {
       if (live) freeze(this.#s, request, named.size > 0 ? live.filter((_each, at) => named.has(at)) : live);
       // (For a write in the person's name, a basis not held is asked of the registry too: a recall need not reach here.)
       const now = await basisHolds(this.#s, request, () => this.#b.settleHolders(), forWrite ? (subjects) => registry(this.#b.env).recalledOf(subjects) : undefined);
-      return now === "later" ? "later" : now === "none" ? "no basis" : now === "yes";
+      if (now !== "yes") return now === "later" ? "later" : now === "none" ? "no basis" : false;
+      // (And what it went by from before, kept with it: each anchor's messages as taken, the registry having them held.)
+      let later = false;
+      for (const anchor of legacyOf(acting)) {
+        const held = await usable(anchor);
+        if (held === "no") return false;
+        if (held === "later") later = true;
+      }
+      return later ? "later" : true;
     };
     const writesContext = (acting: Acting) => {
       const firing = this.#b.requests.basis(run.id)[0];
@@ -834,7 +846,7 @@ export class RunTools {
           // (What follows a task rests on the messages the task was asked for in.)
           const said = (after ? after.made : this.#b.requests.basis(run.id)).map((each) => each.id);
           const recent = [...relied].map((index) => acting.recentIds[index]).filter((each): each is number => each !== undefined);
-          const anchors = anchorsOf();
+          const anchors = legacyOf(acting);
           // `bound`: the messages the tool said its action rests on. A reply to one of these is about this request.
           // `writes`: what a write it was waiting to make was bound to, kept with it, so that it is carried on as it was (design §2 R5).
           const writes = this.#s.meta(`writes:${run.id}`);
@@ -1281,8 +1293,26 @@ export class RunTools {
         const unknown = then.filter((each) => !may.includes(each));
         if (unknown.length > 0) throw new Error(`${unknown.join(", ")} cannot be named to follow this work: ${may.length > 0 ? `only ${may.join(", ")} can here` : "nothing can be done in a person's name from this run"}; nothing was handed over`);
         // (Which repository the work is on is the model's to resolve, written out or not (RFC #257 §24.2 item 2): nothing is
-        // judged apart from their words for it; what it is lent rests on the request's own messages.)
-        const anchored: Anchor[] = [];
+        // judged apart from their words for it; what it is lent rests on the request's own messages, by the request's id,
+        // and on what a request kept from before went by, carried with it.)
+        const anchored: Anchor[] = acting && !acting.delegated ? legacyOf(acting) : [];
+        // The identity rule (§4.2), before anything is looked at or asked for in the person's name (an invitation to
+        // authorise, their authorisation used to look): the request stands as theirs, as frozen. Asked again after the
+        // look (stillWaited), at every start, at every use of what is lent, and before what it comes to is said. (Only for
+        // work its worker looks at before it is written and that is on a repository: no other is lent anyone's own.)
+        if (acting && !acting.delegated && worker.prepareStart !== undefined && (reposOf(own).length > 0 || continueFrom !== null)) {
+          const own = await unsteeredFor(acting, resolveBasis(this.#s, key), carried ? undefined : this.#b.requests.basis(run.id), new Set())();
+          if (own === "no basis") throw new Error("this request was kept from before what it rests on was kept with it, so it is not gone on with; nothing was handed over. The person can ask again");
+          if (own === "later") {
+            if (carried && this.#b.requests.continuationOf(run.id)?.id === key) {
+              this.#b.requests.putOff(carried.id, run.id);
+              this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
+              return { waiting: true, note: "it could not be found out just now whether this can be started; it waits as it did, and is looked at again by itself" };
+            }
+            throw new Error("it could not be confirmed just now that the request still stands as the person made it; nothing was handed over. They can ask again in a little while");
+          }
+          if (!own) throw new Error("the message this was asked in was taken back or changed since; nothing was handed over. If the person still wants it, they can ask again");
+        }
         // (By what a timer was given to do: work on a repository outside what it was set to read, that needs whoever set it,
         // is not handed over; said where it was set, once, in fixed words, as for a read (RFC #236).)
         if (acting?.delegated) {
@@ -1294,7 +1324,7 @@ export class RunTools {
             throw new Error("This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and that is not one of them; nothing was handed over. The system has said so where it was set: do not repeat it.");
           }
         }
-        const following = acting && then.length > 0 ? { tools: then, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: anchorsOf() } } : undefined;
+        const following = acting && then.length > 0 ? { tools: then, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: legacyOf(acting) } } : undefined;
         // What is known here of the one person this run acts for, for a worker that looks at the work
         // before it is written: who, through which connector and verified origin, and what they
         // wrote, each with the message it is of. Never whoever a task's end or a timer stands for,
@@ -1383,7 +1413,7 @@ export class RunTools {
           // (What it named to attach is kept as it named it, by ref and nothing more: whether each may be had is
           // looked at when the hand-over is made again, as things stand then.)
           const again = { worker: name, title, brief, continue_from: continueFrom, replaces: null, then: then.length > 0 ? then : null, ...(attach.length > 0 ? { attach } : {}), ...own };
-          const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: anchorsOf() } }, key, HAND_OVER, { ...started.waiting, request: again });
+          const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: legacyOf(acting) } }, key, HAND_OVER, { ...started.waiting, request: again });
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
           return answer;
         }

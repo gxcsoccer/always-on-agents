@@ -121,6 +121,7 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      settleHolders: () => this.#holdersOwed(),
       aside,
       direct,
       lapsed: (sessionKey, timer) => {
@@ -250,6 +251,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#requests = new Requests(this.#store, {
+      settleHolders: () => this.#holdersOwed(),
       standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       // Read each time, as everywhere else in this class: not the value at construction.
       get env() {
@@ -997,7 +999,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
   async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
-    return this.#tasks.delegationLive(taskId, expected);
+    return (await this.#tasks.liveNow(taskId, expected)) === "yes";
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */

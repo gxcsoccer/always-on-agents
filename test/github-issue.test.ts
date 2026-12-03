@@ -5561,10 +5561,11 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       world.external.add("oc_lend_outside");
       const outside = await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside"));
       expect(outside.kind).toBe("refused");
-      // Linked to one of them: one alone is worked on under the link; the two together are lent hers for each.
+      // Linked to one of them: one alone is worked on under the link; the two together are not started (no identity in
+      // place of the link's: RFC #257 §24.3, condition 1).
       await registry().linkChatRepo(TENANT, "oc_lend_linked", PRIVATE);
       expect(await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_linked"))).toMatchObject({ kind: "bound", shared: true, record: { kind: "github-chat" } });
-      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "bound", record: { kind: "github-person", others: [{ repo: OTHER }] } });
+      expect(await lendForStart(env as any, inGroup(ann, [PRIVATE, OTHER], "oc_lend_linked"))).toMatchObject({ kind: "refused", repo: PRIVATE });
     });
 
     it("holds what was lent only while each repository is still the organisation's and still hers to see", async () => {
@@ -5640,12 +5641,12 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect((await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_public"))).kind).toBe("refused");
     });
 
-    it("lends hers for several repositories in a chat set up for one of them, whether or not she wrote each out (RFC #257 §24.2)", async () => {
+    it("starts nothing on several repositories in a chat set up for one of them: that one goes by the set-up alone (RFC #257 §24.3, condition 1)", async () => {
       const ann = someone();
       await authorised(ann);
       await registry().linkChatRepo(TENANT, "oc_lend_half", PRIVATE);
       const prepared = await lendForStart(env as any, about(ann, PRIVATE, { scope: { tenant: TENANT, kind: "chat", id: "oc_lend_half" }, sessionKey: "chat:oc_lend_half", options: { repository: `https://github.com/${PRIVATE}`, repositories: [`https://github.com/${OTHER}`] } }, { shared: true, said: [{ ref: 7, text: `看下 ${PRIVATE}` }] }));
-      expect(prepared).toMatchObject({ kind: "bound", record: { kind: "github-person", repo: PRIVATE, others: [{ repo: OTHER }] } });
+      expect(prepared).toMatchObject({ kind: "refused", reason: expect.stringContaining("set up for one of those repositories") });
     });
 
     it("lends a token that writes only where GitHub says, now, that she may write; and lends hers for a public repository she asked to have changed (docs/design/draft-prs.zh-CN.md)", async () => {
@@ -9516,6 +9517,75 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
       const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
       expect(starts.at(-1)?.args.lend).toMatchObject({ kind: "github-person", repo: PRIVATE, others: [{ repo: VAULT }] });
+    });
+
+    it("never lends hers, as resolved only to read, for what is to be written (I4)", async () => {
+      const { group } = await member("oc_res_publish");
+      model.replies([call("hand_over", { worker: "sandbox", title: "改", brief: "改一下。", continue_from: null, repository: `https://github.com/${PRIVATE}`, publish: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+      await group.says("把今天的 issue 都修一下");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+      if (task) {
+        const starts = ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+        expect(starts.at(-1)?.args.lend?.kind).not.toBe("github-person");
+      }
+      expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'task_requests:%'")).toEqual([]);
+    });
+
+    it("lends hers to work on the request, by its id: taken back after the work was handed over, no token, no result, nothing said of it", async () => {
+      const { group } = await member("oc_res_after");
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      const asked = await group.says("把今天的 issue 都看一下");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      const starts = ((await (env as any).TASKS.getByName(task).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+      expect(starts.at(-1)?.args.lend).toMatchObject({ kind: "github-person", repo: PRIVATE });
+      expect(JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_requests:${task}`))[0].value)).toHaveLength(1);
+      expect(await group.stub.delegationLive(task)).toBe(true);
+      const subject = (await rowsOf(group.stub, "SELECT subject FROM revisions WHERE subject LIKE ?", `%${asked.replace("om_", "")}`))[0].subject;
+      await group.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+      // (The one question lentToken asks, at every use of what was lent.)
+      expect(await group.stub.delegationLive(task)).toBe(false);
+      // What it comes to: not taken, nor said.
+      const before = modelCalls.length;
+      model.replies([call("work_status", { work_id: task })], [say("")], [say("")]);
+      await group.stub.taskEvent(task, 1, "result", { text: "一切正常" });
+      await rest(group.stub);
+      expect(JSON.stringify(modelCalls.slice(before).map((each: any) => toolOutputs(each)))).not.toContain("一切正常");
+      expect(group.heard().join("\n")).not.toContain("一切正常");
+    });
+
+    it("goes by what a request kept from before went by, carried with it: taken back while it waits, nothing is read on it", async () => {
+      for (const takenBack of [false, true]) {
+        const ann = someone();
+        world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+        reported(PRIVATE, 7, "第七个");
+        const alone = ann.at();
+        model.replies(...done("好"));
+        const earlier = await alone.says(`我们在看 ${PRIVATE}`);
+        model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+        await alone.says("看下 7 号 issue");
+        expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+        // As a request kept from before kept it: the earlier message of hers it went by, as an anchor with its mark.
+        const inbox = (await rowsOf(alone.stub, "SELECT id, source, source_id FROM inbox WHERE source_id LIKE ?", `%${earlier.replace("om_", "")}`))[0];
+        const ref = inbox.id;
+        const subject = `${inbox.source}:message:${inbox.source_id}`;
+        // (As a mark was taken then: the revision known here, where one is.)
+        const known = (await rowsOf(alone.stub, "SELECT revision, holder FROM revisions WHERE subject = ?", subject))[0];
+        const mark = known ? { subject, revision: known.revision, holder: known.holder } : { subject, revision: 0, holder: "as-heard" };
+        // (Taking a mark noted it here, as heard, where nothing was known of it.)
+        if (!known) await rowsOf(alone.stub, "INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, 0, 0, 'as-heard')", subject);
+        const row = (await rowsOf(alone.stub, "SELECT id, events FROM continuations ORDER BY created_at DESC LIMIT 1"))[0];
+        await rowsOf(alone.stub, "UPDATE continuations SET events = ? WHERE id = ?", JSON.stringify({ ...JSON.parse(row.events), anchors: [{ repo: PRIVATE, ref, marks: [mark] }] }), row.id);
+        // (Held with the registry, as it was when it was taken.)
+        const queue = JSON.parse((await rowsOf(alone.stub, "SELECT value FROM meta WHERE key = 'holders_sync'"))[0]?.value ?? "{}");
+        await rowsOf(alone.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ ...queue, [subject]: 9_500 }));
+        await wake(alone.stub);
+        if (takenBack) await alone.stub.revise(mark.subject, Number.MAX_SAFE_INTEGER, true, "");
+        model.replies(...done("好"));
+        await consent(linkOn(alone.cards().at(-1)), ann.account).catch(() => undefined);
+        await alone.settle();
+        if (takenBack) expect(JSON.stringify(toolOutputs()[0])).not.toContain("第七个");
+        else expect(toolOutputs()[0]).toMatchObject({ number: 7, title: "第七个" });
+      }
     });
 
     it("still stops what waits on her request once she takes that message back", async () => {

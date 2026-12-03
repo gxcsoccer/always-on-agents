@@ -187,6 +187,24 @@ export function collectAnchors(store: BrainStore): void {
   );
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'anchors:%' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = substr(m.key, 9) AND r.status = 'running')")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_anchors:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 14))")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  // (The requests work lent a person's own authorisation rests on (RFC #257 §24.4): with the work, and while anything
+  // still to go out names them.)
+  const requests = new Set(requestGuardKeys(store));
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_requests:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 15))")) if (!requests.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+}
+
+/** The keys (`task_requests:<task>`) named by a guard of something still to go out. */
+function requestGuardKeys(store: BrainStore): string[] {
+  return store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%request|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^request\|(task_requests:.+)$/.exec(each.condition ?? "")?.[1] ?? []));
+}
+
+/**
+ * The ids of the requests whose acting bases what is still under way rests on, by work lent a person's own authorisation
+ * (RFC #257 §24.4): work that is kept, and what is still to go out on such work. Held while so; let go after.
+ */
+export function requestsInUse(store: BrainStore): string[] {
+  const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
+  return [...new Set(keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]))];
 }
 
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
@@ -212,6 +230,7 @@ export function anchorsInUse(store: BrainStore): string[] {
   const waitingOwn = [
     ...store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").map((row) => row.id),
     ...followsLive(store).map((request) => `then:${request}`),
+    ...requestsInUse(store),
   ].flatMap(basisMarks);
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its

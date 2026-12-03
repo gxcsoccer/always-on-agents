@@ -15,7 +15,7 @@ import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } f
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf } from "./basis";
 import { standingOfMark } from "./revisions";
-import { freeze, requireHeld, resolveBasis, sameBasis } from "./basis";
+import { freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -103,6 +103,8 @@ export function subjectsOfEvent(event: InboxRow): string[] {
 /** Besides the shared store, the few things of the Brain's own that this part calls. */
 export interface RequestsHost {
   env: Env;
+  /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
+  settleHolders(): Promise<void>;
   /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
   standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
@@ -1173,6 +1175,17 @@ export class Requests implements Wakes {
       // (The Brain's own: what a timer was given to do in someone's name, asked here, of what is kept.)
       if (each.connector === BRAIN_GUARD) {
         // (What was gone by, by repositories taken as someone's (RFC #236): every message it rests on, as taken.)
+        // (Work lent a person's own authorisation: every request it rests on, as frozen (RFC #257 §24.4). None kept any
+        // more under the key it names: not taken as standing.)
+        const lentOn = /^request\|(task_requests:.+)$/.exec(each.condition);
+        if (lentOn) {
+          const raw = this.#s.meta(lentOn[1]);
+          if (raw === undefined) return "what it was lent on, a person's request, is no longer kept";
+          const now = await requestsHold(this.#s, JSON.parse(raw) as string[], () => this.#b.settleHolders());
+          if (now === "later") throw new Error("whether the request it was lent on still stands could not be found out just now");
+          if (now === "no") return "the request it was lent on was taken back or changed";
+          continue;
+        }
         const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);
         if (kept) {
           if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";

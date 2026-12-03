@@ -1024,7 +1024,7 @@ export const githubWatchRepo: ConnectorTool = {
   shared: true,
   parameters: {
     action: { type: "string", enum: ["watch", "unwatch"] },
-    repository: { type: "string", description: "owner/name, as the person wrote it" },
+    repository: { type: "string", description: "owner/name of the repository the person means (from what they wrote, a message they replied to, or what you found)" },
     kinds: { type: ["array", "null"], items: { type: "string", enum: ["issue", "pr"] }, description: "Which to be told of: issue, pr; null for both" },
     updates: { type: ["array", "null"], items: { type: "string", enum: ["comment", "state", "review"] }, description: "Which kinds of update to be told of: comment, state, review; [] for none; null to keep what is set (all three for a new watch)" },
   },

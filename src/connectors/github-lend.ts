@@ -363,14 +363,28 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // (Going on from earlier work: a repository is named also by the message of theirs it was lent theirs on before. Whether
   // their authorisation may read it is not settled by that: it is asked of GitHub as them, now and at every use.)
   // (By what a timer was given to do in their name: what they named in setting it, and that alone; ref 0 stands for it.)
-  // (Not written out: which repository is meant is the model's to resolve (RFC #257 §24.2 item 2); what it is lent on
-  // rests on the request's own first message, and everything else is checked below: GitHub's number for the name, the
-  // organisation's installation, their own authorisation able to read it, a chat of the organisation's own.)
-  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (changesOf(about.options).includes(repo) ? undefined : actor.anchors?.find((each) => each.repo === repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined) ?? (said[0] ? { ref: said[0].ref } : undefined));
+  // (Not written out: which repository is meant is the model's to resolve (RFC #257 §24.2 item 2), to read, and everything
+  // else is checked below: GitHub's number for the name, the organisation's installation, their own authorisation able
+  // to read it, a chat of the organisation's own. The work rests on the request itself, by its id (see Tasks.dispatch):
+  // the reference here is only what is shown. One to be written to (publish) is not taken so: that stays theirs to
+  // write out, as before (I4).)
+  const named: ({ ref: number } | undefined)[] = actor.delegated ? repos.map((repo) => (actor.delegated!.names.includes(repo) ? { ref: 0 } : undefined)) : repos.map((repo) => said.find((each) => reposIn(each.text).includes(repo)) ?? (changesOf(about.options).includes(repo) ? undefined : actor.anchors?.find((each) => each.repo === repo)) ?? inherited?.find((one): one is { repo: string; ref: number } => one.repo === repo && one.ref !== undefined) ?? (said[0] && !changesOf(about.options).includes(repo) ? { ref: said[0].ref } : undefined));
   // (Work on several repositories in a chat is lent nothing but the person's, for repositories they named: one not named
   // by them is not started on there, rather than read under the chat's link or as no one in particular.)
   // (Going on from earlier work, what has to be named is what is lent, and only that: looked at below, once that is known.)
   if (!namedOnlyWhereLent && named.some((each) => each === undefined)) return ORDINARY;
+  // (In a chat, each repository by how the chat stands to it (RFC #257 §24.3, condition 1): the person's own only where
+  // the chat is surely not set up for it. One it is set up for is read under that set-up alone, and work lends one
+  // identity, so work on it with others is not started here (to be handed over apart); one whose set-up no longer
+  // stands is said so; one that cannot be told just now is not started either. Never another identity in its place.)
+  if (group && repos.length > 1 && !actor.delegated) {
+    for (const repo of repos) {
+      const stands = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
+      if (typeof stands === "object") return refused(UNDER_LINK, repo);
+      if (stands === "no") return refused(NO_LONGER, repo);
+      if (stands === "unknown") return refused(LATER);
+    }
+  }
   // First, for every one alike, what a stranger could find out: one anyone may read needs nothing, wherever it is asked.
   // (One the person asked to have changed is written with their own authorisation, whoever may read it: never "open".)
   const changes = Array.isArray(about.options?.publish) ? about.options.publish.map(nameOf) : [];
@@ -493,6 +507,8 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   return { kind: "bound", record: record as unknown as Record<string, unknown> };
 }
 
+const UNDER_LINK =
+  "this chat is set up for one of those repositories, and work on it here is done under that set-up alone, not with anyone's own GitHub authorisation alongside others; nothing was started. Hand over the work on that repository by itself, and the others apart from it";
 const NOT_HERE_PERSON =
   "that repository cannot be read from here: it is not one anyone may read, and a person's own GitHub authorisation is lent to work only in their own chat with the agent or in a group chat of the organisation's own, with nobody from outside in it, and this chat is not known to be one just now (if it is, asking again in a little while may do); nothing was started";
 
@@ -629,7 +645,7 @@ export const githubUnlinkChat: ConnectorTool = {
   effect: "act",
   optional: true,
   shared: true,
-  parameters: { repository: { type: "string", description: "owner/name, as the person wrote it" } },
+  parameters: { repository: { type: "string", description: "owner/name of the repository the person means (from what they wrote, a message they replied to, or what you found)" } },
   run: async (context, args) => {
     const { env, scope, origin } = context;
     const repo = String(args.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
