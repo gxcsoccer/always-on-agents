@@ -13,7 +13,8 @@ import { SectionTabs } from "../components/SectionTabs";
 import { TraceView } from "../components/TraceView";
 import { WorkStatus } from "../components/WorkStatus";
 
-import { WorkspaceSidebar, useSidebarMenuFocus } from "../components/WorkspaceSidebar";
+import { WorkspaceSidebar } from "../components/WorkspaceSidebar";
+import { useSidebarMenuFocus } from "../components/useSidebarMenuFocus";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import type { Viewer } from "../workspace";
 

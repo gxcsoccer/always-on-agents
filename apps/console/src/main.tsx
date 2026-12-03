@@ -12,7 +12,8 @@ import { canManageAgent, roleName, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
-import { WorkspaceSidebar, useSidebarMenuFocus } from "./components/WorkspaceSidebar";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { useSidebarMenuFocus } from "./components/useSidebarMenuFocus";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";

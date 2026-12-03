@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { DropdownMenu } from "radix-ui";
 import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
@@ -6,30 +5,6 @@ import { canManageAgent, roleName, type Agent, type Viewer } from "../workspace"
 import { WORK_PAGE_SIZE, updatedLabel, type WorkSummary } from "../work";
 import { WorkStatusIcon } from "./WorkStatus";
 import { OverflowTitle } from "./OverflowTitle";
-
-// Radix moves focus on hover and restores it on close. Chromium can keep matching
-// :focus-visible while the user switches from the keyboard to a pointer.
-export function useSidebarMenuFocus() {
-  useEffect(() => {
-    const root = document.documentElement;
-    const pointer = () => root.setAttribute("data-pointer-input", "");
-    const keyboard = () => root.removeAttribute("data-pointer-input");
-    const hoverItem = (event: PointerEvent) => {
-      if (root.hasAttribute("data-pointer-input")) return;
-      if (event.target instanceof Element && event.target.closest('.menu [role="menuitem"]'))
-        pointer();
-    };
-    document.addEventListener("pointermove", hoverItem, true);
-    document.addEventListener("pointerdown", pointer, true);
-    document.addEventListener("keydown", keyboard, true);
-    return () => {
-      document.removeEventListener("pointermove", hoverItem, true);
-      document.removeEventListener("pointerdown", pointer, true);
-      document.removeEventListener("keydown", keyboard, true);
-      keyboard();
-    };
-  }, []);
-}
 
 export function WorkspaceSidebar({
   viewer,

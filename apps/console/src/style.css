@@ -194,9 +194,11 @@ small,
 }
 :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
   outline: none;
+}
+:root:not([data-pointer-input]) :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
   background: var(--aoa-hover);
 }
-:is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible::before {
+:root:not([data-pointer-input]) :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible::before {
   content: "";
   position: absolute;
   inset-inline-start: 1px;
@@ -206,12 +208,6 @@ small,
   transform: translateY(-50%);
   border-radius: var(--aoa-radius-pill);
   background: var(--aoa-focus);
-}
-:root[data-pointer-input] :is(.menu-trigger, .menu [role="menuitem"]):focus-visible::before {
-  content: none;
-}
-:root[data-pointer-input] .menu-trigger:focus-visible:not(:hover, [data-state="open"]) {
-  background: transparent;
 }
 @media (forced-colors: active) {
   .menu:focus-visible,
