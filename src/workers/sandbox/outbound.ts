@@ -6,6 +6,7 @@
  * Each task gets its own instance, told which task it serves through props. Nothing the guest says
  * about itself is used to decide whose task a request belongs to.
  */
+import { githubFetch } from "../../connectors/github-call";
 import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -303,7 +304,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     let answer: Response;
     try {
       // Manual: a redirect is not followed on the guest's behalf.
-      answer = await fetch(target, { method: request.method, headers, redirect: "manual" });
+      answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox" });
       // Turned away as the installation (not there for it, not allowed it): asked again as a
       // stranger, and that answer is the one given. How GitHub turns an installation away says
       // things a stranger is not told (that something not public is there). Being told to slow
@@ -323,7 +324,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
           // From here on it is a stranger's read, and what comes back is passed on as one.
           optional = false;
           headers.delete("authorization");
-          answer = await fetch(target, { method: request.method, headers, redirect: "manual" });
+          answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox" });
         }
       }
     } catch {

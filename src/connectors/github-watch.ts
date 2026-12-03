@@ -11,6 +11,7 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
+import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { scopeName } from "../events";
 import { MAX_WATCHED_REPOS, WATCH_ASPECTS, WATCH_DEADLINE_MS, type BaseKind, type ChatRepoLink, type WatchAspect, type WatchKind, type WatchNotice, type WatchReach, aspectOf, registry, updateKinds } from "../registry";
@@ -149,7 +150,7 @@ type Standing = { state: "open"; repo: Repository; token?: string; since: number
 
 async function ask(path: string, token?: string): Promise<Response | undefined> {
   try {
-    return await fetch(`${API}${path}`, { headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent", ...(token ? { authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(20_000) });
+    return await githubFetch(`${API}${path}`, { headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent", ...(token ? { authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "event" });
   } catch {
     return undefined;
   }

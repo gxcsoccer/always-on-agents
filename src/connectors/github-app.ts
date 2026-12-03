@@ -8,6 +8,7 @@
  * NOT YET VERIFIED AGAINST A REAL GITHUB APP. The JWT construction is tested (the signature
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
+import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { type ChatRepoLink, registry } from "../registry";
 import { chatFactsFor } from "./feishu-api";
@@ -105,7 +106,7 @@ export async function covers(env: Env, installation: string, repo: string, repoI
 /** Asked of GitHub as the App itself. */
 async function asApp(env: Env, path: string): Promise<Response | undefined> {
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return undefined;
-  return fetch(`${API}${path}`, { headers: { authorization: `Bearer ${await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) });
+  return githubFetch(`${API}${path}`, { headers: { authorization: `Bearer ${await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY)}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) }, { entry: "app", credential: "app" });
 }
 
 /**
