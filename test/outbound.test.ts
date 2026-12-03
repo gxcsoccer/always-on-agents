@@ -604,9 +604,11 @@ describe("GitHub's API over the proxy", () => {
     const asked = { query: "query($q: String!) { search(query: $q, type: ISSUE, first: 30) { issueCount nodes { ... on Issue { number } } } }", variables: { q: "repo:acme/demo dup" } };
     expect((await send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify(asked) })).status).toBe(200);
     expect(await recorded("noteGithubRead")).toEqual([]);
-    // As gh search issues --repo asks it: the REST search, which is counted.
-    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
-    expect((await send("https://api.github.com/search/issues?q=repo%3Aacme%2Fdemo+dup")).status).toBe(200);
+    // As gh 2.23.0's gh search prs --repo asks it (its own REST URL, with the type filter it adds): the REST search, counted, of what it asked.
+    answers.push(() => Response.json({ total_count: 1, incomplete_results: false, items: [{ number: 260, pull_request: {}, repository_url: "https://api.github.com/repos/acme/demo" }] }));
+    expect((await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo+type%3Apr")).status).toBe(200);
+    const sent = new URL(forwarded.at(-1)!.url);
+    expect(sent.searchParams.get("q")).toContain("type:pr");
     expect((await recorded("noteGithubRead")).map((each: any) => each.kind)).toEqual(["search"]);
   });
 
