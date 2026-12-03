@@ -10491,6 +10491,51 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     expect(toolOutputs()[0]).toMatchObject({ title: "要等确认之后才读" });
   });
 
+  it("says later while the hold of its messages is still queued behind fifty others for the registry, and reads once it is recorded", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "排在第五十一个");
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says(`看看 ${PRIVATE}#7 说了什么`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    // Fifty other messages owed to the registry before this one: the registry writes down at most fifty at once.
+    await runInDurableObject(alone.stub, async (_i: unknown, state: DurableObjectState) => {
+      const row = state.storage.sql.exec("SELECT value FROM meta WHERE key = 'holders_sync'").toArray()[0] as { value: string } | undefined;
+      const queue = JSON.parse(row?.value ?? "{}") as Record<string, number>;
+      // (Its own message's hold owed, not recorded yet: as it stands before the registry has written it down.)
+      const ours = `feishu:message:om_${ann.openId}_1`;
+      state.storage.sql.exec("DELETE FROM meta WHERE key = ?", `held:${ours}`);
+      queue[ours] = 1_000_000;
+      for (let i = 0; i < 50; i++) queue[`feishu:message:om_elsewhere_${i}`] = -1000 + i;
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify(queue));
+    });
+    // The registry takes one batch (the fifty before it), and is not reached again before the request is carried on.
+    let batches = 0;
+    const sent: string[][] = [];
+    const real = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const target = real(name);
+      return new Proxy(target, { get: (t, key) => (key === "syncHolders" ? async (at: string, entries: { subject: string }[]) => { if (++batches > 1) throw new Error("registry unreachable"); sent.push(entries.map((each) => each.subject)); return (t as any).syncHolders(at, entries); } : (t as any)[key]) });
+    });
+    try {
+      model.replies(...done("等等"));
+      await consent(linkOn(alone.cards().at(-1)), ann.account);
+      await alone.settle();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sent[0]).toHaveLength(50);
+    expect(sent[0]).not.toContain(`feishu:message:om_${ann.openId}_1`);
+    const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
+    expect(first).not.toContain("排在第五十一个");
+    expect(first).toContain("could not be asked just now");
+    // The next batch records it: asked again, it reads.
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
+    await alone.says(`再看看 ${PRIVATE}#7`);
+    expect(toolOutputs()[0]).toMatchObject({ title: "排在第五十一个" });
+  });
+
   it("holds a waiting request's own messages whether or not they name a repository: one recalled while it waited creates nothing", async () => {
     const ann = someone();
     const alone = ann.at();
