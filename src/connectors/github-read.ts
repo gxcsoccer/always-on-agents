@@ -322,12 +322,15 @@ export async function reminderGrant(env: Env, scope: Scope, origin: Record<strin
 
 // A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
 // token once, and only if a failed check points to a job. Missing access keeps the check visible.
-function installationJobs(env: Env, tenant: string, repo: string): Get {
+function installationJobs(env: Env, tenant: string, repo: string, only?: string): Get {
   let credential: ReturnType<typeof githubTokenFor> | undefined;
   return async (path) => {
-    credential ??= githubTokenFor(env, tenant, repo, "actions");
+    // (Where the identity it is read with names its installation: a token of that one alone, and seen to be; none, and
+    // the jobs are not read: the checks' summary is all there is.)
+    credential ??= githubTokenFor(env, tenant, repo, "actions", only);
     const token = await credential.catch(() => "unreachable" as const);
     if (token === "unreachable") return token;
+    if (token && only !== undefined && token.installation !== only) return { status: 403, body: null };
     return token ? getWith(token.token)(path) : { status: 403, body: null };
   };
 }
@@ -555,7 +558,7 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     if (!token || token.installation !== basis.installation) return paused("chat link changed", item);
     if (asked.what === "reviewers" || asked.what === "ci") {
       const get = getWith(token.token);
-      const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo)) : await reviewerFacts(get, repo, asked.number);
+      const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo, basis.installation)) : await reviewerFacts(get, repo, asked.number);
       if (facts === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: basis.under }), generation: 0 });
       return bounded(facts);

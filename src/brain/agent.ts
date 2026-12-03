@@ -22,8 +22,8 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { collectAnchors, delegationOf, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
-import { CONFIRM_FOR_MS, delivered as confirmDelivered, pendingOf as confirmPending } from "./reminder-confirm";
+import { collectAnchors, delegationOf, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { UNDELIVERED_FOR_MS, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -232,6 +232,8 @@ export class BrainAgent extends DurableObject<Env> {
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
       noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
+      noticeRedacted: (idem) => confirmRedact(this.#store, idem),
+      noticeUndelivered: (idem) => confirmUndeliverable(this.#store, idem),
       watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
@@ -811,16 +813,29 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** See OutboxHost.confirmGate. */
   async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
-    const pending = confirmPending(this.#store, idem);
-    if (!pending || pending.state !== "asked" || Date.now() >= pending.at + CONFIRM_FOR_MS) return "void";
-    const d = delegationOf(this.#store, pending.timer);
-    if (!d || d.created_at !== pending.made) return "void";
+    // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
+    const standing = (): ReturnType<typeof confirmPending> | undefined => {
+      const pending = confirmPending(this.#store, idem);
+      if (!pending) return undefined;
+      const d = delegationOf(this.#store, pending.timer);
+      if (!d || d.created_at !== pending.made || delegationStands(this.#store, pending.timer, pending.made) !== "live") return undefined;
+      return pending;
+    };
+    const pending = standing();
+    if (!pending) return "void";
+    // (Only the line without details, still to be delivered: tried again as that, and nothing more.)
+    if (pending.state === "redacted") return "plain";
+    if (pending.state !== "asked") return "void";
+    // (Waited too long to be delivered: given up, and asked again at the next firing.)
+    if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
     // (A person's own chat with the agent: theirs alone. A chat: of the organisation's own, with them still in it, now.)
     if (this.#store.scope().kind !== "chat") return "send";
+    const d = delegationOf(this.#store, pending.timer)!;
     const now = d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
-    if (now === "yes") return "send";
-    // (Shown without details, it answers nothing: the notice is no longer one to confirm.)
-    this.#store.sql.exec("UPDATE meta SET value = json_set(value, '$.state', 'void') WHERE key = ?", `reminder_confirm:${pending.id}`);
+    // (As it stands after that wait: called off, answered or given up meanwhile, it does not go.)
+    const after = standing();
+    if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
+    if (now === "yes" && after.state === "asked") return "send";
     return "plain";
   }
 

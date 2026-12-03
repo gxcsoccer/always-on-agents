@@ -16,8 +16,10 @@ import { placeOf } from "./reminders";
 import { standingOfMark } from "./revisions";
 import type { BrainStore } from "./store";
 
-/** How long a notice may be answered. */
+/** How long a notice may be answered, from when it was delivered. */
 export const CONFIRM_FOR_MS = 7 * 24 * 60 * 60_000;
+/** How long a notice may wait to be delivered, apart from that: past it, given up, and asked again at the next firing. */
+export const UNDELIVERED_FOR_MS = 2 * 24 * 60 * 60_000;
 const KEY = "reminder_confirm:";
 
 export type PendingConfirm = {
@@ -36,7 +38,12 @@ export type PendingConfirm = {
   at: number;
   /** As delivered: the message's own name and when it was sent. Until then nothing confirms it. */
   delivered?: { subject: string | null; at: number };
-  state: "asked" | "used" | "void";
+  /**
+   * asked: to be confirmed (delivered with its details, or still to be); redacted: only the line without details may go
+   * (still to be delivered, safely tried again), and it confirms nothing; undelivered: never got there (given up), to be
+   * asked again; used; void.
+   */
+  state: "asked" | "redacted" | "undelivered" | "used" | "void";
 };
 
 export const pendingKey = (id: string) => `${KEY}${id}`;
@@ -51,8 +58,14 @@ function put(store: BrainStore, pending: PendingConfirm): void {
 
 /** The one still open for a reminder's item, if any. */
 export function openFor(store: BrainStore, timer: string, repo: string, now = Date.now()): PendingConfirm | undefined {
-  // (Waiting to be delivered, or delivered and within its time from then.)
-  return pendings(store).find((each) => each.timer === timer && each.item.repo === repo && each.state === "asked" && (each.delivered === undefined || now < each.delivered.at + CONFIRM_FOR_MS));
+  // (Waiting to be delivered, within its own time for that; or delivered and within its time from then. Said without
+  // details: not asked again meanwhile, either.)
+  return pendings(store).find(
+    (each) =>
+      each.timer === timer &&
+      each.item.repo === repo &&
+      ((each.state === "asked" && (each.delivered ? now < each.delivered.at + CONFIRM_FOR_MS : now < each.at + UNDELIVERED_FOR_MS)) || (each.state === "redacted" && now < each.at + CONFIRM_FOR_MS)),
+  );
 }
 
 // ———— One table of how a reminder's item stands (RFC #257 §24.5) ————
@@ -96,6 +109,18 @@ export function pendingOf(store: BrainStore, idem: string): PendingConfirm | und
   return kept ? (JSON.parse(kept) as PendingConfirm) : undefined;
 }
 
+/** Only the line without details is to go for a notice (see the outbox's guard): it confirms nothing, whatever comes of it. */
+export function redact(store: BrainStore, idem: string): void {
+  const pending = pendingOf(store, idem);
+  if (pending && pending.state === "asked") put(store, { ...pending, state: "redacted" });
+}
+
+/** A notice the outbox gave up on: never delivered, so asked again at the next firing (one delivered keeps its state). */
+export function undeliverable(store: BrainStore, idem: string): void {
+  const pending = pendingOf(store, idem);
+  if (pending && (pending.state === "redacted" || (pending.state === "asked" && !pending.delivered))) put(store, { ...pending, state: "undelivered" });
+}
+
 /** The notice's outbox name. */
 export const noticeIdem = (id: string) => `${KEY}${id}`;
 
@@ -114,15 +139,16 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
  * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
  * one could be meant.
  */
-export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number }, now = Date.now()): PendingConfirm | "none" | "which" {
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The repository the reply names in so many words (where a topic gives no reply to point with). */ repo?: string }, now = Date.now()): PendingConfirm | "none" | "which" {
   // (Each by the place it was asked in, as the conversation names it: one whose place cannot be told is not guessed at.)
   const here = placeOf(place);
   const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
   // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
   if (reply.repliesTo) return open.find((each) => each.delivered!.subject === reply.repliesTo) ?? "none";
-  // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered.
+  // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered;
+  // and, where it names a repository, only the notice of that one.
   if (reply.at === undefined) return "none";
-  const before = open.filter((each) => reply.at! >= each.delivered!.at);
+  const before = open.filter((each) => reply.at! >= each.delivered!.at && (reply.repo === undefined || each.item.repo === reply.repo.toLowerCase()));
   if (before.length === 0) return "none";
   return before.length === 1 ? before[0]! : "which";
 }

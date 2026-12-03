@@ -27,7 +27,7 @@ export interface ToolHost {
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
   /** The setter's reply agreeing to a reminder's notice (RFC #257 §24.5.4): the system settles which notice, and grants exactly what it showed. */
-  confirmReminder(): Promise<unknown>;
+  confirmReminder(repo?: string): Promise<unknown>;
   /** Hands a piece of work to one of the workers this run has. */
   /** (`attach`: messages of this conversation, by their refs, whose words the worker is to be given beside the brief.) */
   handOver(callId: string, worker: string, title: string, brief: string, options: Record<string, unknown>, continueFrom: string | null, replaces: string | null, then?: string[], attach?: string[]): Promise<unknown>;
@@ -185,8 +185,8 @@ export const TOOLS: ToolDefinition[] = [
   tool("cancel_timer", "Cancel a timer.", { id: string }),
   tool(
     "confirm_reminder",
-    "Confirm, for whoever set a reminder, that a repository it stopped reading may be read again exactly as the system's notice here said. Use it only when that person, in their own message, agrees to that notice (a natural yes such as 好 or ok, or a reply to the notice saying so); never on your own, and not for anyone else's words. Which notice their message answers is settled by the system.",
-    {},
+    "Confirm, for whoever set a reminder, that a repository it stopped reading may be read again exactly as the system's notice here said. Use it only when that person, in their own message, agrees to that notice (a natural yes such as 好 or ok, or a reply to the notice saying so); never on your own, and not for anyone else's words. Which notice their message answers is settled by the system: where there are several, they say which by replying to it, or by naming its repository (owner/name) in their message; pass that name as repo, and only if they wrote it.",
+    { repo: { type: ["string", "null"], description: "The repository (owner/name) their message names, only if it names one; otherwise null." } },
   ),
   tool(
     "answer_task",
@@ -326,7 +326,7 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
     case "cancel_timer":
       return host.cancelTimer(text(a.id, "id", 200));
     case "confirm_reminder":
-      return host.confirmReminder();
+      return host.confirmReminder(typeof a.repo === "string" && a.repo.trim() !== "" ? a.repo.trim() : undefined);
     case "hand_over": {
       const { worker, title, brief, continue_from, replaces, then, attach, ...options } = a;
       if (then != null && (!Array.isArray(then) || then.some((each) => typeof each !== "string") || then.length > 10)) throw new Error("then is a list of tool names, or null");

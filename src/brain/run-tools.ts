@@ -310,7 +310,9 @@ export class RunTools {
     const note = this.#s.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", timer)[0]?.note ?? "";
     if (!firing) return;
     this.#s.transaction(() => {
+      // (As it stands after those waits: the reminder not called off nor set again, and what it was set with standing.)
       if (openConfirm(this.#s, timer, paused.repo)) return;
+      if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status === "cancelled" || delegationOf(this.#s, timer)?.created_at !== d.created_at || delegationStands(this.#s, timer, d.created_at) !== "live") return;
       const asked = askConfirm(this.#s, { timer, made: d.created_at, setter: d.person, session_id: run.session_id, place: d.place, item, firing });
       this.#b.outbox.notify(confirmIdem(asked.id), run.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, item, paused.why), undefined, d.place ? { target: d.place } : undefined);
     });
@@ -320,18 +322,25 @@ export class RunTools {
    * The setter's natural reply to a reminder's notice, taken by the model as agreeing (RFC #257 §24.5.4): which notice
    * it answers is settled here, not by the model; the item granted exactly as shown, or nothing.
    */
-  async #confirmReminder(run: RunRow): Promise<unknown> {
+  async #confirmReminder(run: RunRow, named?: string): Promise<unknown> {
     const nothing = "nothing was confirmed";
     const acting = this.#b.actingFor(run.id);
     if (!acting || acting.delegated) return { ok: false, note: `Only whoever set a reminder, in their own words here, can confirm it; ${nothing}.` };
-    const own = this.#b.requests.basis(run.id).at(-1);
-    if (!own) return { ok: false, note: `${nothing}.` };
-    // (When it was written, as the chat service says: when it reached here is not that.)
-    const { replies_to: repliesTo, written_at: writtenAt } = JSON.parse(own.data ?? "{}") as { replies_to?: unknown; written_at?: unknown };
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
-    const found = answered(this.#s, acting.person, run.session_id, place, { ...(typeof repliesTo === "string" ? { repliesTo } : {}), ...(typeof writtenAt === "number" ? { at: writtenAt } : {}) });
+    // Which of their messages agrees, and to which notice: the one that replies to a notice; or one that names the
+    // repository given (written out in it); or, neither, the last of them. That very message is what it rests on.
+    const said = this.#b.requests.basis(run.id);
+    const facts = (event: InboxRow) => {
+      const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; written_at?: unknown };
+      return { ...(typeof data.replies_to === "string" ? { repliesTo: data.replies_to } : {}), ...(typeof data.written_at === "number" ? { at: data.written_at } : {}) };
+    };
+    const repo = named?.toLowerCase();
+    if (repo !== undefined && !said.some((each) => reposIn(each.text ?? "").includes(repo))) return { ok: false, note: `Their message does not name ${named}; ${nothing}. Pass a repository only where they wrote it.` };
+    const own = [...said].reverse().find((each) => (repo !== undefined ? reposIn(each.text ?? "").includes(repo) : facts(each).repliesTo !== undefined)) ?? said.at(-1);
+    if (!own) return { ok: false, note: `${nothing}.` };
+    const found = answered(this.#s, acting.person, run.session_id, place, { ...facts(own), ...(repo !== undefined ? { repo } : {}) });
     if (found === "none") return { ok: false, note: `There is no notice of a reminder here, waiting for this person to confirm, that this message answers (already answered, out of date, not theirs, or not yet delivered when they wrote); ${nothing}.` };
-    if (found === "which") return { ok: false, note: `More than one notice of a reminder here waits for this person's confirmation: ask them to reply directly to the one they mean; ${nothing}.` };
+    if (found === "which") return { ok: false, note: `More than one notice of a reminder here waits for this person's confirmation: ask them to reply directly to the one they mean, or to name its repository (owner/name); ${nothing}.` };
     const mark = markNow(this.#s, own);
     if (!mark) return { ok: false, note: `The message this would rest on was taken back or changed; ${nothing}.` };
     // Where several people talk: a chat of the organisation's own, with them still in it, now (as the notice was shown).
@@ -1274,7 +1283,7 @@ export class RunTools {
         });
         return { ok: true, cancelled: active };
       },
-      confirmReminder: async () => this.#confirmReminder(run),
+      confirmReminder: async (repo) => this.#confirmReminder(run, repo),
 
       handOver: async (callId, name, title, brief, options, continueFrom, replaces, then = [], attach = []) => {
         // A hand-over that had to wait (see Prepared's "waiting") and is now made again for the

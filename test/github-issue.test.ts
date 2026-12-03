@@ -8050,9 +8050,12 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       model.replies([call("confirm_reminder", {})], ...done("哪一个？"));
       await group.says("好");
       expect(String(toolOutputs(modelCalls.at(-2))[0].note)).toContain("reply directly to the one they mean");
-      const vault = pendings.find((each: any) => each.item.repo === VAULT);
-      model.replies([call("confirm_reminder", {})], ...done("好的"));
-      await group.replies(idOf(vault), "这个可以");
+      // (Where no reply can point (a topic): naming the repository in so many words says which. Named but not written: nothing.)
+      model.replies([call("confirm_reminder", { repo: PRIVATE })], ...done("没写这个"));
+      await group.says("好，就这个");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      model.replies([call("confirm_reminder", { repo: VAULT })], ...done("好的"));
+      await group.says(`${VAULT} 那个可以`);
       expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: VAULT });
       const states = Object.fromEntries((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.state]));
       expect(states).toEqual({ [PRIVATE]: "asked", [VAULT]: "used" });
@@ -8122,7 +8125,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(group.heard().some((each) => /905/.test(each))).toBe(false);
       expect(group.heard().some((each) => each.includes("needs whoever set it to look at it again") || each.includes("需要设置人重新处理"))).toBe(true);
       const [pending] = await pendingsOf(group.stub);
-      expect(pending.state).toBe("void");
+      // (Said without details: kept as such, never as one to confirm.)
+      expect(pending.state).toBe("redacted");
       expect(pending.delivered).toBeUndefined();
     });
 
@@ -8228,6 +8232,45 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
       expect(await pendingsOf(group.stub)).toEqual([]);
+    });
+
+    it("a notice not delivered in its time is given up, and asked again at the next firing; one said without details is tried again as that, and confirms nothing", async () => {
+      const { group } = await member("oc_rem_queue");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 911);
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      // Waited past its time to be delivered: given up (not left open for ever), and asked again at the next firing.
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect((await pendingsOf(group.stub)).map((each: any) => each.state)).toEqual(["undelivered"]);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      const states = (await pendingsOf(group.stub)).map((each: any) => each.state).sort();
+      expect(states).toEqual(["asked", "undelivered"]);
+      expect(group.heard().filter((each) => each.includes("911"))).toHaveLength(1);
+      // Asked again while she is out of the chat, the chat service failing once: the line without details is tried
+      // again until it goes, and it confirms nothing.
+      moved(PRIVATE, 912);
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key LIKE 'reminder_confirm:%'");
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      world.left.add("oc_rem_queue");
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect(group.heard().some((each) => each.includes("needs whoever set it to look at it again") || each.includes("需要设置人重新处理"))).toBe(true);
+      expect(group.heard().some((each) => each.includes("912"))).toBe(false);
+      const [redacted] = await pendingsOf(group.stub);
+      expect(redacted).toMatchObject({ state: "redacted" });
+      expect(redacted.delivered).toBeUndefined();
     });
 
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {

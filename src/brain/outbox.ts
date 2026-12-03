@@ -117,6 +117,10 @@ export interface OutboxHost {
    * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
    */
   confirmGate(idem: string): Promise<"send" | "plain" | "void">;
+  /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
+  noticeRedacted(idem: string): void;
+  /** This notice was given up on, never delivered. */
+  noticeUndelivered(idem: string): void;
   /** One of those given up on: called in the step that gives it up (see Watch.failed). */
   watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
@@ -355,9 +359,12 @@ export class Outbox implements Wakes {
           const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
           if (how === "void") {
             this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', error = NULL WHERE id = ? AND status = 'pending'", row.id);
+            this.#b.noticeUndelivered(String(row.idem));
             continue;
           }
           if (how === "plain") {
+            // (Kept as such before anything is sent, whichever way this was decided: what goes now confirms nothing.)
+            this.#b.noticeRedacted(String(row.idem));
             // (Its name kept where an attempt was begun already: a repeat of it is still dropped as one.)
             const text = this.notice("reminderNeedsSetter", String(row.session_id));
             this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
@@ -517,6 +524,8 @@ export class Outbox implements Wakes {
         this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id);
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
+        // (A reminder's notice given up on: never delivered, to be asked again.)
+        if (dead && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeUndelivered(String(row.idem));
       });
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");
