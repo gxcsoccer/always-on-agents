@@ -9745,6 +9745,7 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
         const url = new URL(input instanceof Request ? input.url : input.toString());
         if (url.host !== "api.github.com") return existing(input, init);
         if (url.pathname === `/repos/${PRIVATE}/actions/jobs/8/logs`) return new Response(null, { status: 302, headers: { location: "https://results.example/log.txt" } });
+        if (url.pathname === `/repos/${PRIVATE}/secret-scanning/alerts`) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
         if (url.pathname === `/repos/${PRIVATE}/readme`) return new Response("plain text", { status: 200, headers: { "content-type": "text/plain" } });
         if (url.pathname === `/repos/${PRIVATE}/labels`) {
           reads.push({ path: url.pathname + url.search, token: new Headers(init?.headers).get("authorization") });
@@ -9765,6 +9766,8 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       // A redirect (a job's log download) is not followed; an answer that is not JSON is not passed on.
       expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/actions/jobs/8/logs` })).toMatchObject({ error: expect.stringContaining("redirect") });
       expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/readme` })).toMatchObject({ error: expect.stringContaining("not JSON") });
+      // Turned away for good: said why, not "try again".
+      expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/secret-scanning/alerts` })).toMatchObject({ error: expect.stringContaining("will not change") });
     });
   });
 
@@ -10115,6 +10118,92 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(await call("room", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })).toMatchObject({ added: ["p1"] });
     const left = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [(await state.storage.get("op:old-0")) === undefined, (await state.storage.get("intent:r:101#900:x")) === undefined]);
     expect(left).toEqual([true, true]);
+  });
+
+  const oldOps = (count: number, extra: Record<string, unknown> = {}) => async (_i: unknown, state: DurableObjectState) => {
+    for (let i = 0; i < count; i++) await state.storage.put(`op:old-${i}`, { kind: "labels", repo: PUBLIC, repo_id: 101, private: false, title: "", body: "", number: 900 + i, log: "confirmed", stage: "posted", edit: { verb: "add", items: ["x"], targets: ["x"], attributed: {} }, created_at: 10 + i, deadline: 20 + i, generation: 1, v: 2, ...extra });
+  };
+
+  it("a change let go of leaves its end under its call: the same call again is that answer, never sent again", async () => {
+    const { ann, call } = await person();
+    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } };
+    await call("orig", asked);
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      const op = await state.storage.get<any>("op:orig");
+      await state.storage.put("op:orig", { ...op, created_at: 1, deadline: 2 });
+    });
+    await runInDurableObject(grant, oldOps(29));
+    world.labels.set(`${PUBLIC}#7`, []);
+    reported(PUBLIC, 7, "另一个");
+    await call("next", { ...asked, path: `/repos/${PUBLIC}/issues/7/labels` });
+    expect(await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => (await state.storage.get("op:orig")) === undefined)).toBe(true);
+    // Someone takes the label off; the original call comes again.
+    world.labels.set(`${PUBLIC}#5`, []);
+    const writes = world.editWrites.length;
+    const again = (await call("orig", asked)) as any;
+    expect(world.editWrites.length).toBe(writes);
+    expect(again).toMatchObject({ done: true, note: expect.stringContaining("Nothing was sent again") });
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual([]);
+  });
+
+  it("ends plans never sent whose time is over, so they do not fill the room", async () => {
+    const { ann, call } = await person();
+    const grant = await ann.grant();
+    await runInDurableObject(grant, oldOps(30, { log: "planned", stage: "asked" }));
+    expect(await call("after-plans", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })).toMatchObject({ added: ["p1"] });
+    const receipt = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.get<any>("receipt:old-0"));
+    expect(receipt).toMatchObject({ answer: "abandoned" });
+  });
+
+  it("says what a taking back came to only under the authorisation it was made under", async () => {
+    const { ann, call } = await person();
+    const result = (await call("undo-redact", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1", "p2"] } })) as any;
+    await undo(ann, result.undo.url);
+    await (await ann.grant()).drop();
+    const again = (await undo(ann, result.undo.url, "after-drop")) as any;
+    expect(JSON.stringify(again)).not.toMatch(/p1|p2/);
+  });
+
+  it("a taking back that never reached GitHub, the label then removed by hand, is not said to be this one's", async () => {
+    const { ann, call } = await person();
+    const key = `${PUBLIC}#5`;
+    const result = (await call("never-reached", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editHook = () => {
+      throw new Error("network");
+    };
+    await undo(ann, result.undo.url);
+    world.editHook = undefined;
+    expect(world.labels.get(key)).toEqual(["p1"]);
+    // Thirty seconds later the person takes it off by hand (not through this service).
+    const list = world.issueEvents.get(key)!;
+    list.push({ id: 700001, event: "unlabeled", actor: { id: ann.account }, performed_via_github_app: null, label: { name: "p1" }, created_at: new Date(Date.now() + 30_000).toISOString() });
+    world.labels.set(key, []);
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) await state.storage.put(k, { ...op, steps: Object.fromEntries(Object.entries(op.steps).map(([n, st]: [string, any]) => [n, { ...st, sent_at: (st.sent_at ?? Date.now()) - 10 * 60_000 }])) });
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) void k, void op;
+    });
+    const again = (await undo(ann, result.undo.url, "again")) as any;
+    expect(again.undone).toBeUndefined();
+    expect(JSON.stringify(again)).toContain("not by this");
+  });
+
+  it("names a label once, as GitHub matches it, whatever spellings were given", async () => {
+    const { call } = await person();
+    const result = (await call("spellings", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug", "bug", "BUG"] } })) as any;
+    expect(world.editWrites).toEqual([{ method: "POST", path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug"] } }]);
+    expect(result.added).toEqual(["Bug"]);
+  });
+
+  it("refuses a change whose write cannot be made before anything is claimed", async () => {
+    const { ann } = await person();
+    world.labels.set(`${PUBLIC}#5`, [".."]);
+    const grant = await ann.grant();
+    const answer = await grant.editMembers("dots-remove", { kind: "labels", repo: PUBLIC, repo_id: world.repos.get(PUBLIC)!.id, private: false, number: 5, verb: "remove", items: [".."], brain: "b" }, async () => "yes" as const);
+    expect(answer).toMatchObject({ state: "kept", op: { log: "refused" } });
+    expect((answer as any).op.sent_at).toBeUndefined();
+    expect(world.editWrites).toHaveLength(0);
   });
 
   it("makes a comment by the same path as github_comment", async () => {

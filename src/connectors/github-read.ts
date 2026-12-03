@@ -75,6 +75,11 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
     if (first.status === 404 || first.status === 410) return { error: "GitHub has nothing at that path, or it is not visible with what reads it here" };
     // (A redirect, such as the one a job's log answers with to its download, is not followed: what it points to is not read here.)
     if (first.status >= 300 && first.status < 400) return { error: "GitHub answered with a redirect (a log or archive download, say), which is not followed here; nothing was read. A failed job's failing steps can be read with github_read what \"ci\"" };
+    // (Turned away for good, as GitHub says why: said, not "try again". Slowed down or failing: later.)
+    if (first.status === 401 || first.status === 403 || first.status === 422) {
+      const said = String((first.body as { message?: unknown } | null)?.message ?? "").slice(0, 200);
+      if (!(first.status === 403 && /rate limit|abuse/i.test(said))) return { error: `GitHub refused that read (${first.status}${said ? `: ${said}` : ""}); nothing was read. Asking again the same way will not change it` };
+    }
     if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
     // (Only JSON is read: an answer that is not is not passed on as anything.)
     if (first.body === null && first.status !== 204) return { error: "GitHub's answer at that path is not JSON, which is not read here; nothing was read" };
