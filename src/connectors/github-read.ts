@@ -252,7 +252,7 @@ export function canonicalPath(given: unknown): string | undefined {
  */
 export type ReadingIdentity =
   | { kind: "public"; repository: Awaited<ReturnType<typeof repositoryOf>>; /** GitHub's number for it, as a stranger's look found it, where it is no installation's. */ id?: number }
-  | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number } }
+  | { kind: "chat-bound"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown" | "not_connected">; link: { under: string; since: number; repo_id?: number; installation?: string } }
   | { kind: "chat-elsewhere"; repository: Awaited<ReturnType<typeof repositoryOf>> }
   | { kind: "personal"; repository: Exclude<Awaited<ReturnType<typeof repositoryOf>>, "unknown"> }
   | { kind: "undetermined"; step: string };
@@ -304,8 +304,10 @@ export async function reminderGrant(env: Env, scope: Scope, origin: Record<strin
     return id === undefined ? "later" : item(id, { kind: "anonymous" });
   }
   if (identity.kind === "chat-bound") {
-    if (!identity.repository.installation) return "no";
-    return item(identity.repository.id, { kind: "chat-bound", under: identity.link.under, installation: identity.repository.installation });
+    // (By the link's own record: the number and installation it was made for. Without them, or not this repository's: nothing granted.)
+    const { link } = identity;
+    if (link.repo_id === undefined || !link.installation || link.repo_id !== identity.repository.id) return "no";
+    return item(link.repo_id, { kind: "chat-bound", under: link.under, installation: link.installation });
   }
   if (identity.kind !== "personal" || identity.repository === "not_connected") return "no";
   const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
@@ -510,25 +512,30 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   const { env, scope, origin } = context;
   const paused = (why: string, item?: ReminderGrant) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why }, [ENDED]: `unreadable: paused` });
   const grants = context.delegated!.grants;
-  if (grants === undefined) return paused("set before its items were kept");
+  // (Set before items were kept: only a repository named on its own list then may be asked to be confirmed; any other is not its.)
+  if (grants === undefined) return context.delegated!.names.includes(repo) ? paused("set before its items were kept") : { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
   const item = grants.find((each) => each.repo === repo);
   // (Named when it was set, before items were kept, and not confirmed yet: to be confirmed, as the rest were.)
   if (!item && context.delegated!.legacy && context.delegated!.names.includes(repo)) return paused("set before its items were kept");
   // (Said once where it was set, by the system: see the timer's "outside" notice.)
   if (!item) return { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
   if (item.withdrawn) return paused("its confirmation was taken back", item);
+  if (item.paused) return paused("waiting to be confirmed", item);
   if (reminderOver()) return refuse("delegation over");
   const pullFacts = asked.what === "ci" ? ciFacts : reviewerFacts;
-  const identity = await readingIdentity(env, scope, repo);
-  if (identity.kind === "undetermined") return later(identity.step);
-  const idNow = typeof identity.repository === "object" ? identity.repository.id : identity.kind === "public" ? identity.id : undefined;
-  if (idNow === undefined) return later("repository");
-  // (The name meaning another repository than the one bound: paused; never read as the other one.)
-  if (idNow !== item.repo_id) return paused("name moved", item);
   const place: Place = { kind: "unattended" };
   const basis = item.basis;
+  // Each checked against what it was bound to, by that alone (never by how the repository would be read anew: one bound
+  // under the chat's link that has also become public is still read under the link, while that stands).
   if (basis.kind === "anonymous") {
-    if (identity.kind !== "public") return paused("no longer public", item);
+    // Anyone's: as a stranger finds it now, by the same number.
+    const probe = await readWith(undefined, [`/repos/${repo}`]);
+    if (probe === "unreachable") return later("public probe");
+    const [seen] = probe;
+    const body = seen.status === 200 ? (seen.body as { id?: unknown; private?: unknown } | null) : null;
+    if (seen.status === 404 || seen.status === 401 || body?.private === true) return paused("no longer public", item);
+    if (seen.status !== 200 || typeof body?.id !== "number") return later("public probe");
+    if (body.id !== item.repo_id) return paused("name moved", item);
     if (asked.what === "reviewers" || asked.what === "ci") {
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
@@ -537,10 +544,15 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
   if (basis.kind === "chat-bound") {
-    if (identity.kind !== "chat-bound") return identity.kind === "public" || identity.kind === "personal" || identity.kind === "chat-elsewhere" ? paused("chat link gone", item) : later("chat link");
-    if (identity.link.under !== basis.under || identity.repository.installation !== basis.installation) return paused("chat link changed", item);
-    const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read").catch(() => "unreachable" as const);
-    if (token === "unreachable" || !token) return later("installation token");
+    // Under the chat's link: that very link (its version), of that installation, for that number, by the link's own record.
+    const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
+    if (link === "unknown") return later("chat link");
+    if (link === "none" || link === "no") return paused("chat link gone", item);
+    if (link.under !== basis.under || link.installation !== basis.installation || link.repo_id !== item.repo_id) return paused("chat link changed", item);
+    // (A token of that installation alone, never of another found by the name.)
+    const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", basis.installation).catch(() => "unreachable" as const);
+    if (token === "unreachable") return later("installation token");
+    if (!token || token.installation !== basis.installation) return paused("chat link changed", item);
     if (asked.what === "reviewers" || asked.what === "ci") {
       const get = getWith(token.token);
       const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo)) : await reviewerFacts(get, repo, asked.number);
@@ -561,6 +573,11 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
   if (app === "unreachable") return later("chat app");
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return refuse("chat app");
+  // (The number by what the organisation's installation says of the name now: another number, and it is another repository.)
+  const repository = await repositoryOf(env, scope.tenant, repo, "read").catch(() => "unknown" as const);
+  if (repository === "unknown") return later("repository");
+  if (repository === "not_connected") return paused("not the organisation's", item);
+  if (repository.id !== item.repo_id) return paused("name moved", item);
   if (scope.kind === "chat") {
     const now = await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key);
     if (now === "unknown") return later("chat");

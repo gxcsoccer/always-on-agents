@@ -296,7 +296,7 @@ export type GrantBasis =
   | { kind: "anonymous" }
   | { kind: "chat-bound"; under: string; installation: string }
   | { kind: "personal"; account: number; generation: number; mark: string };
-export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string }; /** That confirmation taken back or changed since (set as it is handed to a run). */ withdrawn?: true };
+export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string }; /** That confirmation taken back or changed since (set as it is handed to a run). */ withdrawn?: true; /** Paused, until confirmed again (set as it is handed to a run). */ paused?: true };
 
 export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
 

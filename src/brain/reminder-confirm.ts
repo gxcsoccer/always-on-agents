@@ -11,7 +11,8 @@
  * item, once.
  */
 import type { ReminderGrant } from "../connectors/types";
-import { type Mark, delegationOf } from "./delegation";
+import { type Mark, delegationOf, delegationStands } from "./delegation";
+import { placeOf } from "./reminders";
 import { standingOfMark } from "./revisions";
 import type { BrainStore } from "./store";
 
@@ -50,7 +51,33 @@ function put(store: BrainStore, pending: PendingConfirm): void {
 
 /** The one still open for a reminder's item, if any. */
 export function openFor(store: BrainStore, timer: string, repo: string, now = Date.now()): PendingConfirm | undefined {
-  return pendings(store).find((each) => each.timer === timer && each.item.repo === repo && each.state === "asked" && now < each.at + CONFIRM_FOR_MS);
+  // (Waiting to be delivered, or delivered and within its time from then.)
+  return pendings(store).find((each) => each.timer === timer && each.item.repo === repo && each.state === "asked" && (each.delivered === undefined || now < each.delivered.at + CONFIRM_FOR_MS));
+}
+
+// ———— One table of how a reminder's item stands (RFC #257 §24.5) ————
+//
+// granted          read with its own identity, as bound
+// paused           what it was bound to no longer held (a definite difference, not a moment's): not read again until a
+//                  confirmation grants it anew, or the reminder is called off; kept, so that the difference going away
+//                  by itself does not take it up again
+// pending-confirm  paused, with a notice of it open to be confirmed
+// skipped          not to be found out just now: not read this time, nothing kept, nobody asked
+// cancelled        the reminder called off: nothing of it is read, asked or made up for
+
+const PAUSE = "reminder_pause:";
+const pauseKey = (timer: string, repo: string) => `${PAUSE}${timer}:${repo}`;
+
+/** Keeps an item paused (see the table above). */
+export function pause(store: BrainStore, timer: string, repo: string, why: string): void {
+  store.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", pauseKey(timer, repo), JSON.stringify({ why, at: Date.now() }));
+}
+
+/** How an item stands, by the one table. */
+export function itemState(store: BrainStore, timer: string, repo: string): "granted" | "paused" | "pending-confirm" | "cancelled" {
+  if (store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status === "cancelled") return "cancelled";
+  if (store.meta(pauseKey(timer, repo)) === undefined) return "granted";
+  return openFor(store, timer, repo) ? "pending-confirm" : "paused";
 }
 
 /** Notes a notice to be asked (its outbox row is written by the caller, under the returned name, in the same step). */
@@ -87,14 +114,17 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
  * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
  * one could be meant.
  */
-export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at: number }): PendingConfirm | "none" | "which" {
-  const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && samePlace(each.place, place) && each.delivered !== undefined && reply.at >= each.delivered.at && reply.at < each.at + CONFIRM_FOR_MS);
-  if (reply.repliesTo) {
-    const direct = pendings(store).find((each) => each.delivered?.subject === reply.repliesTo);
-    if (direct) return open.find((each) => each.id === direct.id) ?? "none";
-  }
-  if (open.length === 0) return "none";
-  return open.length === 1 ? open[0]! : "which";
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number }, now = Date.now()): PendingConfirm | "none" | "which" {
+  // (Each by the place it was asked in, as the conversation names it: one whose place cannot be told is not guessed at.)
+  const here = placeOf(place);
+  const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
+  // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
+  if (reply.repliesTo) return open.find((each) => each.delivered!.subject === reply.repliesTo) ?? "none";
+  // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered.
+  if (reply.at === undefined) return "none";
+  const before = open.filter((each) => reply.at! >= each.delivered!.at);
+  if (before.length === 0) return "none";
+  return before.length === 1 ? before[0]! : "which";
 }
 
 /**
@@ -106,17 +136,20 @@ export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.no
     const kept = store.meta(pendingKey(id));
     const pending = kept ? (JSON.parse(kept) as PendingConfirm) : undefined;
     if (!pending || pending.state !== "asked") return { ok: false as const, why: "used" as const };
-    if (now >= pending.at + CONFIRM_FOR_MS) return { ok: false as const, why: "late" as const };
-    const timer = store.rows<{ status: string; data: string | null }>("SELECT status, data FROM timers WHERE id = ?", pending.timer)[0];
+    if (!pending.delivered || now >= pending.delivered.at + CONFIRM_FOR_MS) return { ok: false as const, why: "late" as const };
+    const timer = store.rows<{ status: string; data: string | null; every_s: number | null }>("SELECT status, data, every_s FROM timers WHERE id = ?", pending.timer)[0];
     const d = delegationOf(store, pending.timer);
     if (!timer || timer.status === "cancelled" || !d || d.created_at !== pending.made) return { ok: false as const, why: "over" as const };
+    // (What the reminder was set with, still standing: one whose own messages were taken back is not taken up again by this.)
+    if (delegationStands(store, pending.timer, pending.made) !== "live") return { ok: false as const, why: "over" as const };
     if (standingOfMark(store, mark) !== "stands") return { ok: false as const, why: "withdrawn" as const };
     const item: ReminderGrant = { ...pending.item, confirmed_by: mark };
     const grants = [...(d.grants ?? []).filter((each) => each.repo !== item.repo), item];
     store.sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify({ ...d, grants, ...(d.grants === undefined ? { legacy: true } : {}) }), pending.timer);
     put(store, { ...pending, state: "used" });
-    // A reminder that fired once and is over: that one item made up for, once (by the firing's own name and the item's).
-    const redo = timer.status === "done";
+    store.sql.exec("DELETE FROM meta WHERE key = ?", pauseKey(pending.timer, item.repo));
+    // A reminder that fired once and is over (never one that repeats and ended): that one item made up for, once (by the firing's own name and the item's).
+    const redo = timer.status === "done" && timer.every_s === null;
     if (redo) {
       const firing = store.rows<{ session_key: string; text: string | null; data: string | null }>("SELECT session_key, text, data FROM inbox WHERE source = 'timer' AND source_id = ?", pending.firing)[0];
       if (firing) {
@@ -136,23 +169,6 @@ export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.no
   });
 }
 
-/**
- * Whether two places are the same conversation and topic: the target a run answers at names the very message it
- * answers too, which is not where it is (a reply in the same chat and topic is the same place).
- */
-export function samePlace(a: string | null, b: string | null): boolean {
-  if (a === null || b === null) return true;
-  const where = (target: string) => {
-    try {
-      const parsed = JSON.parse(target) as { connector?: unknown; address?: Record<string, unknown> };
-      const { message_id: _message, ...address } = parsed.address ?? {};
-      return JSON.stringify([parsed.connector, Object.entries(address).sort(([x], [y]) => x.localeCompare(y))]);
-    } catch {
-      return target;
-    }
-  };
-  return where(a) === where(b);
-}
 
 /** Whether an item as it would be granted now is the one a notice showed: the same repository, the same identity. */
 export function sameItem(shown: ReminderGrant, now: ReminderGrant): boolean {
@@ -165,6 +181,7 @@ export function sameItem(shown: ReminderGrant, now: ReminderGrant): boolean {
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
 export function calledOff(store: BrainStore, timer: string): void {
   for (const each of pendings(store)) if (each.timer === timer && each.state === "asked") put(store, { ...each, state: "void" });
+  store.sql.exec("DELETE FROM meta WHERE key >= ? AND key < ?", `${PAUSE}${timer}:`, `${PAUSE}${timer}:\uffff`);
   store.sql.exec("UPDATE inbox SET status = 'done' WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer);
 }
 

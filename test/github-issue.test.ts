@@ -681,8 +681,8 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
         event: {
           sender: { sender_type: "user", tenant_key: org, sender_id: { open_id: openId } },
           message: chatId
-            ? { message_id: `om_${chatId}_${openId}_${++n}`, chat_id: chatId, chat_type: "group", ...(parent ? { parent_id: parent } : {}), message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
-            : { message_id: `om_${openId}_${++n}`, chat_id: `oc_${openId}`, chat_type: "p2p", ...(post ? { message_type: "post", content: JSON.stringify({ title: "", content: post }) } : { message_type: "text", content: JSON.stringify({ text }) }), ...(mentions.length ? { mentions } : {}), ...(parent ? { parent_id: parent, root_id: parent } : {}) },
+            ? { message_id: `om_${chatId}_${openId}_${++n}`, create_time: String(Date.now()), chat_id: chatId, chat_type: "group", ...(parent ? { parent_id: parent } : {}), message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
+            : { message_id: `om_${openId}_${++n}`, create_time: String(Date.now()), chat_id: `oc_${openId}`, chat_type: "p2p", ...(post ? { message_type: "post", content: JSON.stringify({ title: "", content: post }) } : { message_type: "text", content: JSON.stringify({ text }) }), ...(mentions.length ? { mentions } : {}), ...(parent ? { parent_id: parent, root_id: parent } : {}) },
         },
       })!.event;
     const says = async (text: string, mentions: unknown[] = [], post?: unknown[][], parent?: string) => {
@@ -8124,6 +8124,110 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       const [pending] = await pendingsOf(group.stub);
       expect(pending.state).toBe("void");
       expect(pending.delivered).toBeUndefined();
+    });
+
+    it("one set before items were kept: each repository on its own list asks once and is confirmed in turn; one off the list is never asked about", async () => {
+      const { group } = await member("oc_rem_legacy");
+      model.replies([sets("看两个", 86_400, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 和 ${VAULT}`);
+      // As it was kept before items were: the names alone.
+      await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.grants')");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" }), reads({ repo: VAULT, what: "search", query: "x" }), reads({ repo: PUBLIC, what: "search", query: "x" })], ...done("都没读"));
+      await fire(group.stub);
+      const asked = await pendingsOf(group.stub);
+      expect(asked.map((each: any) => each.item.repo).sort()).toEqual([PRIVATE, VAULT].sort());
+      const of = (repo: string) => asked.find((each: any) => each.item.repo === repo);
+      // A first, then B.
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(of(PRIVATE)), "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: PRIVATE });
+      // B is still on its list, still to be confirmed: read, it stays paused (not "not set to read").
+      model.replies([reads({ repo: VAULT, what: "search", query: "x" })], ...done("还没读"));
+      await fire(group.stub);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(of(VAULT)), "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: VAULT });
+      const items = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants.map((each: any) => each.repo).sort();
+      expect(items).toEqual([PRIVATE, VAULT].sort());
+      expect(group.heard().some((each) => each.includes(PUBLIC))).toBe(false);
+    });
+
+    it("stays paused once paused: the name meaning the bound repository again does not take it up by itself", async () => {
+      const { group } = await member("oc_rem_stays");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 906);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      moved(PRIVATE, 102);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("还是没读"));
+      await fire(group.stub);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+    });
+
+    it("a reply to some other message answers no notice, even with one open", async () => {
+      const { group } = await member("oc_rem_other");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 907);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      model.replies([call("confirm_reminder", {})], ...done("嗯"));
+      await group.replies("om_something_else", "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      expect((await pendingsOf(group.stub))[0].state).toBe("asked");
+    });
+
+    it("the message that confirmed it taken back: the item is paused again", async () => {
+      const { group } = await member("oc_rem_recall");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 908);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      const [pending] = await pendingsOf(group.stub);
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(pending), "好");
+      const item = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants[0];
+      expect(item.confirmed_by).toBeDefined();
+      await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, ?, 1, ?)", item.confirmed_by.subject, item.confirmed_by.revision + 1, item.confirmed_by.holder);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+    });
+
+    it("two items made up for, queued together: each is taken up by itself, never folded into the other as firings of one timer are", async () => {
+      const { group } = await member("oc_rem_two_redo");
+      model.replies([sets("看一次", null, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`一分钟后看看 ${PRIVATE} 和 ${VAULT}`);
+      const id = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+      // (It fired once and is over.)
+      await rowsOf(group.stub, "UPDATE timers SET status = 'done' WHERE id = ?", id);
+      const principal = JSON.stringify({ kind: "timer", id, explicit: false });
+      for (const repo of [PRIVATE, VAULT]) {
+        await rowsOf(group.stub, "INSERT INTO inbox (source, source_id, kind, session_key, principal, text, data, status, received_at) SELECT 'timer', ?, 'timer', session_key, ?, '补看', ?, 'pending', ? FROM timers WHERE id = ?", `${id}:1:redo:${repo}`, principal, JSON.stringify({ redo: repo }), Date.now(), id);
+      }
+      model.replies(...done("补看了一个"), ...done("补看了另一个"));
+      await rest(group.stub);
+      const rows = await rowsOf(group.stub, "SELECT source_id, run_id FROM inbox WHERE source_id LIKE '%:redo:%' ORDER BY id");
+      expect(rows).toHaveLength(2);
+      for (const row of rows) expect(row.run_id).toBeTruthy();
+      expect(new Set(rows.map((row: any) => row.run_id)).size).toBe(2);
+    });
+
+    it("one bound under the chat's link that has also become public is still read under the link, while the link stands", async () => {
+      const { group } = await member("oc_rem_link_public");
+      await registry().linkChatRepo(TENANT, "oc_rem_link_public", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      model.replies([sets("看", 86_400, [VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${VAULT}`);
+      expect(JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants[0].basis).toMatchObject({ kind: "chat-bound", installation: INSTALLED });
+      world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: false });
+      model.replies([reads({ repo: VAULT, what: "search", query: "第八" })], ...done("读了"));
+      await fire(group.stub);
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
+      expect(await pendingsOf(group.stub)).toEqual([]);
     });
 
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {

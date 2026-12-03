@@ -15,7 +15,7 @@ import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
-import { answered, ask as askConfirm, calledOff, confirm as confirmItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
+import { answered, ask as askConfirm, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
 import { standingOfMark } from "./revisions";
@@ -299,7 +299,10 @@ export class RunTools {
    */
   async #pauseItem(run: RunRow, timer: string, paused: { repo: string; why: string }): Promise<void> {
     const d = delegationOf(this.#s, timer);
-    if (!d || openConfirm(this.#s, timer, paused.repo)) return;
+    if (!d) return;
+    // Kept paused (a definite difference): whatever is or is not asked now, it is not read again until confirmed.
+    pauseItem(this.#s, timer, paused.repo, paused.why);
+    if (openConfirm(this.#s, timer, paused.repo)) return;
     const identity = await readingIdentity(this.#b.env, this.#s.scope(), paused.repo);
     const item = await reminderGrant(this.#b.env, this.#s.scope(), d.origin, d.person, d.place, paused.repo, identity);
     if (typeof item !== "object") return;
@@ -323,9 +326,10 @@ export class RunTools {
     if (!acting || acting.delegated) return { ok: false, note: `Only whoever set a reminder, in their own words here, can confirm it; ${nothing}.` };
     const own = this.#b.requests.basis(run.id).at(-1);
     if (!own) return { ok: false, note: `${nothing}.` };
-    const repliesTo = (JSON.parse(own.data ?? "{}") as { replies_to?: unknown }).replies_to;
+    // (When it was written, as the chat service says: when it reached here is not that.)
+    const { replies_to: repliesTo, written_at: writtenAt } = JSON.parse(own.data ?? "{}") as { replies_to?: unknown; written_at?: unknown };
     const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
-    const found = answered(this.#s, acting.person, run.session_id, place, { ...(typeof repliesTo === "string" ? { repliesTo } : {}), at: own.received_at });
+    const found = answered(this.#s, acting.person, run.session_id, place, { ...(typeof repliesTo === "string" ? { repliesTo } : {}), ...(typeof writtenAt === "number" ? { at: writtenAt } : {}) });
     if (found === "none") return { ok: false, note: `There is no notice of a reminder here, waiting for this person to confirm, that this message answers (already answered, out of date, not theirs, or not yet delivered when they wrote); ${nothing}.` };
     if (found === "which") return { ok: false, note: `More than one notice of a reminder here waits for this person's confirmation: ask them to reply directly to the one they mean; ${nothing}.` };
     const mark = markNow(this.#s, own);
@@ -343,16 +347,22 @@ export class RunTools {
     if (now === "no" || !sameItem(found.item, now)) {
       if (typeof now === "object") {
         const note = this.#s.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", found.timer)[0]?.note ?? "";
-        this.#s.transaction(() => {
+        const asked_ = this.#s.transaction(() => {
+          // (As it stands after that wait: still the one open, and the reminder not called off meanwhile.)
+          if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", found.timer)[0]?.status === "cancelled" || openConfirm(this.#s, found.timer, found.item.repo)?.id !== found.id) return false;
           const asked = askConfirm(this.#s, { timer: found.timer, made: found.made, setter: found.setter, session_id: found.session_id, place: found.place, item: now, firing: found.firing });
           this.#b.outbox.notify(confirmIdem(asked.id), found.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, now, "how it would be read changed since the last notice"), undefined, found.place ? { target: found.place } : undefined);
+          return true;
         });
+        if (!asked_) return { ok: false, note: `That notice no longer counts (answered, out of date, or the reminder called off meanwhile); ${nothing}.` };
         return { ok: false, note: `How it would be read changed since the notice they answered, so that notice no longer counts; the system has sent a new one: do not repeat it. ${nothing[0]!.toUpperCase()}${nothing.slice(1)}.` };
       }
       this.#s.sql.exec("UPDATE meta SET value = json_set(value, '$.state', 'void') WHERE key = ?", pendingKey(found.id));
       return { ok: false, note: `It can no longer be read as the notice said (not with anything that could read it now); ${nothing}.` };
     }
     const done = confirmItem(this.#s, found.id, mark);
+    // (What it now rests on is held, like the rest: word of it being taken back reaches the item.)
+    if (done.ok) toSync(this.#s, [mark.subject]);
     if (!done.ok) {
       const why = { used: "that notice was already answered", over: "the reminder was called off, or set again since", late: "that notice is out of date", withdrawn: "the message this would rest on was taken back or changed", changed: "it changed" }[done.why];
       return { ok: false, note: `${why[0]!.toUpperCase()}${why.slice(1)}; ${nothing}.` };
@@ -926,7 +936,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), ...(acting.delegated.legacy ? { legacy: true as const } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;

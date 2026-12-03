@@ -56,7 +56,7 @@ export class Timers implements Wakes {
     this.#s.transaction(() => {
       // Firings of one timer that piled up before only one was kept waiting: the latest stands for them all.
       this.#s.sql.exec(
-        "UPDATE inbox SET status = 'done' WHERE source = 'timer' AND kind = 'timer' AND status = 'pending' AND id NOT IN (SELECT MAX(id) FROM inbox WHERE source = 'timer' AND kind = 'timer' AND status = 'pending' GROUP BY json_extract(principal, '$.id'))",
+        "UPDATE inbox SET status = 'done' WHERE source = 'timer' AND kind = 'timer' AND status = 'pending' AND source_id NOT LIKE '%:redo:%' AND id NOT IN (SELECT MAX(id) FROM inbox WHERE source = 'timer' AND kind = 'timer' AND status = 'pending' AND source_id NOT LIKE '%:redo:%' GROUP BY json_extract(principal, '$.id'))",
       );
       for (const timer of this.#s.rows<Row>("SELECT * FROM timers WHERE status = 'active' AND due_at <= ?", now)) {
         const data = timer.data ? JSON.parse(timer.data) : {};

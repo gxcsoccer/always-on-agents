@@ -1960,6 +1960,8 @@ export class GithubGrant extends DurableObject<Env> {
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
+    // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
+    if (expect && held.account !== expect.account) return "other_account";
     const fetchWithToken = getWith(held.token);
     let refused = false;
     const get: Get = async (path) => {
@@ -2754,6 +2756,8 @@ export class GithubGrant extends DurableObject<Env> {
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
+    // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
+    if (expect && held.account !== expect.account) return "other_account";
     const answers: ReadAnswer[] = [];
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;

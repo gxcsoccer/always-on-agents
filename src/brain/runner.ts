@@ -29,6 +29,7 @@ import { buildInstructions } from "./prompt";
 import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import { standingOfMark } from "./revisions";
+import { itemState } from "./reminder-confirm";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
 import { LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
@@ -1196,7 +1197,11 @@ export class Runner {
       const redo = (JSON.parse(this.#b.requests.basis(runId)[0]?.data ?? "{}") as { redo?: unknown }).redo;
       const only = typeof redo === "string" ? (each: string) => each === redo : () => true;
       // (Each item as it stands: one made by a confirmation taken back or changed since is handed on as such.)
-      const grants = d.grants?.filter((each) => only(each.repo)).map((each) => (each.confirmed_by && standingOfMark(this.#s, each.confirmed_by) !== "stands" ? { ...each, withdrawn: true as const } : each));
+      // (And each by the one table of how an item stands: one kept paused is handed on as paused, whatever it would read as now.)
+      const grants = d.grants
+        ?.filter((each) => only(each.repo))
+        .map((each) => (each.confirmed_by && standingOfMark(this.#s, each.confirmed_by) !== "stands" ? { ...each, withdrawn: true as const } : each))
+        .map((each) => (itemState(this.#s, timer, each.repo) === "granted" ? each : { ...each, paused: true as const }));
       return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos.filter(only) : [], ...(grants ? { grants: reads ? grants : [] } : {}), ...(d.legacy ? { legacy: true as const } : {}), tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 && typeof redo !== "string" ? { acts } : {}) } };
     }
     const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;

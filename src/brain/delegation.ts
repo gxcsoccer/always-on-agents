@@ -96,7 +96,8 @@ export function writesStand(store: BrainStore, timer: string, made?: number): Wr
 
 /** Every message a delegation rests on: what it reads by, and what each of its writes does (held alike, gone alike). */
 export function marksOf(d: Delegation): Mark[] {
-  return [...d.made_from, ...(d.writes ?? []).flatMap((each) => each.marks)];
+  // (And the message each confirmed item rests on: held like the rest, so that word of it taken back reaches the item.)
+  return [...d.made_from, ...(d.writes ?? []).flatMap((each) => each.marks), ...(d.grants ?? []).flatMap((each) => (each.confirmed_by ? [each.confirmed_by] : []))];
 }
 
 /** What a message's revision is taken as where its connector gives none with it: as it was heard, until it says otherwise. */

@@ -23,14 +23,15 @@ const API = "https://api.github.com";
  * back to a broader credential. The deployment-wide GITHUB_TOKEN is used only when no App is
  * configured at all, which is the local-development setup.
  */
-export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write"): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
+export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write", only?: string): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return undefined;
   // One that can only read is never the deployment's own token, which can do whatever it was made for.
   if (!env.GITHUB_APP_ID && !env.GITHUB_APP_PRIVATE_KEY) return env.GITHUB_TOKEN && to === "write" ? { token: env.GITHUB_TOKEN, expires_at: Date.now() + 60 * 60_000 } : undefined;
   if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY) return undefined;
 
   const jwt = await appJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
-  for (const installation of await registry(env).githubInstallations(tenant)) {
+  // (Where the identity it is to be read with names its installation: that one alone, never another of the same name.)
+  for (const installation of (await registry(env).githubInstallations(tenant)).filter((each) => only === undefined || each === only)) {
     const response = await fetch(`${API}/app/installations/${encodeURIComponent(installation)}/access_tokens`, {
       method: "POST",
       headers: { authorization: `Bearer ${jwt}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "content-type": "application/json" },
@@ -337,7 +338,7 @@ async function standsNow(env: Env, tenant: string, chat: string, link: ChatRepoL
  * repository, the installation gone); "unknown" where that could not be found out just now, which
  * is neither.
  */
-export async function linkedNow(env: Env, scope: string, repo: string): Promise<{ under: string; since: number; repo_id?: number } | "none" | "no" | "unknown"> {
+export async function linkedNow(env: Env, scope: string, repo: string): Promise<{ under: string; since: number; repo_id?: number; installation?: string } | "none" | "no" | "unknown"> {
   const [tenant, kind, ...rest] = scope.split(":");
   const id = rest.join(":");
   if (kind !== "chat") return "none";
@@ -346,7 +347,7 @@ export async function linkedNow(env: Env, scope: string, repo: string): Promise<
   if (!link) return "none";
   const stands = await standsNow(env, tenant, id, link);
   if (stands !== "yes") return stands;
-  return (await linked())?.version === link.version ? { under: `link:${link.version}`, since: link.linked_at, ...(typeof link.repo_id === "number" ? { repo_id: link.repo_id } : {}) } : "unknown";
+  return (await linked())?.version === link.version ? { under: `link:${link.version}`, since: link.linked_at, ...(typeof link.repo_id === "number" ? { repo_id: link.repo_id } : {}), ...(typeof link.installation === "string" && link.installation !== "" ? { installation: link.installation } : {}) } : "unknown";
 }
 
 /**
