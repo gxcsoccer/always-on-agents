@@ -510,11 +510,13 @@ export class RunTools {
       // A reply that goes by a suggestion of ours ("按你的建议", "确认") where no list was made for them to accept: not
       // carried out on the strength of anything else, nor of the agent choosing anew (design §2 R7.2).
       const ours = replied ? this.#s.rows("SELECT 1 FROM said a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.id = ?", replied, run.session_id).length > 0 : false;
-      // (Only where the reply leans on the suggestion: one that names the repository itself stands on its own, as R2.)
+      // (Only where the reply leans on a list already given: words of accepting or going by it, and no person (@) and no
+      // pull request (#n) of its own. Where the repository comes from is a question apart (R2, R7.1).)
       const ownWords = acting.said.map((each) => each.text).join("\n");
-      if (ours && !proposal && reposIn(ownWords).length === 0 && SUGGESTED.test(ownWords)) return keep({ why: "their reply goes by a suggestion of yours that carries no list made for them to accept; ask them to say which pull requests and whom, or to reply to a proposal of yours made for them", marks });
-      const candidates = (acting.candidates ?? []).map((each) => each.repo);
       const handles = basis.flatMap((event) => ((JSON.parse(event.data ?? "{}") as { handles?: unknown }).handles as unknown[] | undefined) ?? []).map(String);
+      const ownItems = handles.length > 0 || /#\d+/.test(ownWords);
+      if (ours && !proposal && !ownItems && SUGGESTED.test(ownWords)) return keep({ why: "their reply goes by a suggestion of yours that carries no list made for them to accept; ask them to say which pull requests and whom, or to reply to a proposal of yours made for them", marks });
+      const candidates = (acting.candidates ?? []).map((each) => each.repo);
       const own = acting.said.map((each) => each.text);
       const judged = await judgeWrites(this.#b.env, own, undefined, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined, { candidates, parentRepos, ...(proposal ? { proposal } : {}) });
       const bound = bindWrites(judged, own, reposIn, reminder ? "when_it_fires" : "now", { parentRepos, candidates, ...(proposal ? { proposal } : {}), handles });

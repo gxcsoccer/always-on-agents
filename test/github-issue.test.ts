@@ -9074,6 +9074,14 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("已请"));
     await group.replies(ours, `我确认，给 ${PRIVATE} 的 PR #5 请 @bob 做 reviewer。`);
     expect(posts()).toHaveLength(1);
+    // The repository from the message replied to (R7.1), the rest her own: 我确认 does not make it lean on a list.
+    model.replies(...done(`${PRIVATE} 的巡检已完成`));
+    await group.says("巡检一下");
+    const status = `om_sent_${world.sent.length}`;
+    world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+    model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: [6] }), ...done("已请"));
+    await group.replies(status, "我确认，请 @bob review 这个仓库的 PR #6。");
+    expect(posts()).toHaveLength(2);
   });
 
   it("a reminder proposes only for what it reads in its setter's name (design §2 R7.2)", async () => {
