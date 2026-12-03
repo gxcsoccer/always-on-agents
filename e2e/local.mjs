@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { triageWithRystic } from "./rystic-triage.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -183,16 +184,18 @@ async function feishu(base, stood) {
     }
     return undefined;
   };
-  const someone = (name) => {
+  const someone = (name, githubAccount) => {
     const openId = `ou_e2e_${name}_${tenant.slice(4)}`;
-    const account = stood.person(openId);
+    const account = stood.person(openId, githubAccount);
     const own = `oc_dm_${name}_${tenant.slice(4)}`;
+    let lastScope;
     const says = async (text, { chat, mention = Boolean(chat) } = {}) => {
       const id = `om_${randomBytes(6).toString("hex")}`;
-      await deliver("im.message.receive_v1", {
+      const delivered = await deliver("im.message.receive_v1", {
         sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: openId } },
         message: { message_id: id, chat_id: chat ?? own, chat_type: chat ? "group" : "p2p", message_type: "text", create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_e2e_bot" }, name: "Agent", mentioned_type: "bot" }] : [] },
       });
+      lastScope = delivered.scope;
       return id;
     };
     /** Goes through GitHub's pages from an invitation card, as a browser would, and agrees. */
@@ -217,7 +220,12 @@ async function feishu(base, stood) {
       await consents(card);
       return { m, asked };
     };
-    return { openId, account, own, says, authorises, consents };
+    const inspect = async () => {
+      const response = await local(`${base}/v1/admin/scopes/${encodeURIComponent(lastScope)}`, { headers: admin });
+      if (!response.ok) throw new Error(`inspecting conversation: ${response.status}`);
+      return response.json();
+    };
+    return { openId, account, own, says, authorises, consents, inspect };
   };
   return {
     tenant,
@@ -351,6 +359,14 @@ const scenarios = {
       const asked = await ann.says(`请原样回我这个标记，不要别的：${m}`, { chat: `oc_group_${f.tenant.slice(4)}` });
       const found = await f.sent((each) => each.to === `reply:${asked}` && each.text.includes(m));
       return { ok: Boolean(found), answered: found ? "under her message" : "no" };
+    },
+  },
+  "rystic-ci-triage": {
+    needs: ["rystic"],
+    stood: true,
+    async run(base, stood) {
+      const chat = await feishu(base, stood);
+      return triageWithRystic(chat, stood);
     },
   },
   "github-issue": {
@@ -760,8 +776,12 @@ const scenarios = {
   "group-context": { needs: ["feishu"] },
 };
 
-const have = new Set(["docker", ...(process.env.E2E_FEISHU_APP ? ["feishu"] : []), ...(process.env.E2E_GITHUB_REPO ? ["github"] : [])]);
+const have = new Set(["docker", ...(process.env.RYSTIC_PORT ? ["rystic"] : []), ...(process.env.E2E_FEISHU_APP ? ["feishu"] : []), ...(process.env.E2E_GITHUB_REPO ? ["github"] : [])]);
 const asked = process.argv.slice(2);
+if (asked.includes("rystic-ci-triage") && !have.has("rystic")) {
+  console.error("Set RYSTIC_PORT to the port of a disposable github-pulls_open_queue simulator.");
+  process.exit(2);
+}
 const chosen = asked.length > 0 ? asked : Object.keys(scenarios);
 const unknown = chosen.filter((name) => !scenarios[name]);
 if (unknown.length > 0) {

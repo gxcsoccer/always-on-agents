@@ -14,6 +14,7 @@ import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
+import { githubRead } from "../src/connectors/github-read";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -6411,8 +6412,175 @@ describe("taking back what was done on GitHub as the person who asked (github_un
   });
 });
 
+function useGithubInstallation(installation: string) {
+  let key: string;
+  // With the App set up, and one installation of the tenant's that covers its two repositories.
+  beforeEach(async () => {
+    key ??= await (async () => {
+      const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+      const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+      return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
+    })();
+    Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
+    await registry().linkGithubInstallation(installation, TENANT);
+    for (const repo of [PUBLIC, PRIVATE]) world.repos.get(repo)!.installation = installation;
+  });
+  afterEach(() => {
+    delete (env as any).GITHUB_APP_ID;
+    delete (env as any).GITHUB_APP_PRIVATE_KEY;
+  });
+}
+
+describe("CI reads through github_read", () => {
+  const installation = "77";
+  useGithubInstallation(installation);
+  const sha = "a".repeat(40);
+  const args = { what: "ci", repo: PRIVATE, number: 5 };
+
+  // Keep the real registry, grant and chat link. Stand in only for the CI endpoints and their tokens.
+  function githubCI(options: { green?: boolean; noActions?: boolean; checks?: "missing" | "transient"; refusedAt?: string }) {
+    const existing = globalThis.fetch;
+    const scopes: string[] = [];
+    const reads: { path: string; token: string }[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.host !== "api.github.com") return existing(input, init);
+      if (url.pathname === "/app/installations/77/access_tokens") {
+        const { permissions } = JSON.parse(String(init?.body));
+        const mode = permissions.checks ? "checks" : permissions.actions ? "actions" : undefined;
+        if (mode) {
+          scopes.push(mode);
+          if (mode === "checks" && options.checks) return Response.json({}, { status: options.checks === "missing" ? 422 : 503 });
+          if (mode === "actions" && options.noActions) return Response.json({}, { status: 422 });
+          return Response.json({ token: "ghs_" + mode, expires_at: new Date(Date.now() + 3600000).toISOString(), repositories: [{ full_name: PRIVATE, private: true }] });
+        }
+      }
+      if (url.pathname === "/app/installations/77" && options.checks === "missing") {
+        return Response.json({ events: [], permissions: { pull_requests: "read" }, suspended_at: null });
+      }
+      const path = url.pathname.slice(("/repos/" + PRIVATE).length);
+      if (url.pathname.startsWith("/repos/" + PRIVATE + "/") && (path === "/pulls/5" || path.endsWith("/check-runs") || path.startsWith("/actions/"))) {
+        const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        reads.push({ path, token });
+        const recheck = path === "/pulls/5" && reads.length > 1;
+        if (path === options.refusedAt || (options.refusedAt === "recheck" && recheck)) return Response.json({}, { status: 401 });
+        if (path === "/pulls/5") return Response.json({ number: 5, head: { sha } });
+        if (path.endsWith("/check-runs")) return Response.json({ total_count: 1, check_runs: [{ head_sha: sha, name: "verify", status: "completed", conclusion: options.green ? "success" : "failure", details_url: "https://github.com/" + PRIVATE + "/actions/runs/7/job/8" }] });
+        if (path === "/actions/runs/7") return Response.json({ id: 7, head_sha: sha });
+        if (path === "/actions/jobs/8") return Response.json({ id: 8, run_id: 7, name: "tests", conclusion: "failure", steps: [{ name: "contract", conclusion: "failure" }] });
+      }
+      return existing(input, init);
+    });
+    return { scopes, reads };
+  }
+
+  function context(ann: ReturnType<typeof someone>, chat?: string) {
+    return { env: env as any, scope: { tenant: TENANT, kind: chat ? "chat" as const : "user" as const, id: chat ?? ann.openId },
+      person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: PRIVATE, data: {} }], recent: [],
+      callId: "ci-test", identified: vi.fn(), outcome: vi.fn() };
+  }
+
+  it.each(["red", "green", "no actions", "missing checks", "transient"])("reads CI under the chat link: %s", async (mode) => {
+    const ann = someone();
+    const chat = "oc_ci_link";
+    await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
+    const ctx = context(ann, chat);
+    const { scopes, reads } = githubCI({ green: mode === "green", noActions: mode === "no actions", checks: mode === "missing checks" ? "missing" : mode === "transient" ? "transient" : undefined });
+    const result = await githubRead.run(ctx, args);
+    if (mode === "missing checks" || mode === "transient") {
+      expect(result).toMatchObject({ error: expect.stringContaining(mode === "missing checks" ? "Checks (read)" : "little while") });
+      expect(ctx.identified).not.toHaveBeenCalled();
+      expect(scopes).toEqual(["checks"]);
+      return;
+    }
+    const check = mode === "green" ? { conclusion: "success" } : mode === "no actions" ? { steps_unavailable: true } : { failed_jobs: [{ failed_steps: ["contract"] }] };
+    expect(result).toMatchObject({ head_sha: sha, checks: [check] });
+    expect(ctx.identified).toHaveBeenCalledWith(args, "github:102", { condition: expect.stringContaining("link:"), generation: 0 });
+    expect(scopes).toEqual(mode === "green" ? ["checks"] : ["checks", "actions"]);
+    for (const { path, token } of reads) expect(token).toBe(path.startsWith("/actions/") ? "ghs_actions" : "ghs_checks");
+  });
+
+  it("reads CI from an ordinary private chat under the asker's current grant", async () => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    const ctx = context(ann);
+    const { reads, scopes } = githubCI({});
+    expect(await githubRead.run(ctx, args)).toMatchObject({ checks: [{ failed_jobs: [{ failed_steps: ["contract"] }] }] });
+    expect(ctx.identified).toHaveBeenCalledWith(args, "github:102", { condition: expect.stringContaining("github|read|"), generation: expect.any(Number) });
+    expect(scopes).toEqual([]);
+    expect(reads.every((read) => world.tokens.get(read.token)?.account === ann.account)).toBe(true);
+  });
+
+  it("tells the asker how to reconnect after a mid-read 401 and invites them on their next request", async () => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    const ctx = context(ann);
+    githubCI({ refusedAt: "/actions/jobs/8" });
+    const result = await githubRead.run(ctx, args);
+    expect(result).toMatchObject({ error: expect.stringContaining("Ask for this read again") });
+    expect(result).not.toHaveProperty("checks");
+    expect(ctx.identified).not.toHaveBeenCalled();
+    expect(ctx.outcome).toHaveBeenCalledWith("unreadable: unauthorised");
+    expect(await githubRead.run({ ...ctx, callId: "ci-reconnect" }, args)).toMatchObject({ waiting: { on: "authorisation" } });
+  });
+
+  it.each([undefined, "/pulls/5", "/commits/" + sha + "/check-runs", "/actions/runs/7", "/actions/jobs/8", "recheck"])("checks the personal grant throughout CI reads, refusal at %s", async (refusedAt) => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    const ctx = { ...context(ann), delegated: { names: [PRIVATE], timer: "tmr_ci", stands: () => true, used: vi.fn() } };
+    const { reads } = githubCI({ refusedAt });
+    const result = await githubRead.run(ctx, args);
+    if (refusedAt) {
+      expect(result).toMatchObject({ lapsed: "authorisation" });
+      expect((await (await ann.grant()).standing()).authorised).toBe(false);
+      expect(reads.at(-1)?.path).toBe(refusedAt === "recheck" ? "/pulls/5" : refusedAt);
+      expect(ctx.identified).not.toHaveBeenCalled();
+      expect(ctx.delegated.used).not.toHaveBeenCalled();
+    } else {
+      expect(result).toMatchObject({ checks: [{ failed_jobs: [{ failed_steps: ["contract"] }] }] });
+      expect(ctx.identified).toHaveBeenCalledWith(args, "github:102", { condition: expect.stringContaining("github|read|"), generation: expect.any(Number) });
+      expect(ctx.delegated.used).toHaveBeenCalledOnce();
+      for (const { token } of reads) expect(world.tokens.get(token)?.account).toBe(ann.account);
+    }
+  });
+});
+
 describe("reading a repository's issues and files (github_read)", () => {
   const reads = (args: Record<string, unknown>) => call("github_read", args);
+
+  it.each([
+    { what: "search", args: { query: "bug" }, path: "/search/issues" },
+    { what: "issue", args: { number: 7 }, path: `/repos/${PRIVATE}/issues/7/comments` },
+    { what: "file", args: { path: "README.md" }, path: `/repos/${PRIVATE}/contents/README.md` },
+  ])("explains how to reconnect after a mid-read 401 for $what", async ({ what, args, path }) => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    reported(PRIVATE, 7, "private issue");
+    const alone = await authorised(ann);
+    const firstInvitation = linkOn(alone.cards().at(-1));
+    const existing = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host === "api.github.com" && url.pathname === path) return Response.json({}, { status: 401 });
+      return existing(input, init);
+    });
+
+    const ask = () => reads({ repo: PRIVATE, what, ...args });
+    model.replies([ask()], ...done("请再问一次以重新授权"));
+    await alone.says(`读取 ${PRIVATE}`);
+    expect(toolOutputs()[0]).toEqual({ error: expect.stringContaining("Ask for this read again") });
+    expect((await (await ann.grant()).standing()).authorised).toBe(false);
+
+    model.replies([ask()], [say("")]);
+    await alone.says(`再次读取 ${PRIVATE}`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    const nextInvitation = linkOn(alone.cards().at(-1));
+    expect(nextInvitation.pathname).toBe("/login/oauth/authorize");
+    expect(nextInvitation.searchParams.get("state")).not.toBe(firstInvitation.searchParams.get("state"));
+  });
 
   it("reads one that anyone may read as anyone, asking nobody to authorise", async () => {
     const ann = someone();
@@ -6788,22 +6956,7 @@ describe("a request that waits, asked again as things are now", () => {
   // (Places for sandboxes are the tenant's: work other tests here left running is not this test's to wait behind.)
   beforeEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: 50 })));
   afterEach(async () => void (await registry().setLimits(TENANT, { tenant_sandboxes: null })));
-  let key: string;
-  // With the App set up, and one installation of the tenant's that covers its two repositories.
-  beforeEach(async () => {
-    key ??= await (async () => {
-      const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
-      const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
-      return `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/(.{64})/g, "$1\n")}\n-----END PRIVATE KEY-----\n`;
-    })();
-    Object.assign(env as any, { GITHUB_APP_ID: "4242", GITHUB_APP_PRIVATE_KEY: key });
-    await registry().linkGithubInstallation(INSTALLED, TENANT);
-    for (const repo of [PUBLIC, PRIVATE]) world.repos.get(repo)!.installation = INSTALLED;
-  });
-  afterEach(() => {
-    delete (env as any).GITHUB_APP_ID;
-    delete (env as any).GITHUB_APP_PRIVATE_KEY;
-  });
+  useGithubInstallation(INSTALLED);
   let rooms = 0;
   const startsOf = async (id: string) => ((await (env as any).TASKS.getByName(id).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
   /**

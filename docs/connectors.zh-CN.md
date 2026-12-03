@@ -42,7 +42,7 @@ agent 关注仓库，并在 PR 的评论里说话。一个仓库是一个作用�
 
 1. 创建一个 GitHub App。
    - Webhook 地址：`$B/v1/github/webhook`，并设置 webhook secret。
-   - 仓库权限：Contents（读写）、Pull requests（读写）、Issues（读写）、Checks（只读）、Metadata（只读）。
+   - 仓库权限：Contents（读写）、Pull requests（读写）、Issues（读写）、Checks（只读）、Metadata（只读）。要在已关联私有仓库的群里查到失败步骤，还需给该安装授予 Actions 只读权限。群聊先用限于该仓库的 Pull requests 和 Checks 只读令牌列出检查；遇到指向 Actions 的失败检查，才申请单独的 Actions 只读令牌。无法读取步骤时仍能报告检查名。多个失败检查指向同一 Actions 链接时共用一份步骤详情。每次读取最多查询八个不同的目标，重跑链接按指定次数读取。查询范围是 GitHub Check Runs 和 Actions；只上报旧版 Commit Status 的外部 CI 需要另行查看。
    - 订阅事件：Pull request、Issue comment、Check run、Issues（群关注仓库的新 issue 要用，见下）。
 2. 设置密钥（见[运维](operations.zh-CN.md)）：`GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY`、`GITHUB_WEBHOOK_SECRET`、`GITHUB_BOT_HANDLE`（App 的 slug）、`GITHUB_BOT_EMAIL`（`<机器人用户 id>+<slug>[bot]@users.noreply.github.com`，这样提交会记在机器人名下）。
 3. 把 App 安装到它要工作的仓库上，然后把这次安装登记到某个租户：

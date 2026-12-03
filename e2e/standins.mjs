@@ -20,13 +20,14 @@ const APP_ID = "424242";
 /** The secret the App's deliveries are signed with, in runs through the App. */
 export const APP_WEBHOOK_SECRET = "e2e-app-webhook-secret";
 const ALL_EVENTS = ["issues", "pull_request", "issue_comment"];
-const ALL_PERMISSIONS = { issues: "write", pull_requests: "write", contents: "write", metadata: "read" };
+const ALL_PERMISSIONS = { checks: "read", actions: "read", issues: "write", pull_requests: "write", contents: "write", metadata: "read" };
 /** Where git's own server program is: what serves clones of the stand-in repositories. */
 const GIT_HTTP_BACKEND = join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
 /** The API paths sandbox work may read with a person's own authorisation (as src/workers/sandbox/outbound.ts allows), and the Worker's own checks with it. */
 export const PERSON_API = [/^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)(?:\/\d+(?:\/comments)?|\/comments(?:\/\d+)?)?$/i, /^\/search\/issues$/, /^\/repos\/[^/]+\/[^/]+$/, /^\/user$/, /^\/user\/installations$/];
 
 export async function standins() {
+  let githubTwin;
   const state = {
     /** What the Worker sent to chats: to which place, of what kind, with what content. */
     sent: [],
@@ -140,6 +141,18 @@ export async function standins() {
     }
     const credential = host === "github.com" || host === "api.github.com" ? credentialOf(req.headers.authorization) : undefined;
     if (credential) state.github.push({ at: Date.now(), host, method: req.method, path: url.pathname, credential });
+    if (githubTwin && host === "api.github.com" && githubTwin.handles(url)) {
+      try {
+        const response = await githubTwin.answer(req.method, url, credential, raw_);
+        const body = await response.text();
+        const link = response.headers.get("link");
+        res.writeHead(response.status, { "content-type": response.headers.get("content-type") ?? "application/json", ...(link ? { link } : {}) });
+        res.end(body);
+      } catch {
+        return json(res, { message: "Local GitHub simulator unavailable" }, 502);
+      }
+      return;
+    }
     // Git's smart HTTP, as GitHub serves it: what anyone may read to anyone, the rest only with a credential that reads it.
     const smart = host === "github.com" ? /^\/([^/]+\/[^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(url.pathname) : null;
     if (smart) {
@@ -242,6 +255,7 @@ export async function standins() {
   const port = await new Promise((done) => server.listen(0, "127.0.0.1", () => done(server.address().port)));
   return {
     origin: `http://127.0.0.1:${port}`,
+    useGithubTwin(twin) { githubTwin = twin; },
     state,
     vars: { GITHUB_CLIENT_ID: CLIENT_ID, GITHUB_CLIENT_SECRET: CLIENT_SECRET, GITHUB_TOKEN: TENANT_TOKEN },
     /** A public repository a chat can watch: read by anyone, by its name or its number. */
@@ -305,8 +319,8 @@ export async function standins() {
       return { GITHUB_APP_ID: APP_ID, GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).replace(/\n/g, ""), GITHUB_WEBHOOK_SECRET: APP_WEBHOOK_SECRET };
     },
     /** A person of the organisation, with a GitHub account of their own. */
-    person(openId) {
-      state.people.set(openId, state.people.size + 1);
+    person(openId, account = state.people.size + 1) {
+      state.people.set(openId, account);
       return state.people.get(openId);
     },
     /** The person goes through GitHub's page and agrees: the code it sends them back with. */
