@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useLayoutEffect, useEffect, useRef, useState } from "react";
 import { Prose } from "./Prose";
-import type { WorkSummary } from "./work";
+import { dayOf, type WorkSummary } from "./work";
 import { ArrowUp, CornerUpLeft, X } from "lucide-react";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
@@ -23,7 +23,7 @@ export function Composer({
   quoteId,
   clearQuote,
   send,
-  initial = "",
+  initial,
   small = false,
 }: {
   name: string;
@@ -31,23 +31,30 @@ export function Composer({
   quoteId?: string;
   clearQuote?: () => void;
   send: (text: string, id: string) => Promise<void>;
-  initial?: string;
+  initial?: { text: string };
   small?: boolean;
 }) {
-  const [draft, setDraft] = useState(initial);
+  const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const attempt = useRef({ text: "", id: "", busy: false });
   useEffect(() => {
     if (initial) {
-      setDraft(initial);
+      setDraft(initial.text);
       input.current?.focus();
     }
   }, [initial]);
   useEffect(() => {
     if (quote) input.current?.focus();
-  }, [quote]);
+  }, [quote, quoteId]);
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (el && el.offsetWidth) {
+      el.style.height = "auto";
+      el.style.height = Math.min(220, el.scrollHeight) + "px";
+    }
+  }, [draft]);
   async function post() {
     const text = draft.trim();
     if (!text || attempt.current.busy) return;
@@ -89,6 +96,7 @@ export function Composer({
           </div>
         )}
         <textarea
+          rows={2}
           ref={input}
           aria-label={"发给 " + name}
           placeholder={small ? "给这件工作补充一句…" : "交给它一件事，或者问它点什么…"}
@@ -111,7 +119,7 @@ export function Composer({
         <div className="send-row">
           <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
           <button className="primary send" disabled={!draft.trim() || busy} aria-label="发送">
-            <ArrowUp size={17} />
+            <ArrowUp size={15} />
           </button>
         </div>
       </div>
@@ -124,6 +132,8 @@ export function Chat({
   name,
   avatar,
   messages,
+  active,
+  allWorks,
   send,
   older,
   works,
@@ -132,13 +142,15 @@ export function Chat({
   name: string;
   avatar: string;
   messages: Message[];
+  active: boolean;
+  allWorks: () => void;
   older?: React.ReactNode;
   works: WorkSummary[];
   openWork: (id: string) => void;
   send: (text: string, id: string, replyTo?: string) => Promise<void>;
 }) {
   const [quote, setQuote] = useState<Message>();
-  const [initial, prefill] = useState("");
+  const [initial, prefill] = useState<{ text: string }>();
   const links = new Map<string, WorkSummary[]>();
   for (const work of works) {
     for (const message of new Set([work.message, work.askMessage, ...work.replies])) {
@@ -148,15 +160,16 @@ export function Chat({
   const end = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
-    if (pinned.current) end.current?.scrollIntoView({ block: "nearest" });
-  }, [messages.at(-1)?.id]);
+    if (active && pinned.current) end.current?.scrollIntoView({ block: "nearest" });
+  }, [active, messages.at(-1)?.id]);
   return (
     <section className="chat">
       <header className="chat-head">
-        <div>
-          <strong>{name}</strong>
-          <small>网页对话</small>
-        </div>
+        <strong>{name}</strong>
+        <small>网页私聊</small>
+        <button className="chat-all" onClick={allWorks}>
+          全部工作{works.length > 0 && " " + works.length}
+        </button>
       </header>
       <div
         className="chat-scroll"
@@ -168,11 +181,11 @@ export function Chat({
         {messages.length === 0 ? (
           <div className="greeting">
             <img src={avatar} alt="" />
-            <h1>想让 agent 做什么？</h1>
-            <p>把第一件事交给{name}，做完会在这里告诉你。</p>
+            <h1>我是「{name}」</h1>
+            <p>把第一件事交给我，做完会在这里告诉你。</p>
             <div className="examples">
               {["帮我梳理一个问题", "整理一份本周进展", "帮我提炼一段文字"].map((x) => (
-                <button key={x} onClick={() => prefill(x)}>
+                <button key={x} onClick={() => prefill({ text: x })}>
                   {x}
                 </button>
               ))}
@@ -181,24 +194,51 @@ export function Chat({
         ) : (
           <div className="transcript">
             {older}
-            {messages.map((m) => (
-              <article className={"message " + m.author} key={m.id}>
-                <small>
-                  {m.author === "person" ? "你" : name} · {clock.format(m.at)}
-                </small>
-                {m.quote && <blockquote>{m.quote}</blockquote>}
-                {m.author === "person" ? <p>{m.text}</p> : <Prose text={m.text} />}
-                <div className="message-tools">
-                  {links.get(m.id)?.map((w) => (
-                    <button key={w.id} onClick={() => openWork(w.id)} title={w.title}>
-                      {w.state} · 查看
-                    </button>
-                  ))}
-                  <button aria-label="引用回复" onClick={() => setQuote(m)}>
-                    <CornerUpLeft size={13} /> 回复
-                  </button>
-                </div>
-              </article>
+            {messages.map((m, index) => (
+              <Fragment key={m.id}>
+                {(index === 0 ||
+                  new Date(messages[index - 1].at).toDateString() !==
+                    new Date(m.at).toDateString()) && (
+                  <time className="chat-day" dateTime={new Date(m.at).toISOString()}>
+                    {dayOf(m.at)}
+                  </time>
+                )}
+                <article
+                  className={"message " + m.author}
+                  aria-label={m.author === "person" ? "你" : name}
+                >
+                  {m.author === "agent" && <img className="message-avatar" src={avatar} alt="" />}
+                  <div className="message-content">
+                    {m.quote && <blockquote>{m.quote}</blockquote>}
+                    {m.author === "person" ? (
+                      <p className="bubble">{m.text}</p>
+                    ) : (
+                      <Prose text={m.text} />
+                    )}
+                    <div className="message-tools">
+                      <time dateTime={new Date(m.at).toISOString()}>{clock.format(m.at)}</time>
+                      {links.get(m.id)?.map((w) => (
+                        <button
+                          className="work-link"
+                          key={w.id}
+                          onClick={() => openWork(w.id)}
+                          title={w.title}
+                          aria-label={w.state + "，查看工作：" + w.title}
+                        >
+                          {w.state} · 查看工作
+                        </button>
+                      ))}
+                      <button
+                        className="message-reply"
+                        aria-label="引用回复"
+                        onClick={() => setQuote(m)}
+                      >
+                        <CornerUpLeft size={13} /> 回复
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              </Fragment>
             ))}
             <div ref={end} />
           </div>
@@ -213,7 +253,7 @@ export function Chat({
         send={async (text, id) => {
           pinned.current = true;
           await send(text, id, quote?.id);
-          prefill("");
+          prefill(undefined);
         }}
       />
     </section>

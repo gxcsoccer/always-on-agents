@@ -1,15 +1,8 @@
+import { gmail } from "./member-types";
 import { SESSION_SECONDS, webViewer } from "./accounts";
 import type { MemberRole, MemberEntry, MemberDirectory, MemberChange } from "./member-types";
 type Result = { directory: MemberDirectory } | { error: string; status: number };
 type Actor = { kind: "platform" } | { kind: "session"; hash: string };
-
-export function gmail(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const address = value.trim().toLowerCase();
-  return address.length <= 254 && /^[a-z0-9][a-z0-9.+_-]*@gmail\.com$/.test(address)
-    ? address
-    : null;
-}
 
 export function parseMemberChange(data: Record<string, unknown>): MemberChange | null {
   const { action, id, role } = data;

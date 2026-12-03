@@ -6,6 +6,7 @@ import type {
   MemberEntry,
   MemberRole,
 } from "../../../src/web/member-types";
+import { gmail } from "../../../src/web/member-types";
 import { api, ApiError } from "./api";
 
 export const roleName: Record<MemberRole, string> = {
@@ -35,7 +36,9 @@ export function Members({
   const [form, setForm] = useState<Form>();
   const [email, setEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"member" | "admin">("member");
-  const validEmail = /^[a-z0-9][a-z0-9.+_-]*@gmail\.com$/i.test(email.trim());
+  const [emailTouched, touchEmail] = useState(false);
+  const validEmail = gmail(email);
+  const emailError = emailTouched && !validEmail;
   const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLElement | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -97,9 +100,14 @@ export function Members({
     setNotice("");
     setForm(value);
   };
-  async function submit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!form || busy || (form.kind === "invite" && !validEmail)) return;
+    if (!form || busy) return;
+    if (form.kind === "invite" && !validEmail) {
+      touchEmail(true);
+      e.currentTarget.querySelector<HTMLInputElement>('input[type="email"]')?.focus();
+      return;
+    }
     const change: MemberChange =
       form.kind === "invite" ? { action: "invite", email, role: inviteRole } : form.change;
     setBusy(true);
@@ -123,6 +131,7 @@ export function Members({
     show({ kind: "confirm", row, change, label });
   }
   const entries = directory?.entries ?? [];
+  const pendingInvites = entries.filter((row) => row.state === "pending").length;
   const inviting = form?.kind === "invite";
   function closeInvite() {
     setForm(undefined);
@@ -159,7 +168,9 @@ export function Members({
           <section className="member-section">
             <header className="member-heading">
               <div>
-                <h2>成员</h2>
+                <h2>
+                  成员名单{directory && <span className="member-count">{entries.length}</span>}
+                </h2>
                 <p className="member-note">
                   管理员能邀请和管理成员。一般成员可以和 agent 私聊，只能看到自己的网页对话。
                 </p>
@@ -176,6 +187,7 @@ export function Members({
                     return;
                   }
                   setEmail("");
+                  touchEmail(false);
                   setInviteRole("member");
                   show({ kind: "invite" });
                 }}
@@ -185,6 +197,7 @@ export function Members({
             </header>
             {inviting && (
               <form
+                noValidate
                 id="member-invitation"
                 className="member-invite"
                 onSubmit={submit}
@@ -201,8 +214,13 @@ export function Members({
                     type="email"
                     required
                     maxLength={254}
-                    aria-label="对方的 Google 邮箱"
-                    placeholder="对方的 Google 邮箱"
+                    aria-label="受邀 Gmail 地址"
+                    aria-invalid={emailError}
+                    aria-describedby={emailError ? "invite-email-error" : undefined}
+                    onBlur={() => {
+                      if (email) touchEmail(true);
+                    }}
+                    placeholder="对方的 Gmail 地址"
                     value={email}
                     disabled={busy}
                     onChange={(e) => setEmail(e.target.value)}
@@ -222,13 +240,20 @@ export function Members({
                       </label>
                     ))}
                   </div>
-                  <button className="primary" disabled={busy || !validEmail}>
+                  <button className="primary" disabled={busy}>
                     {busy ? "正在保存…" : "保存邀请"}
                   </button>
                   <button type="button" disabled={busy} onClick={closeInvite}>
                     取消
                   </button>
                 </div>
+                {emailError && (
+                  <p className="field-error" id="invite-email-error" role="alert">
+                    {email.trim()
+                      ? "请输入以 @gmail.com 结尾的有效邮箱。"
+                      : "请填写对方用于登录的 Gmail 地址。"}
+                  </p>
+                )}
                 <p className="member-note">
                   保存后，把工作台链接发给对方。对方在七天内用受邀的 Gmail 登录即可加入。
                 </p>
@@ -264,7 +289,7 @@ export function Members({
                         <th>名字</th>
                         <th>角色</th>
                         <th>从哪里加入</th>
-                        <th>电脑</th>
+
                         <th className="since">加入</th>
                         <th>
                           <span className="sr-only">操作</span>
@@ -283,24 +308,20 @@ export function Members({
                               {viewerEmail.toLowerCase() === row.email.toLowerCase() && "（你）"}
                               <small>{row.email}</small>
                             </td>
-                            <td>{roleName[row.role]}</td>
-                            <td className="muted">
+                            <td className="member-role">{roleName[row.role]}</td>
+                            <td className="join-source muted">
                               {row.role === "owner"
                                 ? "所有者认领"
                                 : pending || row.joinedAt
                                   ? "邮箱邀请"
                                   : "—"}
                             </td>
-                            <td className="muted">
-                              <span title="工作台尚未接入设备记录" aria-label="暂无设备数据">
-                                —
-                              </span>
-                            </td>
-                            <td className="since muted">
+
+                            <td className={"since muted" + (pending ? " pending" : "")}>
                               {pending
                                 ? "已邀请 · 待登录"
                                 : row.joinedAt
-                                  ? new Date(row.joinedAt).toLocaleDateString("zh-CN")
+                                  ? new Date(row.joinedAt).toLocaleDateString("zh-CN") + " 加入"
                                   : "—"}
                               {pending && row.expires && (
                                 <small>
@@ -353,8 +374,8 @@ export function Members({
                   </table>
                 </div>
                 <div className="member-table-foot">
-                  {!entries.some((e) => e.role === "member" && e.state === "active") && (
-                    <span className="member-note">还没有一般成员。</span>
+                  {pendingInvites > 0 && (
+                    <span className="member-note">{pendingInvites} 个邀请待接受</span>
                   )}
                   <button className="member-link" onClick={copyLink}>
                     复制工作台链接
@@ -362,13 +383,6 @@ export function Members({
                 </div>
               </>
             )}
-          </section>
-          <section className="member-section">
-            <div>
-              <h2>用过它的人</h2>
-              <p className="member-note">在开放的地点里用它不需要加入，这里只记录使用情况。</p>
-            </div>
-            <p className="member-note">群聊和仓库的使用记录尚未接入工作台。</p>
           </section>
         </Tabs.Content>
       </Tabs.Root>

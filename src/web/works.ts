@@ -3,8 +3,7 @@ import type { WorkSpan } from "../work-trace";
 import { type BrainStore } from "../brain/store";
 import { ensureWebTimeline, webSessionKey } from "./history";
 
-// A title in the sidebar comes from the original person's web message. Worker output is
-// only read on the detail route, after checking which grants the work depends on.
+// An original request remains an identifiable fallback when a generated title cannot be read.
 const projection = `SELECT t.id,t.status,t.worker,t.created_at,t.updated_at,
  (SELECT i.text FROM inbox i JOIN task_run r ON r.run_id=i.run_id WHERE r.task_id=t.id
  AND i.source='web' AND i.kind='message' AND i.session_key=t.session_key AND json_extract(i.principal,'$.id')=t.requested_by
@@ -79,6 +78,9 @@ export function listWorks(s: BrainStore) {
 }
 export function workRow(s: BrainStore, id: string) {
   return s.rows<WorkRow>(projection + " AND t.id=?3", webSessionKey, s.scope().id, id)[0];
+}
+export function workTitle(s: BrainStore, id: string, fallback: string) {
+  return s.rows<{ title: string }>("SELECT title FROM tasks WHERE id=?", id)[0]?.title || fallback;
 }
 export function decisionFor(row: WorkRow) {
   if (!row.question || row.closed || row.status !== "needs_input" || !row.askId) return null;
@@ -168,10 +170,7 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
     ...base,
     // A generated task title can contain information obtained under a grant.
     // Apply the same output check as for the report, including on later visits.
-    title:
-      (readOutput &&
-        s.rows<{ title: string }>("SELECT title FROM tasks WHERE id=?", row.id)[0]?.title) ||
-      base.title,
+    title: readOutput ? workTitle(s, row.id, base.title) : base.title,
     createdAt: row.created_at,
     request: row.request ?? base.title,
     steps: steps.sort(

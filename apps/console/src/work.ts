@@ -38,13 +38,18 @@ export interface WorkDetail extends WorkSummary {
   };
 }
 
-export function workOrder(rows: WorkSummary[]): WorkSummary[] {
-  return [...rows].sort(
-    (a, b) =>
-      Number(b.needsMe) - Number(a.needsMe) ||
-      b.updatedAt - a.updatedAt ||
-      a.id.localeCompare(b.id),
-  );
+export { WORK_PAGE_SIZE } from "../../../src/web/work-list";
+
+const date = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
+export function dayOf(at: number) {
+  const day = new Date(at);
+  const today = new Date();
+  if (day.toDateString() === today.toDateString()) return "今天";
+  today.setDate(today.getDate() - 1);
+  if (day.toDateString() === today.toDateString()) return "昨天";
+  return day.getFullYear() === new Date().getFullYear()
+    ? date.format(day)
+    : day.toLocaleDateString("zh-CN");
 }
 
 export function timeOf(at: number) {
@@ -53,4 +58,9 @@ export function timeOf(at: number) {
     minute: "2-digit",
     hour12: false,
   }).format(at);
+}
+
+export function updatedLabel(at: number) {
+  const day = dayOf(at);
+  return day === "今天" ? timeOf(at) : day;
 }

@@ -20,7 +20,8 @@ import { DurableObject } from "cloudflare:workers";
 import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import { workSpan } from "../work-trace";
-import { recordWorkSpan, listWorks, workRow, workDetail, decisionFor } from "../web/works";
+import { WORK_PAGE_SIZE, workOrder } from "../web/work-list";
+import { recordWorkSpan, listWorks, workTitle, workRow, workDetail, decisionFor } from "../web/works";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -967,15 +968,36 @@ export class BrainAgent extends DurableObject<Env> {
     if (!this.#store.meta("default_target")) this.#store.setMeta("default_target", JSON.stringify(target));
   }
 
-  async webWorks() {
-    return listWorks(this.#store);
+  async #webOutputReadable(id: string) {
+    return (await this.#tasks.guardsOf(id)).length === 0 && await this.#tasks.stands(id) === "holds";
+  }
+
+  async webWorks(page = 0) {
+    const works = workOrder(listWorks(this.#store));
+    const lastPage = Math.max(0, Math.ceil(works.length / WORK_PAGE_SIZE) - 1);
+    const start = Math.min(page, lastPage) * WORK_PAGE_SIZE;
+    // Only fetch worker grants for titles actually displayed in the sidebar or on this page.
+    const visible = new Set([
+      ...works.slice(0, WORK_PAGE_SIZE),
+      ...works.slice(start, start + WORK_PAGE_SIZE),
+    ]);
+    await Promise.all([...visible].map(async (work) => {
+      try {
+        if (await this.#webOutputReadable(work.id) && this.#tasks.materialAvailable(work.id)) {
+          work.title = workTitle(this.#store, work.id, work.title);
+        }
+      } catch {
+        // An unavailable worker leaves this item identified by the person's own request.
+      }
+    }));
+    return works;
   }
 
   async webWork(id: string) {
     if (!workRow(this.#store, id)) return null;
     // This pilot shows worker output for unguarded work. Grant-dependent content is
     // withheld from the browser, including the contents of any approval question.
-    const show = (await this.#tasks.guardsOf(id)).length === 0 && await this.#tasks.stands(id) === "holds";
+    const show = await this.#webOutputReadable(id);
     const row = workRow(this.#store, id);
     return row ? workDetail(this.#store, row, show && this.#tasks.materialAvailable(id)) : null;
   }

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
-  Check,
   ChevronLeft,
   ChevronRight,
   MessageSquare,
@@ -9,9 +8,17 @@ import {
   UserRound,
 } from "lucide-react";
 import { Prose } from "./Prose";
+import { WorkStatusIcon } from "./WorkStatusIcon";
 import { WorkTimeline } from "./WorkTimeline";
 import { Slider, Tabs } from "radix-ui";
-import { timeOf, workOrder, type WorkSummary, type Step, type WorkDetail } from "./work";
+import {
+  updatedLabel,
+  timeOf,
+  WORK_PAGE_SIZE,
+  type WorkSummary,
+  type Step,
+  type WorkDetail,
+} from "./work";
 
 function Sections({ label, items }: { label: string; items: string[] }) {
   return (
@@ -204,8 +211,9 @@ function Decision({
         if (opt) {
           e.preventDefault();
           setChoice(opt.id);
+          e.currentTarget.focus();
         }
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && e.target === e.currentTarget) {
           e.preventDefault();
           void confirm();
         }
@@ -301,7 +309,7 @@ export function WorkPage({
           </span>
           <h1 title={work.title}>{work.title}</h1>
           <span className="badge work-state" data-state={work.state}>
-            {work.state === "已完成" && <Check size={12} aria-hidden="true" />}
+            <WorkStatusIcon work={work} />
             {work.state}
           </span>
           <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
@@ -393,92 +401,92 @@ export function WorkPage({
 
 export function WorkList({
   rows,
-  user,
-  allowAll,
+  page,
+  changePage,
   open,
 }: {
   rows: WorkSummary[];
-  user: string;
-  allowAll: boolean;
+  page: number;
+  changePage: (page: number) => void;
   open: (id: string) => void;
 }) {
-  const [mine, setMine] = useState(true);
-  const [source, setSource] = useState("");
-  const [author, setAuthor] = useState("");
-  const eligible = workOrder(rows).filter((w) => !mine || w.author === user || w.needsMe);
-  const visible = eligible.filter(
-    (w) => (!source || w.place === source) && (!author || w.author === author),
-  );
+  const pages = Math.ceil(rows.length / WORK_PAGE_SIZE);
+  const current = Math.min(page, Math.max(0, pages - 1));
+  const start = current * WORK_PAGE_SIZE;
   return (
     <section className="work-list">
       <h1>全部工作</h1>
-      <div className="filters">
-        <div className="seg" role="group" aria-label="工作范围">
-          <button
-            aria-pressed={mine}
-            onClick={() => {
-              setMine(true);
-              setSource("");
-              setAuthor("");
-            }}
-          >
-            与我有关
-          </button>
-          {allowAll && (
-            <button aria-pressed={!mine} onClick={() => setMine(false)}>
-              全部
-            </button>
-          )}
-        </div>
-        {[
-          { label: "来源", value: source, change: setSource, values: eligible.map((w) => w.place) },
-          {
-            label: "发起人",
-            value: author,
-            change: setAuthor,
-            values: eligible.map((w) => w.author),
-          },
-        ].map((f) => (
-          <label key={f.label}>
-            {f.label}{" "}
-            <select value={f.value} onChange={(e) => f.change(e.target.value)}>
-              <option value="">全部</option>
-              {[...new Set(f.values)].map((v) => (
-                <option key={v}>{v}</option>
-              ))}
-            </select>
-          </label>
-        ))}
-      </div>
-      {visible.length ? (
+      <p className="list-scope">
+        与我有关 <span>{rows.length}</span>
+      </p>
+      {rows.length ? (
         <div className="table-wrap">
-          <table>
+          <table aria-label="与我有关的工作">
             <thead>
               <tr>
                 {["工作", "状态", "发起人", "来源", "最近更新"].map((h) => (
-                  <th key={h}>{h}</th>
+                  <th key={h} scope="col">
+                    {h}
+                  </th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {visible.map((w) => (
+              {rows.slice(start, start + WORK_PAGE_SIZE).map((w) => (
                 <tr key={w.id}>
-                  <td>
-                    <button onClick={() => open(w.id)}>{w.title}</button>
+                  <td className="work-name">
+                    <a
+                      href={location.pathname.replace(/\/$/, "") + "/" + w.id}
+                      onClick={(e) => {
+                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                        e.preventDefault();
+                        open(w.id);
+                      }}
+                    >
+                      {w.title}
+                    </a>
+                    <small className="work-worker">{w.worker}</small>
                   </td>
-                  <td className={w.needsMe ? "attention" : ""}>{w.state}</td>
-                  <td>{w.author}</td>
-                  <td>{w.place}</td>
-                  <td>{timeOf(w.updatedAt)}</td>
+                  <td className="work-status">
+                    <span className={w.needsMe ? "attention" : undefined}>
+                      <WorkStatusIcon work={w} />
+                      {w.state}
+                    </span>
+                  </td>
+                  <td className="work-author">{w.author}</td>
+                  <td className="work-place">{w.place}</td>
+                  <td className="work-updated">
+                    <time
+                      dateTime={new Date(w.updatedAt).toISOString()}
+                      title={new Date(w.updatedAt).toLocaleString("zh-CN")}
+                    >
+                      {updatedLabel(w.updatedAt)}
+                    </time>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       ) : (
-        <p className="empty">
-          {rows.length ? "没有符合条件的工作。" : "还没有工作。在对话里交给它第一件事。"}
-        </p>
+        <p className="empty">还没有工作。在对话里交给它第一件事。</p>
+      )}
+      {pages > 1 && (
+        <nav className="list-pager" aria-label="工作分页">
+          <button disabled={!current} onClick={() => changePage(current - 1)} aria-label="上一页">
+            <ChevronLeft size={16} />
+          </button>
+          <span>
+            {current + 1} / {pages}
+          </span>
+          <button
+            disabled={current + 1 >= pages}
+            onClick={() => changePage(current + 1)}
+            aria-label="下一页"
+          >
+            <ChevronRight size={16} />
+          </button>
+        </nav>
       )}
     </section>
   );

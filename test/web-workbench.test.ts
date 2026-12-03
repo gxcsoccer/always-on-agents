@@ -498,10 +498,11 @@ it("reopens the requester's web work, forwards one note, and executes only the c
     (await (await request(root + "/works", undefined, cookie)).json()) as {
       works: { id: string; message: string; replies: string[] }[];
     };
+  expect((await request(root + "/works?page=-1", undefined, owner)).status).toBe(400);
   const works = (await list()).works;
   expect(works).toHaveLength(1);
   const work = works[0];
-  expect(work).toMatchObject({ message: "p:" + message, state: "进行中" });
+  expect(work).toMatchObject({ title: "Check tests", message: "p:" + message, state: "进行中" });
   expect(work.replies).toHaveLength(1);
   const url = root + "/works/" + work.id;
   await request(
@@ -555,6 +556,9 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   const guard = "task_anchors:" + work.id;
   await runInDurableObject(brain, (_, state) => {
     state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?,?)", guard, "[]");
+  });
+  expect((await list()).works[0]).toMatchObject({
+    title: "Please check the tests in the sandbox.",
   });
   expect((await detail()).decision).toBeUndefined();
   expect(await detail()).toMatchObject({ title: "Please check the tests in the sandbox." });

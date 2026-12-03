@@ -148,7 +148,11 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   );
   const uuid = /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/;
   if (path[2] === "works") {
-    if (path.length === 3 && !post) return json({ works: await brain.webWorks() });
+    if (path.length === 3 && !post) {
+      const page = Number(url.searchParams.get("page") ?? 0);
+      if (!Number.isSafeInteger(page) || page < 0) return error("工作页码无效。", 400);
+      return json({ works: await brain.webWorks(page) });
+    }
     const id = path[3];
     if (!uuid.test(id)) return error("找不到这件工作。", 404);
     if (path.length === 4 && !post) {
