@@ -11330,7 +11330,8 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const ann = someone();
     reported(PUBLIC, 5, "重连后消息重复");
     const alone = ann.at();
-    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } };
+    // (The body as the model gives it: a JSON-encoded string, a strict tool schema having no free-form object.)
+    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: JSON.stringify({ labels: ["p1"] }) };
     model.replies([call("github_api", asked)], [say("")]);
     await alone.says(`给 ${PUBLIC}#5 加个 p1 标签`);
     expect(world.editWrites).toHaveLength(0);
@@ -11349,6 +11350,20 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     // Made again under that same call (a replay): never sent again.
     await githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId: key.slice("op:".length), outcome: vi.fn() } as any, asked);
     expect(world.editWrites).toHaveLength(1);
+  });
+
+  it("takes a write's body as a JSON-encoded string, or an object kept from before; one that is not JSON sends nothing", async () => {
+    const sent = vi.fn();
+    vi.stubGlobal("fetch", sent);
+    try {
+      const result = await githubApi.run({ outcome: vi.fn() } as any, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: "{labels: [p1]" });
+      expect(result).toMatchObject({ error: expect.stringContaining("not valid JSON") });
+      expect(sent).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    // (Parsed once, the same as an object: routed alike.)
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/labels`, JSON.parse(JSON.stringify({ labels: ["p1"] })))).toEqual(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/labels`, { labels: ["p1"] }));
   });
 
   it("is a reminder's to read with, never to write with", async () => {
