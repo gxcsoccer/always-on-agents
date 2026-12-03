@@ -68,7 +68,7 @@ function outsideRemoved(read: string[]): string {
 }
 const GROUP_OUTSIDE_REMOVED = "[This turn used personal or external information. Only delivery notices are available here. Use a permitted source in the current turn if details are needed.]";
 const ERROR_WITHHELD = "failed after reading outside text; the details are not kept";
-const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
+export const REPLACES = { type: ["string", "null"], description: "If the person wants this instead of a request of theirs that is still waiting (they changed their mind about what they want), that request's id; otherwise null." };
 export type Said = { text: string; data: Record<string, unknown> };
 /** How far back a person's earlier messages still count as part of what they are asking now. */
 /** How far back a person's own earlier messages count as part of what they ask now: a day, and at most fifty. */

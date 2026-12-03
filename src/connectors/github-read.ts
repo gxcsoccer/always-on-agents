@@ -682,7 +682,7 @@ export const githubApi: ConnectorTool = {
   name: "github_api",
   outcomes: OUTCOMES,
   description:
-    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there as JSON (check runs, workflow runs and jobs with their steps, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
+    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there as JSON (check runs, workflow runs and jobs with their steps, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write as a JSON-encoded string, e.g. '{\"body\":\"...\"}' (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
   effect: "act",
   // (Writes only as the person who asked, with their own authorisation, checked again as it is used. Which it is, a read
   // or a write, is told apart per call by its method: a read goes by github_read's rules, a write by the executor's.)
@@ -695,7 +695,8 @@ export const githubApi: ConnectorTool = {
     method: { type: "string", enum: ["GET", "POST", "PATCH", "PUT", "DELETE"] },
     repo: { type: "string" },
     path: { type: "string" },
-    body: { type: ["object", "null"] },
+    // (A JSON-encoded string: a strict tool schema has no free-form object.)
+    body: { type: ["string", "null"] },
   },
   async run(context, args) {
     const method = String(args.method ?? "GET").toUpperCase();
@@ -711,7 +712,13 @@ export const githubApi: ConnectorTool = {
       context.outcome?.("error");
       return { error: "a reminder only reads with this tool; nothing was sent" };
     }
-    const routed = routeWrite(method, String(args.repo ?? ""), args.path, args.body);
+    // The body, as given: a JSON-encoded string, parsed once; or an object, as a call kept before it was a string has it.
+    const body = bodyOf(args.body);
+    if (body === INVALID) {
+      context.outcome?.("error");
+      return { error: "the body is not valid JSON: give it as a JSON-encoded string, e.g. {\"body\":\"...\"}; nothing was sent" };
+    }
+    const routed = routeWrite(method, String(args.repo ?? ""), args.path, body);
     if ("error" in routed) {
       context.outcome?.("error");
       return { error: routed.error };
@@ -719,11 +726,25 @@ export const githubApi: ConnectorTool = {
     const result = await writeThrough(routed.kind, context, routed.args);
     // Waiting for the person to authorise: carried on, once they have, as this very call (the same call, so the same
     // record of the executor), with what it was asked as: the method, the path and the body, never a read in its place.
-    if (isWaitingFor(result)) (result as { waiting: { request?: unknown } }).waiting.request = { method, repo: args.repo ?? null, path: args.path ?? null, body: args.body ?? null };
+    if (isWaitingFor(result)) (result as { waiting: { request?: unknown } }).waiting.request = { method, repo: args.repo ?? null, path: args.path ?? null, body: body ?? null };
     context.outcome?.(typeof result === "object" && result !== null && "error" in result ? "error" : isWaitingFor(result) ? "waiting: authorisation" : "done");
     return result;
   },
 };
+
+const INVALID = Symbol("invalid body");
+
+/** A write's body as the model gives it: a JSON-encoded string (null for none), or an object kept from before. */
+function bodyOf(given: unknown): unknown {
+  if (given === undefined || given === null) return null;
+  if (typeof given !== "string") return given;
+  if (given.trim() === "") return null;
+  try {
+    return JSON.parse(given) as unknown;
+  } catch {
+    return INVALID;
+  }
+}
 
 type Routed = { kind: "issue" | "comment" | "labels" | "assignees"; args: Record<string, unknown> } | { error: string };
 
