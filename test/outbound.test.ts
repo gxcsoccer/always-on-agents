@@ -621,10 +621,24 @@ describe("GitHub's API over the proxy", () => {
     expect(await both.text()).toContain("search issues and pull requests separately");
     expect(forwarded.length).toBe(before);
     expect(await recorded("noteGithubRead")).toEqual([expect.objectContaining({ status: 400, rejected: true })]);
+    // Coarse: one plain kind and nothing that could mean another (Codex's examples, and a quoted value).
+    for (const q of ['dup type:"Issue report" repo:acme/demo', "dup is:issue OR is:pull-request repo:acme/demo", "dup is:issue NOT bug repo:acme/demo", "dup -is:pr repo:acme/demo", "dup is:issue type:pr repo:acme/demo"]) {
+      const refused = await send(`https://api.github.com/search/issues?${new URLSearchParams({ q })}`);
+      expect([q, refused.status]).toEqual([q, 400]);
+    }
+    expect(forwarded.length).toBe(before);
+    expect((await recorded("noteGithubRead")).every((each: any) => each.rejected === true && each.status === 400)).toBe(true);
     // Each kind on its own goes through.
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
     expect((await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo+type%3Apr")).status).toBe(200);
     expect(forwarded.length).toBe(before + 1);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue repo:acme/demo" })}`)).status).toBe(200);
+    // A quoted value that reads like a kind is a value, not a second kind: one kind, sent.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue label:"is:pr" repo:acme/demo' })}`)).status).toBe(200);
+    // And a quoted type: value is turned away (it is a type: qualifier, whatever it says).
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue type:"pr" repo:acme/demo' })}`)).status).toBe(400);
   });
 
   it("lets one GraphQL query through, only under the task's own installation token (the user's decision of 2026-12-03)", async () => {

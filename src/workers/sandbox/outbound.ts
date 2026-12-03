@@ -291,7 +291,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       lentToPerson = await this.#task.lentToPerson(own);
       // (A search with a person's own authorisation has to say which kind it is of: GitHub turns one that does not down
       // with 422 for a GitHub App's user token. Turned away here instead, as no search, with how to ask it.)
-      if ("search" in api && lentToPerson && !namesKind(url.searchParams.get("q") ?? "")) {
+      if ("search" in api && lentToPerson && !oneKind(url.searchParams.get("q") ?? "")) {
         await note(400, { rejected: true });
         return new Response(`${SEARCH_BY_KIND}\n`, { status: 400 });
       }
@@ -504,15 +504,20 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
 
 /** How to search where a search has to name its kind: each kind on its own, every page of each. */
 export const SEARCH_BY_KIND =
-  "this search has to say which kind it is of: search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ..., or is:issue / is:pull-request in the query), each read to its last page; nothing was searched";
+  "with the person's own authorisation a search has to name exactly one kind, plainly: is:issue or is:pr (or type:issue / type:pr, as gh adds), with no other is: or type:, no OR, NOT or -is:; search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ...), each read to its last page. This one was not sent, and it is not counted as a search";
 
 /**
- * Whether a search names a kind of thing (issue or pull request), either way, as a term of its own outside quotes (as
- * github-grant.ts tells it for the agent's own reads).
+ * Whether a search may be sent with a person's own authorisation: a coarse rule, not a reading of search syntax.
+ * Exactly one term that is a kind, standing alone and exactly one of is:issue, is:pr, is:pull-request, type:issue,
+ * type:pr (the last two are what gh search issues and gh search prs add); and no other is: or type: term, no OR, no NOT,
+ * no negated is: or type:. Anything else is turned away here (GitHub answers a GitHub App user token's search that does
+ * not name one kind plainly with 422).
  */
-export function namesKind(query: string): boolean {
-  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
-  return terms.some((term) => /^-?(?:is|type):"?(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(term));
+export function oneKind(query: string): boolean {
+  const terms = query.split(/\s+/).filter(Boolean);
+  const kinds = terms.filter((term) => /^(?:is:(?:issue|pr|pull-request)|type:(?:issue|pr))$/i.test(term));
+  if (kinds.length !== 1) return false;
+  return !terms.some((term) => !kinds.includes(term) && (/^-?(?:is|type):/i.test(term) || /^(?:OR|NOT)$/.test(term)));
 }
 
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */
