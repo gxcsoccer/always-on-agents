@@ -9757,7 +9757,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     const carries = (proposal: string, text = "我建议这样安排：") => call("send_message", { text, proposal });
     const lastSent = () => `om_sent_${world.sent.length}`;
 
-    it("给 aoa 的 PR 安排合适的 reviewer: done in one turn, in a repository she wrote out here before; told what was done and how to take it back (§5.1)", async () => {
+    it("给 aoa 的 PR 安排合适的 reviewer: done in one turn, in the repository the model resolves; told what was done and how to take it back (§5.1; RFC #257 §24.2)", async () => {
       const { group } = await member("oc_col_prod");
       model.replies(...done("好的"));
       await group.says(`我们最近在看 ${PRIVATE}`);
@@ -9768,9 +9768,9 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       const said = toolOutputs(modelCalls.at(-2))[0];
       expect(said).toMatchObject({ done: true, asked: ["bob"] });
       expect(said.note).toContain("撤销");
-      // What it rests on is held: her request, and the message of hers that wrote the repository out.
+      // What it rests on is held: her request (the message that once wrote the repository out is no longer a condition).
       const writes = (await rowsOf(group.stub, "SELECT value FROM meta WHERE key LIKE 'writes:%'")).map((each: any) => JSON.parse(each.value));
-      expect(writes.at(-1).marks.length).toBeGreaterThanOrEqual(2);
+      expect(writes.at(-1).marks).toHaveLength(1);
     });
 
     it("a proposal she accepts by replying to it: carried out from the record, as the system showed it, the model given its items (§5.2, §5.4, §5.10)", async () => {
@@ -9911,12 +9911,12 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(posts()).toHaveLength(0);
     });
 
-    it("只给 #5 holds against a judgement that says all of them; 除了 #5 is never an allowance (§5.13, §5.17)", async () => {
+    it("只给 #5 holds as the judgement reads it; 除了 #5 is never an allowance (§5.13, §5.17; RFC #257 §12-5)", async () => {
       const { group } = await member("oc_col_rote");
-      model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: "all_open" }), ...done("不行"));
+      model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("不行"));
       await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
       expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not one they asked for this on");
-      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open" }), ...done("不行"));
+      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", condition: "other" }), ...done("不行"));
       await group.says(`给 ${PRIVATE} 的开放 PR 安排 reviewer，除了 #5`);
       expect(posts()).toHaveLength(0);
     });

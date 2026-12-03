@@ -156,15 +156,16 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ condition: "other" })], ["只给 acme/a 中标了 backend 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
   });
 
-  it("the request authorises the action; the repository must be theirs, the rest is the agent's to choose within what they limit (design §2 R2)", () => {
-    // No repository tied to them: none.
-    expect(bindWrites([j({})], ["给那个仓库安排 reviewer"], reposIn)).toHaveProperty("why");
+  it("the request authorises the action; the repository is the model's to resolve, and the rest the agent's to choose within what the judgement read (RFC #257 §12-5)", () => {
+    // Not written out: as the judgement resolved it.
+    expect(bindWrites([j({})], ["给那个仓库安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a", by: "model" })]);
+    // Not a repository's name at all: asked.
+    expect(bindWrites([j({ repo: "aoa" })], ["给 aoa 安排 reviewer"], reposIn)).toHaveProperty("why");
     // Which pull requests and whom: chosen, not written out.
     expect(bindWrites([j({ prs: [12] })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ prs: [12], by: "own" })]);
     expect(bindWrites([j({ prs: [12] })], ["给 acme/a#12 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ prs: [12] })]);
-    // A handle written out is a limit: never dropped.
-    expect(bindWrites([j({})], ["给 acme/a 的 PR 只请 @bob review"], reposIn, "now", { handles: ["bob"] })).toEqual([expect.objectContaining({ people: { users: ["bob"], teams: [] } })]);
-    expect(bindWrites([j({ people: { users: ["carol"], teams: [] } })], ["给 acme/a 的 PR 只请 @bob review"], reposIn, "now", { handles: ["bob"] })).toHaveProperty("why");
+    // Whom, as the judgement read it: the limit.
+    expect(bindWrites([j({ people: { users: ["bob"], teams: [] } })], ["给 acme/a 的 PR 只请 @bob review"], reposIn, "now", { handles: ["bob"] })).toEqual([expect.objectContaining({ people: { users: ["bob"], teams: [] } })]);
     // A chat's own @ of someone (a display name, not typed as a handle) is no login.
     expect(itemsOf(["请 @Alice review acme/a#3"], []).people).toEqual([]);
     // @org/team: a team, and no repository.
@@ -173,49 +174,26 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(reposIn("acme/core @acme/platform")).toEqual(["acme/core"]);
   });
 
-  it("the repository by the message replied to, or by their own history (design §2 R2)", () => {
+  it("the repository by the message replied to, or as the model resolves it (RFC #257 §24.2)", () => {
     expect(bindWrites([j({})], ["给这个仓库的开放 PR 安排 reviewer"], reposIn, "now", { parentRepos: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/a", by: "parent" })]);
-    expect(bindWrites([j({})], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/a", by: "history" })]);
-    expect(bindWrites([j({ repo: "acme/z" })], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toHaveProperty("why");
+    expect(bindWrites([j({})], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/a", by: "model" })]);
+    expect(bindWrites([j({ repo: "acme/z" })], ["给 aoa 的 PR 安排合适的 reviewer"], reposIn, "now", { candidates: ["acme/a"] })).toEqual([expect.objectContaining({ repo: "acme/z", by: "model" })]);
   });
 
-  it("limits read by rote: 只给 #5 holds against a wide judgement; an exclusion is never an allowance; per pull request kept apart (design §2 R2)", () => {
-    expect(bindWrites([j({ prs: "all_open" })], ["给 acme/a 只给 #5 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ prs: [5] })]);
-    expect(bindWrites([j({ prs: "all_open" })], ["给 acme/a 的开放 PR 安排 reviewer，除了 #5"], reposIn)).toHaveProperty("why");
-    expect(bindWrites([j({})], ["给 acme/a 的开放 PR 安排 reviewer，不要请 @alice"], reposIn, "now", { handles: ["alice"] })).toHaveProperty("why");
-    expect(bindWrites([j({})], ["acme/a 的 #5 还是 #6 安排 reviewer"], reposIn)).toHaveProperty("why");
-    // People named with more than one pull request: not plain, never a list shared between them (one pull request a message).
-    expect(bindWrites([j({})], ["acme/a #5 请 @a，#7 请 @b"], reposIn, "now", { handles: ["a", "b"] })).toHaveProperty("why");
-    expect(bindWrites([j({})], ["给 acme/a#5 请 @alice，#7 由你另选一个 reviewer"], reposIn, "now", { handles: ["alice"] })).toHaveProperty("why");
-    // The same number in two repositories, with handles: not plain either.
-    expect(bindWrites([j({ repo: "acme/a", prs: [5] })], ["acme/a#5 请 @alice，acme/b#5 请 @bob"], reposIn, "now", { handles: ["alice", "bob"] })).toHaveProperty("why");
-    // 勿, and a marker with nothing written out: not plain.
-    expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的开放 PR 安排 reviewer，#5 勿选"], reposIn)).toHaveProperty("why");
-    // With nothing written out to cap by, markers are the judgement's (design §3): plain words stay plain.
-    expect(bindWrites([j({})], ["给 acme/a 的 PR 安排 reviewer，别请老张"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
-    expect(bindWrites([j({})], ["我不确定选谁，给 acme/a 的 PR 安排合适的 reviewer"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
-    expect(bindWrites([j({ condition: "no_reviewer" })], ["request reviews on acme/a PRs that don't have a reviewer yet"], reposIn)).toEqual([expect.objectContaining({ condition: "no_reviewer" })]);
-    expect(bindWrites([j({ condition: "none" })], ["request reviews on acme/a PRs that don't have a reviewer yet"], reposIn)).toHaveProperty("why");
-    // Pull requests written out beside more than one repository: whose they are cannot be read off.
-    expect(bindWrites([j({ repo: "acme/b", prs: "all_open" })], ["总结 acme/a#5，顺便给 acme/b 的开放 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
-    // The condition written, missed by the judgement: not taken.
-    expect(bindWrites([j({ condition: "none" })], ["给 acme/a 还没有 reviewer 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
-    // Choosing a reviewer is the request itself: plain. Choosing between what they listed: not plain.
-    expect(bindWrites([j({})], ["给 acme/a 选个合适的 reviewer"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
-    expect(bindWrites([j({})], ["给 acme/a 的 PR 挑个合适的 reviewer，选一下"], reposIn)).toEqual([expect.objectContaining({ repo: "acme/a" })]);
-    expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的 #5 #7 选一个安排 reviewer"], reposIn)).toHaveProperty("why");
-    // A choice: not plain.
-    expect(bindWrites([j({ prs: "all_open" })], ["acme/a 的 #5 或 #7，选一个安排 reviewer"], reposIn)).toHaveProperty("why");
-    // The one condition that can be kept is no marker: plain.
-    expect(bindWrites([j({ prs: [5], condition: "no_reviewer" })], ["ask @alice to review acme/a PR #5 only if it has no reviewer yet"], reposIn, "now", { handles: ["alice"] })).toEqual([expect.objectContaining({ prs: [5], condition: "no_reviewer", people: { users: ["alice"], teams: [] } })]);
-    expect(bindWrites([j({ condition: "no_reviewer" })], ["给 acme/a 还没有 reviewer 的 PR 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ condition: "no_reviewer" })]);
-    // Handles written out are the limit: one beyond them is not taken (users and teams alike).
-    expect(bindWrites([j({ people: { users: ["bob", "carol"], teams: [] } })], ["给 acme/a 的 PR 只请 @bob"], reposIn, "now", { handles: ["bob"] })).toHaveProperty("why");
-    expect(bindWrites([j({ people: { users: [], teams: ["acme/web", "acme/api"] } })], ["给 acme/a 的 PR 只请 @acme/web"], reposIn, "now", { handles: ["acme/web"] })).toHaveProperty("why");
-    // A negation anywhere, even after the item: not plain.
-    expect(bindWrites([j({ prs: "all_open" })], ["给 acme/a 的开放 PR 安排 reviewer，#5 不用"], reposIn)).toHaveProperty("why");
-    // People beside two pull requests in one clause: whose is whose cannot be read off; never a shared list.
-    expect(bindWrites([j({})], ["acme/a #5 请 @a 并给 #7 请 @b"], reposIn, "now", { handles: ["a", "b"] })).toHaveProperty("why");
+  it("limits as the judgement read them, held to as a ceiling: nothing read by rote any more of a request in their own words (RFC #257 §12-5)", () => {
+    // What it read is what it is: the pull requests, whom, how many, the one condition.
+    expect(bindWrites([j({ prs: [5] })], ["给 acme/a 只给 #5 安排 reviewer"], reposIn)).toEqual([expect.objectContaining({ prs: [5] })]);
+    expect(bindWrites([j({ prs: [6, 7] })], ["给 acme/a 的开放 PR 安排 reviewer，除了 #5"], reposIn)).toEqual([expect.objectContaining({ prs: [6, 7] })]);
+    expect(bindWrites([j({ prs: [5], condition: "no_reviewer", people: { users: ["alice"], teams: [] } })], ["ask @alice to review acme/a PR #5 only if it has no reviewer yet"], reposIn, "now", { handles: ["alice"] })).toEqual([expect.objectContaining({ prs: [5], condition: "no_reviewer", people: { users: ["alice"], teams: [] } })]);
+    // Exclusions and other conditions are not kept here: turned down, never taken as an allowance.
+    expect(bindWrites([j({ condition: "other" })], ["给 acme/a 的开放 PR 安排 reviewer，除了 bot 提的"], reposIn)).toHaveProperty("why");
+    // Empty sets and bounds of none: turned down, never made into anyone or into ten.
+    expect(bindWrites([j({ prs: [] })], ["acme/a"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ people: { users: [], teams: [] } })], ["acme/a"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ per_pr_max: 0 })], ["acme/a"], reposIn)).toHaveProperty("why");
+    // At most ten a pull request, whatever was asked; a team only of that repository's organisation.
+    expect(bindWrites([j({ per_pr_max: 30 })], ["acme/a"], reposIn)).toEqual([expect.objectContaining({ per_pr_max: 10 })]);
+    expect(bindWrites([j({ people: { users: [], teams: ["other/web"] } })], ["acme/a"], reposIn)).toHaveProperty("why");
     // Not plain: never widened.
     expect(bindWrites([j({ prs: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ people: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");

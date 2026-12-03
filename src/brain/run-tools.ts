@@ -571,21 +571,13 @@ export class RunTools {
       const judged = await judgeWrites(this.#b.env, own, undefined, reminder ? { note: reminder.note, repeats: reminder.repeats } : undefined, { candidates, parentRepos, ...(proposal ? { proposal } : {}) });
       const bound = bindWrites(judged, own, reposIn, reminder ? "when_it_fires" : "now", { parentRepos, candidates, ...(proposal ? { proposal } : {}), handles });
       if (!Array.isArray(bound)) return keep({ why: bound.why, marks });
-      // What else it rests on, as it stands: the message replied to, where a repository or a proposal was taken from it;
-      // and, for a repository taken from their history, the latest of their own messages that wrote it out and still
-      // stands, made good for this write apart from anything read (design §2 R2). Held, and gone by only once the
-      // registry has it.
+      // What else it rests on, as it stands: the message replied to, where a repository or a proposal was taken from it.
+      // Held, and gone by only once the registry has it.
       const more: Mark[] = [];
       if (bound.some((each) => each.by === "parent" || each.by === "proposal")) {
         const mark = replied ? markNowOf(this.#s, { subject: replied, revision: 0, holder: AS_HEARD }) : undefined;
         if (!mark) return keep({ why: "the message they replied to was taken back or changed", reach: "withdrawn", marks });
         more.push(mark);
-      }
-      for (const repo of new Set(bound.filter((each) => each.by === "history").map((each) => each.repo))) {
-        const found = acting.candidates?.find((each) => each.repo === repo);
-        const latest = found ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${found.ids.map(() => "?").join(",")}) ORDER BY id DESC`, ...found.ids).map((row) => markNow(this.#s, row)).find((mark): mark is Mark => mark !== undefined) : undefined;
-        if (!latest) return keep({ why: `the message of theirs that wrote out ${repo} was taken back or changed; ask them to write it`, reach: "withdrawn", marks });
-        more.push(latest);
       }
       if (more.length > 0) {
         const now = await hold([...marks, ...more]);

@@ -131,6 +131,8 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
  * and GitHub logins and teams written out literally (@login, @org/team: the handles the connector kept as typed, never a
  * chat's own @ of someone, which shows their display name). They only ever narrow. Whether all of it is plain is read
  * off the whole of what they wrote, coarsely (see below); where not, they are asked to say it plainly.
+ * (Since RFC #257 §12-5, only of a reply accepting a proposal: it narrows what was frozen. A request in their own words
+ * goes by the judgement, held to as a ceiling.)
  */
 export type Items = { prs: number[]; people: { name: string; team: boolean }[]; plain: boolean; noReviewer: boolean };
 // (Deliberately coarse, not a parser (design §2 R2, as revised in review). Written-out pull requests and handles only ever
@@ -159,13 +161,13 @@ export function itemsOf(words: string[], handles: string[], reposIn: (text: stri
 }
 
 /** A tuple a write may be made within, and what its repository was tied to the person by. */
-export type Bound = WriteTuple & { by: "own" | "parent" | "history" | "proposal" };
+export type Bound = WriteTuple & { by: "own" | "parent" | "model" | "proposal" };
 
 /**
  * The tuples a judgement of writes comes to (design §2): the action asked for by them (in their own words, or by their
- * accepting a proposal bound to the very message they replied to); the repository tied to them (their words, the message
- * they replied to, or their own history, the last made good apart by the caller); limits as they set them, three-state,
- * capped by rote by what of their words can be read so; a proposal accepted, exactly its items, narrowed only.
+ * accepting a proposal bound to the very message they replied to); the repository as the model resolves it (RFC #257
+ * §24.2); limits as the judgement read them, three-state, held to as a ceiling; a proposal accepted, exactly its items,
+ * narrowed only (by rote too, by what of their reply can be read so).
  */
 export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], reposIn: (text: string) => string[], when: WriteJudgement["when"] = "now", more?: { parentRepos?: string[]; candidates?: string[]; proposal?: ProposalItem[]; handles?: string[] }): Bound[] | { why: string } {
   if (judged === undefined) return { why: "it could not be judged just now what they asked to be written; nothing is written in their name" };
@@ -174,7 +176,6 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
   if (asked.length === 0) return { why: "they did not ask for this to be done in their name" };
   const ownRepos = new Set(own.flatMap((each) => reposIn(each)));
   const parentRepos = new Set(more?.parentRepos ?? []);
-  const history = new Set(more?.candidates ?? []);
   const items = itemsOf(own, more?.handles ?? [], reposIn);
   const tuples: Bound[] = [];
   for (const each of asked) {
@@ -218,29 +219,20 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     }
     if (each.condition === "other" || each.condition === "unclear") return { why: "they set a condition on it that cannot be kept here (only \"pull requests with no reviewer yet\" can); nothing is done in their name. Say so" };
     if (each.prs === "unclear" || each.people === "unclear" || each.per_pr_max === "unclear") return { why: "it is not plain which pull requests, whom or how many they mean; ask them to say" };
-    const by: Bound["by"] | undefined = ownRepos.has(each.repo) ? "own" : parentRepos.has(each.repo) ? "parent" : history.has(each.repo) ? "history" : undefined;
-    if (!by) return { why: "the repository is not one tied to them: not written out (owner/name) in their words, nor in the message they replied to, nor one they wrote out here lately; ask them to write it" };
+    // (Which repository is the model's to resolve (RFC #257 §24.2 item 2, §12-5): written out by them, in the message they
+    // replied to, or not at all. Whether it may be written to as them is their own authorisation's, checked as it is done.)
+    if (!/^[\w.-]+\/[\w.-]+$/.test(each.repo)) return { why: "it is not plain which repository they mean; ask them to say" };
+    const by: Bound["by"] = ownRepos.has(each.repo) ? "own" : parentRepos.has(each.repo) ? "parent" : "model";
     if (each.people && each.people.users.length + each.people.teams.length === 0) return { why: "it is not plain whom they ask for; ask them to say" };
     if (each.per_pr_max !== null && each.per_pr_max < 1) return { why: "it is not plain how many they ask for; ask them to say" };
     if (each.prs !== "all_open" && each.prs.length === 0) return { why: "it is not plain which pull requests they mean; ask them to say" };
-    // By rote, what of their words can be read so (design §2 R2): written-out pull requests and handles only narrow; any of
-    // it not plain, and they are asked.
-    if (!items.plain) return { why: "what they wrote cannot be read plainly (something left out or not wanted, a choice, or people named with more than one pull request or repository): ask them to say it plainly, one pull request a message where they name people, or the open ones generally" };
-    // The one condition that can be kept, written: held to, whatever the judgement made of it.
-    if (items.noReviewer && each.condition !== "no_reviewer") return { why: "they limited it to pull requests with no reviewer yet, and that was not taken: ask them to say it again" };
-    let prs: number[] | "all_open" = each.prs;
-    if (items.prs.length > 0) {
-      if (prs !== "all_open" && prs.some((n) => !items.prs.includes(n))) return { why: "a pull request it would be done on is not one they wrote; ask them to say which" };
-      prs = prs === "all_open" ? items.prs : prs;
-    }
+    // (What they limit it to is the judgement's, read from their words as a colleague would (RFC #257 §12-5): the pull
+    // requests, whom, how many, and the one condition that can be kept. What it came to is held to as a ceiling: an empty
+    // set, or a bound of none, was turned down above; more than ten a pull request, or a team of another organisation,
+    // is never taken.)
+    const prs: number[] | "all_open" = each.prs;
     const cap = Math.min(each.per_pr_max ?? 10, 10);
-    // Written as handles, they are the limit: whom the judgement takes beyond them is not taken; none, and it is them.
-    let people = each.people;
-    if (items.people.length > 0) {
-      const handles = { users: items.people.filter((p) => !p.team).map((p) => p.name), teams: items.people.filter((p) => p.team).map((p) => p.name) };
-      if (people === null) people = handles;
-      else if (!people.users.every((u) => handles.users.includes(u)) || !people.teams.every((t) => handles.teams.includes(t))) return { why: "whom it would ask goes beyond the people they named; ask them to name everyone as @login, or no one" };
-    }
+    const people = each.people;
     if (people?.teams.some((team) => !/^[a-z0-9][a-z0-9-]*\/[a-z0-9._-]+$/.test(team) || team.split("/")[0] !== each.repo.split("/")[0])) return { why: "a team they name is not one of that repository's organisation; ask them to say which" };
     tuples.push({ action: "request_reviewers", repo: each.repo, prs, condition: each.condition, people, per_pr_max: cap, by });
   }
