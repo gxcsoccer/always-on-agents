@@ -8049,13 +8049,16 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(pendings.map((each: any) => each.item.repo).sort()).toEqual([PRIVATE, VAULT].sort());
       model.replies([call("confirm_reminder", {})], ...done("哪一个？"));
       await group.says("好");
-      expect(String(toolOutputs(modelCalls.at(-2))[0].note)).toContain("reply directly to the one they mean");
-      // (Where no reply can point (a topic): naming the repository in so many words says which. Named but not written: nothing.)
-      model.replies([call("confirm_reminder", { repo: PRIVATE })], ...done("没写这个"));
-      await group.says("好，就这个");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].note)).toContain("if you are not sure, ask them which");
+      // The model is shown the open notices, and says which one her words mean (where no reply can point, in a topic):
+      // its reading is taken; who, where, when and what is open are checked. A notice that is not one of hers here: nothing.
+      const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as { notice: string; repo: string }[];
+      expect(shown.map((each) => each.repo).sort()).toEqual([PRIVATE, VAULT].sort());
+      model.replies([call("confirm_reminder", { notice: "not-a-notice" })], ...done("不对"));
+      await group.says("第二个可以");
       expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
-      model.replies([call("confirm_reminder", { repo: VAULT })], ...done("好的"));
-      await group.says(`${VAULT} 那个可以`);
+      model.replies([call("confirm_reminder", { notice: shown.find((each) => each.repo === VAULT)!.notice })], ...done("好的"));
+      await group.says("第二个可以");
       expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: VAULT });
       const states = Object.fromEntries((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.state]));
       expect(states).toEqual({ [PRIVATE]: "asked", [VAULT]: "used" });

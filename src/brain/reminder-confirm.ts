@@ -139,16 +139,16 @@ export function delivered(store: BrainStore, idem: string, subject: string | und
  * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
  * one could be meant.
  */
-export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The repository the reply names in so many words (where a topic gives no reply to point with). */ repo?: string }, now = Date.now()): PendingConfirm | "none" | "which" {
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at?: number; /** The notice the model takes the reply to mean (its reading is trusted; everything else is checked here). */ notice?: string }, now = Date.now()): PendingConfirm | "none" | "which" {
   // (Each by the place it was asked in, as the conversation names it: one whose place cannot be told is not guessed at.)
   const here = placeOf(place);
   const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
   // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
   if (reply.repliesTo) return open.find((each) => each.delivered!.subject === reply.repliesTo) ?? "none";
   // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered;
-  // and, where it names a repository, only the notice of that one.
+  // and, where the model says which notice it means, only that one (still open, theirs, here).
   if (reply.at === undefined) return "none";
-  const before = open.filter((each) => reply.at! >= each.delivered!.at && (reply.repo === undefined || each.item.repo === reply.repo.toLowerCase()));
+  const before = open.filter((each) => reply.at! >= each.delivered!.at && (reply.notice === undefined || each.id === reply.notice));
   if (before.length === 0) return "none";
   return before.length === 1 ? before[0]! : "which";
 }
@@ -195,6 +195,14 @@ export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.no
   });
 }
 
+
+/** The notices open to a person's confirmation here, as the model is shown them to say which one a reply means. */
+export function openHere(store: BrainStore, person: string, session: string, place: string | null, now = Date.now()): { notice: string; repo: string; repo_id: number }[] {
+  const here = placeOf(place);
+  return pendings(store)
+    .filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS)
+    .map((each) => ({ notice: each.id, repo: each.item.repo, repo_id: each.item.repo_id }));
+}
 
 /** Whether an item as it would be granted now is the one a notice showed: the same repository, the same identity. */
 export function sameItem(shown: ReminderGrant, now: ReminderGrant): boolean {
