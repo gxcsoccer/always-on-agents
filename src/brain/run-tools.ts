@@ -11,6 +11,15 @@ import { registry } from "../registry";
 import { TIMER_TO_BE_SET_ANEW } from "./schema";
 import { type Anchor, type Bound, type Judgement, type ProposalItem, bindWrites, judgeIntent, judgeWrites, meant } from "./repo-intent";
 import { reposIn } from "../connectors/repos-in";
+
+/** Words that go by what the agent suggested, as a reply to it: carried out only by a proposal made for them (§2 R7.2). */
+const SUGGESTED = /按你的建议|按建议|照你的建议|按你说的|照你说的|就按这个|就这样|就这么办|确认|同意|as you suggest|go ahead/i;
+
+/** Only the repositories a text names, as a line of their names (or nothing): what of a kept answer may be gone by. */
+const namedIn = (text: string): string => {
+  const repos = [...new Set(reposIn(text))];
+  return repos.length > 0 ? `[This answer of yours named: ${repos.join(", ")}]` : "";
+};
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity } from "../connectors/github-read";
@@ -282,7 +291,12 @@ export class RunTools {
     events.forEach((event, from) => {
       const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted?: { text?: unknown } };
       if (typeof data.replies_to !== "string" || data.replied_directly !== true) return;
-      const answer = this.#s.rows<{ text: string | null }>(`SELECT a.text FROM ${this.#s.answers} a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.session_key = ? ORDER BY a.outbox_id DESC LIMIT 1`, data.replies_to, event.session_key)[0]?.text;
+      const found = this.#s.rows<{ text: string | null; restricted: number | null; outbox_id: number }>(`SELECT a.text, a.restricted, a.outbox_id FROM ${this.#s.answers} a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.session_key = ? ORDER BY a.outbox_id DESC LIMIT 1`, data.replies_to, event.session_key)[0];
+      // (An answer of ours that was kept from the group's history, having rested on a private read: of it, only the
+      // repositories it named, so that replying to it still names one; never its words (design §2 R7.1).)
+      // (As it was sent, and only while it says the same: one edited since is not gone by on its old words.)
+      const edited = this.#s.rows("SELECT 1 FROM revisions WHERE subject = ? AND (revision > 0 OR deleted = 1)", data.replies_to).length > 0;
+      const answer = edited ? undefined : found && found.restricted !== null && found.restricted !== 0 ? namedIn(this.#s.rows<{ text: string | null }>("SELECT text FROM said WHERE outbox_id = ?", found.outbox_id)[0]?.text ?? "") : found?.text;
       for (const text of [answer, data.quoted?.text]) if (typeof text === "string" && text !== "") words.push({ text, from });
     });
     return words;
@@ -493,6 +507,10 @@ export class RunTools {
       const parentRepos = direct ? reposIn(this.#pointed([direct])[0]?.text ?? "") : [];
       const rows = replied ? this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE said_subject = ? AND session_id = ? AND person = ? ORDER BY seq", replied, run.session_id, acting.person) : [];
       const proposal = rows.length > 0 ? proposalItems(rows) : undefined;
+      // A reply that goes by a suggestion of ours ("按你的建议", "确认") where no list was made for them to accept: not
+      // carried out on the strength of anything else, nor of the agent choosing anew (design §2 R7.2).
+      const ours = replied ? this.#s.rows("SELECT 1 FROM said a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.id = ?", replied, run.session_id).length > 0 : false;
+      if (ours && !proposal && SUGGESTED.test(acting.said.map((each) => each.text).join("\n"))) return keep({ why: "their reply goes by a suggestion of yours that carries no list made for them to accept; ask them to say which pull requests and whom, or to reply to a proposal of yours made for them", marks });
       const candidates = (acting.candidates ?? []).map((each) => each.repo);
       const handles = basis.flatMap((event) => ((JSON.parse(event.data ?? "{}") as { handles?: unknown }).handles as unknown[] | undefined) ?? []).map(String);
       const own = acting.said.map((each) => each.text);
@@ -805,7 +823,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), ...(carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -1375,7 +1393,8 @@ export function unheard(store: BrainStore, sessionKey: string, person: string): 
 export function toolsIn(acting: Pick<Acting, "connector" | "shared" | "delegated"> & { said?: { data: Record<string, unknown> }[] }, toolsOf: (connector: string) => ConnectorTool[]): ConnectorTool[] {
   // By what a timer was given to do in the person's name: the tools it was given, of those that may be so given, and no other.
   // (And a tool that makes a write it was given, by its setter's own words, to make (RFC #243): only that action.)
-  if (acting.delegated) return toolsOf(acting.connector).filter((each) => (each.delegable !== undefined && acting.delegated!.tools.includes(each.name)) || (each.writes !== undefined && (acting.delegated!.acts ?? []).includes(each.writes)));
+  // (And one that can only propose its write, where the run reads anything at all: a proposal writes nothing (design §2 R7.2).)
+  if (acting.delegated) return toolsOf(acting.connector).filter((each) => (each.delegable !== undefined && acting.delegated!.tools.includes(each.name)) || (each.writes !== undefined && (acting.delegated!.acts ?? []).includes(each.writes)) || (each.proposes === true && acting.delegated!.tools.length > 0));
   // An optional tool: only where every message the run acts on was marked, as it arrived, as one it is offered for.
   const offered = (name: string) => acting.said !== undefined && acting.said.length > 0 && acting.said.every((each) => Array.isArray(each.data.offered) && each.data.offered.includes(name));
   // Where several people talk: a tool that says it may be used there. One that is there for

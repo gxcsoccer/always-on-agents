@@ -6566,11 +6566,22 @@ describe("reading a repository's issues and files (github_read)", () => {
     await plain({ root_id: reminder });
     await rest(stub);
     expect(JSON.stringify(toolOutputs()[0])).toContain("write it as owner/name");
-    // Nor an answer of the agent's that may no longer be shown here as it was (only that one was delivered).
+    // An answer of the agent's kept from the group's history (it rested on a private read): replying to it still names the
+    // repository it named, and only that of it is given (design §2 R7.1; this replaces the earlier refusal on purpose).
     await rowsOf(group.stub, "UPDATE said SET restricted = 1 WHERE receipt_subject = ?", `feishu:message:${reminder}`);
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("有一条"));
+    await group.replies(reminder, "这个仓库里有没有相关的 issue？");
+    expect(toolOutputs()[0]).toMatchObject({ items: [{ number: 7 }] });
+    // (Of it, only its repositories went by: as a line of their names, never its words.)
+    expect(await rowsOf(group.stub, "SELECT restricted FROM said WHERE receipt_subject = ?", `feishu:message:${reminder}`)).toEqual([{ restricted: 1 }]);
+    // Edited since (not taken back): its old words are not gone by.
+    await rowsOf(group.stub, "INSERT OR REPLACE INTO revisions (subject, revision, deleted, holder) VALUES (?, 1, 0, 'x')", `feishu:message:${reminder}`);
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("不行"));
     await group.replies(reminder, "这个仓库里有没有相关的 issue？");
     expect(JSON.stringify(toolOutputs()[0])).toContain("write it as owner/name");
+    // Said as this system's stop, not GitHub's, with words they can use (design §2 R7.3).
+    expect(JSON.stringify(toolOutputs()[0])).toContain("系统在读取内容前停下了");
+    expect(JSON.stringify(toolOutputs()[0])).toContain("It is not GitHub refusing it");
     // Another member's message the agent was not sent: as the chat service gives it when she replies, and not otherwise.
     world.messages.set("om_colleague", { chat: "oc_read_reply", by: "ou_colleague", text: `大家看下 https://github.com/${PRIVATE}` });
     model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done("有"));
@@ -8995,6 +9006,55 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     model.replies([requests({ reviewers: [], team_reviewers: ["acme/platform"] })], writesJudged({ prs: [5], people: { users: [], teams: ["acme/platform"] } }), ...done("好"));
     await group.says(`给 ${PRIVATE}#5 请 @acme/platform review`);
     expect(posts().at(-1)!.body).toEqual({ reviewers: [], team_reviewers: ["platform"] });
+  });
+
+  it("a reminder's report suggests reviewers as a proposal, asks nobody; the setter's 按你的建议 carries it out; another's does not (design §2 R7.2, §5.21)", async () => {
+    const { ann } = await member("oc_rv_report");
+    const chat = "oc_rv_report";
+    const group = ann.at(chat);
+    const proposes = (args: Record<string, unknown>, id: string) => requests({ ...args, propose: true }, id);
+    const nulls = { repo: null, number: null, reviewers: null, team_reviewers: null, condition: null, propose: null, from_proposal: null, item: null };
+    const sets = call("set_timer", { delay_seconds: 60, note: "看看 PR，建议 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [] });
+    model.replies([sets], [say("")]);
+    await group.says(`每天看看 ${PRIVATE} 的 PR，建议谁来 review`);
+    const stub = group.stub;
+    // It fires: read-only, it proposes and sends the proposal with its report; nobody is asked.
+    const before = modelCalls.length;
+    model.replies([proposes({ reviewers: ["bob"] }, "rv_rep")], [call("send_message", { text: "巡检：建议这样安排 review", proposal: "proposal_rv_rep" })], [say("")]);
+    await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(stub);
+    expect(offered(modelCalls[before])).toContain("github_request_reviewers");
+    expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ proposed: true });
+    expect(posts()).toHaveLength(0);
+    const report = `om_sent_${world.sent.length}`;
+    expect(JSON.stringify(world.sent.at(-1))).toContain("1. acme/core #5");
+    // Someone else in the chat goes by it: the list was not made for them, and nothing is chosen anew.
+    const other = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [...(world.repos.get(PRIVATE)!.members ?? []), other.account] });
+    model.replies([requests({ reviewers: ["bob"] })], ...done("不行"));
+    await other.at(chat).replies(report, "按你的建议分配 reviewer");
+    expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("carries no list made for them");
+    expect(posts()).toHaveLength(0);
+    // The setter, replying to it: carried out from the record, exactly its items.
+    model.replies([call("github_request_reviewers", { ...nulls, from_proposal: "proposal_rv_rep", item: 1 })], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE }), ...done("已请 bob"));
+    await group.replies(report, "按你的建议分配 reviewer");
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+  });
+
+  it("a reminder proposes only for what it reads in its setter's name (design §2 R7.2)", async () => {
+    const { ann } = await member("oc_rv_report_out");
+    const group = ann.at("oc_rv_report_out");
+    const sets = call("set_timer", { delay_seconds: 60, note: "看看 PR", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [] });
+    model.replies([sets], [say("")]);
+    await group.says(`每天看看 ${PRIVATE} 的 PR`);
+    const before = modelCalls.length;
+    model.replies([requests({ repo: PUBLIC, reviewers: ["bob"], propose: true }, "rv_out")], [say("")]);
+    await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+    await rest(group.stub);
+    expect(String(toolOutputs(modelCalls[before + 1])[0].error)).toContain("cannot make a list to be confirmed");
+    // And asking outright, not set to: refused, nothing asked.
+    expect(posts()).toHaveLength(0);
   });
 
   it("thirty never sent and long past are let go, so a new one has room; one perhaps sent is settled by itself, and said where it was asked", async () => {

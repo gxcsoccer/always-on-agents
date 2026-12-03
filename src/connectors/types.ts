@@ -300,6 +300,11 @@ export interface ConnectorTool {
    */
   writes?: WriteTuple["action"];
   /**
+   * Whether the tool can also only propose its write, writing nothing (design §2 R7.2): then a timer's run that may read
+   * is given it too, to propose with, whatever it was given to write; a call that would write still needs its tuple.
+   */
+  proposes?: true;
+  /**
    * The only words this tool may say of how a call ended (see ToolContext.outcome), whole: anything else it says is
    * not kept. A tool that has none says nothing of it.
    */

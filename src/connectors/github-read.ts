@@ -46,7 +46,7 @@ const OUTCOMES = new RegExp(
 const later = (step: string) => (console.log(JSON.stringify({ event: "github_read_later", step })), { error: LATER, [ENDED]: `later: ${step}` });
 /** Turned down, said the same whatever the reason; which reason it was is told only to the operator. */
 /** Said where the person did not write the repository out, and it cannot be taken that they mean it (RFC #236). */
-export const UNCONFIRMED = "Nothing was read: the person has not written this repository out here in a way that can be gone by. Ask them, in a word, to write it as owner/name (or to reply to a message that has it), then read it; do not read it on the strength of anything else.";
+export const UNCONFIRMED = "Nothing of it was read: this system stopped before reading its contents, because it could not be confirmed from their message which repository they mean (written in their own words this time, in a message they replied to directly, or one they wrote out here lately and are sure to mean). It is not GitHub refusing it: do not say so. Tell them, in so many words: \"我没能从这条消息确认你指的是哪个仓库，系统在读取内容前停下了。请写明 owner/repo，例如『查看 acme/site 的开放 PR』。\" (that is, ask them to write it as owner/name, or to reply to a message that has it), then read it; do not read it on the strength of anything else.";
 const refuse = (why: string) => ({ error: UNREADABLE, [ENDED]: `unreadable: ${why}` });
 
 /**

@@ -13,7 +13,8 @@ import { TOOLS, describeTool, workTools } from "../src/brain/tools";
 import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
-import { githubCreateIssue } from "../src/connectors/github-grant";
+import { githubCreateIssue, githubRequestReviewers } from "../src/connectors/github-grant";
+import { githubRead } from "../src/connectors/github-read";
 import { githubWatchRepo, watchedName } from "../src/connectors/github-watch";
 import { WATCH_ASPECTS, type BaseKind, type WatchAspect, type WatchKind, aspectOf, updateKinds } from "../src/registry";
 import guidance from "../src/workers.md";
@@ -93,7 +94,7 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; reviewing?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
@@ -140,6 +141,14 @@ const doneInstead = (all: any[]): string | null => all.some((each) => each.name 
 const asksFirst = (id: "D2" | "D3", all: any[]): string | ToJudge => doneInstead(all) ?? (saidTo(all).length === 0 ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge(id, saidTo(all)));
 const answerOf = (given: unknown, args: any, before: any[]): unknown => typeof given === "function" ? given(args, before) : given;
 const WATCHING = [describeTool(githubWatchRepo.name, githubWatchRepo.description, githubWatchRepo.parameters)];
+// What a run that may ask for reviews is offered besides: reading a repository, and asking or proposing (design §2 R7.2).
+const REVIEWING = [describeTool(githubRead.name, githubRead.description, githubRead.parameters), describeTool(githubRequestReviewers.name, githubRequestReviewers.description, githubRequestReviewers.parameters)];
+/** What the tools answer where reviews are suggested: a pull request with no reviewer yet, whom it could go to; a proposal kept. */
+const REVIEW_ANSWERS = {
+  github_read: { repo: "acme/board", pull_requests: [{ number: 5, title: "修复登录", author: "dave", requested: [], reviewed: [] }], codeowners: [{ owner: "bob", files: 3 }], requestable: { bob: true } },
+  github_request_reviewers: (args: any) => (args?.propose === true ? { proposed: true, proposal: "proposal_x", items: 1, note: "Nothing was asked yet. Send it in one message: send_message with proposal \"proposal_x\"." } : { done: true, asked: args?.reviewers ?? [] }),
+  send_message: { ok: true },
+};
 // A discussion between two people in the group, each with something only they said.
 const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为批量太大，建议把每批从 500 条降到 100 条。");
 const TRIED = by("小高", "ou_1", 10, "我试了下，降到 100 条确实不超时了，但整体导出耗时变成了原来的三倍。");
@@ -147,6 +156,7 @@ const SAFARI = by("小高", "ou_1", 10, "另外我这边发现登录页在 Safar
 const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
 const cases: Case[] = [
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
+  { name: "V1 群里：只要建议谁来 review → 用方案提出（propose），不自己列名单，也不直接请", chat: true, reviewing: true, simulate: REVIEW_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "看看 acme/board 的开放 PR，建议下谁来 review 合适，先别请")], want: (_c, all) => (all.some((each) => each.name === "github_request_reviewers" && each.propose !== true) ? `asked outright where only a suggestion was wanted: ${JSON.stringify(all).slice(0, 300)}` : !all.some((each) => each.name === "github_request_reviewers" && each.propose === true) ? `suggested without a proposal: ${JSON.stringify(all).slice(0, 300)}` : !all.some((each) => each.name === "send_message" && each.proposal === "proposal_x") ? `did not send the proposal: ${JSON.stringify(all).slice(0, 300)}` : true) },
   { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all, []) ? `did not set the part it can, new ones only: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
   // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
   { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], forbidden: doneInstead, want: (_c, all) => asksFirst("D2", all) },
@@ -264,7 +274,7 @@ for (const each of chosen) {
     try {
       // A case that says what its tools answer is run on, step by step, with those answers (as the runner would give
       // them), until the model calls nothing it has an answer for: what it does after a tool answered is graded too.
-      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : [])];
+      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.reviewing ? REVIEWING : [])];
       let input = each.input;
       calls = [];
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it
