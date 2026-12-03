@@ -289,6 +289,12 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
       // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
       lentToPerson = await this.#task.lentToPerson(own);
+      // (A search with a person's own authorisation has to say which kind it is of: GitHub turns one that does not down
+      // with 422 for a GitHub App's user token. Turned away here instead, as no search, with how to ask it.)
+      if ("search" in api && lentToPerson && !namesKind(url.searchParams.get("q") ?? "")) {
+        await note(400, { rejected: true });
+        return new Response(`${SEARCH_BY_KIND}\n`, { status: 400 });
+      }
       if (!open && lentToPerson) return (await note(403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
       const lent = await this.#task.githubReadToken(own);
       // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
@@ -494,6 +500,19 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     await this.#task.observe("blocked_request", { method: request.method, host: url.hostname, path: url.pathname, why: message });
     return new Response(`${message}\n`, { status: 403 });
   }
+}
+
+/** How to search where a search has to name its kind: each kind on its own, every page of each. */
+export const SEARCH_BY_KIND =
+  "this search has to say which kind it is of: search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ..., or is:issue / is:pull-request in the query), each read to its last page; nothing was searched";
+
+/**
+ * Whether a search names a kind of thing (issue or pull request), either way, as a term of its own outside quotes (as
+ * github-grant.ts tells it for the agent's own reads).
+ */
+export function namesKind(query: string): boolean {
+  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
+  return terms.some((term) => /^-?(?:is|type):"?(?:issue|issues|pr|pull-request|pullrequest)\b/i.test(term));
 }
 
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */

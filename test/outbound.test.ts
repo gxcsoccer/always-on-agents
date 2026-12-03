@@ -612,6 +612,21 @@ describe("GitHub's API over the proxy", () => {
     expect((await recorded("noteGithubRead")).map((each: any) => each.kind)).toEqual(["search"]);
   });
 
+  it("with a person's own authorisation, turns a search that names no kind away as no search, with how to ask it", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
+    const before = forwarded.length;
+    // As gh search issues --include-prs asks it: no kind named.
+    const both = await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo");
+    expect(both.status).toBe(400);
+    expect(await both.text()).toContain("search issues and pull requests separately");
+    expect(forwarded.length).toBe(before);
+    expect(await recorded("noteGithubRead")).toEqual([expect.objectContaining({ status: 400, rejected: true })]);
+    // Each kind on its own goes through.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo+type%3Apr")).status).toBe(200);
+    expect(forwarded.length).toBe(before + 1);
+  });
+
   it("lets one GraphQL query through, only under the task's own installation token (the user's decision of 2026-12-03)", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     const query = { query: "query($n: Int!) { repository(owner: \"acme\", name: \"demo\") { issue(number: $n) { title } } }", variables: { n: 1 }, extra: "dropped" };
