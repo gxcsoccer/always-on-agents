@@ -97,7 +97,7 @@ describe("proactive replies, as set from the admin side", () => {
   });
 });
 
-describe("after Codex's review of #196: what is derived changes only where what is in force does", () => {
+describe("after the review of #196: what is derived changes only where what is in force does", () => {
   it("refuses a body that would both set proactive replies and turn recording on or off, before anything is written", async () => {
     const { app, chat, on } = await recorded();
     const was = await registry().ambientConfig(app, chat);
@@ -133,7 +133,7 @@ describe("after Codex's review of #196: what is derived changes only where what 
   });
 });
 
-describe("after Codex's second review of #196", () => {
+describe("after the second review of #196", () => {
   it("changes nothing derived where recording is off, whatever the chat's own setting is changed to", async () => {
     const { app, chat } = await recorded();
     await admin("POST", ["feishu-apps", app, "chats", chat, "ambient"], { speak: false });

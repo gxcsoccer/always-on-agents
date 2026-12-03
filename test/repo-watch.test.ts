@@ -748,7 +748,7 @@ describe("the operator's view", () => {
   });
 });
 
-describe("after Codex's review of #204", () => {
+describe("after the review of #204", () => {
   const at = (ms: number) => vi.setSystemTime(ms);
   const nudge = async (chat: string) => runInDurableObject(brainOf(chat), async (_o, state) => state.storage.sql.exec("UPDATE outbox SET next_at = 0 WHERE status = 'pending'"));
   let hour0: number;
@@ -1186,7 +1186,7 @@ describe("after a review of #204 at 5dd3e1f", () => {
   });
 });
 
-describe("after Codex's review of #204 at 5d82e75", () => {
+describe("after the review of #204 at 5d82e75", () => {
   const stop = (chat: string, name: string) => githubWatchRepo.run(context(chat, `@bot 不再关注 ${name}`), { action: "unwatch", repository: name, kinds: null }) as Promise<any>;
 
   it("stops only the repository the name means now, where its old name has gone to another one the chat watches too", async () => {
@@ -1333,7 +1333,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect([...world.patched.values()].at(-1)).toMatch(/已生效/);
   });
 
-  it("goes on saying the issues of a private repository it may read, while only the pull requests wait for their read right (Codex's review of v3, 3)", async () => {
+  it("goes on saying the issues of a private repository it may read, while only the pull requests wait for their read right (review of v3, 3)", async () => {
     world.installPermissions = { issues: "read", metadata: "read" };
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
@@ -1361,7 +1361,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(chat).slice(-2).join("\n")).toContain(`/issues/${again.item.number}`);
   });
 
-  it("says nothing of a private repository's setup once the chat may no longer see it, and holds what it cannot find out (Codex's review of v3, 1)", async () => {
+  it("says nothing of a private repository's setup once the chat may no longer see it, and holds what it cannot find out (review of v3, 1)", async () => {
     world.installPermissions = { issues: "read", metadata: "read" };
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
@@ -1377,7 +1377,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(chat).join("\n")).not.toMatch(/installations|acme\/settings|Pull requests/);
   });
 
-  it("tells a chat its wait ran out though no row of it is left, and lets go of words of a watch stopped and set again, in the same millisecond too (Codex's review of v3, 2)", async () => {
+  it("tells a chat its wait ran out though no row of it is left, and lets go of words of a watch stopped and set again, in the same millisecond too (review of v3, 2)", async () => {
     lacking();
     const chat = newChat();
     await watch(chat, "acme/board", ["issue"]);
@@ -1403,7 +1403,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await rows(other)).toEqual(["acme/board:issue:waiting"]);
   });
 
-  it("keeps an issue watch as it is when the pull requests are added, takes it away when only they are asked for, and lengthens the wait only for a new request (Codex's review of v3, 4)", async () => {
+  it("keeps an issue watch as it is when the pull requests are added, takes it away when only they are asked for, and lengthens the wait only for a new request (review of v3, 4)", async () => {
     const chat = newChat();
     await watch(chat, "acme/board", ["issue"]);
     const before = (await registry().repoWatches(TENANT, chat))[0].enabled_at;
@@ -1473,7 +1473,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     }
   });
 
-  it("does not start a watch whose repository its installation no longer covers, and keeps it waiting (Codex's review of 4c45f52, 1)", async () => {
+  it("does not start a watch whose repository its installation no longer covers, and keeps it waiting (review of 4c45f52, 1)", async () => {
     lacking();
     const chat = newChat();
     await watch(chat, "acme/board");
@@ -1487,7 +1487,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(chat).join("\n")).not.toMatch(/已开始关注/);
   });
 
-  it("says a watch started once, though handing it to the chat failed at first (Codex's review of 4c45f52, 2)", async () => {
+  it("says a watch started once, though handing it to the chat failed at first (review of 4c45f52, 2)", async () => {
     lacking();
     const chat = newChat();
     await watch(chat, "acme/board", ["issue"]);
@@ -1505,7 +1505,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(chat).filter((each) => /已开始关注/.test(each))).toHaveLength(1);
   });
 
-  it("says a kind's wait ran out though another kind of the repository is watched, and only of the kinds still waiting (Codex's review of 4c45f52, 3)", async () => {
+  it("says a kind's wait ran out though another kind of the repository is watched, and only of the kinds still waiting (review of 4c45f52, 3)", async () => {
     const chat = newChat();
     await watch(chat, "acme/board", ["issue"]);
     world.appEvents = ["issues", "issue_comment"];
@@ -1527,7 +1527,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(said).not.toMatch(/issue/);
   });
 
-  it("puts cards only before whoever is a contact now, and says the operator was told only of them (Codex's review of 4c45f52, 4)", async () => {
+  it("puts cards only before whoever is a contact now, and says the operator was told only of them (review of 4c45f52, 4)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1546,7 +1546,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(other).at(-1)).toMatch(/请转告/);
   });
 
-  it("counts no chats on the card once it is done, and says when it looks again (Codex's review of 4c45f52, 5)", async () => {
+  it("counts no chats on the card once it is done, and says when it looks again (review of 4c45f52, 5)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1676,7 +1676,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await runInDurableObject(registry(), async (_o, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM watch_calls WHERE call = ?", refused.callId).one().n)).toBe(0);
   });
 
-  it("watches each kind through whichever way GitHub's word of it reaches here, the App's or the repository's own webhook (Codex's review of 75fae5a, 1)", async () => {
+  it("watches each kind through whichever way GitHub's word of it reaches here, the App's or the repository's own webhook (review of 75fae5a, 1)", async () => {
     world.repos.set("acme/mixed", { id: 507, full_name: "acme/mixed", private: false, owner: 7, created_at: iso(0), installation: INSTALLATION });
     // The App is sent issues, not pull requests; the repository's own webhook is sent pull requests.
     world.appEvents = ["issues", "issue_comment"];
@@ -1700,7 +1700,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await rows(alone)).toEqual(["acme/mixed:pr:active"]);
   });
 
-  it("says, of a wait narrowed to the pull requests, only what they lack, and that the operator was told of it (Codex's review of 75fae5a, 2)", async () => {
+  it("says, of a wait narrowed to the pull requests, only what they lack, and that the operator was told of it (review of 75fae5a, 2)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1714,7 +1714,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(said[0]).not.toMatch(/请转告/);
   });
 
-  it("writes the card over as having taken effect however the wait ended in a start, also on a new request (Codex's review of 75fae5a, 3)", async () => {
+  it("writes the card over as having taken effect however the wait ended in a start, also on a new request (review of 75fae5a, 3)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1803,7 +1803,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect([...world.patched.values()].at(-1)).toMatch(/已无群在等/);
   });
 
-  it("watches a kind only where its events reach here and, of a private repository, it can be read; and starts it once the read right comes (Codex's review of 9f30830, 1)", async () => {
+  it("watches a kind only where its events reach here and, of a private repository, it can be read; and starts it once the read right comes (review of 9f30830, 1)", async () => {
     world.installPermissions = { issues: "read", metadata: "read" };
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
@@ -1823,7 +1823,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(textsTo(chat).join("\n")).toContain(`/pull/${pr.item.number}`);
   });
 
-  it("puts before the operator only what the rows still waiting lack, though narrowed before the first card went (Codex's review of 9f30830, 2)", async () => {
+  it("puts before the operator only what the rows still waiting lack, though narrowed before the first card went (review of 9f30830, 2)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1836,7 +1836,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(cards[0].text).not.toMatch(/Issues/);
   });
 
-  it("says nothing late of a kind no longer watched as it was (Codex's review of 9f30830, 3)", async () => {
+  it("says nothing late of a kind no longer watched as it was (review of 9f30830, 3)", async () => {
     const chat = newChat();
     await watch(chat, "acme/board", ["issue"]);
     world.appEvents = ["issues", "issue_comment"];
@@ -1849,7 +1849,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(said).not.toMatch(/issue 已在关注/);
   });
 
-  it("tells the installation's owner, not whoever runs the service, where only the installation has yet to accept a read right the App asks for (Codex's review of 21d0334, 1)", async () => {
+  it("tells the installation's owner, not whoever runs the service, where only the installation has yet to accept a read right the App asks for (review of 21d0334, 1)", async () => {
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     // The repository's own webhook is sent pull requests; the App asks to read them and is not sent them itself;
     // this installation has not accepted reading them.
@@ -1875,7 +1875,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:active"]);
   });
 
-  it("takes a token GitHub could not issue just now for not known, and asks nobody to change anything (Codex's review of 21d0334, 2)", async () => {
+  it("takes a token GitHub could not issue just now for not known, and asks nobody to change anything (review of 21d0334, 2)", async () => {
     const chat = newChat();
     await registry().linkChatRepo(TENANT, chat, "acme/core", { repo_id: 502, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
     world.mintDown = "pulls";
@@ -1901,7 +1901,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await rows(chat)).toEqual(["acme/core:issue:active", "acme/core:pr:active"]);
   });
 
-  it("takes up the cards with something to do first, however many have nothing (Codex's review of 21d0334, 3)", async () => {
+  it("takes up the cards with something to do first, however many have nothing (review of 21d0334, 3)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     await runInDurableObject(registry(), async (_o, state) => {
@@ -1913,7 +1913,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(world.sent.filter((each) => each.to === OPS)).toHaveLength(1);
   });
 
-  it("takes the proof that the installation covers a repository, not answered just now, for not known: never for the App not being there (Codex's review of b7e9057, 1)", async () => {
+  it("takes the proof that the installation covers a repository, not answered just now, for not known: never for the App not being there (review of b7e9057, 1)", async () => {
     lacking();
     const chat = newChat();
     world.mintDown = "cover";
@@ -1923,7 +1923,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(await rows(chat)).toEqual([]);
   });
 
-  it("writes over the card a chat's earlier kinds were counted on, when it asks for other kinds instead (Codex's review of b7e9057, 2)", async () => {
+  it("writes over the card a chat's earlier kinds were counted on, when it asks for other kinds instead (review of b7e9057, 2)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();
@@ -1943,7 +1943,7 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     expect(old).toMatch(/已有新的通知|已无群在等/);
   });
 
-  it("writes the next look's time on the card anew when it moves, a suspension too (Codex's review of b7e9057, 3)", async () => {
+  it("writes the next look's time on the card anew when it moves, a suspension too (review of b7e9057, 3)", async () => {
     lacking();
     await registry().setOperatorContacts([{ connector: "feishu", app_id: APP, open_id: OPS }]);
     const chat = newChat();

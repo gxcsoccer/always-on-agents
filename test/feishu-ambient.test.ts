@@ -393,7 +393,7 @@ describe("after review of #172, in the connector", () => {
   });
 });
 
-describe("after Codex's review of #172, in the connector", () => {
+describe("after the review of #172, in the connector", () => {
   afterEach(() => vi.unstubAllGlobals());
   const chatEvent = (app: FeishuApp, type: string, event: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: app.app_id, tenant_key: "t", create_time: String(at) }, event });
   async function app(name: string, defaultOn = false) {
@@ -483,7 +483,7 @@ describe("after Codex's review of #172, in the connector", () => {
   });
 });
 
-describe("after Codex's second review of #172", () => {
+describe("after the second review of #172", () => {
   afterEach(() => vi.unstubAllGlobals());
   const chatEvent = (app: FeishuApp, type: string, event: Record<string, unknown>) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: app.app_id, tenant_key: "t", create_time: String(Date.now()) }, event });
   async function app(name: string, defaultOn = false) {
@@ -533,7 +533,7 @@ describe("after Codex's second review of #172", () => {
   });
 });
 
-describe("after Codex's third review of #172", () => {
+describe("after the third review of #172", () => {
   afterEach(() => vi.unstubAllGlobals());
   it("starts a new generation afresh: who is in the chat replaced whole, and what was kept under the old one emptied, though the old one's clean-up was cut short", async () => {
     await registry().createTenant("acme", "Acme");
@@ -634,7 +634,7 @@ describe("after the outside review of #172, in the connector", () => {
   });
 });
 
-describe("after Codex's fourth review of #172, in the connector", () => {
+describe("after the fourth review of #172, in the connector", () => {
   afterEach(() => vi.unstubAllGlobals());
   async function app(name: string) {
     await registry().createTenant("acme", "Acme");
@@ -693,7 +693,7 @@ describe("after Codex's fourth review of #172, in the connector", () => {
   });
 });
 
-describe("after Codex's fifth review of #172, in the connector", () => {
+describe("after the fifth review of #172, in the connector", () => {
   afterEach(() => vi.unstubAllGlobals());
   it("never lets an old finishing, answered late that the chat no longer qualifies, end a generation turned on since (2)", async () => {
     await registry().createTenant("acme", "Acme");
@@ -751,7 +751,7 @@ function racing(method: string, during: () => Promise<unknown>) {
   return Object.defineProperty(Object.create(env as any), "REGISTRY", { value: { getByName: (name: string) => wrap(real.getByName(name)) } });
 }
 
-describe("after Codex's sixth review of #172: nothing done on what was read before is done to what came since", () => {
+describe("after the sixth review of #172: nothing done on what was read before is done to what came since", () => {
   afterEach(() => vi.unstubAllGlobals());
   async function app(name: string) {
     await registry().createTenant("acme", "Acme");
@@ -811,7 +811,7 @@ describe("after Codex's sixth review of #172: nothing done on what was read befo
   });
 });
 
-describe("after Codex's seventh review of #172", () => {
+describe("after the seventh review of #172", () => {
   afterEach(() => vi.unstubAllGlobals());
   const event = (a: FeishuApp, type: string, body: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: a.app_id, tenant_key: "t", create_time: String(at) }, event: body });
   async function app(name: string, defaultOn = false) {
@@ -842,7 +842,7 @@ describe("after Codex's seventh review of #172", () => {
   });
 });
 
-describe("after Codex's eighth review of #172", () => {
+describe("after the eighth review of #172", () => {
   afterEach(() => vi.unstubAllGlobals());
   const event = (a: FeishuApp, type: string, body: Record<string, unknown>, at = Date.now()) => ({ schema: "2.0", header: { event_id: `ev_${Math.random()}`, event_type: type, app_id: a.app_id, tenant_key: "t", create_time: String(at) }, event: body });
   async function app(name: string) {
@@ -1009,7 +1009,7 @@ describe("recording turned on without a card, as the app says (the default)", ()
   });
 });
 
-describe("after Codex's review of #177", () => {
+describe("after the review of #177", () => {
   afterEach(() => vi.unstubAllGlobals());
   const adminIn = async (where: any, path: string[], body: Record<string, unknown>) => (await feishuConnector.admin!({ method: "POST", path, url: new URL("https://agent.test/"), body: async () => body }, where))!;
   async function app(name: string) {
@@ -1061,7 +1061,7 @@ describe("after Codex's review of #177", () => {
   });
 });
 
-describe("after Codex's second review of #177: generations from before the setting", () => {
+describe("after the second review of #177: generations from before the setting", () => {
   afterEach(() => vi.unstubAllGlobals());
   // A chat's row as the version before wrote it, which never named announce (and always sent the card).
   const asBefore = (app: string, chat: string, over: Record<string, number>) =>
@@ -1116,7 +1116,7 @@ describe("turning off says nothing in a group that was not told on a card that r
     });
 });
 
-describe("after Codex's third review of #177", () => {
+describe("after the third review of #177", () => {
   afterEach(() => vi.unstubAllGlobals());
   async function app(name: string, announce: boolean) {
     await registry().createTenant("acme", "Acme");
@@ -1151,7 +1151,7 @@ describe("after Codex's third review of #177", () => {
   });
 });
 
-describe("after Codex's fourth review of #177", () => {
+describe("after the fourth review of #177", () => {
   afterEach(() => vi.unstubAllGlobals());
   async function app(name: string, announce: boolean) {
     await registry().createTenant("acme", "Acme");
@@ -1173,7 +1173,7 @@ describe("after Codex's fourth review of #177", () => {
   });
 });
 
-describe("after Codex's fifth review of #177", () => {
+describe("after the fifth review of #177", () => {
   afterEach(() => vi.unstubAllGlobals());
   it("keeps the off line owed for a card heard back late until its Brain took it, where telling it failed (once, however often asked again)", async () => {
     await registry().createTenant("acme", "Acme");
@@ -1210,7 +1210,7 @@ describe("after Codex's fifth review of #177", () => {
   });
 });
 
-describe("after Codex's seventh review of #177", () => {
+describe("after the seventh review of #177", () => {
   afterEach(() => vi.unstubAllGlobals());
   it("does not let a silent ending's late confirmation settle the off line a card heard back since owes (once, however often asked again)", async () => {
     await registry().createTenant("acme", "Acme");
@@ -1344,7 +1344,7 @@ describe("recording is stopped only from the admin side, not by words or a butto
   });
 });
 
-describe("after Codex's review of #192: words to stop recording are answered wherever they are said to the agent", () => {
+describe("after the review of #192: words to stop recording are answered wherever they are said to the agent", () => {
   afterEach(() => vi.unstubAllGlobals());
   const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
   const sql = (brain: any, query: string, ...args: unknown[]) => runInDurableObject(brain, (_i: unknown, state: DurableObjectState) => state.storage.sql.exec(query, ...(args as SqlStorageValue[])).toArray());

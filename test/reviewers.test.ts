@@ -117,7 +117,7 @@ describe("whose request a reviewer is (§2 I6)", () => {
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: ["web"] }, read, ME, window).teams.web).toEqual({ as: "ours", event: 1, at: at(0) });
   });
 
-  it("Codex's two on a1729f7: a member event in the same second, before ours; and an unrelated request in the window after an empty answer", () => {
+  it("Two from the review of a1729f7: a member event in the same second, before ours; and an unrelated request in the window after an empty answer", () => {
     const same = { events: [{ id: 9, event: "review_requested" as const, by: 8, at: at(0), user: "m1" }, ev(10, ME, 0, { team: "web" }), { id: 11, event: "review_request_removed" as const, by: 8, at: at(0), team: "web" }], complete: true };
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: ["m1"], teams: [] }, same, ME, window).teams.web.as).toBe("unknown");
     const empty = { events: [ev(10, ME, 0, { team: "web" }), { id: 11, event: "review_request_removed" as const, by: 8, at: at(1), team: "web" }, { id: 12, event: "review_requested" as const, by: 8, at: at(1), user: "other" }], complete: true };
@@ -417,7 +417,7 @@ describe("the outside review of #247: what is read, and what is bound", () => {
   });
 });
 
-describe("Codex's round on a1155d4: events not saying whom, or not saying who", () => {
+describe("The review round on a1155d4: events not saying whom, or not saying who", () => {
   it("an event after ours that names no one keeps the taking back open", async () => {
     const ev = (id: number, more: object) => ({ id, created_at: new Date(1000 * id).toISOString(), event: "review_requested", actor: { id: 7 }, ...more });
     const read = await eventsSince(async () => ({ status: 200, body: [ev(1, { requested_reviewer: { login: "bob" } }), ev(2, { requested_reviewer: null, requested_team: null, actor: { id: 8 } })] }), "acme/core", 5, 0);
@@ -433,7 +433,7 @@ describe("Codex's round on a1155d4: events not saying whom, or not saying who", 
   });
 });
 
-describe("Codex's round on ecc69de: a team removed by hand", () => {
+describe("The review round on ecc69de: a team removed by hand", () => {
   it("a team removed by someone, with nobody put in its place, is not GitHub assigning its members", () => {
     const events = [{ id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" }, { id: 11, event: "review_request_removed" as const, by: 8, at: 1500, team: "web" }];
     expect(attribute({ users: [], teams: ["web"] }, { users: [], teams: [] }, { users: [], teams: [] }, { events, complete: true }, 7, { from: 1000, to: 2000 }).teams.web.as).toBe("unknown");
@@ -455,7 +455,7 @@ describe("the fourth outside review: assigned only as GitHub does it", () => {
   });
 });
 
-describe("Codex on d58d444: assignment within this request's own window, tied to its members", () => {
+describe("Review on d58d444: assignment within this request's own window, tied to its members", () => {
   it("a removal minutes later, with someone else asked just before it, is only a removal seen", () => {
     const events = [
       { id: 10, event: "review_requested" as const, by: 7, at: 1000, team: "web" },
@@ -466,7 +466,7 @@ describe("Codex on d58d444: assignment within this request's own window, tied to
   });
 });
 
-describe("Codex on 3d22f72: an answer not read is not an empty list", () => {
+describe("Review on 3d22f72: an answer not read is not an empty list", () => {
   it("a 201 whose body is null, or without its lists, leaves who is listed not known, never 'not listed'", () => {
     expect(presentOf(null)).toBeUndefined();
     expect(presentOf({})).toBeUndefined();

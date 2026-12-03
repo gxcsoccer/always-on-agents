@@ -615,8 +615,8 @@ describe("a repository reached only through a webhook of its own that is not sen
   });
 });
 
-// Codex's acceptance cases on c156b72 (its review 6144904206), as it wrote them.
-describe("Codex's review of the implementation: held across a weekend, in the thread, explicit off kept, receipts, own events, recovery", () => {
+// Acceptance cases from the review of c156b72 (review 6144904206), as written.
+describe("Review of the implementation: held across a weekend, in the thread, explicit off kept, receipts, own events, recovery", () => {
   it("sends updates inside the first notice's topic", async () => {
     const chat = newChat();
     await watch(chat);
@@ -708,7 +708,7 @@ describe("Codex's review of the implementation: held across a weekend, in the th
   });
 });
 
-describe("before each attempt, every update a message tells of is looked at again (Codex on c156b72)", () => {
+describe("before each attempt, every update a message tells of is looked at again (review on c156b72)", () => {
   it("says only those that still stand, rendered afresh from their facts, with no reminder and none of the old words, where any no longer does", async () => {
     const chat = newChat();
     await watch(chat);
@@ -762,8 +762,8 @@ describe("before each attempt, every update a message tells of is looked at agai
   });
 });
 
-// Codex's second round on 6ee0c26 (its review 6145005389), as it wrote them.
-describe("Codex's second review: receipts, leases, a withdrawn root, the user's choice, line comments, a weekend at the hand-off", () => {
+// The second review round on 6ee0c26 (review 6145005389), as written.
+describe("The second review: receipts, leases, a withdrawn root, the user's choice, line comments, a weekend at the hand-off", () => {
   it("records only summarized events when one category was disabled before the receipt", async () => {
     const chat = newChat();
     await watch(chat);
@@ -932,8 +932,8 @@ describe("a decision is kept whole and never mended (§10.1 c)", () => {
   });
 });
 
-// Codex's third round on f1f0e8d (its review 6145189006), as it wrote them.
-describe("Codex's third review: a removed watch, the attempted cover set, the window re-checked before sending", () => {
+// The third review round on f1f0e8d (review 6145189006), as written.
+describe("The third review: a removed watch, the attempted cover set, the window re-checked before sending", () => {
   it("keeps a legacy repository unfollowed when migration commits after unwatch", async () => {
     const chat = newChat();
     await watch(chat, []);
