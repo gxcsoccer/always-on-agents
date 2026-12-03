@@ -24,6 +24,8 @@
 
 **每次交付。** 提供试点网址和版本、试用账号所需角色、上表的一项操作、结果所在的工作链接或渠道回执、当前可用范围和反馈入口。真实 Google、模型、飞书、GitHub 或设备从对应里程碑开始验；持续集成覆盖越权、重试、撤权和竞态。UI 使用受控数据做截图对照，运行时按实际事件呈现进行中、失败、撤回和完成。回归时重放本次改动触及的已有用户动线。
 
+成员邀请提前到 M1 之后交付。所有者在成员页添加体验者的 Gmail，体验者从首页或 agent 链接用 Google 登录后直接加入。管理员可管理一般成员，已加入成员的身份绑定到 Google 账号 ID。邀请登记、撤回和移除的操作见[运维说明](../operations.zh-CN.md#添加体验成员)。M4 继续交付主动申请加入和团队工作可见范围。
+
 ## 页面如何接到 Worker
 
 - `apps/console` 使用 React、Radix、Vite+，直接引用由 `design/tokens.json` 生成的 `brand/spec/moon.css`，Worker 同源提供静态资源。`/a/:agent`、`/a/:agent/works/:work`、`/a/:agent/settings/me`、`/account/devices`、`/account/agents` 等有独立地址。深链刷新、浏览器前进后退、切换 agent 都重走当前权限检查。静态路由只接管已知网页地址，保留 `/v1/*`、授权回调和 `/healthz` 的既有语义。

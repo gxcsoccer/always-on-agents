@@ -60,7 +60,10 @@ export function Members({
     async (signal?: AbortSignal) => {
       try {
         const data = await api<MemberDirectory>(url, undefined, signal);
-        if (!signal?.aborted) setDirectory(data);
+        if (!signal?.aborted) {
+          setDirectory(data);
+          if (signal) setError("");
+        }
       } catch (e) {
         if (!signal?.aborted) failure(e);
       }
@@ -68,10 +71,24 @@ export function Members({
     [url, failure],
   );
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
+    // Someone can join in a different browser while the manager has this page open.
+    if (form) return;
+    let controller: AbortController | undefined;
+    const refresh = () => {
+      if (document.hidden) return;
+      controller?.abort();
+      controller = new AbortController();
+      void load(controller.signal);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      controller?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [load, form]);
   const show = (value: Form) => {
     trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setError("");
