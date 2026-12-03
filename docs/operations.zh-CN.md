@@ -51,6 +51,20 @@ Worker 的地址是 `https://always-on-agent.<你的子域>.workers.dev`。如�
 
 沙箱里用哪个 coding agent、哪个版本，写死在 `Dockerfile` 里。
 
+## 网页工作台试点
+
+在 Google Auth Platform 建立 Web 应用客户端，把用户访问的完整源（例如 `https://agent.example.com`）加入获授权的 JavaScript 来源。本地试用可同时登记 `http://localhost:8787`。工作台只请求 Google 身份凭据，网页弹窗模式无需客户端密钥或重定向 URI。
+
+给 Worker 设置公开的客户端 ID（`WEB_GOOGLE_CLIENT_ID`）以及该部署的 `PUBLIC_ORIGIN`。`pnpm run deploy` 会一并构建网页。本地在 `.dev.vars` 设置同名变量，将来源设为 `http://localhost:8787`，运行 `pnpm dev --port 8787`。
+
+使用管理凭证，为已有且尚无所有者的租户签发首位所有者邀请。把返回的链接私下交给指定的 Gmail 收件人。邀请七天有效，重新签发会使该租户之前未使用的邀请失效。收件人登录 Google、接受邀请后，可在网页私聊，引用回复，并通过 `/a/<租户 ID>` 重新打开对话。
+
+```bash
+curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-owner-invitation" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
+```
+
 ## 管理接口
 
 每个请求都带 `authorization: Bearer $ADMIN_KEY`。管理密钥只有一个，下面的事它都能做，请按这个分量保管。

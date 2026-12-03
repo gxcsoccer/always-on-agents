@@ -51,6 +51,20 @@ Plain variables are in `wrangler.jsonc`; secrets are set with `wrangler secret p
 
 The sandboxed coding agent and its version are fixed in the `Dockerfile`.
 
+## Web workbench pilot
+
+Create a Web application client in Google Auth Platform. Register the full user-facing origin (for example `https://agent.example.com`) under authorized JavaScript origins. For local use, also register `http://localhost:8787`. The sign-in popup uses a Google ID credential and requires only the public client ID.
+
+Set `WEB_GOOGLE_CLIENT_ID` and the deployment's `PUBLIC_ORIGIN` on the Worker. The normal `pnpm run deploy` includes the web assets. For local use set both variables in `.dev.vars`, use the localhost origin, and run `pnpm dev --port 8787`.
+
+Use the admin credential to issue a first-owner invitation for an existing tenant with no owner. Share the returned link privately with the designated Gmail recipient. It expires in seven days. Reissuing it invalidates earlier unclaimed invitations for that tenant. The recipient signs in with Google and accepts the invitation, then can chat, quote a reply, and reopen the conversation at `/a/<tenant ID>`.
+
+```bash
+curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-owner-invitation" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
+```
+
 ## The admin API
 
 Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key and it can do everything below; treat it accordingly.

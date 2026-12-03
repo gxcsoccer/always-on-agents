@@ -1,0 +1,391 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { Dialog, DropdownMenu } from "radix-ui";
+import {
+  ChevronDown,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Menu,
+  X,
+  LogOut,
+} from "lucide-react";
+import avatar from "../../../brand/avatars-blob/png/manbo.png";
+import "../../../brand/spec/moon.css";
+import "./style.css";
+import { Chat, type Message } from "./Chat";
+import { Login } from "./Login";
+import { api, ApiError } from "./api";
+
+type Agent = { id: string; name: string; role: string };
+interface Viewer {
+  email: string;
+  agents: Agent[];
+}
+interface Page {
+  messages: Message[];
+  more: boolean;
+}
+const cursor = (m: Message) => String(m.seq);
+const failure = (e: unknown) => (e instanceof Error ? e.message : "连接中断，请重试。");
+
+function Conversation({ agent, onExpired }: { agent: Agent; onExpired: () => void }) {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [older, setOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [error, setError] = useState("");
+  const latest = useRef<Message | undefined>(undefined);
+  const [retry, setRetry] = useState(0);
+  const url = `agents/${encodeURIComponent(agent.id)}/messages`;
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let reading = false;
+    async function refresh() {
+      if (controller.signal.aborted || reading || document.hidden) return;
+      reading = true;
+      clearTimeout(timer);
+      try {
+        let page: Page;
+        do {
+          const current = latest.current;
+          page = await api<Page>(
+            url + (current ? "?after=" + cursor(current) : ""),
+            undefined,
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          if (!current) setOlder(page.more);
+          if (page.messages.length) {
+            const incoming = page.messages;
+            latest.current = incoming.at(-1);
+            setMessages((list) => {
+              const seen = new Set(list.map((m) => m.id));
+              return [...list, ...incoming.filter((m) => !seen.has(m.id))];
+            });
+          }
+          if (!current) break;
+        } while (page.more && page.messages.length);
+        setLoaded(true);
+        setError("");
+      } catch (e) {
+        if (!controller.signal.aborted) {
+          if (e instanceof ApiError && [401, 404].includes(e.status)) {
+            setMessages([]);
+            onExpired();
+          } else setError(failure(e));
+        }
+      } finally {
+        reading = false;
+        if (!controller.signal.aborted) timer = setTimeout(refresh, 2500);
+      }
+    }
+    void refresh();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [url, retry, onExpired]);
+  async function earlier() {
+    if (!messages.length || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const page = await api<Page>(url + "?before=" + cursor(messages[0]));
+      setMessages((list) => [...page.messages, ...list]);
+      setOlder(page.more);
+    } catch (e) {
+      if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+      else setError(failure(e));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+  return (
+    <>
+      {error && (
+        <div className="notice" role="alert">
+          {error} <button onClick={() => setRetry((i) => i + 1)}>重试</button>
+        </div>
+      )}
+      {loaded ? (
+        <Chat
+          name={agent.name}
+          avatar={avatar}
+          messages={messages}
+          older={
+            older && (
+              <button className="older" disabled={loadingOlder} onClick={earlier}>
+                加载更早的消息
+              </button>
+            )
+          }
+          send={async (text, id, replyTo) => {
+            try {
+              await api(url, { text, id, replyTo });
+              setRetry((i) => i + 1);
+            } catch (e) {
+              if (e instanceof ApiError && [401, 404].includes(e.status)) onExpired();
+              throw e;
+            }
+          }}
+        />
+      ) : (
+        <p className="loading" role="status">
+          正在读取对话…
+        </p>
+      )}
+    </>
+  );
+}
+
+const inviteKey = "aoa.owner-invitation";
+function readInvite() {
+  const value = new URLSearchParams(location.hash.slice(1)).get("invite");
+  if (value && /^[a-f0-9]{64}$/.test(value)) {
+    sessionStorage.setItem(inviteKey, value);
+    history.replaceState(null, "", location.pathname);
+  }
+  return sessionStorage.getItem(inviteKey);
+}
+function App() {
+  const [invite, setInvite] = useState(readInvite);
+  const [viewer, setViewer] = useState<Viewer | null | undefined>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [path, setPath] = useState(location.pathname);
+  const [collapsed, collapse] = useState(false);
+  const [drawer, openDrawer] = useState(false);
+  const navigate = (to: string, replace = false) => {
+    if (location.pathname !== to) {
+      if (replace) history.replaceState(null, "", to);
+      else history.pushState(null, "", to);
+    }
+    setPath(to);
+    openDrawer(false);
+  };
+  useEffect(() => {
+    const back = () => {
+      setPath(location.pathname);
+      openDrawer(false);
+    };
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
+  const load = useCallback(async () => {
+    try {
+      setViewer(await api<Viewer>("session"));
+      setError("");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        setViewer(null);
+        setError("");
+      } else {
+        setError(failure(e));
+        setViewer(undefined);
+      }
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const refreshIdentity = useCallback(() => {
+    setViewer(undefined);
+    void load();
+  }, [load]);
+  const agent = viewer?.agents.find((a) => `/a/${a.id}` === path.replace(/\/$/, ""));
+  useEffect(() => {
+    if (viewer && !invite && path === "/" && viewer.agents.length) {
+      const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
+      navigate("/a/" + (last ?? viewer.agents[0]).id, true);
+    }
+    if (agent) localStorage.setItem("aoa.last-agent", agent.id);
+  }, [path, viewer, invite, agent]);
+  const action = async (fn: () => Promise<void>) => {
+    setError("");
+    setBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const logout = () =>
+    action(async () => {
+      await api("logout", {});
+      setViewer(null);
+      navigate("/", true);
+    });
+  if (viewer === undefined)
+    return (
+      <main className="center">
+        <p role="status">{error || "正在打开工作台…"}</p>
+        {error && (
+          <button className="secondary" onClick={load}>
+            重试
+          </button>
+        )}
+      </main>
+    );
+  if (viewer === null) return <Login signedIn={load} />;
+  if (invite)
+    return (
+      <main className="center">
+        <section className="single">
+          <img src={avatar} alt="" />
+          <h1>接受工作台邀请</h1>
+          <p>你将用 {viewer.email} 成为受邀 agent 的所有者。</p>
+          {error && <p role="alert">{error}</p>}
+          <button
+            className="primary"
+            disabled={busy}
+            onClick={() =>
+              action(async () => {
+                const result = await api<{ agent: string }>("invitations/accept", { invite });
+                sessionStorage.removeItem(inviteKey);
+                setInvite(null);
+                await load();
+                navigate("/a/" + result.agent, true);
+              })
+            }
+          >
+            接受邀请
+          </button>{" "}
+          <button onClick={logout}>切换账号</button>
+          <p>
+            <button
+              onClick={() => {
+                sessionStorage.removeItem(inviteKey);
+                setInvite(null);
+                setError("");
+                navigate("/");
+              }}
+            >
+              返回工作台
+            </button>
+          </p>
+        </section>
+      </main>
+    );
+  const menu = (trigger: React.ReactNode, items: React.ReactNode, label: string) => (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger className="menu-trigger" aria-label={label}>
+        {trigger}
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu" sideOffset={6}>
+          {items}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+  const side = (compact: boolean) => (
+    <>
+      <div className="side-top">
+        {menu(
+          <>
+            <img src={avatar} alt="" />
+            {!compact && (
+              <>
+                <strong>{agent?.name || "我的 agent"}</strong>
+                <ChevronDown size={14} />
+              </>
+            )}
+          </>,
+          viewer.agents.map((a) => (
+            <DropdownMenu.Item key={a.id} onSelect={() => navigate("/a/" + a.id)}>
+              {a.name}
+            </DropdownMenu.Item>
+          )),
+          "切换 agent",
+        )}
+      </div>
+      {agent && (
+        <button
+          className="nav selected"
+          aria-label="对话"
+          onClick={() => navigate("/a/" + agent.id)}
+        >
+          <MessageSquare size={16} />
+          {!compact && "对话"}
+        </button>
+      )}
+      <div className="side-bottom">
+        {menu(
+          <>
+            <span className="user-avatar">{viewer.email[0].toUpperCase()}</span>
+            {!compact && <span>{viewer.email}</span>}
+          </>,
+          <>
+            <DropdownMenu.Item onSelect={() => navigate("/account/agents")}>
+              我的 agent
+            </DropdownMenu.Item>
+            <DropdownMenu.Item onSelect={logout}>
+              <LogOut size={14} />
+              退出登录
+            </DropdownMenu.Item>
+          </>,
+          "账号菜单",
+        )}
+        {!drawer && (
+          <button
+            className="icon"
+            aria-label={compact ? "展开侧栏" : "收起侧栏"}
+            onClick={() => collapse(!compact)}
+          >
+            {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
+        )}
+      </div>
+    </>
+  );
+  return (
+    <div className={"shell" + (collapsed ? " collapsed" : "")}>
+      <aside className="sidebar" aria-label="导航">
+        {side(collapsed)}
+      </aside>
+      <main className="workspace">
+        <Dialog.Root open={drawer} onOpenChange={openDrawer}>
+          <Dialog.Trigger className="mobile-toggle" aria-label="打开导航">
+            <Menu size={17} />
+          </Dialog.Trigger>
+          <Dialog.Portal>
+            <Dialog.Overlay className="overlay" />
+            <Dialog.Content className="drawer">
+              <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
+              <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
+              <Dialog.Close className="drawer-close" aria-label="关闭导航">
+                <X size={16} />
+              </Dialog.Close>
+              {side(false)}
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+        {error && (
+          <p role="alert" className="notice">
+            {error}
+          </p>
+        )}
+        {agent ? (
+          <Conversation key={agent.id} agent={agent} onExpired={refreshIdentity} />
+        ) : (
+          <section className="page">
+            <h1>{path.startsWith("/a/") ? "无法打开此 agent" : "我的 agent"}</h1>
+            {!viewer.agents.length && <p>请从邀请链接进入你的 agent。</p>}
+            {viewer.agents.map((a) => (
+              <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
+                <img src={avatar} alt="" />
+                {a.name} <small>所有者</small>
+              </button>
+            ))}
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

@@ -12,16 +12,18 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && pnpm --filter @aoa/console check",
     "test": "vitest run",
     "tasks": "pnpm --package=vite-plus@1.8.0 dlx vp run",
-    "check": "tsc --noEmit && vitest run",
+    "check": "pnpm typecheck && vitest run",
     "eval": "node eval/run.mjs",
     "e2e": "node e2e/local.mjs",
-    "tokens": "node design/build-tokens.mjs"
+    "tokens": "node design/build-tokens.mjs",
+    "console:build": "pnpm --filter @aoa/console build"
   },
   "dependencies": {
-    "@cloudflare/sandbox": "1.0.3"
+    "@cloudflare/sandbox": "1.0.3",
+    "jose": "^6.2.19"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.4",

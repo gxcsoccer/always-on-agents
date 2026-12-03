@@ -23,6 +23,9 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
+        return env.ASSETS.fetch(new Request(new URL("/", url), request));
+      }
       if (path[0] !== "v1") return json({ error: "not found" }, 404);
 
       if (path[1] === "admin") {
@@ -51,6 +54,16 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
   const method = request.method;
   const body = async () => ((await request.json().catch(() => ({}))) ?? {}) as Record<string, any>;
 
+  if (path[0] === "tenants" && path.length === 3 && path[2] === "web-owner-invitation" && method === "POST") {
+    const { email } = await body();
+    if (!env.PUBLIC_ORIGIN || !env.WEB_GOOGLE_CLIENT_ID || !isOn(env, "web")) return json({ error: "web sign-in is not configured" }, 503);
+    if (typeof email !== "string" || email.length > 254 || !/^[a-z0-9.+_-]+@gmail\.com$/i.test(email)) return json({ error: "the pilot owner needs a Gmail address" }, 400);
+    const token = await registry(env).inviteWebOwner(path[1], email);
+    if (!token) return json({ error: "tenant missing or already claimed" }, 409);
+    const invite = new URL("/", env.PUBLIC_ORIGIN);
+    invite.hash = "invite=" + token;
+    return Response.json({ invitation: invite.href }, { status: 201, headers: { "Cache-Control": "no-store" } });
+  }
   if (path[0] === "tenants" && path.length === 1 && method === "POST") {
     const { id, name } = await body();
     return json(await registry(env).createTenant(String(id ?? ""), String(name ?? id ?? "")), 201);

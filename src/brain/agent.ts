@@ -18,6 +18,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { webMessages, webQuote, webSessionKey, ensureWebTimeline } from "../web/history";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -961,6 +962,28 @@ export class BrainAgent extends DurableObject<Env> {
   /** Records where this scope's messages go when an event does not say. Set by the first connector to reach it. */
   async setDefaultTarget(target: Target): Promise<void> {
     if (!this.#store.meta("default_target")) this.#store.setMeta("default_target", JSON.stringify(target));
+  }
+
+  async webHistory(direction: "after" | "before", cursor: number | null) {
+    return webMessages(this.#store, direction, cursor);
+  }
+
+  async webPost(id: string, text: string, replyTo?: string) {
+    ensureWebTimeline(this.#store);
+    const stored = () => this.#store.rows<{ text: string; reply: string | null }>("SELECT text, json_extract(data, '$.web_reply') AS reply FROM inbox WHERE source = 'web' AND source_id = ?", id)[0];
+    const matches = (row: ReturnType<typeof stored>) => row?.text === text && row.reply === (replyTo ?? null);
+    const previous = stored();
+    if (previous) return matches(previous) ? "accepted" : "conflict";
+    const quote = replyTo && webQuote(this.#store, replyTo);
+    if (replyTo && !quote) return "missing";
+    const { duplicate } = await this.ingest({
+      source: "web", source_id: id, kind: "message", session_key: webSessionKey,
+      principal: { kind: "human", id: this.#store.scope().id, explicit: true }, text,
+      data: { direct: true, ...(quote ? { web_reply: replyTo, replies_to: quote.subject, replied_directly: true, quote_preview: quote.text.slice(0, 500) } : {}) },
+      reply_to: { connector: "web", address: { session: webSessionKey } },
+    });
+    // Ingest may await connector lookups before inserting. Compare the winning payload on a concurrent retry.
+    return duplicate && !matches(stored()) ? "conflict" : "accepted";
   }
 
   /**
