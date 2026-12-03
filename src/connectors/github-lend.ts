@@ -191,15 +191,19 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   if (prepared.kind === "refused" || about.look) return prepared;
   const before = earlierOf(about.earlier);
   const onEarlier = typeof before === "object" ? before.on.map((each) => each.repo) : [];
-  for (const repo of [...new Set([...reposOf(about.options), ...onEarlier].map((each) => each.toLowerCase()))]) {
+  // One table of what was found, for every repository the work touches: the first trusted number each was given is
+  // kept; one with none yet is asked of GitHub as a stranger once. A name the request pinned has to be found, and the same.
+  const touched = [...new Set([...reposOf(about.options), ...onEarlier].map((each) => each.toLowerCase()))];
+  for (const repo of touched) {
     if (numbers[repo] !== undefined) continue;
-    // (One no look of the tenant's covered: anyone may read it, or it waits; its number as a stranger finds it, where that can be had.)
     const number = await publicNumber(repo);
     if (number !== "unknown") numbers[repo] = number;
   }
-  for (const [repo, id] of Object.entries(numbers)) {
+  for (const repo of touched) {
     const pinned = about.actor?.pins?.[repo];
-    if (pinned !== undefined && pinned !== id) return refused(MOVED);
+    if (pinned === undefined) continue;
+    if (numbers[repo] === undefined) return refused(LATER);
+    if (numbers[repo] !== pinned) return refused(MOVED);
   }
   return Object.keys(numbers).length > 0 && (prepared.kind === "ordinary" || prepared.kind === "bound" || prepared.kind === "waiting") ? { ...prepared, pins: { ...(prepared as { pins?: Record<string, number> }).pins, ...numbers } } : prepared;
 }
@@ -220,7 +224,7 @@ async function lendFor(env: Env, about: Parameters<typeof lendForStart>[1], numb
     const name = scopeName(scope);
     const stands = await linkedNow(env, name, repos[0]);
     // (The request's pinned number for the name, also where the chat's link is what the work goes by: RFC #257 §24.4.)
-    if (typeof stands === "object" && stands.repo_id !== undefined) numbers[repos[0]!.toLowerCase()] = stands.repo_id;
+    if (typeof stands === "object" && stands.repo_id !== undefined && numbers[repos[0]!.toLowerCase()] === undefined) numbers[repos[0]!.toLowerCase()] = stands.repo_id;
     const pinned = about.actor?.pins?.[repos[0]!.toLowerCase()];
     if (typeof stands === "object" && pinned !== undefined && stands.repo_id !== undefined && stands.repo_id !== pinned) return refused(MOVED);
     if (typeof stands === "object") return { kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo: repos[0], under: stands.under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true };
@@ -299,16 +303,13 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   const open = await Promise.all(repos.map((repo) => (changes.includes(repo) ? (false as const) : anyoneReads(repo))));
   if (open.every((each) => each === true)) {
     // (Anyone may read them all: still, a name the request pinned has to mean the same repository, by its number now.)
-    // (And each one's number, as a stranger finds it, given back to be pinned with the request: what follows the work goes by it.)
-    const found: Record<string, number> = {};
+    // (Each one's number, as a stranger finds it, into the one table of what was found: the first trusted number is kept.)
     for (const repo of repos) {
-      const pinned = about.actor?.pins?.[repo.toLowerCase()];
+      if (!about.numbers || about.numbers[repo.toLowerCase()] !== undefined) continue;
       const number = await publicNumber(repo);
-      if (pinned !== undefined && number === "unknown") return refused(LATER);
-      if (pinned !== undefined && number !== pinned) return refused(MOVED);
-      if (number !== "unknown") found[repo.toLowerCase()] = number;
+      if (number !== "unknown") about.numbers[repo.toLowerCase()] = number;
     }
-    return Object.keys(found).length > 0 ? { kind: "ordinary", pins: found } : ORDINARY;
+    return ORDINARY;
   }
   // Then, where a person's own authorisation would be needed: in a group, only one of the organisation's own, as the chat
   // service has it now; asked before anything of the organisation's own repositories is.
@@ -328,7 +329,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       if (open[at] === true) return "open" as const;
       const repository = await repositoryOf(env, scope.tenant, repo, "read");
       if (repository === "unknown") return "later" as const;
-      if (repository !== "not_connected" && about.numbers) about.numbers[repo.toLowerCase()] = repository.id;
+      if (repository !== "not_connected" && about.numbers && about.numbers[repo.toLowerCase()] === undefined) about.numbers[repo.toLowerCase()] = repository.id;
       if (repository !== "not_connected" && !repository.private && !changes.includes(repo)) return "open" as const;
       // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
       // read it is not held up by that.)

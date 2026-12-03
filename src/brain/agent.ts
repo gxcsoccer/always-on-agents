@@ -774,13 +774,13 @@ export class BrainAgent extends DurableObject<Env> {
    * kept of was made in the run of the person's own message, and goes.
    */
   async aboutToSend(call: string): Promise<"go" | "held" | "withdrawn"> {
-    const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
-    if (kept && kept.status !== "resuming") return "withdrawn";
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
-    // what follows work, the hand-over's). Taken back or edited, or never frozen: nothing is sent; its hold not
-    // confirmed yet: put off.
+    // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
+    // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)
     const basisId = resolveBasis(this.#store, call);
     const holds = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+    const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
+    if (kept && kept.status !== "resuming") return "withdrawn";
     if (holds === "no") return "withdrawn";
     if (holds === "later") return "held";
     // (Never frozen: a kept request or what follows work from before bases were kept is not gone on with; a call of a

@@ -12,7 +12,7 @@
  * The request's id: the call that first acted (a call that waits keeps that id as its request); what follows work
  * refers to the hand-over call's id (`then_basis:<request>`). Every last boundary asks `basisHolds`.
  */
-import { type Mark, heldNow, markNow, syncing, toSync } from "./delegation";
+import { type Mark, followsLive, heldNow, markNow, syncing, toSync } from "./delegation";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
 
@@ -116,13 +116,21 @@ export async function basisHolds(store: BrainStore, id: string, settle: () => Pr
     if (!recalled) return "yes";
     const gone = await recalled(basis.marks.map((mark) => mark.subject)).catch(() => "unreachable" as const);
     if (gone === "unreachable") return "later";
-    return gone.length > 0 ? "no" : "yes";
+    if (gone.length > 0) return "no";
+    // (After every wait, as it stands here now: a newer revision may have come meanwhile.)
+    return standsNow(store, id) ? "yes" : "no";
   }
   const confirmed = () => basis.marks!.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject));
   if (!confirmed()) await settle().catch(() => undefined);
-  // (Word of one being taken back may have come by the very settling.)
-  if (!stands()) return "no";
+  // (Word of one being taken back may have come by the very settling: as it stands here now, read again.)
+  if (!standsNow(store, id)) return "no";
   return confirmed() ? "yes" : "later";
+}
+
+/** Whether a basis's frozen messages stand here now, read afresh (after any wait). */
+function standsNow(store: BrainStore, id: string): boolean {
+  const basis = basisOf(store, resolveBasis(store, id));
+  return !basis.gone && (basis.marks ?? []).length > 0 && basis.marks!.every((mark) => standingOfMark(store, mark) === "stands");
 }
 
 /**
@@ -133,7 +141,7 @@ export async function basisHolds(store: BrainStore, id: string, settle: () => Pr
 export function collectBases(store: BrainStore): number {
   const live = new Set<string>();
   for (const row of store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')")) live.add(resolveBasis(store, row.id));
-  for (const row of store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('failed', 'lost', 'cancelled') AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)")) live.add(thenBasis(store, row.request));
+  for (const request of followsLive(store)) live.add(thenBasis(store, request));
   for (const row of store.rows<{ id: string }>("SELECT id FROM runs WHERE status = 'running'")) live.add(`run:${row.id}`);
   let gone = 0;
   store.transaction(() => {

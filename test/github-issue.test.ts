@@ -4063,6 +4063,21 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect((await lendForStart(env as any, about(ann, PRIVATE, {}, { pins: { [PRIVATE]: id } }))).kind).toBe("bound");
   });
 
+  it("checks every name the request pinned, from one table of what was found: a public one too, and one not to be found just now waits (RFC #257 §24.4)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const id = world.repos.get(PUBLIC)!.id;
+    const same = await lendForStart(env as any, about(ann, PUBLIC, {}, { pins: { [PUBLIC.toLowerCase()]: id } }));
+    expect(same).toMatchObject({ kind: "ordinary", pins: { [PUBLIC.toLowerCase()]: id } });
+    expect(await lendForStart(env as any, about(ann, PUBLIC, {}, { pins: { [PUBLIC.toLowerCase()]: id + 1 } }))).toMatchObject({ kind: "refused", reason: expect.stringContaining("now means a different repository") });
+    world.readHook = (path) => (path.toLowerCase() === `/repos/${PUBLIC}`.toLowerCase() ? Response.json({ message: "Server Error" }, { status: 502 }) : undefined);
+    try {
+      expect((await lendForStart(env as any, about(ann, PUBLIC, {}, { pins: { [PUBLIC.toLowerCase()]: id } }))).kind).toBe("refused");
+    } finally {
+      world.readHook = undefined;
+    }
+  });
+
   const lent = async (person: ReturnType<typeof someone>) => {
     const prepared = await lendForStart(env as any, about(person));
     expect(prepared.kind).toBe("bound");

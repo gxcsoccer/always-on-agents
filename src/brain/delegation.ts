@@ -149,6 +149,15 @@ export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
 const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
 
 /**
+ * The requests that what follows work is still to be done for (RFC #257 §24.4): the one rule both holding and letting
+ * go go by. Not called off; the work still under way, or succeeded within the time what follows it may still be taken
+ * up and not done yet. (A request still waiting is kept apart, by its continuation.)
+ */
+export function followsLive(store: BrainStore): string[] {
+  return store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).map((row) => row.request);
+}
+
+/**
  * Whether what something goes by, by repositories taken as someone's (RFC #236), still stands: every message each of
  * those rests on, as it was taken. Kept under `key` (`anchors:<run>`, `task_anchors:<task>`); nothing kept: nothing to
  * go by, and so it stands. The one test for every use of an anchor (see docs/design/repo-resolved-by-model.zh-CN.md).
@@ -197,7 +206,7 @@ export function anchorsInUse(store: BrainStore): string[] {
   };
   const waitingOwn = [
     ...store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").map((row) => row.id),
-    ...store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('failed', 'lost', 'cancelled') AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)").map((row) => `then:${row.request}`),
+    ...followsLive(store).map((request) => `then:${request}`),
   ].flatMap(basisMarks);
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its

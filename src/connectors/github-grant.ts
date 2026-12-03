@@ -3388,7 +3388,7 @@ export const githubUndo: ConnectorTool = {
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: undoAct,
+  run: identityFirst(undoAct, "nothing was taken back"),
 };
 
 /**
@@ -3731,8 +3731,38 @@ export const githubReadyPr: ConnectorTool = {
   optional: true,
   shared: true,
   parameters: { url: { type: "string" } },
-  run: readyAct,
+  run: identityFirst(readyAct, "it was not marked ready"),
 };
+
+/**
+ * The identity rule at the entry of a tool whose every call writes with the person's own credential (RFC #257 §4.2,
+ * §24.4): only while every message the request rests on is theirs and stands (asked of the registry for one not held).
+ */
+function identityFirst(run: (context: ToolContext, args: Record<string, unknown>) => Promise<unknown>, nothing: string): (context: ToolContext, args: Record<string, unknown>) => Promise<unknown> {
+  return async (context, args) => {
+    if (context.unsteered) {
+      const own = await context.unsteered(true);
+      if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${nothing}. They can ask again in a little while` };
+      if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${nothing}. They can ask again` };
+      if (own !== true) return { error: `the message this request rests on was taken back or changed since; ${nothing} in their name. If they still want it, they can ask again` };
+    }
+    return run(context, args);
+  };
+}
+
+/**
+ * Every tool that writes on GitHub with a person's own credential, and where its last step checks the identity rule
+ * (RFC #257 §24.4): at its entry (every call writes), or inside, at the step before the write (a call may only say what
+ * an earlier one came to). A tool added here that writes in someone's name is to be listed; the test goes through them all.
+ */
+export const PERSONAL_WRITERS: { name: string; checks: "entry" | "inside" }[] = [
+  { name: "github_create_issue", checks: "inside" },
+  { name: "github_comment", checks: "inside" },
+  { name: "github_request_reviewers", checks: "inside" },
+  { name: "github_undo", checks: "entry" },
+  { name: "github_ready_pr", checks: "entry" },
+  { name: "github_api", checks: "inside" },
+];
 
 async function readyAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope } = context;
