@@ -12,7 +12,8 @@ import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from ".
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
-import { githubComment, githubUndo, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
+import { githubConnector } from "../src/connectors/github";
+import { PERSONAL_WRITERS, githubComment, githubUndo, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { apiAsked, githubApi, githubRead, routeWrite } from "../src/connectors/github-read";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
@@ -96,6 +97,8 @@ const world = {
   throttled: new Map<string, { status: number; headers: Record<string, string>; body: string }>(),
   /** Every creation asked of GitHub. */
   writes: [] as { repo: string; body: any; bearer: string }[],
+  /** Every request asked of GitHub that changes something (any method but GET, and GraphQL mutations; not the app's own token minting). */
+  mutations: [] as { method: string; path: string }[],
   /** How many of the next creations GitHub takes without the answer coming back. */
   dropAnswers: 0,
   /** GitHub does not answer a listing of issues. */
@@ -204,6 +207,7 @@ function installWorld() {
   world.refreshes.clear();
   world.issues.length = 0;
   world.writes.length = 0;
+  world.mutations.length = 0;
   world.comments.length = 0;
   world.commentWrites.length = 0;
   world.labels.clear();
@@ -280,6 +284,7 @@ function installWorld() {
     if (url.host === "model.test") return modelFetch(input, init);
     // A repository asked for by its number, as GitHub answers it: the one of that number, whatever it is called.
     const byNumber = url.host === "api.github.com" ? /^\/repositories\/(\d+)(\/.*)?$/.exec(url.pathname) : null;
+    if (url.host === "api.github.com" && (init?.method ?? "GET") !== "GET" && (url.pathname !== "/graphql" || /^\s*mutation\b/.test(String(JSON.parse(String(init?.body ?? "{}")).query ?? ""))) && !/^\/app\/installations\/[^/]+\/access_tokens$/.test(url.pathname)) world.mutations.push({ method: init!.method!, path: url.pathname });
     const hooked = url.host === "api.github.com" && (init?.method ?? "GET") === "GET" ? world.readHook?.(url.pathname) : undefined;
     if (hooked) return hooked;
     if (byNumber) {
@@ -733,6 +738,9 @@ const toolOutputs = (asked: any = modelCalls.at(-1)): any[] => {
 const opens = (repo: string, title = "重连后消息重复", body = "重连之后同一条消息收到两次。") => call("github_create_issue", { repo, title, body });
 const comments = (repo: string, number: number, body = "我这边也遇到了。") => call("github_comment", { repo, number, body });
 /** An issue someone else opened, there to be commented on. */
+/** The last check bound to a request, where a test drives the executor directly: it stands. */
+const STANDS = async () => "yes" as const;
+
 const reported = (repo: string, number: number, title: string) => {
   const made = { repo, number, html_url: `https://github.com/${world.repos.get(repo)!.full_name}/issues/${number}`, title, body: "", user: { id: 9_999 } };
   world.issues.push(made);
@@ -939,20 +947,20 @@ describe("opening an issue on GitHub as the person who asked", () => {
     const grant = await ann.grant();
     const op = await begun(grant, ann.who, "call-twice", { repo: PUBLIC, repo_id: 101, private: false, title: "并发", body: "" });
     expect(op.stage).toBe("asked");
-    const both = await Promise.all([grant.post("call-twice"), grant.post("call-twice")]);
+    const both = await Promise.all([grant.post("call-twice", STANDS), grant.post("call-twice", STANDS)]);
     expect(both.map((each: any) => each.stage)).toEqual(["posted", "posted"]);
-    expect((await grant.post("call-twice")).issue).toEqual(both[0].issue);
+    expect((await grant.post("call-twice", STANDS)).issue).toEqual(both[0].issue);
     expect(world.writes.filter((each) => each.body.title === "并发")).toHaveLength(1);
     // Asked for again under the same call with other words: it is the one kept.
     expect((await begun(grant, ann.who, "call-twice", { repo: PRIVATE, repo_id: 102, private: true, title: "别的", body: "" })).title).toBe("并发");
     // One the person cannot see themselves is not written to, whatever the tenant can.
     world.strangers.add(ann.account);
     await begun(grant, ann.who, "call-blind", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到", body: "" });
-    expect(await grant.post("call-blind")).toMatchObject({ stage: "failed", why: "no_access" });
+    expect(await grant.post("call-blind", STANDS)).toMatchObject({ stage: "failed", why: "no_access" });
     world.strangers.clear();
     // A name that has come to mean another repository is not written to.
     await begun(grant, ann.who, "call-moved", { repo: PUBLIC, repo_id: 999, private: false, title: "换了", body: "" });
-    expect(await grant.post("call-moved")).toMatchObject({ stage: "failed", why: "moved" });
+    expect(await grant.post("call-moved", STANDS)).toMatchObject({ stage: "failed", why: "moved" });
     expect(world.writes.filter((each) => each.body.title === "换了")).toEqual([]);
     // Kept from when each was put before the person on a card, and never pressed: not sent (see "acting on GitHub as the person who asked, at once").
   });
@@ -1126,18 +1134,18 @@ describe("whose GitHub account it is", () => {
     await begun(grant, ann.who, "call-lost", { repo: PUBLIC, repo_id: 101, private: false, title: "找回", body: "正文" });
     world.dropAnswers = 1;
     world.listingDown = true;
-    expect(await grant.post("call-lost")).toMatchObject({ stage: "lost" });
-    expect(await grant.post("call-lost")).toMatchObject({ stage: "lost" });
+    expect(await grant.post("call-lost", STANDS)).toMatchObject({ stage: "lost" });
+    expect(await grant.post("call-lost", STANDS)).toMatchObject({ stage: "lost" });
     // Nor is it ever said not to have been created, whatever fails afterwards: here, the token cannot be renewed just now.
     await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
       const kept = (await state.storage.get<any>("grant"))!;
       await state.storage.put("grant", { ...kept, grant: { ...kept.grant, expires_at: Date.now() } });
     });
     world.renewalsDown = true;
-    expect(await grant.post("call-lost")).toMatchObject({ stage: "lost" });
+    expect(await grant.post("call-lost", STANDS)).toMatchObject({ stage: "lost" });
     world.renewalsDown = false;
     world.listingDown = false;
-    expect(await grant.post("call-lost")).toMatchObject({ stage: "posted", issue: { url: world.issues.at(-1)!.html_url } });
+    expect(await grant.post("call-lost", STANDS)).toMatchObject({ stage: "posted", issue: { url: world.issues.at(-1)!.html_url } });
     expect(world.writes.filter((each) => each.body.title === "找回")).toHaveLength(1);
   });
 
@@ -3509,23 +3517,23 @@ describe("doing for a person what they asked to have done once some work has bee
     };
     // Let go: posted.
     const wanted = await about("第一条。");
-    expect(await grant.post(wanted.call)).toMatchObject({ stage: "posted" });
+    expect(await grant.post(wanted.call, STANDS)).toMatchObject({ stage: "posted" });
     expect(world.commentWrites).toHaveLength(1);
     // Taken back while it was on its way (the target had been looked at, nothing sent yet): not posted, and that is its end.
     const taken = await about("第二条。");
     await rowsOf(alone.stub, "UPDATE task_then SET withdrawn = 1 WHERE request = ?", taken.request);
     expect(await alone.stub.aboutToSend(taken.call)).toBe("withdrawn");
-    expect(await grant.post(taken.call)).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(await grant.post(taken.call, STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
     // She has said something that has not been read yet. It may be "do not"; it may be a question. Put off, and kept as it was asked.
     const unread = await about("第三条。");
     await rowsOf(alone.stub, "INSERT INTO inbox (source, source_id, kind, session_key, principal, text, data, status, received_at) SELECT source, 'om_not_read_yet', kind, session_key, principal, '等一下', data, 'pending', received_at FROM inbox WHERE kind = 'message' ORDER BY id DESC LIMIT 1");
     expect(await alone.stub.aboutToSend(unread.call)).toBe("held");
-    expect(await grant.post(unread.call)).toBe("held");
+    expect(await grant.post(unread.call, STANDS)).toBe("held");
     expect(await grant.op(unread.call)).toMatchObject({ stage: "asked" });
     expect(world.commentWrites).toHaveLength(1);
     // Her words taken up, and they were not "do not": it goes on, and is sent.
     await rowsOf(alone.stub, "DELETE FROM inbox WHERE source_id = 'om_not_read_yet'");
-    expect(await grant.post(unread.call)).toMatchObject({ stage: "posted" });
+    expect(await grant.post(unread.call, STANDS)).toMatchObject({ stage: "posted" });
     expect(world.commentWrites).toHaveLength(2);
     // A call nothing is kept of here was made for the person's own message, and goes.
     expect(await alone.stub.aboutToSend("call_of_her_own_message")).toBe("go");
@@ -4240,7 +4248,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     describe("the steps of it, by the invariants of their record (review of 655e5ce)", () => {
       const URL_ = "https://github.com/acme/core/pull/500";
       const brainOf = (person: ReturnType<typeof someone>) => scopeName({ tenant: TENANT, kind: "user", id: person.openId });
-      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, brainOf(person), SESSION, true, callId);
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, brainOf(person), SESSION, true, callId, STANDS);
 
       it("takes back, asked again by the same call, the same step it chose, and nothing more (1)", async () => {
         const { ann, work } = await ready();
@@ -4396,7 +4404,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
 
     describe("a step whose outcome is not known yet is settled, by reading only, before anything else on its line (review of 6500fdc)", () => {
       const URL_ = "https://github.com/acme/core/pull/500";
-      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId);
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId, STANDS);
 
       it("an opening taken whose reading back failed is known by its number, and the work goes on with it (1)", async () => {
         const { work } = await ready();
@@ -4464,7 +4472,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
 
     describe("one step at a time on a line, by one state machine (review of b587b0c)", () => {
       const URL_ = "https://github.com/acme/core/pull/500";
-      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId);
+      const undoBy = async (person: ReturnType<typeof someone>, callId: string) => (await person.grant()).undo(URL_, scopeName({ tenant: TENANT, kind: "user", id: person.openId }), SESSION, true, callId, STANDS);
       const rows = async (person: ReturnType<typeof someone>) => runInDurableObject(await person.grant(), async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:" })).entries()].map(([key, each]) => ({ key, ...each })));
       const logOf = async (person: ReturnType<typeof someone>, find: (row: any) => boolean) => (await rows(person)).find(find)?.log;
       /** Time passes for one step: sent long enough ago that it can no longer land. */
@@ -4504,12 +4512,12 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         const { ann, work } = await ready();
         await work.open();
         world.dropPullAnswers = 1;
-        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready")).toMatchObject({ state: "unknown" });
+        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready", STANDS)).toMatchObject({ state: "unknown" });
         expect(world.pulls[0].draft).toBe(false);
         expect((await work.edit(500, { title: "new", body: "text" })).status).toBe(200);
         expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("confirmed");
         const writes = world.pullWrites.length;
-        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready")).toMatchObject({ state: "done", check: "confirmed" });
+        expect(await (await ann.grant()).pullReady(URL_, scopeName({ tenant: TENANT, kind: "user", id: ann.openId }), SESSION, true, "call_ready", STANDS)).toMatchObject({ state: "done", check: "confirmed" });
         // (Asked again, never written again.)
         expect(world.pullWrites).toHaveLength(writes);
       });
@@ -4688,13 +4696,13 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           const { ann, work } = await ready();
           await work.open();
           const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
-          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready")).toMatchObject({ state: "done", check: "confirmed" });
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready", STANDS)).toMatchObject({ state: "done", check: "confirmed" });
           expect((await undoBy(ann, "call_undo_ready")).state).toBe("undone");
           await expire(ann, (row) => row.kind === "pull_ready" || row.kind === "pull_undo");
           expect((await work.edit(500, { title: "C", body: "c" })).status).toBe(200);
           expect(await gone(ann, "call_old_ready")).toBe(true);
           const writes = world.pullWrites.length;
-          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready")).toMatchObject({ state: "done" });
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_old_ready", STANDS)).toMatchObject({ state: "done" });
           expect({ writes: world.pullWrites.length - writes, draft: world.pulls[0].draft }).toEqual({ writes: 0, draft: true });
         });
       });
@@ -4736,13 +4744,13 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           await work.open();
           const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
           pullReadsDown = 1;
-          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toMatchObject({ state: "unknown" });
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down", STANDS)).toMatchObject({ state: "unknown" });
           await expire(ann, (row) => row.kind === "pull_ready");
           // (Other work of the person makes room: the line is not held then.)
           await (await ann.grant()).begin(ann.who, "call_issue_room", { repo: PRIVATE, repo_id: 102, private: true, title: "Separate", body: "x" }, brain);
           expect(await receiptOf(ann, "call_ready_down")).toMatchObject({ answer: { state: "abandoned" } });
           const writes = world.pullWrites.length;
-          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down")).toEqual({ state: "abandoned" });
+          expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_down", STANDS)).toEqual({ state: "abandoned" });
           expect(world.pullWrites).toHaveLength(writes);
           expect(world.pulls[0].draft).toBe(true);
         });
@@ -4777,24 +4785,24 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           const { ann, work } = await ready();
           await work.open();
           pullReadsDown = 1;
-          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap")).toMatchObject({ state: "unknown" });
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS)).toMatchObject({ state: "unknown" });
           await expire(ann, (row) => row.kind === "pull_ready");
           // Gone on with; meanwhile, other work of the same person begins (an issue), and makes room.
           world.duringPullRead = async () => {
             world.duringPullRead = undefined;
             await (await ann.grant()).begin(ann.who, "call_other_work", { repo: PRIVATE, repo_id: 102, private: true, title: "Separate", body: "x" }, brainOf(ann));
           };
-          const answer = await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap");
+          const answer = await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS);
           expect(answer).toMatchObject({ state: "done", check: "confirmed" });
           expect(world.pulls[0].draft).toBe(false);
-          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap")).toEqual(answer);
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS)).toEqual(answer);
         });
 
         it("a step whose record was let go before it was claimed is never sent: it and every asking again say it was never done", async () => {
           const { ann, work } = await ready();
           await work.open();
           pullReadsDown = 1;
-          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toMatchObject({ state: "unknown" });
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim", STANDS)).toMatchObject({ state: "unknown" });
           // Let go just before it would be sent (as cleaning does: settled as never done, and its receipt left).
           world.duringPullRead = async () => {
             world.duringPullRead = undefined;
@@ -4805,8 +4813,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             });
           };
           const writes = world.pullWrites.length;
-          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toEqual({ state: "abandoned" });
-          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim")).toEqual({ state: "abandoned" });
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim", STANDS)).toEqual({ state: "abandoned" });
+          expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_lost_claim", STANDS)).toEqual({ state: "abandoned" });
           expect({ writes: world.pullWrites.length - writes, draft: world.pulls[0].draft }).toEqual({ writes: 0, draft: true });
         });
 
@@ -4817,7 +4825,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             await state.storage.put("receipt:call_elsewhere", { kind: "pull_undo", answer: { state: "undone", kind: "pull_edit" }, brain: "another:conversation", session: "s" });
           });
           // Asked from another conversation (not their own chat): not this one's receipt.
-          expect(await (await ann.grant()).undo(URL_, "t:chat:oc_other", "s2", false, "call_elsewhere")).toMatchObject({ state: "none" });
+          expect(await (await ann.grant()).undo(URL_, "t:chat:oc_other", "s2", false, "call_elsewhere", STANDS)).toMatchObject({ state: "none" });
         });
       });
 
@@ -4832,7 +4840,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             });
             for (let i = 1; i <= 29; i++) expect((await work.edit(500, { title: `Edit ${i}`, body: `Text ${i}` })).status).toBe(200);
             pullReadsDown = 1;
-            expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_planned")).toMatchObject({ state: "unknown" });
+            expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_planned", STANDS)).toMatchObject({ state: "unknown" });
             const counted = async () =>
               runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
                 const rows = [...(await state.storage.list<any>({ prefix: "op:" })).values()];
@@ -4969,6 +4977,88 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect(world.pulls[0].draft).toBe(true);
       expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toMatch(/authorisation is not the one it was opened under|not a pull request opened for this person/);
       void ann;
+    });
+
+    /**
+     * Every tool that writes with the person's own credential (PERSONAL_WRITERS), driven the same way (RFC #257 §4.2,
+     * §4.3, §24.4): the identity rule's answers, in the order the tool asks them (its first check, then the executor's
+     * send boundary). Withdrawn, not confirmable, or kept from before bases were, at its first check or only just
+     * before the send: nothing that changes anything is asked of GitHub, and why is said. Otherwise exactly one write.
+     * A writer added to the list is driven here by itself; its fixture below is what it needs to be asked.
+     */
+    describe("every personal-credential writer, through the same scenarios", () => {
+      type Answer = boolean | "later" | "no basis";
+      const SCENARIOS: { name: string; answers: Answer[]; reason?: RegExp }[] = [
+        { name: "normal", answers: [true] },
+        { name: "withdrawn at its first check", answers: [false], reason: /taken back or changed/ },
+        { name: "not confirmable at its first check", answers: ["later"], reason: /could not be confirmed just now/ },
+        { name: "kept from before bases were", answers: ["no basis"], reason: /kept from before/ },
+        { name: "valid at its first check, withdrawn before the send", answers: [true, false], reason: /taken back or changed/ },
+        { name: "valid at its first check, not confirmable before the send", answers: [true, "later"], reason: /just now/ },
+      ];
+      type Fixture = (ann: ReturnType<typeof someone>, work: Awaited<ReturnType<typeof ready>>["work"], as: (answers: Answer[]) => any) => Promise<Record<string, unknown>>;
+      const FIXTURES: Record<string, Fixture> = {
+        github_create_issue: async () => ({ repo: PUBLIC, title: "每个写入都走同一条路", body: "正文" }),
+        github_comment: async () => (reported(PUBLIC, 7, "评论的目标"), { repo: PUBLIC, number: 7, body: "跟一条评论" }),
+        github_api: async () => (reported(PUBLIC, 5, "加标签的目标"), { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } }),
+        github_request_reviewers: async (ann) => {
+          world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [...world.repos.get(PRIVATE)!.members, ann.account] });
+          world.rpulls.set(`${PRIVATE}#5`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+          world.assignable.add(`${PRIVATE}:bob`);
+          return { repo: PRIVATE, number: 5, reviewers: ["bob"], team_reviewers: [], condition: "none" };
+        },
+        github_undo: async (_ann, _work, as) => {
+          // (Something of theirs to take back first: an issue opened in their name, with nothing in the way.)
+          const made = (await tool("github_create_issue").run(as([true]), { repo: PUBLIC, title: "要撤回的", body: "正文" })) as { url?: string };
+          expect(made.url).toBeTruthy();
+          return { url: made.url };
+        },
+        github_ready_pr: async (_ann, work) => (await work.open(), { url: "https://github.com/acme/core/pull/500" }),
+      };
+      const tool = (name: string) => githubConnector.tools.find((each) => each.name === name)!;
+
+      it("has a fixture for every writer listed, and lists every tool that acts in the asker's name", () => {
+        expect(Object.keys(FIXTURES).sort()).toEqual(PERSONAL_WRITERS.map((each) => each.name).sort());
+        expect(githubConnector.tools.filter((each) => each.asAsker && each.effect === "act").map((each) => each.name).sort()).toEqual(PERSONAL_WRITERS.map((each) => each.name).sort());
+      });
+
+      for (const { name } of PERSONAL_WRITERS) {
+        for (const scenario of SCENARIOS) {
+          it(`${name}: ${scenario.name}`, async () => {
+            const { ann, work } = await ready();
+            let calls = 0;
+            const as = (answers: Answer[]) =>
+              ({
+                env,
+                scope: { tenant: TENANT, kind: "user", id: ann.openId },
+                person: ann.openId,
+                origin: { app_id: CHAT_APP, tenant_key: ORG },
+                said: [{ text: "照我说的做", data: {} }],
+                recent: [],
+                callId: `writer-${crypto.randomUUID()}`,
+                sessionKey: SESSION,
+                run: `run-${crypto.randomUUID()}`,
+                writeTuples: async () => [{ action: "request_reviewers", repo: PRIVATE, prs: [5], condition: "none", people: null, per_pr_max: 2 }],
+                outcome: () => undefined,
+                pin: () => "ok",
+                unsteered: async () => answers[Math.min(calls++, answers.length - 1)],
+              }) as any;
+            const args = await FIXTURES[name]!(ann, work, as);
+            calls = 0;
+            const before = world.mutations.length;
+            const result = (await tool(name).run(as(scenario.answers), args)) as Record<string, unknown>;
+            const sent = world.mutations.slice(before);
+            if (!scenario.reason) {
+              expect(sent, JSON.stringify(result)).toHaveLength(1);
+              // (Both checks were reached: the first, and the one at the send boundary.)
+              expect(calls).toBeGreaterThanOrEqual(2);
+              return;
+            }
+            expect(sent, JSON.stringify(result)).toEqual([]);
+            expect(JSON.stringify(result)).toMatch(scenario.reason);
+          });
+        }
+      }
     });
   });
 
@@ -6014,16 +6104,16 @@ describe("acting on GitHub as the person who asked, at once", () => {
     const grant = await ann.grant();
     await grant.begin(ann.who, "call-moved", { repo: REPO, repo_id: 136, private: false, title: "改名了", body: "" }, "b");
     world.repos.set(REPO, { ...world.repos.get(REPO)!, id: 9_136 });
-    expect(await grant.post("call-moved")).toMatchObject({ stage: "failed", why: "moved" });
+    expect(await grant.post("call-moved", STANDS)).toMatchObject({ stage: "failed", why: "moved" });
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
     await grant.begin(ann.who, "call-unseen", { repo: PRIVATE, repo_id: 102, private: true, title: "看不到了", body: "" }, "b");
     world.strangers.add(ann.account);
-    expect(await grant.post("call-unseen")).toMatchObject({ stage: "failed", why: "no_access" });
+    expect(await grant.post("call-unseen", STANDS)).toMatchObject({ stage: "failed", why: "no_access" });
     world.strangers.delete(ann.account);
     world.repos.set(REPO, { id: 136, private: true, full_name: "gxcsoccer/always-on-agents", members: [ann.account] });
     await grant.begin(ann.who, "call-public", { repo: REPO, repo_id: 136, private: true, title: "公开了", body: "" }, "b");
     world.repos.set(REPO, { ...world.repos.get(REPO)!, private: false });
-    expect(await grant.post("call-public")).toMatchObject({ stage: "failed", why: "audience" });
+    expect(await grant.post("call-public", STANDS)).toMatchObject({ stage: "failed", why: "audience" });
     expect(world.writes.filter((each) => ["改名了", "看不到了", "公开了"].includes(each.body.title))).toEqual([]);
   });
 
@@ -6239,13 +6329,13 @@ describe("acting on GitHub as the person who asked, at once", () => {
       });
     };
     await legacy("call-old", "以前的");
-    expect(await grant.post("call-old")).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(await grant.post("call-old", STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
     await legacy("call-carded", "卡片还在", { state: "shown" });
-    expect(await grant.post("call-carded")).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(await grant.post("call-carded", STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
     await legacy("call-other-account", "换号", { state: "approved", account: 424242 });
-    expect(await grant.post("call-other-account")).toMatchObject({ stage: "failed", why: "changed" });
+    expect(await grant.post("call-other-account", STANDS)).toMatchObject({ stage: "failed", why: "changed" });
     await legacy("call-approved", "批准过", { state: "approved", account: ann.account });
-    expect(await grant.post("call-approved")).toMatchObject({ stage: "posted" });
+    expect(await grant.post("call-approved", STANDS)).toMatchObject({ stage: "posted" });
     expect(created().map((each) => each.body.title)).toEqual(["批准过"]);
   });
 
@@ -6345,7 +6435,7 @@ describe("taking back what was done on GitHub as the person who asked (github_un
     const made = world.issues.find((each) => each.title === "话题里的")!;
     // In the same chat but another conversation of it (a topic is one of its own): not from there.
     const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_undo_topics" });
-    expect(await (await ann.grant()).undo(made.html_url, brain, "another-topic", false)).toMatchObject({ state: "none" });
+    expect(await (await ann.grant()).undo(made.html_url, brain, "another-topic", false, "call_another_topic", STANDS)).toMatchObject({ state: "none" });
     // Another chat: not from there.
     model.replies([undo(made.html_url)], ...done("不行"));
     await ann.at("oc_undo_elsewhere").says("撤回那个 issue");
@@ -6402,7 +6492,7 @@ describe("taking back what was done on GitHub as the person who asked (github_un
       gate.reached = true;
       while (!gate.released) await sleep(5);
     };
-    const sending = grant.post("call-mid-giving");
+    const sending = grant.post("call-mid-giving", STANDS);
     while (!gate.reached) await sleep(5);
     await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
       const kept = (await state.storage.get<any>("grant"))!;
@@ -9555,11 +9645,11 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       const grant = await ann.grant();
       const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_nothing" });
       // Taken back once (bob); asked again under one call, there is nothing left: kept so.
-      await grant.undo(URL_, brain, "chat", false, "undo_first");
-      expect(await grant.undo(URL_, brain, "chat", false, "undo_none")).toMatchObject({ state: "nothing_left" });
+      await grant.undo(URL_, brain, "chat", false, "undo_first", STANDS);
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_none", STANDS)).toMatchObject({ state: "nothing_left" });
       model.replies([requests({ reviewers: ["carol"] })], writesJudged({ prs: [5] }), ...done("好"));
       await group.says(`再给 ${PRIVATE}#5 请 carol review`);
-      expect(await grant.undo(URL_, brain, "chat", false, "undo_none")).toMatchObject({ state: "nothing_left" });
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_none", STANDS)).toMatchObject({ state: "nothing_left" });
       expect(world.rpulls.get(KEY)!.users).toEqual(["carol"]);
     });
 
@@ -9595,7 +9685,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       const brain = scopeName({ tenant: TENANT, kind: "chat", id: "oc_rv_unc_answer" });
       const long = Date.now() - 26 * 3_600_000;
       await runInDurableObject(grant, (_i: unknown, state: DurableObjectState) => state.storage.put("op:undo_unc", { kind: "pull_undo", target_kind: "reviewers", undoes: "op:x", repo: PRIVATE, repo_id: 102, number: 5, private: false, title: "", body: "", pull: { number: 5, url: URL_ }, rv_undo: { removed: { users: ["bob"], teams: [] }, kept: [] }, log: "uncertain", stage: "lost", sent_at: long, created_at: long, deadline: long, generation: 1, account: ann.account, mark: "m", brain, session: "chat", v: 2 }));
-      expect(await grant.undo(URL_, brain, "chat", false, "undo_unc")).toMatchObject({ state: "uncertain" });
+      expect(await grant.undo(URL_, brain, "chat", false, "undo_unc", STANDS)).toMatchObject({ state: "uncertain" });
     });
   });
 
