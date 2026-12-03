@@ -579,18 +579,49 @@ describe("GitHub's API over the proxy", () => {
     expect((await send("https://api.github.com/repos/acme/demo/issues", { method: "POST", body: "{}" })).status).toBe(403);
     expect((await send("https://api.github.com/repos/acme/demo/issues/1/comments", { method: "POST", body: "{}" })).status).toBe(403);
     expect((await send("https://api.github.com/graphql", { method: "POST", body: "{}" })).status).toBe(403);
+    // Said why, and what to do instead (RFC #257 §8.2): writes go back through the agent; GraphQL is read as REST.
+    const labels = await send("https://api.github.com/repos/acme/demo/issues/1/labels", { method: "POST", body: "{\"labels\":[\"bug\"]}" });
+    expect(labels.status).toBe(403);
+    expect(await labels.text()).toContain("say in your report exactly what should be written");
+    expect(await (await send("https://api.github.com/graphql", { method: "POST", body: "{\"query\":\"mutation { addComment(input: {}) { clientMutationId } }\"}" })).text()).toContain("say in your report");
     expect((await send("https://api.github.com/repos/acme/other/issues")).status).toBe(403);
     expect((await send("https://api.github.com/user")).status).toBe(403);
     expect((await send("https://api.github.com:8443/repos/acme/demo/issues")).status).toBe(403);
     expect((await send("http://api.github.com/repos/acme/demo/issues")).status).toBe(403);
     expect((await send("https://api.github.com/repos/acme/demo/compare/main...someone:topic")).status).toBe(403);
     expect(forwarded).toHaveLength(0);
-    expect(await recorded("observe")).toHaveLength(8);
+    expect(await recorded("observe")).toHaveLength(10);
     // A task with no repository reads none.
     const bare = await proxyFor({});
     expect((await bare.send(issues)).status).toBe(403);
     expect((await bare.send(search("bug"))).status).toBe(403);
     expect(forwarded).toHaveLength(0);
+  });
+
+  it("lets one GraphQL query through, only under the task's own installation token (the user's decision of 2026-12-03)", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo" });
+    const query = { query: "query($n: Int!) { repository(owner: \"acme\", name: \"demo\") { issue(number: $n) { title } } }", variables: { n: 1 }, extra: "dropped" };
+    const answer = await send("https://api.github.com/graphql", { method: "POST", headers: { authorization: "token provided-by-worker", "content-type": "application/json" }, body: JSON.stringify(query) });
+    expect(answer.status).toBe(200);
+    const sent = forwarded.at(-1)!;
+    expect(sent.url).toBe("https://api.github.com/graphql");
+    expect(sent.headers.get("authorization")).toBe("Bearer test-read-token");
+    expect(JSON.parse(sent.body)).toEqual({ query: query.query, variables: { n: 1 } });
+    const before = forwarded.length;
+    // Never a mutation, never two operations, never what does not parse.
+    for (const document of ["mutation { addComment(input: {}) { clientMutationId } }", "query A { viewer { login } } query B { viewer { id } }", "query { viewer { login }"]) {
+      expect((await send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: document }) })).status).toBe(403);
+    }
+    expect((await send("https://api.github.com/graphql", { method: "POST", body: "not json" })).status).toBe(400);
+    expect(forwarded.length).toBe(before);
+    // With no installation token of its own (lent none, or a person's): nothing, and never as no one.
+    const none = await proxyFor({ repository: "acme/demo", unlent: true });
+    const refused = await none.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) });
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).toContain("REST API");
+    const personal = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
+    expect((await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
+    expect(forwarded.length).toBe(before);
   });
 
   it("lets nothing through once the task has ended, also when it ends while a credential is asked for", async () => {

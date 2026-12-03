@@ -7,6 +7,7 @@
  * about itself is used to decide whose task a request belongs to.
  */
 import { githubFetch } from "../../connectors/github-call";
+import { classify, classifyGraphql } from "../../connectors/github-policy";
 import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -226,8 +227,16 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       const answer = await this.#task.pullRequest(pull.repo, pull.number === undefined ? { act: "open" } : { act: "edit", number: pull.number }, asked);
       return json(answer.body, answer.status);
     }
+    // Anything else that writes is not made from here (RFC #257 §8.2): every write goes through the agent's own executor,
+    // in the person's name, with its receipt and its undo. Said so, with what to do instead.
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      if (url.pathname === "/graphql" && request.method === "POST") return this.#graphql(request, url);
+      return this.#refuse(request, url, WRITES_ELSEWHERE);
+    }
     const api = classifyApi(url, request.method);
-    if (!api) return this.#refuse(request, url, "only reading the repositories this task was given is allowed on api.github.com");
+    // (And by the one policy too: a read, as it classifies it. Nothing it cannot place goes out.)
+    const policy = classify(request.method, url.pathname);
+    if (!api || !policy.ok || policy.op.tier !== "read") return this.#refuse(request, url, "only reading the repositories this task was given is allowed on api.github.com");
     // Which of the repositories it was given: the one the path names; for a search, the one its query names with repo:
     // (or the first). Each is read with its own credential.
     const given = await this.#task.repositories();
@@ -258,6 +267,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // Read with the credential that is allowed nothing, which the task has no right to: where
     // that is turned away, what the task is told is what a stranger would be.
     let optional = false;
+    let lentToPerson = false;
     try {
       // What anyone may read of a public repository (its issues and pull requests, and the search
       // of them) is read with a credential also where the task is lent none by right: one that is
@@ -278,7 +288,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
       // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
       // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
-      if (!open && (await this.#task.lentToPerson(own))) return (await note(403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
+      lentToPerson = await this.#task.lentToPerson(own);
+      if (!open && lentToPerson) return (await note(403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
       const lent = await this.#task.githubReadToken(own);
       // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
       if (lent === false) return (await note(403, {}), this.#refuse(request, url, "what this task read this repository with is no longer lent to it"));
@@ -304,7 +315,9 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     let answer: Response;
     try {
       // Manual: a redirect is not followed on the guest's behalf.
-      answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox" });
+      // (Which kind of credential went, for the log: a person's lent one, the tenant's installation's, or none.)
+      const credential = !token ? ("anonymous" as const) : lentToPerson ? ("personal" as const) : ("installation" as const);
+      answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox", credential });
       // Turned away as the installation (not there for it, not allowed it): asked again as a
       // stranger, and that answer is the one given. How GitHub turns an installation away says
       // things a stranger is not told (that something not public is there). Being told to slow
@@ -324,7 +337,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
           // From here on it is a stranger's read, and what comes back is passed on as one.
           optional = false;
           headers.delete("authorization");
-          answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox" });
+          answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox", credential: "anonymous" });
         }
       }
     } catch {
@@ -412,6 +425,53 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    * collected by this request: an identical push sent in parallel, or later, has to be asked for
    * separately. If this request gives up, its question is withdrawn so no answer is left behind.
    */
+  /**
+   * A GraphQL query, as `gh` makes them (RFC #257 §8.2, the user's decision of 2026-12-03): a query only, never a
+   * mutation; only under this task's own installation token, which GitHub narrowed to the one repository it was
+   * started on (so no other private repository can be read); never under a person's lent authorisation, and never as
+   * no one. What it reads of public repositories elsewhere is the risk that decision accepted.
+   */
+  async #graphql(request: Request, url: URL): Promise<Response> {
+    const raw = await readBounded(request, MAX_GRAPHQL_BYTES);
+    if (!raw) return this.#refuse(request, url, "that GraphQL request is too large");
+    let asked: { query?: unknown; variables?: unknown; operationName?: unknown };
+    try {
+      asked = JSON.parse(new TextDecoder().decode(raw));
+    } catch {
+      return json({ message: "the request is not JSON" }, 400);
+    }
+    if (!asked || typeof asked !== "object" || Array.isArray(asked)) return json({ message: "the request is not a JSON object" }, 400);
+    const found = classifyGraphql(asked.query);
+    if (!found.ok || found.op.tier !== "read") return this.#refuse(request, url, found.ok ? WRITES_ELSEWHERE : `that GraphQL request is not one query this sandbox can let through (${found.why}); nothing was sent`);
+    if (asked.variables !== undefined && asked.variables !== null && (typeof asked.variables !== "object" || Array.isArray(asked.variables))) return json({ message: "variables must be an object" }, 400);
+    if (asked.operationName !== undefined && asked.operationName !== null && typeof asked.operationName !== "string") return json({ message: "operationName must be a string" }, 400);
+    // Under the installation's token for the repository the task was started on, and only where that is the tenant's
+    // by right: a person's lent one, or none at all, reads nothing here.
+    const repo = (await this.#task.repositories())[0];
+    let token: string | false | undefined;
+    try {
+      token = repo && !(await this.#task.lentToPerson(repo)) ? await this.#task.githubReadToken(repo) : undefined;
+    } catch {
+      return new Response("a credential to read GitHub with could not be had just now; nothing was read\n", { status: 502 });
+    }
+    if (!token) return this.#refuse(request, url, GRAPHQL_HERE);
+    if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
+    const headers = new Headers({ "content-type": "application/json", "user-agent": "always-on-agent", authorization: `Bearer ${token}` });
+    for (const name of ["accept", "x-github-api-version"]) {
+      const value = request.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    // (Only what a query is: the document, its variables and which operation. Nothing else the guest sent goes out.)
+    const body = JSON.stringify({ query: asked.query, ...(asked.variables ? { variables: asked.variables } : {}), ...(asked.operationName ? { operationName: asked.operationName } : {}) });
+    let answer: Response;
+    try {
+      answer = await githubFetch(url, { method: "POST", headers, body, redirect: "manual" }, { entry: "sandbox", credential: "installation" });
+    } catch {
+      return new Response("GitHub could not be reached just now; nothing was read\n", { status: 502 });
+    }
+    return passed(answer, await answer.arrayBuffer());
+  }
+
   async #authorize(repo: string, refs: RefUpdate[]): Promise<{ state: "allow" | "deny" | "timeout"; reason: string }> {
     const requestId = crypto.randomUUID();
     const deadline = Date.now() + HOLD_MS;
@@ -432,6 +492,14 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     return new Response(`${message}\n`, { status: 403 });
   }
 }
+
+/** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */
+export const WRITES_ELSEWHERE =
+  "nothing is written to GitHub from this sandbox (no comment, label, issue, review or merge): say in your report exactly what should be written, and where, and the agent that handed you this work makes it in the person's name. Pushing your branch with git, and the draft pull request of this work, are the exceptions";
+/** Why a GraphQL query is not sent for this task: only its own installation's token reads with GraphQL. */
+export const GRAPHQL_HERE =
+  "GitHub's GraphQL API is not available for this task (it reads with GraphQL only under the organisation's own installation for the repository it was started on); read with the REST API instead (GET https://api.github.com/repos/<owner>/<name>/..., or gh api repos/<owner>/<name>/...)";
+const MAX_GRAPHQL_BYTES = 256 * 1024;
 
 /** GitHub gives no more than this many results of one search, however many it found: past that, reading every page it gives is not reading them all. */
 const SEARCH_GIVES_AT_MOST = 1_000;

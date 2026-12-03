@@ -29,6 +29,7 @@ describe("operations, by effect and not by path (§4.1)", () => {
     ["DELETE", "/repos/acme/core/issues/comments/9", undefined, "comment.delete", "high"],
     ["POST", "/repos/acme/core/pulls", { title: "x", head: "h", base: "main", draft: true }, "pull.create_draft", "low"],
     ["HEAD", "/repos/acme/core/contents/secret/file.txt", undefined, "repo.read", "read"],
+    ["HEAD", "/search/issues?q=x", undefined, "search", "read"],
     ["GET", "/repositories/42/issues/5", undefined, "repo.read", "read"],
     ["GET", "/search/repositories?q=x", undefined, "search", "read"],
     ["POST", "/app/installations/3/access_tokens", {}, "app.token", "app"],
