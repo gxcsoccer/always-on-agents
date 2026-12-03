@@ -3643,6 +3643,63 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(await rowsOf(alone.stub, "SELECT sending FROM request_acts WHERE request = ?", second)).toEqual([{ sending: 0 }]);
   });
 
+  it("asks the executor, not its own provisional mark, whether what follows work was let go: a go whose reply was lost can still be taken back, a claim whose reply was lost cannot (RFC #257 §4.3)", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    reported(PUBLIC, 7, "提醒的时区不对");
+    const grant = await ann.grant();
+    const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+    const about = async (text: string) => {
+      const [id] = await asks(alone, looks(BOTH));
+      const request = (await rowsOf(alone.stub, "SELECT request FROM task_then WHERE task_id = ?", id))[0].request as string;
+      await begun(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      await rowsOf(alone.stub, "INSERT INTO request_acts (request, tool, digest, at) VALUES (?, 'github_comment', 'd', 1)", request);
+      return { id, request, call: `then:${request}` };
+    };
+    /** The Brain answering, but the answer of one method never coming back to the executor. */
+    const losing = (method: string) => {
+      const real = (env as any).BRAIN.getByName.bind((env as any).BRAIN);
+      return vi.spyOn((env as any).BRAIN, "getByName").mockImplementation((name: unknown) => {
+        const target = real(name);
+        return new Proxy(target, { get: (t, key) => (key === method ? async (...args: unknown[]) => { await (t as any)[key](...args); throw new Error("the answer was lost"); } : (t as any)[key]) });
+      });
+    };
+    const act = async (request: string) => (await rowsOf(alone.stub, "SELECT sending, result FROM request_acts WHERE request = ?", request))[0];
+    // The go persisted, its answer lost: nothing claimed, nothing sent; here, let go only provisionally.
+    const first = await about("回复丢了。");
+    let spy = losing("aboutToSend");
+    try {
+      expect(await grant.post(first.call, STANDS)).toBe("not_yet");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await act(first.request)).toEqual({ sending: 1, result: null });
+    expect(await grant.op(first.call)).toMatchObject({ stage: "asked" });
+    // Taken back: the executor is asked about that attempt; never claimed, it is given up there for good, and taking it back succeeds.
+    model.replies([call("cancel_work", { work_id: first.id, only_what_follows: true })], ...done("好，不发了"));
+    await alone.says("先别发评论");
+    expect(toolOutputs()[0]).toMatchObject({ ok: true });
+    expect(toolOutputs()[0].too_late).toBeUndefined();
+    expect(await act(first.request)).toEqual({ sending: 0, result: null });
+    expect(world.commentWrites).toHaveLength(0);
+    // Asked to go on after all, it is not sent.
+    expect(await grant.post(first.call, STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(world.commentWrites).toHaveLength(0);
+    // Claimed and sent, the word of the claim lost: taking it back is too late, as it is.
+    const second = await about("认领的回复丢了。");
+    spy = losing("sendClaimed");
+    try {
+      expect(await grant.post(second.call, STANDS)).toMatchObject({ stage: "posted" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(world.commentWrites).toHaveLength(1);
+    model.replies([call("cancel_work", { work_id: second.id, only_what_follows: true })], ...done("已经发出去了"));
+    await alone.says("这个也先别发");
+    expect(toolOutputs()[0]).toMatchObject({ ok: true, too_late: true });
+    expect(await act(second.request)).toMatchObject({ sending: 1 });
+  });
+
   it("says how the one thing ended to a later result of the same request, where it waited for the person and has had its end since", async () => {
     const ann = someone();
     const alone = ann.at();
@@ -4891,7 +4948,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           });
         const brainOf = (person: ReturnType<typeof someone>) => scopeName({ tenant: TENANT, kind: "user", id: person.openId });
 
-        it("a step gone on with while other work makes room: its line is held, so it is kept, sent, and said as it was done", async () => {
+        it("a step gone on with while other work makes room: its line is held, so it is kept, and said as it came to: its time up, never sent, but late (RFC #257 §4.3: every claim keeps its deadline)", async () => {
           const { ann, work } = await ready();
           await work.open();
           pullReadsDown = 1;
@@ -4902,9 +4959,12 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             world.duringPullRead = undefined;
             await (await ann.grant()).begin(ann.who, "call_other_work", { repo: PRIVATE, repo_id: 102, private: true, title: "Separate", body: "x" }, brainOf(ann));
           };
+          const writes = world.mutations.length;
           const answer = await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS);
-          expect(answer).toMatchObject({ state: "done", check: "confirmed" });
-          expect(world.pulls[0].draft).toBe(false);
+          expect(answer).toEqual({ state: "failed" });
+          expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("refused");
+          expect(world.mutations.length).toBe(writes);
+          expect(world.pulls[0].draft).toBe(true);
           expect(await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS)).toEqual(answer);
         });
 
@@ -10170,6 +10230,27 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(result).toMatchObject({ done: true, added: ["p2"] });
     expect(result.note).toContain("p1");
     expect(result.added).not.toContain("p1");
+  });
+
+  it("does not claim a change of labels whose time ran out while it was being read: recorded late, nothing sent (RFC #257 §4.3: every claim keeps its deadline)", async () => {
+    const { ann } = await person();
+    const grant = await ann.grant();
+    // Everything read for it; then, at its last check, its time runs out (its record's deadline passes) before the claim.
+    let checks = 0;
+    const unsteered = async () => {
+      if (++checks === 2) {
+        await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+          const each = await state.storage.get<any>("op:labels-late");
+          await state.storage.put("op:labels-late", { ...each, deadline: 1 });
+        });
+      }
+      return true;
+    };
+    const result = (await githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: `${PUBLIC}#5`, data: {} }], recent: [], callId: "labels-late", sessionKey: "s1", outcome: vi.fn(), unsteered } as any, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(checks).toBe(2);
+    expect(world.editWrites).toEqual([]);
+    expect(result.done).not.toBe(true);
+    expect(await grant.op("labels-late")).toMatchObject({ log: "refused", ended: "failed", why: "late" });
   });
 
   it("takes back one name at a time, each only once everything read for it is done and its last check stands: withdrawn while the second is prepared, the first stays taken back and the second is not sent (RFC #257 §4.3)", async () => {

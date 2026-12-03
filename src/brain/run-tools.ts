@@ -50,6 +50,8 @@ export interface RunToolsHost {
   readonly env: Env;
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
   settleHolders(): Promise<void>;
+  /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
+  settleSending(request: string): Promise<"settled" | "unknown">;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
   /** The one person this run acts for, decided from what is stored. */
@@ -1317,6 +1319,9 @@ export class RunTools {
         const work = await this.#work(run, session.session_key, workId);
         if (onlyWhatFollows) {
           if (!work.task) throw new Error("only what was to follow a task can be taken back by itself");
+          // Whether it was already let go is the executor's to say, where only a provisional word of it is here (RFC #257 §4.3).
+          const following = this.#s.rows<{ request: string }>("SELECT request FROM task_then WHERE task_id = ?", workId)[0];
+          if (following && (await this.#b.settleSending(following.request)) === "unknown") return { error: "whether what was to follow this work was already sent on its way could not be found out just now; nothing was taken back. Ask again in a little while" };
           const taken = this.#b.tasks.withdrawThen(run, session.session_key, workId);
           if (!taken) return { ok: true, work_id: workId, note: "Nothing was to be done in the person's name after this work. It goes on as it was." };
           // What of it was already asked for and waits (for them to authorise, say) is called off with it.
@@ -1331,6 +1336,8 @@ export class RunTools {
           // had ended already and what follows only waits for the person. (Theirs to take back
           // alone; from anyone else the work is stopped and that is left as it was.)
           try {
+            const following = this.#s.rows<{ request: string }>("SELECT request FROM task_then WHERE task_id = ?", workId)[0];
+            if (following) await this.#b.settleSending(following.request);
             const taken = this.#b.tasks.withdrawThen(run, session.session_key, workId);
             if (taken) this.#callOffThen(taken.request);
           } catch {

@@ -60,6 +60,10 @@ const RETAIN_ITEMS_PER_SESSION = 200;
 
 
 
+/** What follows work let go to be sent under an executor's attempt, not confirmed claimed yet: by its request (see BrainAgent.settleSending). */
+const SEND_ATTEMPT = "send_attempt:";
+
+
 export class BrainAgent extends DurableObject<Env> {
   /** The database, shared with every part of this Brain. */
   readonly #store: BrainStore;
@@ -189,6 +193,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
+      settleSending: (request) => this.settleSending(request),
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
@@ -773,7 +778,7 @@ export class BrainAgent extends DurableObject<Env> {
    * so that the sending and the taking back are decided by one record, here. A call nothing is
    * kept of was made in the run of the person's own message, and goes.
    */
-  async aboutToSend(call: string): Promise<"go" | "held" | "withdrawn"> {
+  async aboutToSend(call: string, attempt?: { attempt: string; grant: string }): Promise<"go" | "held" | "withdrawn"> {
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
     // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)
@@ -792,8 +797,12 @@ export class BrainAgent extends DurableObject<Env> {
     const of = this.#store.rows<{ session_key: string; requested_by: string | null; withdrawn: number }>("SELECT t.session_key, t.requested_by, n.withdrawn FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.request = ?", request);
     if (of.length === 0 || of.some((each) => each.withdrawn !== 0)) return "withdrawn";
     if (of.some((each) => each.requested_by !== null && unheard(this.#store, each.session_key, each.requested_by))) return "held";
-    // (No waiting between the looking and this: one step.)
-    this.#store.sql.exec("UPDATE request_acts SET sending = 1 WHERE request = ?", request);
+    // (No waiting between the looking and this: one step.) Under an executor's attempt, provisionally: until the executor
+    // says that attempt was claimed, whoever reads this asks it (see settleSending); it alone knows.
+    this.#store.transaction(() => {
+      this.#store.sql.exec("UPDATE request_acts SET sending = 1 WHERE request = ?", request);
+      if (attempt) this.#store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `${SEND_ATTEMPT}${request}`, JSON.stringify(attempt));
+    });
     return "go";
   }
 
@@ -802,9 +811,46 @@ export class BrainAgent extends DurableObject<Env> {
    * claimed meanwhile, or its giving changed). What follows work is given back as not being sent, so that it stands as
    * the executor's record does: still to be taken back, or ended by what that call comes to.
    */
-  sendDeclined(call: string): void {
+  sendDeclined(call: string, attempt: string): void {
     if (!call.startsWith("then:")) return;
-    this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", call.slice("then:".length));
+    const request = call.slice("then:".length);
+    // (Only the attempt it was given for: a later one's go is its own.)
+    if (this.#provisional(request)?.attempt !== attempt) return;
+    this.#store.transaction(() => {
+      this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
+      this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+    });
+  }
+
+  /** The executor claimed the attempt this "go" was given for: its being sent is final now (never given back). */
+  sendClaimed(call: string, attempt: string): void {
+    if (!call.startsWith("then:")) return;
+    const request = call.slice("then:".length);
+    if (this.#provisional(request)?.attempt === attempt) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+  }
+
+  #provisional(request: string): { attempt: string; grant: string } | undefined {
+    const kept = this.#store.meta(`${SEND_ATTEMPT}${request}`);
+    return kept ? (JSON.parse(kept) as { attempt: string; grant: string }) : undefined;
+  }
+
+  /**
+   * Where what follows work was let go to be sent only provisionally (its executor's word of the claim not come back):
+   * the executor is asked about that attempt, and that is final either way. Claimed there: sent, or may have been; it
+   * stays let go. Not: given up there for good (it can never be claimed after), and here it is not being sent. "unknown":
+   * the executor could not be asked just now; nothing is changed.
+   */
+  async settleSending(request: string): Promise<"settled" | "unknown"> {
+    const kept = this.#provisional(request);
+    if (!kept) return "settled";
+    const answer = await this.env.GITHUB_GRANTS.getByName(kept.grant).attempt(kept.attempt).catch(() => "unknown" as const);
+    if (answer === "unknown") return "unknown";
+    if (this.#provisional(request)?.attempt !== kept.attempt) return "settled";
+    this.#store.transaction(() => {
+      if (answer === "given_up") this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
+      this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+    });
+    return "settled";
   }
 
   /**

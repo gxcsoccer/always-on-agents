@@ -134,6 +134,9 @@ export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left"
  */
 export type Recheck = () => Promise<"yes" | "no" | "later">;
 
+/** An attempt at a step the Brain gave its "go" to, by its id: claimed here (when), or given up (see GithubGrant.attempt). */
+const ATTEMPT = "attempt:";
+
 /**
  * Claims a planned step inside the claim's transaction (see #claimAndSend): only one still planned (not let go, ended
  * or claimed meanwhile) becomes maybe_sent, with the time of the claim; with the wake-up that settles it, where it is to have one.
@@ -785,7 +788,7 @@ export class GithubGrant extends DurableObject<Env> {
       return now !== undefined && now.stage === "posted" && !now.undone;
     };
     // (Its authorisation not the one it was made under any more, said as that; anything else that stopped it, as itself.)
-    const notTaken = (not: "not_yet" | "withdrawn" | "changed" | "held" | "claimed"): UndoAnswer["state"] => (not === "not_yet" ? "not_yet" : not === "withdrawn" ? "withdrawn" : not === "changed" ? "changed" : "unknown");
+    const notTaken = (not: "not_yet" | "withdrawn" | "changed" | "held" | "late" | "claimed"): UndoAnswer["state"] => (not === "not_yet" ? "not_yet" : not === "withdrawn" ? "withdrawn" : not === "changed" ? "changed" : "unknown");
     try {
       // The repository is still the one, and they can still see it.
       const seen = await github(held.token, `/repos/${op.repo}`);
@@ -806,7 +809,7 @@ export class GithubGrant extends DurableObject<Env> {
         if (!it) return { state: at.status === 403 ? "no_access" : "failed", op };
         if (!ours(it.body, it.user?.id)) return { state: "none", op };
         if (!(await stands())) return { state: "changed", op };
-        const out = await this.#claimAndSend({ recheck, of: given, brain: null, claim: stillOurs }, () => github(held.token, `/repos/${op.repo}/issues/comments/${op.comment!.id}`, { method: "DELETE" }));
+        const out = await this.#claimAndSend({ recheck, of: given, deadline: { none: "taking back what was made is not bound by the time it had to be made in" }, brain: null, claim: stillOurs }, () => github(held.token, `/repos/${op.repo}/issues/comments/${op.comment!.id}`, { method: "DELETE" }));
         if ("not" in out) return { state: notTaken(out.not), op };
         const gone = out.sent;
         if (gone.status === 401) return await this.#refused(held.version), { state: "changed", op };
@@ -822,7 +825,7 @@ export class GithubGrant extends DurableObject<Env> {
       if (it.html_url !== op.issue.url || !ours(it.body, it.user?.id)) return { state: "none", op };
       if (it.state === "closed") return (await stands()) ? done("already") : { state: "changed", op };
       if (!(await stands())) return { state: "changed", op };
-      const out = await this.#claimAndSend({ recheck, of: given, brain: null, claim: stillOurs }, () => github(held.token, `/repos/${op.repo}/issues/${op.issue!.number}`, { method: "PATCH", body: JSON.stringify({ state: "closed", state_reason: "not_planned" }) }));
+      const out = await this.#claimAndSend({ recheck, of: given, deadline: { none: "taking back what was made is not bound by the time it had to be made in" }, brain: null, claim: stillOurs }, () => github(held.token, `/repos/${op.repo}/issues/${op.issue!.number}`, { method: "PATCH", body: JSON.stringify({ state: "closed", state_reason: "not_planned" }) }));
       if ("not" in out) return { state: notTaken(out.not), op };
       const closed = out.sent;
       if (closed.status === 401) return await this.#refused(held.version), { state: "changed", op };
@@ -1216,7 +1219,7 @@ export class GithubGrant extends DurableObject<Env> {
       const rv = (await txn.get<Op>(key))?.rv;
       return rv !== undefined && claimPlanned(txn, key, at, { rv: { ...rv, pending: true } }, true);
     };
-    const out = await this.#claimAndSend({ recheck, of, brain: null, claim }, () => sendReviewers(acting.token, op.repo, op.number!, "POST", targets));
+    const out = await this.#claimAndSend({ recheck, of, deadline: { of: key }, brain: null, claim }, () => sendReviewers(acting.token, op.repo, op.number!, "POST", targets));
     if ("not" in out) {
       if (out.not === "not_yet") return { state: "not_yet" };
       if (out.not === "withdrawn" || out.not === "changed") return this.#endReviewers(key, out.not);
@@ -1389,7 +1392,7 @@ export class GithubGrant extends DurableObject<Env> {
     // Last, just before it is sent (§2 I3b, RFC #257 §4.3): the request, the giving, then claimed and sent.
     // (Settled by this object's own wake-up, whatever becomes of the sending: set in the same step.)
     const claim = (txn: DurableObjectTransaction, at: number) => claimPlanned(txn, key, at, {}, true);
-    const out = await this.#claimAndSend({ recheck, of, brain: null, claim }, () => sendReviewers(acting.token, step.repo, step.number!, "DELETE", remove));
+    const out = await this.#claimAndSend({ recheck, of, deadline: { of: key }, brain: null, claim }, () => sendReviewers(acting.token, step.repo, step.number!, "DELETE", remove));
     if ("not" in out) {
       if (out.not === "not_yet") return { state: "not_yet" };
       if (out.not === "withdrawn" || out.not === "changed") return await this.#end(key, out.not), this.#undoAnswerOf(key);
@@ -1532,7 +1535,7 @@ export class GithubGrant extends DurableObject<Env> {
     // for there) still wanted, what the person has said since heard first; then claimed, at once: planned → maybe_sent,
     // with the wake-up that settles it, in one step. Never sent twice.
     const claim = (txn: DurableObjectTransaction, at: number) => claimPlanned(txn, key, at, { account: of.account, mark: of.mark }, true);
-    const out = await this.#claimAndSend({ recheck, of, brain: op.brain ? { name: op.brain, call: key.slice("op:".length) } : null, claim }, () =>
+    const out = await this.#claimAndSend({ recheck, of, deadline: { of: key }, brain: op.brain ? { name: op.brain, call: key.slice("op:".length) } : null, claim }, () =>
       // (No answer, undefined: it may have been taken.)
       github(held.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) }).catch(() => undefined),
     );
@@ -1769,7 +1772,7 @@ export class GithubGrant extends DurableObject<Env> {
         if (set === null || set > wake) await txn.setAlarm(wake);
         return true;
       };
-      const out = await this.#claimAndSend({ recheck, of, brain: null, claim }, () =>
+      const out = await this.#claimAndSend({ recheck, of, deadline: { none: "a taking back is kept across askings, each asking its own" }, brain: null, claim }, () =>
         // (No answer: undefined.)
         github(acting.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) }).catch(() => undefined),
       );
@@ -1981,9 +1984,9 @@ export class GithubGrant extends DurableObject<Env> {
     // Claimed by this call, at once (one transaction): planned → maybe_sent, or nothing. Let go meanwhile (settled as
     // never done), or moved on by anything else: never sent.
     const claim = (txn: DurableObjectTransaction, at: number) => claimPlanned(txn, key, at);
-    const out = await this.#claimAndSend({ recheck, of, brain: null, claim }, send);
+    const out = await this.#claimAndSend({ recheck, of, deadline: { of: key }, brain: null, claim }, send);
     // (Not confirmable just now: left planned, nothing claimed; the same call asked again goes on from there.)
-    if ("not" in out) return out.not === "not_yet" ? "not_yet" : out.not === "claimed" || out.not === "held" ? undefined : void (await this.#end(key, out.not));
+    if ("not" in out) return out.not === "not_yet" ? "not_yet" : out.not === "claimed" || out.not === "held" || out.not === "late" ? undefined : void (await this.#end(key, out.not));
     const wrote = out.sent;
     if (wrote.state === "refused") return void (await this.#advance(key, { log: "refused", ended: "refused", why: wrote.why, ...(wrote.detail ? { detail: wrote.detail } : {}) }));
     if (wrote.state === "unauthorised" || wrote.state === "no_access" || wrote.state === "failed") return void (await this.#advance(key, { log: "refused", ended: wrote.state === "unauthorised" ? "changed" : wrote.state }));
@@ -2109,42 +2112,97 @@ export class GithubGrant extends DurableObject<Env> {
    *   the lend);
    * - `of`: the giving it is to be sent under (generation, mark, account): checked with the token now, and read again,
    *   durably, inside the claim;
-   * - `brain`: the Brain's last word, where the step was asked for there (null where it was not): it marks its own
-   *   request as being sent only on "go", in that step; a claim then declined here gives that back (`sendDeclined`);
+   * - `deadline`: the record whose time limit binds the claim (`{ of: key }`: past it, not claimed, and recorded late),
+   *   or why none does (`{ none: why }`);
+   * - `brain`: the Brain's last word, where the step was asked for there (null where it was not). It is asked under an
+   *   attempt of this object's own: its "go" marks its request as being sent only provisionally, for that attempt, until
+   *   this object says the attempt was claimed. This object is what says: an attempt asked about here (`attempt`) is
+   *   answered by its record, and one not claimed by then never can be;
    * - `claim`: run inside the one transaction, after every wait, with the time of the claim: it reads the step as it
-   *   stands now (a withdrawal or an end that came first stays so; a deadline passed is not claimed) and writes it as
-   *   being sent, with that time (the only time a recovery goes by). False: not claimed.
+   *   stands now (a withdrawal or an end that came first stays so) and writes it as being sent, with that time (the only
+   *   time a recovery goes by). False: not claimed.
    *
    * Not sent: "not_yet" (it could not be confirmed just now that the request stands, or the Brain could not be asked:
-   * nothing claimed, the step left as it was); "withdrawn" (the request no longer stands: final); "changed" (not the
-   * giving it was to go under any more); "held" (the person said something not taken up yet); "claimed" (not claimed:
-   * the step as it stands now says why).
+   * nothing claimed, the step left as it was); "withdrawn" (the request no longer stands, or the attempt was given up
+   * from the Brain's side first: final); "changed" (not the giving it was to go under any more); "held" (the person said
+   * something not taken up yet); "late" (its time was up: recorded so); "claimed" (not claimed: the step as it stands
+   * now says why).
    */
-  async #claimAndSend<T>(step: { recheck: Recheck | "work"; of: { generation: number; mark: string; account: number }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<T>): Promise<{ sent: T; at: number } | { not: "not_yet" | "withdrawn" | "changed" | "held" | "claimed" }> {
+  async #claimAndSend<T>(
+    step: { recheck: Recheck | "work"; of: { generation: number; mark: string; account: number }; deadline: { of: string } | { none: string }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> },
+    send: () => Promise<T>,
+  ): Promise<{ sent: T; at: number } | { not: "not_yet" | "withdrawn" | "changed" | "held" | "late" | "claimed" }> {
     if (step.recheck !== "work") {
       const still = await step.recheck().catch(() => "later" as const);
       if (still === "later") return { not: "not_yet" };
       if (still === "no") return { not: "withdrawn" };
     }
     if (!(await this.#stillActing(step.of))) return { not: "changed" };
+    const attempt = crypto.randomUUID();
     if (step.brain) {
-      const say = await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call).catch(() => "unreachable" as const);
+      const self = await this.#load();
+      const say = self ? await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call, { attempt, grant: await grantName(self.who) }).catch(() => "unreachable" as const) : "unreachable";
       if (say === "unreachable") return { not: "not_yet" };
       if (say === "withdrawn") return { not: "withdrawn" };
       if (say === "held") return { not: "held" };
     }
-    // The claim: the giving read again, durably, and the step as it stands now, in one transaction after every wait.
-    const claimed = await this.ctx.storage.transaction(async (txn): Promise<number | "changed" | false> => {
+    // The claim: the giving read again, durably, the attempt not given up meanwhile, the time limit, and the step as it
+    // stands now, in one transaction after every wait; the attempt's claim written with it.
+    const claimed = await this.ctx.storage.transaction(async (txn): Promise<number | "changed" | "withdrawn" | "late" | false> => {
       if (!this.#stands(await txn.get<Stored>("grant"), step.of)) return "changed";
+      if (step.brain && (await txn.get<{ given_up?: number }>(`${ATTEMPT}${attempt}`))?.given_up !== undefined) return "withdrawn";
       const at = Date.now();
-      return (await step.claim(txn, at)) ? at : false;
+      if ("of" in step.deadline) {
+        const record = await txn.get<Op>(step.deadline.of);
+        if (record && at >= record.deadline) return "late";
+      }
+      if (!(await step.claim(txn, at))) return false;
+      if (step.brain) await txn.put(`${ATTEMPT}${attempt}`, { claimed: at });
+      return at;
     });
     if (typeof claimed !== "number") {
-      // (The Brain's request marked as being sent, and nothing sent: given back, to stand as it does here.)
-      if (step.brain) await this.env.BRAIN.getByName(step.brain.name).sendDeclined(step.brain.call).catch(() => undefined);
-      return { not: claimed === "changed" ? "changed" : "claimed" };
+      // (The Brain's request marked as being sent for this attempt, and nothing sent: given back. Should that word be
+      // lost, the attempt's record here says it was never claimed, to whoever asks.)
+      if (step.brain) await this.env.BRAIN.getByName(step.brain.name).sendDeclined(step.brain.call, attempt).catch(() => undefined);
+      // (Its time up: recorded as late, as it always was.)
+      if (claimed === "late" && "of" in step.deadline) await this.#late(step.deadline.of);
+      return { not: claimed === false ? "claimed" : claimed };
+    }
+    // (The attempt claimed: the Brain's mark made final. Lost, it is final anyway once asked: the record here says claimed.)
+    if (step.brain) {
+      await this.env.BRAIN.getByName(step.brain.name).sendClaimed(step.brain.call, attempt).catch(() => undefined);
+      await this.#pruneAttempts();
     }
     return { sent: await send(), at: claimed };
+  }
+
+  /** A step whose time was up before it was claimed: recorded as late, by its own kind of record. */
+  async #late(key: string): Promise<void> {
+    const now = await this.ctx.storage.get<Op>(key);
+    if (!now) return;
+    if (now.log !== undefined) return void (await this.#advance(key, { log: "refused", ended: "failed", why: "late" }));
+    if (now.stage !== "posted" && now.stage !== "failed") await this.ctx.storage.put(key, { ...now, stage: "failed", why: "late" } satisfies Op);
+  }
+
+  /**
+   * Asked by the Brain about an attempt it gave its "go" to (RFC #257 §4.3): "claimed" where it was claimed here (then it
+   * may have been sent: too late to take back); otherwise "given_up", written down so that it can never be claimed after.
+   */
+  async attempt(attempt: string): Promise<"claimed" | "given_up"> {
+    return this.ctx.storage.transaction(async (txn) => {
+      const kept = await txn.get<{ claimed?: number; given_up?: number }>(`${ATTEMPT}${attempt}`);
+      if (kept?.claimed !== undefined) return "claimed";
+      await txn.put(`${ATTEMPT}${attempt}`, { given_up: Date.now() });
+      return "given_up";
+    });
+  }
+
+  /** Attempts long past (a week): nothing asks about them any more. */
+  async #pruneAttempts(): Promise<void> {
+    const before = Date.now() - 7 * 24 * 60 * 60_000;
+    for (const [key, kept] of await this.ctx.storage.list<{ claimed?: number; given_up?: number }>({ prefix: ATTEMPT, limit: 200 })) {
+      if ((kept.claimed ?? kept.given_up ?? 0) < before) await this.ctx.storage.delete(key);
+    }
   }
 
   async #stillActing(of: { generation: number; mark: string; account: number }): Promise<boolean> {
@@ -2487,12 +2545,13 @@ export class GithubGrant extends DurableObject<Env> {
       {
         recheck,
         of: { generation: op.generation, mark: op.mark, account: held.account },
+        deadline: { of: `op:${call}` },
         brain: op.brain ? { name: op.brain, call } : null,
         // Claimed only as it was read here: nothing made of it meanwhile (taken back, ended, or sent by another), and its
         // time not up. (Declined after the Brain's word: the Brain's marking is given back.)
         claim: async (txn, at) => {
           const now = await txn.get<Op>(`op:${call}`);
-          if (!now || now.stage !== was || at >= now.deadline) return false;
+          if (!now || now.stage !== was) return false;
           await txn.put(`op:${call}`, { ...op, stage: "posting" } satisfies Op);
           return true;
         },
