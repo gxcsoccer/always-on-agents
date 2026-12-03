@@ -104,7 +104,7 @@ export async function strangerCannotRead(repo: string): Promise<boolean | "unkno
 const MOVED = "a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean";
 
 /** GitHub's number for a repository anyone may read, as a stranger asks it; "unknown" where it cannot be had just now. */
-async function publicNumber(repo: string): Promise<number | "unknown"> {
+export async function publicNumber(repo: string): Promise<number | "unknown"> {
   try {
     const answer = await fetch(`https://api.github.com/repos/${repo}`, { redirect: "manual", headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) });
     const body = answer.status === 200 ? ((await answer.json().catch(() => null)) as { id?: unknown } | null) : null;
@@ -205,6 +205,26 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     const number = await publicNumber(repo);
     if (number !== "unknown") numbers[repo] = number;
   }
+  // (A reminder's: a repository carried on that only its link, or the setter's own, can tell the number of, found that
+  // way, by the identity its item was granted with, before anything is compared. A definite change (another link, none,
+  // not the organisation's): paused and asked about; not known just now: later.)
+  if (about.actor?.delegated) {
+    for (const repo of touched) {
+      if (numbers[repo] !== undefined) continue;
+      const item = about.actor.delegated.grants?.find((each) => each.repo === repo);
+      if (item?.basis.kind === "chat-bound") {
+        const link = await linkedNow(env, scopeName(about.scope), repo).catch(() => "unknown" as const);
+        if (link === "unknown") return refused(LATER);
+        if (typeof link !== "object" || link.under !== item.basis.under || link.repo_id === undefined) return { kind: "refused", reason: NO_LONGER, repo, paused: { repo, why: typeof link === "object" ? "chat link changed" : "chat link gone" } };
+        numbers[repo] = link.repo_id;
+      } else if (item?.basis.kind === "personal") {
+        const repository = await repositoryOf(env, about.scope.tenant, repo, "read").catch(() => "unknown" as const);
+        if (repository === "unknown") return refused(LATER);
+        if (repository === "not_connected") return { kind: "refused", reason: UNREADABLE, repo, paused: { repo, why: "not the organisation's" } };
+        numbers[repo] = repository.id;
+      }
+    }
+  }
   for (const repo of touched) {
     const pinned = about.actor?.pins?.[repo];
     if (pinned === undefined) continue;
@@ -214,19 +234,6 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   // Handed over by what a timer was given to do (RFC #257 §24.5): every repository the work touches one of its items,
   // standing, by the same number, and lent or read in that item's own way and no other.
   if (about.actor?.delegated) {
-    // (A repository carried on that only its link, or the setter's own, can tell the number of: found that way, by the
-    // identity its item was granted with; not found so, it is not known just now.)
-    for (const repo of touched) {
-      if (numbers[repo] !== undefined) continue;
-      const item = about.actor.delegated.grants?.find((each) => each.repo === repo);
-      if (item?.basis.kind === "chat-bound") {
-        const link = await linkedNow(env, scopeName(about.scope), repo).catch(() => "unknown" as const);
-        if (typeof link === "object" && link.under === item.basis.under && link.repo_id !== undefined) numbers[repo] = link.repo_id;
-      } else if (item?.basis.kind === "personal") {
-        const repository = await repositoryOf(env, about.scope.tenant, repo, "read").catch(() => "unknown" as const);
-        if (typeof repository === "object") numbers[repo] = repository.id;
-      }
-    }
     const why = reminderLendRefusal(about.actor.delegated.grants, touched, prepared, numbers, onEarlier.map((each) => each.toLowerCase()));
     if (why) return typeof why === "string" ? refused(why) : { kind: "refused", reason: why.why, paused: why.paused };
     // The one plan: every repository it touches, named or carried on from earlier work, by its item as granted, each

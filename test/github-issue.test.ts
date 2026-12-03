@@ -7970,8 +7970,17 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await sandboxWorker.start!(env as any, { id: "plan_gone", brief: "看看", options: { repository: `https://github.com/${PRIVATE}` }, brain: scope, lend: linked, delegation: { names: [PRIVATE], live: false } } as never)).toMatchObject({ state: "refused", error: expect.stringContaining("called off") });
     // (Example 2: it is to go on from work that left both a repository it names and one it does not: not brought in.)
     await (env as any).TASKS.getByName("plan_left").start({ id: "plan_left", prompt: "x", brain: scope, repository: `https://github.com/${VAULT}`, repositories: [`https://github.com/${PRIVATE}`], lend: linked });
-    expect(await sandboxWorker.start!(env as any, { id: "plan_next", brief: "接着", options: {}, brain: scope, continue_from: "plan_left", delegation: { names: [PRIVATE], live: true } } as never)).toMatchObject({ state: "refused", error: expect.stringContaining("did not name") });
+    expect(await sandboxWorker.start!(env as any, { id: "plan_next", brief: "接着", options: {}, brain: scope, continue_from: "plan_left", delegation: { names: [PRIVATE], live: true } } as never)).toMatchObject({ state: "refused", error: expect.stringMatching(/did not name|cannot be gone on from here/) });
+    // (What it left came under a link no longer standing here (as the real task says it, with its plan and right): refused
+    // at that, before what it was not named for is looked at; either way, nothing of it is brought in.)
     expect(await startOf("plan_next")).toBeUndefined();
+  });
+
+  it("starts a reminder's work read as anyone only on the very repository its item was granted for, as a stranger finds it just before (RFC #257 §24.5)", async () => {
+    const scope = scopeName({ tenant: TENANT, kind: "chat", id: "oc_probe_id" });
+    const start = (id: string, repoId: number) => sandboxWorker.start!(env as any, { id, brief: "看看", options: { repository: `https://github.com/${PUBLIC}` }, brain: scope, delegation: { names: [PUBLIC], live: true, items: [{ repo: PUBLIC.toLowerCase(), repo_id: repoId, kind: "anonymous" }] } } as never);
+    expect(await start("probe_id_same", 101)).toMatchObject({ state: "started" });
+    expect(await start("probe_id_other", 999)).toMatchObject({ state: "refused", error: expect.stringContaining("different repository") });
   });
 
   it("stops work only on a plain no from a fresh look as a stranger: not on a limit, a move, or for work already started (Codex's review of faf9f2d, 1)", async () => {
@@ -8556,8 +8565,34 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(second).not.toBe(first);
       const plan = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `firing_basis:task:${second}`))[0].value);
       expect(plan.items.map((each: any) => [each.repo, each.kind])).toEqual([[VAULT.toLowerCase(), "chat-bound"]]);
+      // (Started, as the worker runs it: the repository carried on under that very link.)
+      const under = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants[0].basis.under;
+      const starts = ((await (env as any).TASKS.getByName(second).calls()) as { method: string; args: any }[]).filter((each) => each.method === "start");
+      expect(starts).toHaveLength(1);
+      expect(starts[0].args.plan.repos[VAULT.toLowerCase()]).toEqual({ by: "tenant", right: under });
+      expect((await rowsOf(group.stub, "SELECT status FROM tasks WHERE id = ?", second))[0].status).not.toMatch(/failed|lost|cancelled/);
       model.replies([say("")]);
       await group.stub.taskEvent(second, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+    });
+
+    it("work going on under a link that was made anew meanwhile: a definite change, paused and asked about (not a skip)", async () => {
+      const { group } = await member("oc_rem_link_anew");
+      await registry().linkChatRepo(TENANT, "oc_rem_link_anew", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      model.replies([sets("看", 86_400, [VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${VAULT}`);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
+      await fire(group.stub);
+      const first = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      model.replies([say("")]);
+      await group.stub.taskEvent(first, 1, "result", { text: "看完了" });
+      await rest(group.stub);
+      // The link taken away and made anew: another version of it.
+      await registry().unlinkChatRepo(TENANT, "oc_rem_link_anew", VAULT);
+      await registry().linkChatRepo(TENANT, "oc_rem_link_anew", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看。", continue_from: first, then: null })], ...done("没开始"));
+      await fire(group.stub);
+      expect((await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id).toBe(first);
+      expect((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.state])).toEqual([[VAULT.toLowerCase(), "asked"]]);
     });
 
     it("one item refused for work does not hold back what the firing read by another", async () => {

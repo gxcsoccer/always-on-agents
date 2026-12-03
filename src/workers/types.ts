@@ -104,7 +104,7 @@ export interface Work {
    * Handed over by what a timer was given to do in someone's name (RFC #228): the only repositories it may be on, read
    * and never written; and whether that delegation still stands as of this start.
    */
-  delegation?: { names: string[]; live: boolean; /** Its one plan (RFC #257 §24.5): each repository by the identity it is to be read with, checked against the plan as it is to be run. */ items?: { repo: string; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] };
+  delegation?: { names: string[]; live: boolean; /** Its one plan (RFC #257 §24.5): each repository by the identity it is to be read with, checked against the plan as it is to be run. */ items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] };
   /**
    * How far the tenant lets this piece of work go: how long it may run and how often it may ask
    * the model. Fixed as the work is handed over; a worker that has such bounds of its own goes

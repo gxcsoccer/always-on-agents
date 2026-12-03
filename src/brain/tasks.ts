@@ -367,7 +367,7 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
+  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -378,7 +378,7 @@ export class Tasks implements Wakes {
     const plan = basis ? firingBasisOf(this.#s, basis) : undefined;
     // (What it is to be run on: the plan's own items, not those kept with it for what may be said of it alone.)
     const runs = plan?.items.filter((each) => !each.disclosure);
-    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
+    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 

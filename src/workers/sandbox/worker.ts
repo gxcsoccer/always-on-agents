@@ -1,7 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
-import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
+import { publicNumber, strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan, unpublished } from "./plan";
 import type { Published, Pulled } from "./task";
 import type { Started, Worker } from "../types";
@@ -183,7 +183,10 @@ export const sandboxWorker: Worker = {
         for (const [repo, source] of Object.entries(plan.repos)) {
           const item = items.find((each) => each.repo === repo);
           const same = item !== undefined && (item.kind === "anonymous" ? source.by === "anyone" : item.kind === "personal" ? source.by === "person" : source.by === "tenant" && source.right === item.under);
-          if (!same) return notStarted(`${repo} would be read another way than this reminder was set to read it, so nothing was started`);
+          // (Carried on from what earlier work left, set up another way: that workspace cannot be gone on from as this
+          // reminder reads it. Otherwise: not as it was set to read it.)
+          const carried = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map(repositoryNamed).includes(repo) : false;
+          if (!same) return notStarted(carried ? `what that earlier piece of work left was set up to read ${repo} another way than this reminder reads it, so it cannot be gone on from; nothing was started` : `${repo} would be read another way than this reminder was set to read it, so nothing was started`);
         }
       }
     }
@@ -195,6 +198,14 @@ export const sandboxWorker: Worker = {
     const taken = fresh.length > 0 ? await child.status().catch(() => undefined) : undefined;
     if (taken && "phase" in taken) return told(taken as { phase: string; error?: string });
     for (const repo of fresh) {
+      // (A reminder's item: the repository by the very number it was granted for, as a stranger finds it now, before
+      // anything is fetched. Another number: not started; not to be found out just now: not started, to be asked again.)
+      const expected = work.delegation?.items?.find((each) => each.repo === repo)?.repo_id;
+      if (expected !== undefined) {
+        const number = await publicNumber(repo);
+        if (number === "unknown") return notStarted("it could not be confirmed just now which repository this is; nothing was started. It can be handed over again in a little while");
+        if (number !== expected) return notStarted(`${repo} now means a different repository than this reminder was set to read; nothing was started`);
+      }
       // (Only a plain no stops it here: a limit, a move, anything else not known, and it is started as ever.)
       if ((await strangerCannotRead(repo)) !== true) continue;
       return notStarted("这次未能读取，工作没有开始。(It could not be read as anyone, and nothing here lends it anyone's authorisation.)");
