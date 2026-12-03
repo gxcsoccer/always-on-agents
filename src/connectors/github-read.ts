@@ -259,7 +259,8 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     // (What the shadow log expects, from what is known for certain here: a public repository, read by a reminder or in a
     // private chat. In a chat otherwise, whether it is the organisation's own and whether this repository is linked to
     // it are not settled on this path: no context, so "unknown".)
-    const place: Place | undefined = context.delegated ? { kind: "unattended", chosen: "anonymous" } : scope.kind === "user" ? { kind: "dm" } : undefined;
+    // (A reminder's: unattended, and with no record of the credential chosen when it was set: expected "unknown" but for a search.)
+    const place: Place | undefined = context.delegated ? { kind: "unattended" } : scope.kind === "user" ? { kind: "dm" } : undefined;
     const answers = await readWith(undefined, paths, { credential: "anonymous", ...(place ? { context: { place, facts: { visibility: "public" }, repo } } : {}) });
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
@@ -288,8 +289,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
         return bounded(facts);
       }
-      // (A reminder's reading is unattended, with the credential chosen as it was set: the chat's link. Searches are confined to this repository by readPaths.)
-      const place: Place = context.delegated ? { kind: "unattended", chosen: "installation" } : { kind: "internal_group", linked: [repo] };
+      // (A reminder's reading is unattended. What credential was chosen when it was set is not on record, so what it is
+      // read with now is not compared with anything: expected "unknown", but a search, never made unattended. Searches
+      // are confined to this repository by readPaths.)
+      const place: Place = context.delegated ? { kind: "unattended" } : { kind: "internal_group", linked: [repo] };
       const answers = await readWith(token.token, paths, { credential: "installation", context: { place, facts: { visibility: "private" }, repo } });
       if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });

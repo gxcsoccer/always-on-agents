@@ -88,6 +88,8 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     expect(classifyGraphql("query { search(query: \"mutation\", type: ISSUE, first: 1) { issueCount } }")).toMatchObject({ ok: true });
     // Every escape the spec has.
     expect(classifyGraphql("query { search(query: \"\\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u00e9 \\u{1F600}\") { issueCount } }")).toMatchObject({ ok: true, op: { tier: "read" } });
+    // A surrogate pair, a supplementary character braced, and the last scalar value.
+    expect(classifyGraphql("query { search(query: \"\\uD83D\\uDE00 \\u{1F600} \\u{10FFFF} \\uFFFF\") { issueCount } }")).toMatchObject({ ok: true, op: { tier: "read" } });
     // Line endings of every kind, comments, block strings, fragments, directives, lists and objects.
     expect(classifyGraphql("# a\r\nquery Q($n: [Int!]! = [1, 2]) @x {\r  repository(owner: \"a\", name: \"b\") { ...F @include(if: true) ... on Repository { id } }\r\n}\rfragment F on Repository { description(f: {a: [\"\"\"x\\\"\"\"y\"\"\"]}) }")).toMatchObject({ ok: true, op: { tier: "read" } });
   });
@@ -124,6 +126,11 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     ["an invalid escape", "query { search(query: \"a\\qb\") { issueCount } }"],
     ["a short unicode escape", "query { search(query: \"\\u12\") { issueCount } }"],
     ["a control character in a string", "query { search(query: \"a\u0001b\") { issueCount } }"],
+    ["a code point beyond 10FFFF", "query { search(query: \"\\u{110000}\") { issueCount } }"],
+    ["a surrogate written braced", "query { search(query: \"\\u{D800}\") { issueCount } }"],
+    ["a lone leading surrogate", "query { search(query: \"\\uD83D\") { issueCount } }"],
+    ["a leading surrogate followed by no trailing one", "query { search(query: \"\\uD83D\\u0041\") { issueCount } }"],
+    ["a lone trailing surrogate", "query { search(query: \"\\uDE00\") { issueCount } }"],
     ["a control character in a block string", "query { search(query: \"\"\"a\u0001b\"\"\") { issueCount } }"],
   ])("does not classify %s", (_name, document) => expect(classifyGraphql(document).ok).toBe(false));
 
@@ -183,6 +190,11 @@ describe("the one credential table (§3.1)", () => {
     expect(credentialFor(search, { kind: "unattended", chosen: "installation" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(write("a/b"), { kind: "unattended", chosen: "installation" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(write("a/b"), { kind: "unattended", chosen: "personal" }, { personal: true, unsteered: true })).toEqual({ use: "personal" });
+  });
+
+  it("compares an unattended read only with the credential on record from when it was set", () => {
+    expect(credentialFor(read("a/b"), { kind: "unattended" }, { visibility: "private" })).toMatchObject({ unknown: expect.stringContaining("not on record") });
+    expect(credentialFor({ kind: "search", tier: "read", route: "" }, { kind: "unattended" }, {})).toMatchObject({ refuse: expect.any(String) });
   });
 
   it("says unknown, never a guess, where a fact the cell rests on is missing", () => {

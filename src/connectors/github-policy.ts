@@ -212,9 +212,7 @@ function tokenize(text: string): Token[] | undefined {
         // No control character but tab in a string (spec §2.9.4).
         if (text.charCodeAt(i) < 0x20 && text[i] !== "\t") return undefined;
         if (text[i] === "\\") {
-          // The escapes the spec has, and only those: \" \\ \/ \b \f \n \r \t, \uXXXX, \u{X…}.
-          const rest = text.slice(i + 1, i + 12);
-          const length = /^["\\/bfnrt]/.test(rest) ? 1 : /^u[0-9A-Fa-f]{4}/.test(rest) ? 5 : (/^u\{[0-9A-Fa-f]{1,6}\}/.exec(rest)?.[0].length ?? 0);
+          const length = escapeLength(text, i + 1);
           if (length === 0) return undefined;
           i += 1 + length;
           continue;
@@ -234,6 +232,31 @@ function tokenize(text: string): Token[] | undefined {
     return undefined;
   }
   return out;
+}
+
+/**
+ * How long an escape after a backslash at `at` is, or 0 where it is not one the spec has (§2.9.4): \" \\ \/ \b \f \n
+ * \r \t; \uXXXX, a Unicode scalar value, or a leading surrogate followed at once by \uXXXX of a trailing one; \u{X…},
+ * a Unicode scalar value (at most 10FFFF, never a surrogate).
+ */
+function escapeLength(text: string, at: number): number {
+  if (/["\\/bfnrt]/.test(text[at] ?? "")) return 1;
+  if (text[at] !== "u") return 0;
+  const braced = /^\{([0-9A-Fa-f]{1,8})\}/.exec(text.slice(at + 1, at + 11));
+  if (braced) {
+    const value = parseInt(braced[1]!, 16);
+    return value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff) ? 1 + braced[0].length : 0;
+  }
+  const fixed = /^[0-9A-Fa-f]{4}/.exec(text.slice(at + 1, at + 5));
+  if (!fixed) return 0;
+  const value = parseInt(fixed[0], 16);
+  if (value >= 0xdc00 && value <= 0xdfff) return 0;
+  if (value >= 0xd800 && value <= 0xdbff) {
+    const trail = /^\\u([0-9A-Fa-f]{4})/.exec(text.slice(at + 5, at + 11));
+    const low = trail ? parseInt(trail[1]!, 16) : -1;
+    return low >= 0xdc00 && low <= 0xdfff ? 11 : 0;
+  }
+  return 5;
 }
 
 /** The executable definitions of a document (spec §2.2–§2.12), or undefined where it does not parse. */
@@ -325,7 +348,8 @@ export type Place =
   | { kind: "internal_group"; linked: string[] }
   | { kind: "external_group" }
   | { kind: "repo_conversation"; repo: string }
-  | { kind: "unattended"; chosen: CredentialKind };
+  /** `chosen`: the credential chosen when it was set, where a record of that exists; none, where it does not. */
+  | { kind: "unattended"; chosen?: CredentialKind };
 
 export type CredentialFacts = {
   /** The repository's visibility, where the request is of one. Undefined: not known. */
@@ -385,6 +409,7 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
       if (op.tier === "high") return { refuse: "high-impact writes are never delegated" };
       if (discovery) return { refuse: "nothing is searched unattended" };
       // Low-impact writes only in the setter's own name, within what was delegated (§3.1, §4.4).
+      if (place.chosen === undefined) return { unknown: "the credential chosen when it was set is not on record" };
       if (op.tier === "low") return place.chosen === "personal" ? personal() : { refuse: "unattended writes go only in the setter's own name" };
       return { use: place.chosen };
     case "internal_group":

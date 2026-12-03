@@ -9591,7 +9591,7 @@ describe("the shadow log at github_read's real call sites (RFC #257 step 1, Code
   const installation = "79";
   useGithubInstallation(installation);
 
-  async function searchLogged(delegated: boolean) {
+  async function searchLogged(delegated: boolean, what: Record<string, unknown> = { what: "search", query: "bug" }, route = "/search/{kind}") {
     const chat = delegated ? "oc_shadow_timer" : "oc_shadow_linked";
     await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
     const ann = someone();
@@ -9600,8 +9600,8 @@ describe("the shadow log at github_read's real call sites (RFC #257 step 1, Code
       ...(delegated ? { delegated: { names: [PRIVATE], stands: () => true, live: () => true } } : {}) };
     const log = vi.spyOn(console, "log");
     try {
-      await githubRead.run(ctx as any, { repo: PRIVATE, what: "search", query: "bug" });
-      return log.mock.calls.map((each) => String(each[0])).filter((each) => each.includes('"github_policy"')).map((each) => JSON.parse(each)).filter((each) => each.route === "/search/{kind}");
+      await githubRead.run(ctx as any, { repo: PRIVATE, ...what });
+      return log.mock.calls.map((each) => String(each[0])).filter((each) => each.includes('"github_policy"')).map((each) => JSON.parse(each)).filter((each) => each.entry === "brain" && each.route === route);
     } finally {
       log.mockRestore();
     }
@@ -9618,5 +9618,12 @@ describe("the shadow log at github_read's real call sites (RFC #257 step 1, Code
     const lines = await searchLogged(true);
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) expect(line).toMatchObject({ place: "unattended", credential: "installation", expected: "refuse", agrees: false });
+  });
+
+  it("logs a reminder's other reading with what it was read with, compared with nothing: no record of what was chosen when it was set", async () => {
+    reported(PRIVATE, 7, "x");
+    const lines = await searchLogged(true, { what: "issue", number: 7 }, "/repos/{repo}/…");
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line).toMatchObject({ place: "unattended", credential: "installation", expected: "unknown", agrees: null });
   });
 });
