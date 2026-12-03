@@ -88,6 +88,8 @@ function Evidence({ step, tab }: { step?: Step; tab: string }) {
 }
 
 function Bench({
+  tab,
+  setTab,
   steps,
   position,
   seek,
@@ -96,13 +98,14 @@ function Bench({
   follow,
 }: {
   steps: Step[];
+  tab: string;
+  setTab: (tab: string) => void;
   position: number;
   seek: (i: number) => void;
   live: boolean;
   following: boolean;
   follow: () => void;
 }) {
-  const [tab, setTab] = useState("步骤");
   const dragStart = useRef(0);
   const tabs = ["步骤", "改动", "计划", "产出"];
   return (
@@ -251,6 +254,7 @@ export function WorkPage({
   composer?: React.ReactNode;
 }) {
   const [tab, setTab] = useState("过程");
+  const [evidenceTab, setEvidenceTab] = useState("步骤");
   const [compact, setCompact] = useState(() => matchMedia("(max-width:1100px)").matches);
   useEffect(() => {
     const width = matchMedia("(max-width:1100px)");
@@ -274,6 +278,7 @@ export function WorkPage({
   const seek = (i: number) => pick(work.steps[i]?.id ?? null);
   function inspect(i: number) {
     seek(i);
+    setEvidenceTab("步骤");
     if (compact) {
       setTab("工作台");
       requestAnimationFrame(() => {
@@ -318,7 +323,12 @@ export function WorkPage({
           </small>
         </div>
       </header>
-      <Tabs.Content className="work-content" value={view === "工作台" ? "工作台" : "过程"}>
+      <Tabs.Content
+        forceMount
+        hidden={view === "链路"}
+        className="work-content"
+        value={view === "工作台" ? "工作台" : "过程"}
+      >
         <div className="work-split" ref={split} data-pane={view}>
           <section className="process" aria-label="过程">
             <div
@@ -349,6 +359,8 @@ export function WorkPage({
             )}
           </section>
           <Bench
+            tab={evidenceTab}
+            setTab={setEvidenceTab}
             steps={work.steps}
             position={pos}
             seek={seek}
