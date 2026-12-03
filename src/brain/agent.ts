@@ -841,16 +841,24 @@ export class BrainAgent extends DurableObject<Env> {
    * the executor could not be asked just now; nothing is changed.
    */
   async settleSending(request: string): Promise<"settled" | "unknown"> {
-    const kept = this.#provisional(request);
-    if (!kept) return "settled";
-    const answer = await this.env.GITHUB_GRANTS.getByName(kept.grant).attempt(kept.attempt).catch(() => "unknown" as const);
-    if (answer === "unknown") return "unknown";
-    if (this.#provisional(request)?.attempt !== kept.attempt) return "settled";
-    this.#store.transaction(() => {
-      if (answer === "given_up") this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
-      this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
-    });
-    return "settled";
+    // Decided only by a final answer about the attempt that is current: one replaced while it was asked about (a new
+    // "go" given meanwhile) is asked about again, a few times; still changing, not known just now.
+    for (let tries = 0; tries < 3; tries++) {
+      const kept = this.#provisional(request);
+      if (!kept) return "settled";
+      const answer = await this.env.GITHUB_GRANTS.getByName(kept.grant).attempt(kept.attempt).catch(() => "unknown" as const);
+      if (answer === "unknown") return "unknown";
+      const now = this.#provisional(request);
+      // (Settled meanwhile by the executor's own word: as it stands.)
+      if (!now) return "settled";
+      if (now.attempt !== kept.attempt) continue;
+      this.#store.transaction(() => {
+        if (answer === "given_up") this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
+        this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+      });
+      return "settled";
+    }
+    return "unknown";
   }
 
   /**

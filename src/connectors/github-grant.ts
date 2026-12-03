@@ -124,7 +124,7 @@ const undoReceipt = (op: Op) => op.kind === "pull_undo";
 const neededBy = (kept: [string, Op][]) => new Set(kept.filter(([, each]) => unsettled(each)).flatMap(([, each]) => [each.opened, each.undoes].filter((one): one is string => typeof one === "string")));
 
 /** What taking something back came to. (unconfirmed: a pull request's step was asked to be put back, and reading it back after did not show it so.) */
-export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "unverifiable" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain" | "withdrawn" | "not_yet"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove"; /** Each name's state, the names left out where they may not be said (see undoReply). */ steps?: { name?: string; step: UndoStep }[]; stopped?: string };
+export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "unverifiable" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain" | "withdrawn" | "not_yet" | "late"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove"; /** Each name's state, the names left out where they may not be said (see undoReply). */ steps?: { name?: string; step: UndoStep }[]; stopped?: string };
 
 /**
  * The last check before a write in a person's name is sent (RFC #257 §4.2, §4.3, §24.4): the identity rule bound to the
@@ -157,7 +157,7 @@ async function claimPlanned(txn: DurableObjectTransaction, key: string, at: numb
 export type PullAnswer =
   | { state: "done"; number: number; url: string; already?: true; check: "confirmed" | "differs" | "unconfirmed"; differs?: string[] }
   | { state: "refused"; why: Why; number?: number; url?: string; detail?: string }
-  | { state: "unknown" | "unauthorised" | "later" | "changed" | "no_access" | "failed" | "full" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" | "not_yet" };
+  | { state: "unknown" | "unauthorised" | "later" | "changed" | "no_access" | "failed" | "full" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" | "not_yet" | "late" };
 
 /** One request for reviews (RFC #243), as it is kept. */
 export interface ReviewersRecord {
@@ -214,6 +214,8 @@ function pullAnswerFrom(op: Op): PullAnswer {
   if ((op.log === "confirmed" || op.log === "differs") && op.pull) return { state: "done", number: op.pull.number, url: op.pull.url, check: op.log, ...(op.changed ? {} : { already: true as const }), ...(op.differs?.length ? { differs: op.differs } : {}) };
   if (op.log === "presumed_unwritten") return { state: "presumed_unwritten" };
   if (op.log === "refused" && op.ended === "abandoned") return { state: "abandoned" };
+  // (Its time up before it was claimed: nothing was sent. Said as that.)
+  if (op.log === "refused" && op.ended === "failed" && op.why === "late") return { state: "late" };
   if (op.log === "refused") return op.ended === "refused" || op.ended === undefined ? { state: "refused", why: (op.why as Why | undefined) ?? "not_accepted", ...(op.pull ? { number: op.pull.number, url: op.pull.url } : {}), ...(op.detail ? { detail: op.detail } : {}) } : ({ state: op.ended === "nothing_left" ? "none" : op.ended } as PullAnswer);
   // Taken by GitHub, by its word, and not read back yet: said so, with which it is.
   if (op.log === "unconfirmed" && op.accepted && op.pull) return { state: "done", number: op.pull.number, url: op.pull.url, check: "unconfirmed" };
@@ -228,6 +230,7 @@ function undoAnswerFrom(op: Op, kind: Op["kind"] | undefined): UndoAnswer {
   if (op.log === "presumed_unwritten") return { state: "presumed_unwritten", ...with_ };
   if (op.log === "uncertain") return { state: "uncertain", ...with_ };
   if (op.log === "refused" && op.ended === "abandoned") return { state: "abandoned", ...with_ };
+  if (op.log === "refused" && op.ended === "failed" && op.why === "late") return { state: "late", ...with_ };
   if (op.log === "refused") return op.ended === "refused" || op.ended === undefined ? { state: "refused", why: (op.why as Why | undefined) ?? "changed", ...(op.detail ? { detail: op.detail } : {}), ...with_ } : ({ state: op.ended === "later" ? "later" : op.ended === "full" ? "failed" : op.ended, ...with_ } as UndoAnswer);
   return { state: op.log === "unconfirmed" ? "unconfirmed" : "unknown", ...with_ };
 }
@@ -2174,12 +2177,14 @@ export class GithubGrant extends DurableObject<Env> {
       if (claimed === "late" && "of" in step.deadline) await this.#late(step.deadline.of);
       return { not: claimed === false ? "claimed" : claimed };
     }
-    // (The attempt claimed: the Brain's mark made final. Lost, it is final anyway once asked: the record here says claimed.)
+    // Claimed: sent at once, with nothing between that could fail. Then, never failing the send: the Brain's mark made
+    // final (lost, it is final anyway once asked: the record here says claimed), and attempts long past let go.
+    const sent = await send();
     if (step.brain) {
       await this.env.BRAIN.getByName(step.brain.name).sendClaimed(step.brain.call, attempt).catch(() => undefined);
-      await this.#pruneAttempts();
+      await this.#pruneAttempts().catch(() => undefined);
     }
-    return { sent: await send(), at: claimed };
+    return { sent, at: claimed };
   }
 
   /** A step whose time was up before it was claimed: recorded as late, by its own kind of record. */
@@ -3804,6 +3809,7 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   }
   // Not confirmable just now that the request still stands: nothing was sent, nothing claimed; asked again, gone on with.
   if (state === "not_yet") return notYet(context, "nothing was taken back");
+  if (state === "late") return { error: "this taking back ran out of time before anything was sent to GitHub: nothing was changed. If they still want it taken back, they can ask again" };
   if (state === "withdrawn") return { error: WITHDRAWN("nothing was taken back") };
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
   if (kind === "reviewers") {
@@ -3955,6 +3961,7 @@ async function readyAct(context: ToolContext, args: Record<string, unknown>): Pr
   const done = await grant.pullReady(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, lastCheck(context, "it was not marked ready"));
   if (done.state === "withdrawn") return { error: WITHDRAWN("it was not marked ready") };
   if (done.state === "not_yet") return notYet(context, "it was not marked ready");
+  if (done.state === "late") return { error: "this request to mark it ready ran out of time before anything was sent to GitHub: nothing was changed, and it is still a draft. If they still want it ready for review, they can ask again and it will be marked ready" };
   if (done.state === "done" && done.already) return { ready: true, url, already: true, note: "It was already ready for review (someone marked it so); nothing was done, and there is nothing of this to take back." };
   if (done.state === "done" && done.check === "confirmed") return { ready: true, url, note: "It is marked ready for review, as the person. It can be made a draft again with github_undo and its link." };
   if (done.state === "done" && done.check === "unconfirmed") return { error: "GitHub took it, but it could not be read back just after to see it so: it is not said to be done yet. They can look at it on GitHub, or ask again in a little while" };

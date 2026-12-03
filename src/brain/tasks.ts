@@ -1477,11 +1477,19 @@ export class Tasks implements Wakes {
    * work: only the person who asked for it can, as with anything said to it. Returns the request
    * it was of, for whatever of that request still waits to be called off too.
    */
-  withdrawThen(run: RunRow, sessionKey: string, taskId: string): { request: string; already: boolean } | undefined {
+  /**
+   * Whether this run may take back what was to follow a piece of work: only its asker, alone deciding (throws why not).
+   * Asked before anything about it is looked into or settled (RFC #257 §4.3): settling a send changes it for good.
+   */
+  mayWithdrawThen(run: RunRow, sessionKey: string, taskId: string): void {
     const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task || task.session_key !== sessionKey) throw new Error(`there is no piece of work ${taskId} here`);
     const askers = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
     if (askers.length !== 1 || task.requested_by !== askers[0]) throw new Error("only the person who asked for this piece of work can take back what was to follow it");
+  }
+
+  withdrawThen(run: RunRow, sessionKey: string, taskId: string): { request: string; already: boolean } | undefined {
+    this.mayWithdrawThen(run, sessionKey, taskId);
     const row = this.#s.rows<{ request: string }>("SELECT request FROM task_then WHERE task_id = ?", taskId)[0];
     if (!row) return undefined;
     // Every task of that request: what was to follow was asked for once, by the one request.

@@ -3700,6 +3700,76 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(await act(second.request)).toMatchObject({ sending: 1 });
   });
 
+  it("settles nothing for someone else: another member's taking back is refused before the executor is asked, and the send still happens (RFC #257 §4.3)", async () => {
+    const ann = someone();
+    await authorised(ann);
+    reported(PUBLIC, 7, "提醒的时区不对");
+    const chat = "oc_then_two";
+    const group = ann.at(chat);
+    const grant = await ann.grant();
+    const [id] = await asks(group, looks(BOTH));
+    const request = (await rowsOf(group.stub, "SELECT request FROM task_then WHERE task_id = ?", id))[0].request as string;
+    const call_ = `then:${request}`;
+    await begun(grant, ann.who, call_, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: "别人撤不了。", kind: "comment", number: 7 }, scopeName({ tenant: TENANT, kind: "chat", id: chat }));
+    await rowsOf(group.stub, "INSERT INTO request_acts (request, tool, digest, at) VALUES (?, 'github_comment', 'd', 1)", request);
+    // Her "go" given, its answer lost: let go only provisionally here.
+    const real = (env as any).BRAIN.getByName.bind((env as any).BRAIN);
+    const spy = vi.spyOn((env as any).BRAIN, "getByName").mockImplementation((name: unknown) => {
+      const target = real(name);
+      return new Proxy(target, { get: (t, key) => (key === "aboutToSend" ? async (...args: unknown[]) => { await (t as any)[key](...args); throw new Error("the answer was lost"); } : (t as any)[key]) });
+    });
+    try {
+      expect(await grant.post(call_, STANDS)).toBe("not_yet");
+    } finally {
+      spy.mockRestore();
+    }
+    const provisional = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `send_attempt:${request}`))[0].value);
+    // Someone else in the chat asks to take it back: not theirs. Refused, and nothing was settled for them.
+    const bea = someone();
+    model.replies([call("cancel_work", { work_id: id, only_what_follows: true })], ...done("不是我的"));
+    await bea.at(chat).says("先别发评论");
+    expect(JSON.stringify(toolOutputs())).toContain("only the person who asked for this piece of work");
+    expect(JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `send_attempt:${request}`))[0].value)).toEqual(provisional);
+    expect(await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.get(`attempt:${provisional.attempt}`))).toBeUndefined();
+    // Asked again, it goes: sent once.
+    expect(await grant.post(call_, STANDS)).toMatchObject({ stage: "posted" });
+    expect(world.commentWrites).toHaveLength(1);
+  });
+
+  it("settles by a final answer about the attempt that is current: one replaced while it was asked about is asked about again; still changing, not known (RFC #257 §4.3)", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    const [id] = await asks(alone, looks(BOTH));
+    const request = (await rowsOf(alone.stub, "SELECT request FROM task_then WHERE task_id = ?", id))[0].request as string;
+    await rowsOf(alone.stub, "INSERT INTO request_acts (request, tool, digest, at) VALUES (?, 'github_comment', 'd', 1)", request);
+    const grant = await ann.grant();
+    const name = await grantName(ann.who);
+    const call_ = `then:${request}`;
+    expect(await alone.stub.aboutToSend(call_, { attempt: "attempt-a", grant: name })).toBe("go");
+    /** The executor answering about an attempt, while (as many times as given) another "go" replaces it here. */
+    let replacing = 1;
+    const real = (env as any).GITHUB_GRANTS.getByName.bind((env as any).GITHUB_GRANTS);
+    const spy = vi.spyOn((env as any).GITHUB_GRANTS, "getByName").mockImplementation((n: unknown) => {
+      const target = real(n);
+      return new Proxy(target, { get: (t, key) => (key === "attempt" ? async (attempt: string) => { if (replacing-- > 0) await (env as any).BRAIN.getByName(scopeName({ tenant: TENANT, kind: "user", id: ann.openId })).aboutToSend(call_, { attempt: `${attempt}+`, grant: name }); return (t as any).attempt(attempt); } : (t as any)[key]) });
+    });
+    const attempt = (each: string) => runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.get<any>(`attempt:${each}`));
+    try {
+      // Replaced once: the new one is asked about, and that answer decides.
+      expect(await alone.stub.settleSending(request)).toBe("settled");
+      expect(await attempt("attempt-a+")).toMatchObject({ given_up: expect.any(Number) });
+      expect(await rowsOf(alone.stub, "SELECT sending, result FROM request_acts WHERE request = ?", request)).toEqual([{ sending: 0, result: null }]);
+      expect(await rowsOf(alone.stub, "SELECT 1 FROM meta WHERE key = ?", `send_attempt:${request}`)).toEqual([]);
+      // Replaced every time it is asked about: not known just now; nothing changed here.
+      expect(await alone.stub.aboutToSend(call_, { attempt: "attempt-b", grant: name })).toBe("go");
+      replacing = 10;
+      expect(await alone.stub.settleSending(request)).toBe("unknown");
+      expect(await rowsOf(alone.stub, "SELECT sending FROM request_acts WHERE request = ?", request)).toEqual([{ sending: 1 }]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("says how the one thing ended to a later result of the same request, where it waited for the person and has had its end since", async () => {
     const ann = someone();
     const alone = ann.at();
@@ -4961,7 +5031,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           };
           const writes = world.mutations.length;
           const answer = await (await ann.grant()).pullReady(URL_, brainOf(ann), SESSION, true, "call_overlap", STANDS);
-          expect(answer).toEqual({ state: "failed" });
+          expect(answer).toEqual({ state: "late" });
           expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("refused");
           expect(world.mutations.length).toBe(writes);
           expect(world.pulls[0].draft).toBe(true);
@@ -4981,6 +5051,47 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
           const writes = world.mutations.length;
           expect((await work.edit(500, { title: "Later title", body: "Later body" })).status).toBe(200);
           expect(world.pulls[0].title).toBe("Later title");
+          expect(world.mutations.length - writes).toBe(1);
+        });
+
+        it("guards the work's exemption: its current planned change of text, its time running out while its pull request is read (after its record exists, before the claim), is still claimed and sent once (RFC #257 §4.3, §24.4)", async () => {
+          const { ann, work } = await ready();
+          await work.open();
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind === "pull_edit" && each.log === "planned") await state.storage.put(key, { ...each, deadline: 1 });
+            });
+          };
+          const writes = world.mutations.length;
+          expect((await work.edit(500, { title: "Guarded title", body: "Guarded body" })).status).toBe(200);
+          expect(await logOf(ann, (row) => row.kind === "pull_edit")).toBe("confirmed");
+          expect(world.mutations.length - writes).toBe(1);
+          expect(world.pulls[0].title).toBe("Guarded title");
+        });
+
+        it("says a ready that ran out of time as that: nothing sent, still a draft, and asking again marks it ready (RFC #257 §4.3)", async () => {
+          const { ann, alone, work } = await ready();
+          await work.open();
+          const url = "https://github.com/acme/core/pull/500";
+          // Its time runs out while its pull request is read for it (after its record exists, before the claim).
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind === "pull_ready" && each.log === "planned") await state.storage.put(key, { ...each, deadline: 1 });
+            });
+          };
+          const writes = world.mutations.length;
+          model.replies([call("github_ready_pr", { url })], ...done("过期了"));
+          await alone.says("可以 review 了");
+          expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("refused");
+          expect(world.mutations.length - writes).toBe(0);
+          expect(world.pulls[0].draft).toBe(true);
+          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: "this request to mark it ready ran out of time before anything was sent to GitHub: nothing was changed, and it is still a draft. If they still want it ready for review, they can ask again and it will be marked ready" }]);
+          // Asked again: marked ready.
+          model.replies([call("github_ready_pr", { url })], ...done("已转为可 review"));
+          await alone.says("再试一次");
+          expect(world.pulls[0].draft).toBe(false);
           expect(world.mutations.length - writes).toBe(1);
         });
 
