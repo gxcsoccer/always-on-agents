@@ -1,15 +1,16 @@
 import { useEffect, useRef } from "react";
-import {
-  ArrowUpRight,
-  Check,
-  ChevronDown,
-  Cloud,
-  ListTree,
-  MessageCircle,
-  Milestone,
-} from "lucide-react";
+import { WorkbenchIcon, type WorkbenchIconName } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
 import { timeOf, type Step } from "./work";
+
+const eventIcons: Record<string, WorkbenchIconName> = {
+  结果: "report",
+  请求确认: "approval",
+  失败: "failed",
+  失去联系: "disconnected",
+  请求已撤回: "cancelled",
+  已恢复: "running",
+};
 
 function Progress({
   steps,
@@ -30,7 +31,7 @@ function Progress({
   return (
     <article className="event">
       <span className="event-icon">
-        <Cloud size={15} aria-hidden="true" />
+        <WorkbenchIcon name="worker" />
       </span>
       <div>
         <div className="event-by">
@@ -39,7 +40,7 @@ function Progress({
         </div>
         <details className="progress-group" ref={details}>
           <summary>
-            <ChevronDown size={14} />
+            <WorkbenchIcon name="disclosure" />
             {steps.length} 条进展
           </summary>
           <div className="progress-rows">
@@ -49,7 +50,7 @@ function Progress({
                 aria-pressed={active === start + i}
                 onClick={() => select(start + i)}
               >
-                <ListTree size={14} aria-hidden="true" />
+                <WorkbenchIcon name="step" />
                 <span>{step.text || step.label}</span>
                 <small>{timeOf(step.at)}</small>
               </button>
@@ -100,7 +101,7 @@ export function WorkTimeline({
                 aria-label={"查看补充 · " + timeOf(step.at)}
               >
                 {step.actor} · 补充 <time>{timeOf(step.at)}</time>
-                <ArrowUpRight size={12} aria-hidden="true" />
+                <WorkbenchIcon name="disclosure" />
               </button>
               <p>{step.text}</p>
             </div>
@@ -108,7 +109,7 @@ export function WorkTimeline({
         if (step.label === "确认回执" || step.label === "决定已提交")
           return (
             <button key={step.id} className="receipt-line" onClick={() => select(start)}>
-              <Check size={13} aria-hidden="true" />
+              <WorkbenchIcon name="done" />
               {step.text}
               <time>{timeOf(step.at)}</time>
             </button>
@@ -122,11 +123,10 @@ export function WorkTimeline({
           firstParagraph.length < step.text.length &&
           !firstParagraph.startsWith("```") &&
           !firstParagraph.startsWith("~~~");
-        const Icon = result ? Cloud : step.label === "请求确认" ? MessageCircle : Milestone;
         return (
           <article className="event" key={step.id}>
             <span className="event-icon">
-              <Icon size={15} aria-hidden="true" />
+              <WorkbenchIcon name={eventIcons[step.label] ?? "event"} size={16} />
             </span>
             <div className={result ? "work-result" : undefined}>
               <div className="event-by">
@@ -140,7 +140,7 @@ export function WorkTimeline({
                 onClick={() => select(start)}
               >
                 {preview ? "查看完整结果" : "查看步骤"}
-                <ArrowUpRight size={13} aria-hidden="true" />
+                <WorkbenchIcon name="disclosure" />
               </button>
             </div>
           </article>

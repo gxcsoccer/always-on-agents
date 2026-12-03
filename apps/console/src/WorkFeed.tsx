@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowLeft, MessageSquare } from "lucide-react";
+import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { WorkStatus } from "./components/WorkStatus";
 import { api, ApiError } from "./api";
@@ -88,14 +88,14 @@ export function WorkView({
         title={data?.title ?? "工作详情"}
         leading={
           <button className="work-crumb" onClick={all} title="全部工作" aria-label="全部工作">
-            <ArrowLeft size={15} />
+            <WorkbenchIcon name="back" />
             <span>工作</span>
           </button>
         }
         status={data && <WorkStatus work={data} variant="badge" />}
         action={
           <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
-            <MessageSquare size={15} />
+            <WorkbenchIcon name="chat" size={16} />
             <span>回到对话</span>
           </button>
         }

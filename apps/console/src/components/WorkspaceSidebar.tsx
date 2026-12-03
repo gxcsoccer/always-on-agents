@@ -1,20 +1,28 @@
+import { useEffect } from "react";
 import { DropdownMenu } from "radix-ui";
-import {
-  ArrowLeft,
-  Check,
-  ChevronDown,
-  LayoutGrid,
-  ListTodo,
-  LogOut,
-  MessageSquare,
-  Settings,
-  Users,
-} from "lucide-react";
+import { WorkbenchIcon } from "./WorkbenchIcon";
 import avatar from "../../../../brand/avatars-blob/png/manbo.png";
 import { canManageAgent, roleName, type Agent, type Viewer } from "../workspace";
 import { WORK_PAGE_SIZE, updatedLabel, type WorkSummary } from "../work";
 import { WorkStatusIcon } from "./WorkStatus";
 import { OverflowTitle } from "./OverflowTitle";
+
+// Radix restores the trigger programmatically. Chromium can retain its previous keyboard
+// focus appearance when the user next opens and selects an item with a pointer.
+export function useSidebarMenuFocus() {
+  useEffect(() => {
+    const root = document.documentElement;
+    const pointer = () => root.setAttribute("data-pointer-input", "");
+    const keyboard = () => root.removeAttribute("data-pointer-input");
+    document.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("keydown", keyboard, true);
+    return () => {
+      document.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("keydown", keyboard, true);
+      keyboard();
+    };
+  }, []);
+}
 
 export function WorkspaceSidebar({
   viewer,
@@ -53,13 +61,13 @@ export function WorkspaceSidebar({
               {!compact && (
                 <>
                   <strong>{agent?.name ?? "我的 agent"}</strong>
-                  <ChevronDown size={13} />
+                  <WorkbenchIcon name="switchWorkspace" />
                 </>
               )}
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
               <DropdownMenu.Content
-                className="menu identity-menu"
+                className="menu identity-menu workspace-menu"
                 aria-label="工作台"
                 align="start"
                 side={compact ? "right" : "bottom"}
@@ -81,7 +89,7 @@ export function WorkspaceSidebar({
                       <strong>{a.name}</strong>
                       <small>{roleName[a.role]}</small>
                     </span>
-                    {agent?.id === a.id && <Check size={14} aria-label="当前工作台" />}
+                    {agent?.id === a.id && <WorkbenchIcon name="done" />}
                   </DropdownMenu.Item>
                 ))}
               </DropdownMenu.Content>
@@ -98,7 +106,7 @@ export function WorkspaceSidebar({
               title="回到工作"
               onClick={() => navigate(base)}
             >
-              <ArrowLeft size={16} />
+              <WorkbenchIcon name="back" />
               {!compact && "回到工作"}
             </button>
             {!compact && <span className="settings-group">工作台设置</span>}
@@ -109,7 +117,7 @@ export function WorkspaceSidebar({
               title="成员"
               onClick={() => navigate(base + "/settings/members")}
             >
-              <Users size={16} />
+              <WorkbenchIcon name="members" />
               {!compact && "成员"}
             </button>
           </>
@@ -122,7 +130,7 @@ export function WorkspaceSidebar({
               title="对话"
               onClick={() => navigate(base)}
             >
-              <MessageSquare size={16} />
+              <WorkbenchIcon name="chat" />
               {!compact && "对话"}
             </button>
             {!compact && !!works?.length && (
@@ -156,7 +164,7 @@ export function WorkspaceSidebar({
               title="全部工作"
               onClick={() => navigate(base + "/works")}
             >
-              <ListTodo size={16} />
+              <WorkbenchIcon name="works" />
               {!compact && (
                 <>全部工作{works && <small className="nav-count">{works.length}</small>}</>
               )}
@@ -171,7 +179,7 @@ export function WorkspaceSidebar({
             title="工作台设置"
             onClick={() => navigate(base + "/settings/members")}
           >
-            <Settings size={16} />
+            <WorkbenchIcon name="settings" />
             {!compact && "工作台设置"}
           </button>
         )}
@@ -186,7 +194,7 @@ export function WorkspaceSidebar({
               {!compact && (
                 <>
                   <span className="account-name">{handle}</span>
-                  <ChevronDown size={13} />
+                  <WorkbenchIcon name="accountMenu" />
                 </>
               )}
             </DropdownMenu.Trigger>
@@ -201,11 +209,11 @@ export function WorkspaceSidebar({
                 <DropdownMenu.Label className="account-address">{viewer.email}</DropdownMenu.Label>
                 <DropdownMenu.Separator className="menu-separator" />
                 <DropdownMenu.Item onSelect={() => navigate("/account/agents")}>
-                  <LayoutGrid size={14} />
+                  <WorkbenchIcon name="agents" />
                   我的 agent
                 </DropdownMenu.Item>
                 <DropdownMenu.Item onSelect={logout}>
-                  <LogOut size={14} />
+                  <WorkbenchIcon name="signOut" />
                   退出登录
                 </DropdownMenu.Item>
               </DropdownMenu.Content>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, MessageSquare, FileText, UserRound } from "lucide-react";
+import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import { Prose } from "./Prose";
 import { EmptyState } from "./components/EmptyState";
 import { WorkStatus } from "./components/WorkStatus";
@@ -38,7 +38,7 @@ function Evidence({ step, tab }: { step?: Step; tab: string }) {
     return (
       <section className="evidence">
         <div className="evidence-heading">
-          <FileText size={15} aria-hidden="true" />
+          <WorkbenchIcon name="report" />
           <h3>{step.label}</h3>
           <small>
             {step.actor} · {timeOf(step.at)}
@@ -128,7 +128,7 @@ function Bench({
       {steps.length > 0 && (
         <footer className="scrubber">
           <IconButton label="上一步" disabled={position === 0} onClick={() => seek(position - 1)}>
-            <ChevronLeft size={15} aria-hidden="true" />
+            <WorkbenchIcon name="previous" />
           </IconButton>
           <span>
             {position + 1} / {steps.length}
@@ -138,7 +138,7 @@ function Bench({
             disabled={position >= steps.length - 1}
             onClick={() => seek(position + 1)}
           >
-            <ChevronRight size={15} aria-hidden="true" />
+            <WorkbenchIcon name="next" />
           </IconButton>
           {steps.length > 1 && (
             <Slider.Root
@@ -311,7 +311,7 @@ export function WorkPage({
             <WorkStatus work={work} variant="badge" />
           </div>
           <small className="work-meta">
-            <UserRound size={13} aria-hidden="true" />
+            <WorkbenchIcon name="person" />
             {[work.author, work.place, work.worker, work.repository]
               .filter(Boolean)
               .join(" · ")}{" "}
@@ -442,7 +442,7 @@ export function WorkList({
         </div>
       ) : (
         <EmptyState
-          icon={<MessageSquare size={20} />}
+          icon={<WorkbenchIcon name="works" size={24} />}
           title="还没有工作"
           description="在对话里，把第一件事交给它。"
           action={
@@ -455,7 +455,7 @@ export function WorkList({
       {pages > 1 && (
         <nav className="list-pager" aria-label="工作分页">
           <IconButton disabled={!current} onClick={() => changePage(current - 1)} label="上一页">
-            <ChevronLeft size={16} />
+            <WorkbenchIcon name="previous" />
           </IconButton>
           <span>
             {current + 1} / {pages}
@@ -465,7 +465,7 @@ export function WorkList({
             onClick={() => changePage(current + 1)}
             label="下一页"
           >
-            <ChevronRight size={16} />
+            <WorkbenchIcon name="next" />
           </IconButton>
         </nav>
       )}

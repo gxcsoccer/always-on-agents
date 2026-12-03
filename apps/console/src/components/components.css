@@ -51,7 +51,9 @@
 .icon-button:enabled:hover {
   color: var(--aoa-ink);
 }
-.icon-button svg {
+svg[data-icon] {
+  display: block;
+  flex: none;
   pointer-events: none;
 }
 .work-state {
@@ -284,6 +286,9 @@
   display: inline-block;
 }
 @media (pointer: coarse) {
+  .drawer .side-top {
+    margin-right: 48px;
+  }
   .scrubber .icon-button,
   .list-pager .icon-button,
   .quote .icon-button {
@@ -390,6 +395,9 @@
   }
 }
 @media (pointer: coarse) {
+  .drawer .side-top {
+    margin-right: 48px;
+  }
   .workspace-toolbar :is(button, .icon-button),
   .drawer :is(.nav, .menu-trigger, .side-work button, .drawer-close) {
     min-height: 44px;

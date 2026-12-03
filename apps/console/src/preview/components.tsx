@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Tabs } from "radix-ui";
-import { ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { WorkbenchIcon, workbenchIcons, type WorkbenchIconName } from "../components/WorkbenchIcon";
 import "../../../../brand/spec/moon.css";
 import "../style.css";
 import "../components/components.css";
@@ -13,7 +13,7 @@ import { SectionTabs } from "../components/SectionTabs";
 import { TraceView } from "../components/TraceView";
 import { WorkStatus } from "../components/WorkStatus";
 
-import { WorkspaceSidebar } from "../components/WorkspaceSidebar";
+import { WorkspaceSidebar, useSidebarMenuFocus } from "../components/WorkspaceSidebar";
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import type { Viewer } from "../workspace";
 
@@ -68,7 +68,11 @@ function ShellExample() {
               aria-expanded={!compact}
               onClick={() => collapse(!compact)}
             >
-              {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              {compact ? (
+                <WorkbenchIcon name="sidebarOpen" />
+              ) : (
+                <WorkbenchIcon name="sidebarClose" />
+              )}
             </IconButton>
           }
         />
@@ -77,7 +81,17 @@ function ShellExample() {
   );
 }
 
-const states = ["进行中", "待确认", "已完成", "失败", "已取消"];
+const states = [
+  "排队中",
+  "正在启动",
+  "等待启动回执",
+  "进行中",
+  "待确认",
+  "已完成",
+  "失败",
+  "已取消",
+  "失去联系",
+];
 const spans = [
   { id: "sample-receive", name: "brain.web.receive", start: 1000, duration: 0, state: "ok" },
   { id: "sample-start", name: "sandbox.start", start: 1030, duration: 210, state: "ok" },
@@ -89,6 +103,7 @@ const spans = [
 }));
 
 function Examples() {
+  useSidebarMenuFocus();
   const [selected, select] = useState(0);
   const [sent, setSent] = useState("");
   const state = states[selected];
@@ -108,7 +123,7 @@ function Examples() {
             disabled={selected === 0}
             onClick={() => select(selected - 1)}
           >
-            <ChevronLeft size={16} />
+            <WorkbenchIcon name="previous" />
           </IconButton>
           <WorkStatus work={work} />
           <WorkStatus work={work} variant="badge" />
@@ -117,9 +132,27 @@ function Examples() {
             disabled={selected === states.length - 1}
             onClick={() => select(selected + 1)}
           >
-            <ChevronRight size={16} />
+            <WorkbenchIcon name="next" />
           </IconButton>
         </div>
+      </section>
+      <section>
+        <h2>功能图标</h2>
+        {(["导航", "操作", "工作状态", "工作记录"] as const).map((group) => (
+          <div key={group} className="preview-icon-group">
+            <h3>{group}</h3>
+            <ul className="preview-icons">
+              {(Object.keys(workbenchIcons) as WorkbenchIconName[])
+                .filter((name) => workbenchIcons[name].group === group)
+                .map((name) => (
+                  <li key={name}>
+                    <WorkbenchIcon name={name} />
+                    <span>{workbenchIcons[name].label}</span>
+                  </li>
+                ))}
+            </ul>
+          </div>
+        ))}
       </section>
       <section>
         <h2>侧栏长标题</h2>

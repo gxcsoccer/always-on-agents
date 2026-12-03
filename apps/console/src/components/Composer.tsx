@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, X } from "lucide-react";
+import { WorkbenchIcon } from "./WorkbenchIcon";
 import { IconButton } from "./IconButton";
 
 export function Composer({
@@ -76,7 +76,7 @@ export function Composer({
           <div className="quote">
             <span>{quote}</span>
             <IconButton label="取消引用" disabled={busy} onClick={clearQuote}>
-              <X size={14} />
+              <WorkbenchIcon name="close" size={14} />
             </IconButton>
           </div>
         )}
@@ -104,11 +104,15 @@ export function Composer({
         <div className="send-row">
           <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
           <button className="primary send" disabled={!draft.trim() || busy} aria-label="发送">
-            <ArrowUp size={15} />
+            <WorkbenchIcon name="send" />
           </button>
         </div>
       </div>
-      {!small && <small className="hint">⏎ 发送 · ⇧⏎ 换行</small>}
+      {!small && (
+        <small className="hint">
+          <kbd>Enter</kbd> 发送 · <kbd>Shift + Enter</kbd> 换行
+        </small>
+      )}
     </form>
   );
 }

@@ -3,7 +3,7 @@ import { Prose } from "./Prose";
 import { dayOf, type WorkSummary } from "./work";
 import { chatWorkLinks } from "./chat-work";
 import { Composer } from "./components/Composer";
-import { CornerUpLeft } from "lucide-react";
+import { WorkbenchIcon } from "./components/WorkbenchIcon";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
   minute: "2-digit",
@@ -111,7 +111,7 @@ export function Chat({
                         aria-label="引用回复"
                         onClick={() => setQuote(m)}
                       >
-                        <CornerUpLeft size={13} /> 回复
+                        <WorkbenchIcon name="reply" /> 回复
                       </button>
                     </div>
                   </div>

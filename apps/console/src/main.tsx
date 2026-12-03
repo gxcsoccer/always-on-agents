@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Dialog } from "radix-ui";
-import { PanelLeftClose, PanelLeftOpen, Menu, X } from "lucide-react";
+import { WorkbenchIcon } from "./components/WorkbenchIcon";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
@@ -12,7 +12,7 @@ import { canManageAgent, roleName, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
-import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { WorkspaceSidebar, useSidebarMenuFocus } from "./components/WorkspaceSidebar";
 import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
@@ -164,6 +164,7 @@ function readInvite() {
   return sessionStorage.getItem(inviteKey);
 }
 function App() {
+  useSidebarMenuFocus();
   const [invite, setInvite] = useState(readInvite);
   const [viewer, setViewer] = useState<Viewer | null | undefined>();
   const [error, setError] = useState("");
@@ -340,11 +341,11 @@ function App() {
         aria-controls="workspace-sidebar"
         onClick={() => collapse(!collapsed)}
       >
-        {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+        {collapsed ? <WorkbenchIcon name="sidebarOpen" /> : <WorkbenchIcon name="sidebarClose" />}
       </IconButton>
       <Dialog.Trigger asChild>
         <IconButton className="mobile-toggle" label="打开导航">
-          <Menu size={17} />
+          <WorkbenchIcon name="sidebarOpen" />
         </IconButton>
       </Dialog.Trigger>
     </>
@@ -379,7 +380,7 @@ function App() {
               <Dialog.Title className="sr-only">工作台导航</Dialog.Title>
               <Dialog.Description className="sr-only">切换 agent 或管理账号</Dialog.Description>
               <Dialog.Close className="drawer-close" aria-label="关闭导航">
-                <X size={16} />
+                <WorkbenchIcon name="close" />
               </Dialog.Close>
               {side(false)}
             </Dialog.Content>

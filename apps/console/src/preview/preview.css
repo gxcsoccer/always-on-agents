@@ -54,3 +54,30 @@
   background: var(--aoa-sidebar);
   border-inline-end: 1px solid var(--aoa-line);
 }
+
+.preview-icon-group {
+  padding-block: 8px;
+}
+.preview-icon-group > h3 {
+  margin: 0;
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-label);
+}
+.preview-icons {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(124px, 1fr));
+  gap: 8px 16px;
+}
+.preview-icons li {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: center;
+  min-height: 32px;
+  gap: 8px;
+}
+.preview-icons svg {
+  justify-self: center;
+}

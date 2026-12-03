@@ -1,4 +1,4 @@
-import { Check, ChevronRight, CircleAlert, Activity } from "lucide-react";
+import { WorkbenchIcon } from "./WorkbenchIcon";
 import { EmptyState } from "./EmptyState";
 import { traceTimeline } from "./traceTimeline";
 import type { TraceSpan } from "../work";
@@ -24,7 +24,7 @@ export function TraceView({ spans }: { spans: TraceSpan[] }) {
   if (!timeline)
     return (
       <EmptyState
-        icon={<Activity size={20} />}
+        icon={<WorkbenchIcon name="trace" />}
         title="暂无链路记录"
         description="这件工作还没有记录到执行时间。"
       />
@@ -52,7 +52,7 @@ export function TraceView({ spans }: { spans: TraceSpan[] }) {
             <details key={row.id} className="trace-entry" data-state={row.state}>
               <summary>
                 <span className="trace-name">
-                  <ChevronRight size={14} aria-hidden="true" />
+                  <WorkbenchIcon name="disclosure" />
                   <span>{labels[row.name] ?? row.name}</span>
                 </span>
                 <span className="trace-track" aria-hidden="true">
@@ -60,8 +60,8 @@ export function TraceView({ spans }: { spans: TraceSpan[] }) {
                 </span>
                 <span className="trace-duration">{durationLabel(row.duration)}</span>
                 <span className="trace-state">
-                  {row.state === "ok" && <Check size={12} aria-hidden="true" />}
-                  {row.state === "error" && <CircleAlert size={12} aria-hidden="true" />}
+                  {row.state === "ok" && <WorkbenchIcon name="done" />}
+                  {row.state === "error" && <WorkbenchIcon name="failed" />}
                   {state}
                 </span>
               </summary>
