@@ -2,6 +2,7 @@
  * What this deployment is made of. To add a connector, write one (see `src/connectors/types.ts`
  * and docs/connectors.md) and list it here. The same for a worker (`src/workers/types.ts`).
  */
+import { webConnector } from "./web/channel";
 import { consoleConnector } from "./connectors/console";
 import { doubaoConnector, doubaoWorker } from "./connectors/doubao";
 import { feishuConnector } from "./connectors/feishu";
@@ -12,7 +13,7 @@ import type { Worker } from "./workers/types";
 import guidance from "./workers.md";
 
 const config: { connectors: Connector[]; workers: Worker[]; retired?: Worker[]; first_worker?: string; guidance: string; trusted: string[] } = {
-  connectors: [consoleConnector, githubConnector, feishuConnector, doubaoConnector],
+  connectors: [webConnector, consoleConnector, githubConnector, feishuConnector, doubaoConnector],
   /**
    * Where the agent can hand work to (see `src/workers/types.ts`). Taking one out stops new work
    * going to it. To have what it was already doing still report, be answered and be stopped,
@@ -40,7 +41,7 @@ const config: { connectors: Connector[]; workers: Worker[]; retired?: Worker[]; 
    * instructions. Any other connector's events inform the agent and decide nothing. List a
    * connector here only if it proves where each event came from and who caused it.
    */
-  trusted: ["console", "github", "feishu"],
+  trusted: ["web", "console", "github", "feishu"],
 };
 
 export default config;

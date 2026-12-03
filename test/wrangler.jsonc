@@ -20,6 +20,7 @@
     "GITHUB_CLIENT_ID": "test-client-id",
     "GITHUB_CLIENT_SECRET": "test-client-secret",
     "PUBLIC_ORIGIN": "https://agent.test",
+    "WEB_GOOGLE_CLIENT_ID": "workbench-test.apps.googleusercontent.com",
     "GRANTS_KEY": "test-grants-key-0123456789abcdef0123456789"
   },
   "durable_objects": {
