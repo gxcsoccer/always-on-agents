@@ -10354,6 +10354,32 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps, alarm: await state.storage.getAlarm() }));
     expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable" });
     expect(after.alarm).toBeNull();
+    // Asked again: that its result cannot be confirmed, never that nothing changed.
+    const again = (await undo(ann, result.undo.url, "reopened")) as any;
+    expect(again.error).toContain("cannot be confirmed");
+    expect(JSON.stringify(again)).not.toMatch(/nothing was changed|p1/);
+  });
+
+  it.each(["issue", "events"])("ends a lost taking back as not to be verified once the %s cannot be read for a day, and stops looking", async (which) => {
+    const { ann, call } = await person();
+    const result = (await call(`unread-${which}`, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editAnswer = "lost";
+    world.editHook = (method) => ((world.eventsLag = method === "DELETE"), undefined);
+    await undo(ann, result.undo.url);
+    world.editAnswer = undefined;
+    world.editHook = undefined;
+    world.eventsLag = false;
+    world.readHook = (path) => (which === "issue" ? path.endsWith("/issues/5") : path.endsWith("/issues/5/events")) && path.startsWith("/repositories/") ? Response.json({ message: "Not Found" }, { status: 404 }) : undefined;
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) await state.storage.put(k, { ...op, steps: Object.fromEntries(Object.entries(op.steps).map(([n, st]: [string, any]) => [n, { ...st, sent_at: st.sent_at - 48 * 3_600_000 }])) });
+    });
+    const writes = world.editWrites.length;
+    await runDurableObjectAlarm(grant);
+    const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps, alarm: await state.storage.getAlarm() }));
+    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable" });
+    expect(after.alarm).toBeNull();
+    expect(world.editWrites.length).toBe(writes);
   });
 
   it("makes a comment by the same path as github_comment", async () => {

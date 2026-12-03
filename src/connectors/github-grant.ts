@@ -124,7 +124,7 @@ const undoReceipt = (op: Op) => op.kind === "pull_undo";
 const neededBy = (kept: [string, Op][]) => new Set(kept.filter(([, each]) => unsettled(each)).flatMap(([, each]) => [each.opened, each.undoes].filter((one): one is string => typeof one === "string")));
 
 /** What taking something back came to. (unconfirmed: a pull request's step was asked to be put back, and reading it back after did not show it so.) */
-export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove" };
+export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "unverifiable" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove" };
 
 /** What a step of a draft pull request came to. */
 export type PullAnswer =
@@ -1699,7 +1699,9 @@ export class GithubGrant extends DurableObject<Env> {
     const verb = target.edit!.verb;
     const reached = (verb === "add") !== members.has(normal(kind, name));
     const link = linkEvent(kind, name, read, { event: eventOf(kind, verb === "add" ? "remove" : "add"), account, client: this.env.GITHUB_CLIENT_ID || undefined, window: { from: now.sent_at ?? 0, to: (now.sent_at ?? 0) + WRITE_TIMEOUT_MS }, claimed: await this.#claimedEvents(undoKey, name), own: new Set([own.event]) });
-    if (link.as === "incomplete") return "wait";
+    // (Evidence never to be had within a day: ends as not to be verified; every state has its end.)
+    const old = Date.now() >= (now.sent_at ?? 0) + SETTLE_WITHIN_MS;
+    if (link.as === "incomplete") return old ? { state: "kept", why: "unverifiable" } : "wait";
     if (link.as === "linked") return reached ? { state: "done", event: link.event.id } : { state: "kept", why: "changed_since", event: link.event.id };
     // By someone else: not this one's, whatever it is now.
     if (link.as === "other") return { state: "kept", why: reached ? "already_so" : "changed_since" };
@@ -1747,7 +1749,19 @@ export class GithubGrant extends DurableObject<Env> {
         const kind = target.kind as EditKind;
         const at = await get(`/repositories/${target.repo_id}/issues/${target.number}`);
         const members = at !== "unreachable" && at.status === 200 ? membersOf(kind, at.body) : undefined;
-        if (!members) return false;
+        if (!members) {
+          // (The issue not to be read: names whose day is over end as not to be verified, keeping every result already known.)
+          if (unknownSteps.some(([, step]) => Date.now() >= (step.sent_at ?? 0) + SETTLE_WITHIN_MS)) {
+            await this.ctx.storage.transaction(async (txn) => {
+              const record = (await txn.get<Op>(key))!;
+              const steps = { ...record.steps };
+              for (const [name, step] of unknownSteps) if (Date.now() >= (step.sent_at ?? 0) + SETTLE_WITHIN_MS) steps[name] = { state: "kept", why: "unverifiable" };
+              await txn.put(key, { ...record, steps } satisfies Op);
+            });
+            await this.#undoSetAnswer(key);
+          }
+          return !Object.values((await this.ctx.storage.get<Op>(key))?.steps ?? {}).some((step) => step.state === "sending" || step.state === "unknown");
+        }
         let open = false;
         for (const [name, now] of Object.entries((await this.ctx.storage.get<Op>(key))?.steps ?? {})) {
           if (now.state !== "sending" && now.state !== "unknown") continue;
@@ -1797,7 +1811,9 @@ export class GithubGrant extends DurableObject<Env> {
       const target = await this.ctx.storage.get<Op>(record.undoes);
       if (target && !target.undone && done.length > 0) await this.ctx.storage.put(record.undoes, { ...target, undone: { at: Date.now() } } satisfies Op);
     }
-    const state: UndoAnswer["state"] = stopped ?? (open.length > 0 ? (done.length > 0 ? "undone" : "later") : done.length > 0 ? "undone" : "nothing_left");
+    // The whole, by §22's one table: any done, "undone" (each other name said as it is); none done but one that cannot
+    // be verified, "unverifiable"; any not settled, "later"; otherwise "nothing_left".
+    const state: UndoAnswer["state"] = stopped ?? (done.length > 0 ? "undone" : open.length > 0 ? "later" : kept.some((each) => each.why === "unverifiable") ? "unverifiable" : "nothing_left");
     const verb = record.undoes ? (await this.ctx.storage.get<Op>(record.undoes))?.edit?.verb : undefined;
     return { state, op: record, kind: record.target_kind, items: done, kept: [...kept, ...open], ...(verb ? { verb } : {}) };
   }
@@ -3516,10 +3532,13 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     const leftWhy: Record<string, string> = { changed_since: "was changed again since, by someone", incomplete: "could not be checked just now", no_triage: "could not be changed back (GitHub did not let the person)", failed: "could not be changed back from here", not_accepted: "was not changed back (GitHub's answer does not show it so)", already_so: "is already as it was, but not by this (someone else changed it)", unattributed: "is back as it was, but whose doing that was is not known", unverifiable: "could not be checked under the authorisation the change was made under (that was given up or given anew), so whether it was taken back is not said", unknown: "was asked to be changed back and it is not known yet whether that took", later: "could not be gone on with just now" };
     const left = (kept ?? []).map((each) => `${each.target} ${leftWhy[each.why] ?? each.why}${each.why === "unknown" || each.why === "later" ? "" : ", so was left as is"}`);
     const back = verb === "add" ? "taken off again" : "put back";
-    if (state === "undone") return { undone: true, url, note: `Taken back as the person: ${(items ?? []).join(", ")} ${back}.${left.length ? ` ${left.join("; ")}.` : ""}` };
-    if (state === "already") return { undone: true, already: true, url, note: `This change was already taken back${(items ?? []).length ? ` (${(items ?? []).join(", ")} ${back})` : ""}; nothing more was done.${left.length ? ` ${left.join("; ")}.` : ""}` };
-    if (state === "later" && (items ?? []).length === 0) return { error: `nothing was taken back yet${left.length ? `: ${left.join("; ")}` : ""}. They can ask again in a little while` };
-    if (state === "nothing_left") return { error: `nothing of this change can be taken back from here${left.length ? `: ${left.join("; ")}` : " (none of it was confirmed as this request's own)"}; nothing was changed. Say how it is now; they can change it on GitHub themselves` };
+    // (By §22's one table. Without names where they may not be said: `items` and `kept` then not given.)
+    const said = items !== undefined;
+    if (state === "undone") return { undone: true, url, note: said ? `Taken back as the person: ${items.join(", ")} ${back}.${left.length ? ` ${left.join("; ")}.` : ""}` : "Taken back as the person (what, is not said here now)." };
+    if (state === "already") return { undone: true, already: true, url, note: said ? `This change was already taken back${items.length ? ` (${items.join(", ")} ${back})` : ""}; nothing more was done.${left.length ? ` ${left.join("; ")}.` : ""}` : "This change was already taken back; nothing more was done." };
+    if (state === "unverifiable") return { error: "whether this taking back took effect cannot be confirmed: it could not be checked under the authorisation the change was made under (or no evidence could be had in time). Do not say it was or was not taken back; they can look at the issue" };
+    if (state === "later") return { error: `nothing was taken back yet${left.length ? `: ${left.join("; ")}` : ""}. They can ask again in a little while` };
+    if (state === "nothing_left") return { error: `nothing of this change can be taken back from here${left.length ? `: ${left.join("; ")}` : said ? " (none of it was confirmed as this request's own)" : ""}. Say how it is now; they can change it on GitHub themselves` };
     if (state === "failed") return { error: `GitHub did not take it back${left.length ? ` (${left.join("; ")})` : ""}; nothing is known to have changed` };
   }
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
