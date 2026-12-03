@@ -507,14 +507,16 @@ export const SEARCH_BY_KIND =
   "with the person's own authorisation a search has to name exactly one kind, plainly: is:issue or is:pr (or type:issue / type:pr, as gh adds), with no other is: or type:, no OR, NOT or -is:; search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ...), each read to its last page. This one was not sent, and it is not counted as a search";
 
 /**
- * Whether a search may be sent with a person's own authorisation: a coarse rule, not a reading of search syntax.
+ * Whether a search may be sent with a person's own authorisation: a coarse rule, not a reading of search syntax, judged
+ * on terms outside quotes only.
  * Exactly one term that is a kind, standing alone and exactly one of is:issue, is:pr, is:pull-request, type:issue,
  * type:pr (the last two are what gh search issues and gh search prs add); and no other is: or type: term, no OR, no NOT,
  * no negated is: or type:. Anything else is turned away here (GitHub answers a GitHub App user token's search that does
  * not name one kind plainly with 422).
  */
 export function oneKind(query: string): boolean {
-  const terms = query.split(/\s+/).filter(Boolean);
+  // (Terms with their quoted parts kept whole, as github-grant.ts tells terms apart: what is in quotes is part of the term it is in, never a term of its own.)
+  const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
   const kinds = terms.filter((term) => /^(?:is:(?:issue|pr|pull-request)|type:(?:issue|pr))$/i.test(term));
   if (kinds.length !== 1) return false;
   return !terms.some((term) => !kinds.includes(term) && (/^-?(?:is|type):/i.test(term) || /^(?:OR|NOT)$/.test(term)));

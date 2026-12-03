@@ -634,6 +634,12 @@ describe("GitHub's API over the proxy", () => {
     expect(forwarded.length).toBe(before + 1);
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
     expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue repo:acme/demo" })}`)).status).toBe(200);
+    // As real gh 2.23.0 sends a label with spaces: with gh's own type:issue, sent; the same label with --include-prs (no real kind), refused; a label saying OR is a label.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"uses is:pr filter" repo:acme/demo type:issue' })}`)).status).toBe(200);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"uses is:pr filter" repo:acme/demo' })}`)).status).toBe(400);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"frontend OR backend" repo:acme/demo type:issue' })}`)).status).toBe(200);
     // A quoted value that reads like a kind is a value, not a second kind: one kind, sent.
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
     expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue label:"is:pr" repo:acme/demo' })}`)).status).toBe(200);
