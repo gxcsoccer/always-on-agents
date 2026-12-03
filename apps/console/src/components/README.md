@@ -10,7 +10,7 @@ Run `pnpm --filter @aoa/console dev` from the repository root and open `/compone
 | WorkspaceToolbar | All signed-in pages | Place the navigation toggle first. Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
 | WorkbenchIcon | Navigation, actions, status, timeline and trace | Choose a semantic name from the gallery. Navigation uses 18px, actions 16px, inline indicators 14px and empty states 24px. Icons inherit text color. Their button or adjacent text provides the accessible name. |
-| IconButton | Settings, sidebar, steps, pagination and quote dismissal | Supply a label for its accessible name and tooltip. The default button type is button. |
+| IconButton | Settings, sidebar, steps, pagination and quote dismissal | Supply a label for its accessible name and tooltip. The default button type is button. Icon controls have a 44px touch target. |
 | WorkStatus / WorkStatusIcon | Sidebar, work list and detail | Pass the work state and needsMe. Use inline in lists and badge in headers. Icon-only rows supply the work name and status. |
 | OverflowTitle | Sidebar work rows | Place within a button or link in a width-constrained layout. Truncated text pans once on hover or keyboard focus and stays still with reduced motion. |
 | Composer | Chat and work notes | Return the write promise from send. Retries retain the message ID. IME composition is respected and Shift+Enter inserts a newline. |

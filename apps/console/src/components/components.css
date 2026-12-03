@@ -285,17 +285,6 @@ svg[data-icon] {
 .overflow-title[data-scrolling] > span {
   display: inline-block;
 }
-@media (pointer: coarse) {
-  .drawer .side-top {
-    margin-right: 48px;
-  }
-  .scrubber .icon-button,
-  .list-pager .icon-button,
-  .quote .icon-button {
-    min-width: 40px;
-    min-height: 40px;
-  }
-}
 
 .empty-state > button {
   margin-top: 12px;
@@ -395,14 +384,26 @@ svg[data-icon] {
   }
 }
 @media (pointer: coarse) {
+  .icon-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .send-row .send {
+    width: 44px;
+    height: 44px;
+    margin-inline-end: -6px;
+    border: 6px solid transparent;
+    background-clip: padding-box;
+  }
+
   .drawer .side-top {
     margin-right: 48px;
   }
-  .workspace-toolbar :is(button, .icon-button),
+  .workspace-toolbar button,
   .drawer :is(.nav, .menu-trigger, .side-work button, .drawer-close) {
     min-height: 44px;
   }
-  .workspace-toolbar :is(.icon-button, .to-chat, .work-crumb),
+  .workspace-toolbar :is(.to-chat, .work-crumb),
   .drawer-close {
     min-width: 44px;
   }
