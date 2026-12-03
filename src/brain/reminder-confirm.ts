@@ -252,8 +252,8 @@ export function stranded(store: BrainStore, now = Date.now()): { asks: PendingCo
     if (!last || last.state !== "undelivered") continue;
     // (Every notice asked of it counts, whatever became of it since: as many as that, and it is ended.)
     if (tried.length >= STRANDED_TRIES) {
-      // (Where one may have arrived after all, that is what is said: not that it did not.)
-      if (!ends.some((each) => each.timer === timer)) ends.push({ timer, session_id: last.session_id, place: last.place, unverified: tried.some((each) => (each as { perhaps_arrived?: boolean }).perhaps_arrived === true) });
+      // (Where any notice of it, of any item, may have arrived after all, that is what is said: not that none did.)
+      if (!ends.some((each) => each.timer === timer)) ends.push({ timer, session_id: last.session_id, place: last.place, unverified: pendings(store).some((each) => each.timer === timer && (each as { perhaps_arrived?: boolean }).perhaps_arrived === true) });
     } else if (now >= last.at + STRANDED_EVERY_MS) asks.push(last);
   }
   return { asks, ends };

@@ -8379,6 +8379,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await rest(group.stub);
       const [ended] = await pendingsOf(group.stub);
       expect(ended).toMatchObject({ state: "undelivered", perhaps_arrived: true });
+      // (The outbox's own record says the same: perhaps sent, never heard of.)
+      expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem LIKE 'reminder_confirm:%' ORDER BY id LIMIT 1"))[0].status).toBe("unverified");
       // Asked again, apart, by itself.
       await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
       await wake(group.stub);
@@ -9530,10 +9532,16 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'on-nothing'"))[0].status).not.toBe("sent");
       });
 
-      it("hands over, from a reminder's run, work on one anyone may read, read as anyone, as a read would be", async () => {
+      it("hands over, from a reminder's run, work on one anyone may read that it was set to read, read as anyone, as a read would be; on one it was not set to read, nothing (RFC #257 §24.5)", async () => {
         const { group } = await member("oc_use_sandbox_public");
         model.replies([sets()], [say("")]);
         await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+        model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+        await fire(group.stub);
+        expect(JSON.stringify(toolOutputs(modelCalls.at(-1)))).toContain(`not set to read ${PUBLIC.toLowerCase()}`);
+        await rowsOf(group.stub, "UPDATE timers SET status = 'cancelled'");
+        model.replies([sets("也看公开的", 86_400, [PRIVATE, PUBLIC])], [say("")]);
+        await group.says(`每天帮我盯着 ${PRIVATE} 和 ${PUBLIC}`);
         model.replies([call("hand_over", { worker: "sandbox", title: "看公开的", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
         await fire(group.stub);
         const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];

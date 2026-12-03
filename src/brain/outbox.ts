@@ -364,9 +364,12 @@ export class Outbox implements Wakes {
         if (String(row.idem).startsWith("reminder_confirm:")) {
           const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
           if (how === "void") {
-            this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', error = NULL WHERE id = ? AND status = 'pending'", row.id);
-            // (An attempt begun and never heard of keeps that: whether it arrived is not known, whatever ended it.)
-            this.#b.noticeEnded(String(row.idem), row.started && row.uncertain ? "unverified" : "void");
+            // (An attempt begun and never heard of keeps that, whatever ended it: whether it arrived is not known. Decided
+            // once, for the outbox's own record and the notice's alike.)
+            const ended = row.started && row.uncertain ? "unverified" : "void";
+            this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", ended, row.id);
+            if (ended === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
+            this.#b.noticeEnded(String(row.idem), ended);
             continue;
           }
           if (how === "plain") {

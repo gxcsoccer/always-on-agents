@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
 import { BrainStore } from "../src/brain/store";
-import { CONFIRM_FOR_MS, answered, ask, confirm, delivered, noticeIdem, pendings } from "../src/brain/reminder-confirm";
+import { CONFIRM_FOR_MS, answered, ask, confirm, delivered, noticeIdem, pause, pendings, stranded, undeliverable } from "../src/brain/reminder-confirm";
 
 /** A reminder's notice and its confirmation (RFC #257 §24.5.4), on a real Brain's storage. */
 let scopes = 0;
@@ -62,5 +62,24 @@ describe("a reminder's notice and its confirmation", () => {
         expect(store.rows("SELECT 1 FROM inbox WHERE source_id LIKE '%:redo:%'")).toHaveLength(redo ? 1 : 0);
       });
     }
+  });
+
+  it("ends a reminder that fired once as not verified where any of its notices, of any item, may have arrived", async () => {
+    await on((store) => {
+      reminder(store, null, "done");
+      const B = { ...ITEM, repo: "acme/vault", repo_id: 8 };
+      pause(store, "tmr_1", ITEM.repo, "moved");
+      pause(store, "tmr_1", B.repo, "moved");
+      // The first item: three notices, each never delivered (none perhaps arrived).
+      for (let i = 0; i < 3; i++) {
+        const asked = ask(store, { timer: "tmr_1", made: 1, setter: "ou_a", session_id: "s1", place: PLACE, item: ITEM, firing: "f1" });
+        undeliverable(store, noticeIdem(asked.id), "dead");
+      }
+      // The second: one, sent perhaps and never heard of.
+      const other = ask(store, { timer: "tmr_1", made: 1, setter: "ou_a", session_id: "s1", place: PLACE, item: B, firing: "f1" });
+      undeliverable(store, noticeIdem(other.id), "unverified");
+      const { ends } = stranded(store, Date.now() + 3 * 86_400_000);
+      expect(ends).toEqual([expect.objectContaining({ timer: "tmr_1", unverified: true })]);
+    });
   });
 });

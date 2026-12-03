@@ -17,6 +17,7 @@
  * person's authorisation for several repositories, each asked for apart (one token per repository,
  * never one for them all). See docs/design/github-as-the-person.zh-CN.md.
  */
+import type { ReminderGrant } from "./types";
 import type { Env } from "../env";
 import { privateSessionKey, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
@@ -205,7 +206,44 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     if (numbers[repo] === undefined) return refused(LATER);
     if (numbers[repo] !== pinned) return refused(MOVED);
   }
+  // Handed over by what a timer was given to do (RFC #257 §24.5): every repository the work touches one of its items,
+  // standing, by the same number, and lent or read in that item's own way and no other.
+  if (about.actor?.delegated) {
+    const why = reminderLendRefusal(about.actor.delegated.grants, touched, prepared, numbers);
+    if (why) return refused(why);
+  }
   return Object.keys(numbers).length > 0 && (prepared.kind === "ordinary" || prepared.kind === "bound" || prepared.kind === "waiting") ? { ...prepared, pins: { ...(prepared as { pins?: Record<string, number> }).pins, ...numbers } } : prepared;
+}
+
+/** Why work handed over by a reminder may not start as prepared (see lendForStart), or nothing where it may. */
+function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: string[], prepared: Prepared, numbers: Record<string, number>): string | undefined {
+  const nothing = "nothing was started";
+  if (grants === undefined) return `this reminder was set before what it reads was kept repository by repository, so no work is started from it; whoever set it is asked to confirm it when it next reads; ${nothing}`;
+  for (const repo of touched) {
+    const item = grants.find((each) => each.repo === repo);
+    if (!item) return `this reminder was not set to read ${repo}; ${nothing}`;
+    if (item.paused || item.withdrawn) return `this reminder is not reading ${repo} for now (it waits to be confirmed again by whoever set it); ${nothing}`;
+    if (numbers[repo] === undefined) return LATER;
+    if (numbers[repo] !== item.repo_id) return MOVED;
+  }
+  const items = new Map(grants.map((each) => [each.repo, each]));
+  if (prepared.kind === "bound") {
+    const record = prepared.record as { kind?: string; repo?: string; under?: string; account?: number; repo_id?: number; others?: { repo: string }[] };
+    if (record.kind === "github-chat") {
+      const item = items.get(String(record.repo).toLowerCase());
+      if (item?.basis.kind !== "chat-bound" || item.basis.under !== record.under) return `${String(record.repo)} would be read another way than this reminder was set to read it; ${nothing}`;
+      return undefined;
+    }
+    for (const repo of [String(record.repo), ...(record.others ?? []).map((each) => each.repo)].map((each) => each.toLowerCase())) {
+      const item = items.get(repo);
+      if (item?.basis.kind !== "personal" || item.basis.account !== record.account) return `${repo} would be read another way than this reminder was set to read it (not with the same account of whoever set it); ${nothing}`;
+    }
+    return undefined;
+  }
+  // (Read as anyone, or under the chat's link, with nobody's lent: only items bound so. One waiting for the setter's
+  // authorisation, or refused, says so itself.)
+  if (prepared.kind === "ordinary") for (const repo of touched) if (items.get(repo)?.basis.kind === "personal") return `${repo} would be read another way than this reminder was set to read it; ${nothing}`;
+  return undefined;
 }
 
 async function lendFor(env: Env, about: Parameters<typeof lendForStart>[1], numbers: Record<string, number>): Promise<Prepared> {

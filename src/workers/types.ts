@@ -1,3 +1,4 @@
+import type { ReminderGrant } from "../connectors/types";
 /**
  * A worker: somewhere the agent can hand a piece of work to, that takes a while and gives a
  * result back. Every worker is listed in the deployment's configuration (`src/agent.config.ts`);
@@ -34,7 +35,7 @@ export interface Actor {
   /** Repositories they did not write out, taken as theirs (RFC #236), each by the message it rests on: exactly as decided, never read again out of words. */
   anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
-  delegated?: { names: string[]; timer: string; made: number };
+  delegated?: { names: string[]; timer: string; made: number; /** Item by item, as handed to the run (RFC #257 §24.5); none: set before items were kept. */ grants?: ReminderGrant[] };
   /** The request's repositories as pinned so far, by name to number (RFC #257 §2.2): work handed over goes by the same ones. */
   pins?: Record<string, number>;
   /** The id of the request's acting basis (RFC #257 §24.4): what the work's own steps refer to. */
