@@ -8,7 +8,8 @@
  * from the systems outside it, it is handed (TasksHost).
  */
 import { standingOfMark } from "./revisions";
-import { anchorsStand, delegationOf, delegationStands, markOf, toSync, usedWell } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, usedWell } from "./delegation";
+import { freeze, pinBasis, referThen, requireHeld } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -474,9 +475,15 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
+        // (What numbers the look found for the work's repositories, pinned with the request now: RFC #257 §24.4.)
+        const pins = (prepared as { pins?: unknown }).pins;
+        if (pins && typeof pins === "object") for (const [repo, id] of Object.entries(pins as Record<string, unknown>)) if (typeof id === "number") pinBasis(this.#s, callId, repo, id);
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
+      // (Numbers the look found for the work's repositories, pinned with the request: RFC #257 §24.4.)
+      const foundPins = (prepared as { pins?: unknown }).pins;
+      if (foundPins && typeof foundPins === "object") for (const [repo, id] of Object.entries(foundPins as Record<string, unknown>)) if (typeof id === "number" && pinBasis(this.#s, callId, repo, id) === "mismatch") throw new Error("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
       if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
       if ((prepared as { handed?: unknown }).handed !== undefined) handed = JSON.stringify((prepared as { handed: unknown }).handed);
 
@@ -620,11 +627,14 @@ export class Tasks implements Wakes {
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
-        // (Its own messages held while the work runs and what follows it waits, so that word of one being taken back reaches here: RFC #257 §4.3.)
+        // (What follows the work goes by the hand-over call's acting basis (RFC #257 §24.4): frozen if it was not, and
+        // held while the work runs and what follows it waits.)
         if (then && then.tools.length > 0 && requestedBy !== null) {
           const ids = (then.events as { said?: number[] }).said ?? [];
-          const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids) : [];
-          toSync(this.#s, rows.flatMap((each) => markOf(each)?.subject ?? []));
+          const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
+          freeze(this.#s, callId, rows);
+          requireHeld(this.#s, callId);
+          referThen(this.#s, run.id, callId);
         }
       });
       // (One that waits is watched from when it is let through to be started, not while it waits.)

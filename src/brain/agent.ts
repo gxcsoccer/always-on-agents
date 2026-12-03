@@ -40,7 +40,8 @@ import { Timers } from "./timers";
 import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
-import { pinsOf, RunTools, unheard } from "./run-tools";
+import { RunTools, unheard } from "./run-tools";
+import { basisHolds, pinsOf, thenBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -253,7 +254,7 @@ export class BrainAgent extends DurableObject<Env> {
         if (record.tool !== HAND_OVER) return undefined;
         const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
         if (!session) return undefined;
-        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , ...(Object.keys(pinsOf(this.#store, `pins:${record.id}`)).length ? { pins: pinsOf(this.#store, `pins:${record.id}`) } : {}) };
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , basis: record.id, ...(Object.keys(pinsOf(this.#store, record.id)).length ? { pins: pinsOf(this.#store, record.id) } : {}) };
         const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
         if (prepared === undefined || prepared instanceof Error) return undefined;
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
@@ -775,12 +776,16 @@ export class BrainAgent extends DurableObject<Env> {
   async aboutToSend(call: string): Promise<"go" | "held" | "withdrawn"> {
     const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
     if (kept && kept.status !== "resuming") return "withdrawn";
-    // (The last check before anything is sent for a request carried on: its own messages still as they were when it began
-    // to wait, revision and holder (RFC #257 §4.2, §24). One taken back or edited meanwhile: nothing is sent.)
-    if (kept) {
-      const frozen = JSON.parse(this.#store.meta(`frozen:${call}`) ?? "null") as { marks: Mark[]; gone?: true } | null;
-      if (frozen && (frozen.gone || frozen.marks.some((mark) => standingOfMark(this.#store, mark) !== "stands"))) return "withdrawn";
-    }
+    // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
+    // what follows work, the hand-over's). Taken back or edited, or never frozen: nothing is sent; its hold not
+    // confirmed yet: put off.
+    const basisId = call.startsWith("then:") ? thenBasis(this.#store, call.slice("then:".length)) : call;
+    const holds = await basisHolds(this.#store, basisId, () => this.#holdersOwed());
+    if (holds === "no") return "withdrawn";
+    if (holds === "later") return "held";
+    // (Never frozen: a kept request or what follows work from before bases were kept is not gone on with; a call of a
+    // run with none is one that never acted in a person's name through the identity rule, and is left as it was.)
+    if (holds === "none" && (kept || call.startsWith("then:"))) return "withdrawn";
     if (kept?.person && unheard(this.#store, kept.session_key, kept.person)) return "held";
     if (!call.startsWith("then:")) return "go";
     const request = call.slice("then:".length);

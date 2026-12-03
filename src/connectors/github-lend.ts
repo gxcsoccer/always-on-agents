@@ -99,6 +99,20 @@ export async function strangerCannotRead(repo: string): Promise<boolean | "unkno
   }
 }
 
+/** Said where a name the request pinned now means another repository (RFC #257 §2.2). */
+const MOVED = "a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean";
+
+/** GitHub's number for a repository anyone may read, as a stranger asks it; "unknown" where it cannot be had just now. */
+async function publicNumber(repo: string): Promise<number | "unknown"> {
+  try {
+    const answer = await fetch(`https://api.github.com/repos/${repo}`, { redirect: "manual", headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent" }, signal: AbortSignal.timeout(20_000) });
+    const body = answer.status === 200 ? ((await answer.json().catch(() => null)) as { id?: unknown } | null) : null;
+    return typeof body?.id === "number" ? body.id : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 export async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   try {
     const answer = await fetch(`https://github.com/${repo}.git/info/refs?service=git-upload-pack`, { redirect: "manual", headers: { "user-agent": "git/2.43.0" }, signal: AbortSignal.timeout(20_000) });
@@ -109,6 +123,11 @@ export async function anyoneReads(repo: string): Promise<boolean | "unknown"> {
   } catch {
     return "unknown";
   }
+}
+
+/** The numbers a look at the repositories found (each one an installation covers), to be pinned with the request: RFC #257 §24.4. */
+function foundPins(looked: unknown[], repos: string[]): Record<string, number> {
+  return Object.fromEntries(looked.flatMap((each, at) => (typeof each === "object" && each !== null && typeof (each as { id?: unknown }).id === "number" ? [[repos[at]!.toLowerCase(), (each as { id: number }).id]] : [])));
 }
 
 /** Every repository a piece of work is handed: the first, and any others, as lower-case owner/name, once each. */
@@ -179,6 +198,9 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     // for the chat to be set up for it lastingly, the way to that.
     const name = scopeName(scope);
     const stands = await linkedNow(env, name, repos[0]);
+    // (The request's pinned number for the name, also where the chat's link is what the work goes by: RFC #257 §24.4.)
+    const pinned = about.actor?.pins?.[repos[0]!.toLowerCase()];
+    if (typeof stands === "object" && pinned !== undefined && stands.repo_id !== undefined && stands.repo_id !== pinned) return refused(MOVED);
     if (typeof stands === "object") return { kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo: repos[0], under: stands.under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true };
     if (stands === "no") return refused(NO_LONGER);
     if (stands === "unknown") return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repos[0]), condition: `github|link|${repos[0]}`, generation: 0, until: Date.now() + 60 * 60_000 } };
@@ -253,7 +275,19 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // (One the person asked to have changed is written with their own authorisation, whoever may read it: never "open".)
   const changes = Array.isArray(about.options?.publish) ? about.options.publish.map(nameOf) : [];
   const open = await Promise.all(repos.map((repo) => (changes.includes(repo) ? (false as const) : anyoneReads(repo))));
-  if (open.every((each) => each === true)) return ORDINARY;
+  if (open.every((each) => each === true)) {
+    // (Anyone may read them all: still, a name the request pinned has to mean the same repository, by its number now.)
+    // (And each one's number, as a stranger finds it, given back to be pinned with the request: what follows the work goes by it.)
+    const found: Record<string, number> = {};
+    for (const repo of repos) {
+      const pinned = about.actor?.pins?.[repo.toLowerCase()];
+      const number = await publicNumber(repo);
+      if (pinned !== undefined && number === "unknown") return refused(LATER);
+      if (pinned !== undefined && number !== pinned) return refused(MOVED);
+      if (number !== "unknown") found[repo.toLowerCase()] = number;
+    }
+    return Object.keys(found).length > 0 ? { kind: "ordinary", pins: found } : ORDINARY;
+  }
   // Then, where a person's own authorisation would be needed: in a group, only one of the organisation's own, as the chat
   // service has it now; asked before anything of the organisation's own repositories is.
   if (group) {
@@ -282,7 +316,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
     }),
   );
   if (looked.includes("later")) return refused(LATER);
-  if (looked.includes("moved")) return refused("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
+  if (looked.includes("moved")) return refused(MOVED);
   const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
   // (Every one anyone may read after all: as ever.)
   if (looked.every((each) => each === "open")) return ORDINARY;
@@ -318,7 +352,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       invitation = undefined;
     }
     if (invitation === undefined || invitation === "superseded" || invitation === "full") return refused(LATER);
-    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, privately: true as const } };
+    return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|auth|${name}|${invitation.nonce}`, generation: invitation.generation, until: invitation.expires_at, interaction: `github.${name}.${invitation.nonce}`, privately: true as const }, pins: foundPins(looked, repos) };
   }
   // Last, whether they can read each one that is the tenant's and not public. Anything short of "yes" for any is said as
   // for every other name that cannot be read.

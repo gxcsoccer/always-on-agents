@@ -37,6 +37,8 @@ export interface Actor {
   delegated?: { names: string[]; timer: string; made: number };
   /** The request's repositories as pinned so far, by name to number (RFC #257 §2.2): work handed over goes by the same ones. */
   pins?: Record<string, number>;
+  /** The id of the request's acting basis (RFC #257 §24.4): what the work's own steps refer to. */
+  basis?: string;
 }
 
 /**
@@ -47,7 +49,7 @@ export interface Actor {
  * checks as it reads it: the Brain only keeps it.
  */
 export type Prepared =
-  | { kind: "ordinary"; note?: string; handed?: unknown }
+  | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> }
   | { kind: "refused"; reason: string }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
@@ -63,7 +65,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true; /** Numbers the look found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {

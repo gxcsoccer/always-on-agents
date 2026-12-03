@@ -393,7 +393,7 @@ describe("a run's tools", () => {
       await t.cancelTask("t1");
       // Handed over for the one person the run acts for: what is known here of them goes along for the worker's own look, each thing they wrote with the message it is of.
       await t.handOver("c5", "probe", "title", "brief", {}, null, null, []);
-      expect(of("dispatch").at(-1)).toEqual([run, SESSION_KEY, "c5", "probe", "title", "brief", {}, null, undefined, { person: "ou_1", connector: "feishu", origin: { app_id: "cli_1" }, said: [{ ref: 7, text: "read this" }], recent: [], pointed: [], anchors: [] }]);
+      expect(of("dispatch").at(-1)).toEqual([run, SESSION_KEY, "c5", "probe", "title", "brief", {}, null, undefined, { person: "ou_1", connector: "feishu", origin: { app_id: "cli_1" }, said: [{ ref: 7, text: "read this" }], recent: [], pointed: [], anchors: [], basis: "c5" }]);
       // Nor is a worker that looks told anything of a person where the run acts for nobody (a timer's firing, the end of a task).
       settings.acting = undefined;
       await t.handOver("c7", "probe", "title", "brief", {}, null, null, []);

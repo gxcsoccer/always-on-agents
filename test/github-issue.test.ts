@@ -4966,7 +4966,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: url(PUBLIC) });
     const handedEarlier = { handed: { on: [{ repo: PUBLIC }] } };
     // A public one added: as any going on, the worker's to look at (and what was left goes with it).
-    expect(await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url("acme/docs")] } }))).toEqual({ kind: "ordinary" });
+    expect(await lendForStart(env as any, about(ann, PUBLIC, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url("acme/docs")] } }))).toMatchObject({ kind: "ordinary" });
     // A private one added: theirs lent over every one, and the model told it starts anew.
     const added = await lendForStart(env as any, about(ann, PRIVATE, { continueFrom: earlier, earlier: handedEarlier, options: { repository: url(PUBLIC), repositories: [url(PRIVATE)] } }));
     expect(added).toMatchObject({ kind: "bound", note: expect.stringContaining("started as new work") });
@@ -5179,7 +5179,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       const ann = someone();
       await authorised(ann);
       world.external.add("oc_lend_outside_public");
-      expect(await lendForStart(env as any, inGroup(ann, [PUBLIC], "oc_lend_outside_public"))).toEqual({ kind: "ordinary" });
+      expect(await lendForStart(env as any, inGroup(ann, [PUBLIC], "oc_lend_outside_public"))).toMatchObject({ kind: "ordinary" });
       expect((await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_public"))).kind).toBe("refused");
     });
 
@@ -5268,7 +5268,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
   it("leaves the work as ever where it is not one person alone with the agent who named that repository, or anyone may read it", async () => {
     const ann = someone();
     await authorised(ann);
-    const ordinary = async (over: Record<string, unknown>, actor: Record<string, unknown> = {}, repo = PRIVATE) => expect(await lendForStart(env as any, about(ann, repo, over, actor)), JSON.stringify([over, actor, repo])).toEqual({ kind: "ordinary" });
+    const ordinary = async (over: Record<string, unknown>, actor: Record<string, unknown> = {}, repo = PRIVATE) => expect(await lendForStart(env as any, about(ann, repo, over, actor)), JSON.stringify([over, actor, repo])).toMatchObject({ kind: "ordinary" });
     // Where several people talk, however it is told, in their own scope. (A group chat of the organisation's own lends it:
     // see "in a group chat of the organisation's own".)
     await ordinary({}, { shared: true });
@@ -5336,7 +5336,7 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     expect(down[0]).toMatch(/again in a little while/);
     world.strangers.delete(ann.account);
     expect((await lendForStart(env as any, about(ann))).kind).toBe("bound");
-    expect(await lendForStart(env as any, about(ann, PUBLIC))).toEqual({ kind: "ordinary" });
+    expect(await lendForStart(env as any, about(ann, PUBLIC))).toMatchObject({ kind: "ordinary" });
     world.gitDown = false;
     // How their authorisation stands cannot be found out just now (their token has run out and cannot be renewed at the
     // moment; or the object that holds it cannot be asked): to be asked again, and that in the same words whichever
@@ -5354,8 +5354,8 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
     world.renewalsDown = true;
     await everywhere();
     // (A repository anyone may read is not held up by that.)
-    expect(await lendForStart(env as any, about(ann, PUBLIC))).toEqual({ kind: "ordinary" });
-    expect(await lendForStart(env as any, about(ann, "other/thing"))).toEqual({ kind: "ordinary" });
+    expect(await lendForStart(env as any, about(ann, PUBLIC))).toMatchObject({ kind: "ordinary" });
+    expect(await lendForStart(env as any, about(ann, "other/thing"))).toMatchObject({ kind: "ordinary" });
     world.renewalsDown = false;
     const real = (env as any).GITHUB_GRANTS;
     (env as any).GITHUB_GRANTS = { getByName: () => ({ standing: async () => Promise.reject(new Error("unreachable")) }) };
@@ -10607,5 +10607,134 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     const outputs = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
     expect(outputs).not.toContain("原来那个仓库的");
     expect(outputs).toContain("means a different repository than it did earlier in this request");
+  });
+});
+
+describe("one acting basis per request, every path through the same scenarios (RFC #257 §24.4)", () => {
+  type Scenario = "normal" | "recall" | "edit" | "unconfirmed" | "rename";
+  const SCENARIOS: Scenario[] = ["normal", "recall", "edit", "unconfirmed", "rename"];
+  const left: { stub: any; id: string }[] = [];
+  afterEach(async () => {
+    model.replies(...Array(left.length * 2).fill([say("")]));
+    for (const each of left.splice(0)) await each.stub.taskEvent(each.id, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+  });
+
+  /** The registry, its syncHolders refused while `down()` says so. */
+  const registryDown = (down: () => boolean) => {
+    const real = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+    return vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+      const target = real(name);
+      return new Proxy(target, { get: (t, key) => (key === "syncHolders" ? async (...args: unknown[]) => { if (down()) throw new Error("registry unreachable"); return (t as any).syncHolders(...args); } : (t as any)[key]) });
+    });
+  };
+  /** What happens to the request's own message (or the repository's name) while it waits. */
+  const happen = async (scenario: Scenario, ann: ReturnType<typeof someone>, stub: any, message: string, repo: string) => {
+    if (scenario === "recall") await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: message, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    if (scenario === "edit") await stub.revise(`feishu:message:${message}`, 7, false, "edited");
+    if (scenario === "rename") {
+      const was = world.repos.get(repo)!;
+      world.repos.set(repo, { ...was, id: was.id + 1000 });
+    }
+  };
+  /** Every basis kept by the conversation: its pins. */
+  const pinsIn = async (stub: any) => (await rowsOf(stub, "SELECT value FROM meta WHERE key LIKE 'basis:%'")).map((row: any) => JSON.parse(row.value).pins as Record<string, number>);
+
+  for (const scenario of SCENARIOS) {
+    it(`carried after authorising (an issue): ${scenario}`, async () => {
+      const ann = someone();
+      const alone = ann.at();
+      const id = world.repos.get(PUBLIC)!.id;
+      model.replies([opens(PUBLIC, "带着依据的请求")], [say("")]);
+      const message = await alone.says(`在 ${PUBLIC} 提个 issue：带着依据的请求`);
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      await happen(scenario, ann, alone.stub, message, PUBLIC);
+      let down = scenario === "unconfirmed";
+      const spy = registryDown(() => down);
+      try {
+        model.replies(...done("好"));
+        await consent(linkOn(alone.cards().at(-1)), ann.account);
+        await alone.settle();
+      } finally {
+        down = false;
+        spy.mockRestore();
+      }
+      const made = world.writes.filter((each: any) => each.body?.title === "带着依据的请求");
+      expect(made).toHaveLength(scenario === "normal" ? 1 : 0);
+      for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
+    });
+
+    it(`what follows work (a comment): ${scenario}`, async () => {
+      const ann = someone();
+      const alone = await authorised(ann);
+      reported(PUBLIC, 7, "提醒的时区不对");
+      const id = world.repos.get(PUBLIC)!.id;
+      model.replies([call("hand_over", { worker: "sandbox", title: "查一下", brief: "查有没有相关的 issue。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: ["github_comment"] })], [say("")]);
+      const message = await alone.says(`帮我看看 https://github.com/${PUBLIC} 有没有时区相关的 issue，有的话追加你的评论`);
+      const work = toolOutputs()[0].work_id as string;
+      left.push({ stub: alone.stub, id: work });
+      await happen(scenario, ann, alone.stub, message, PUBLIC);
+      let down = scenario === "unconfirmed";
+      const spy = registryDown(() => down);
+      try {
+        model.replies([comments(PUBLIC, 7, "跟进的评论")], ...done("好"));
+        await alone.stub.taskEvent(work, 1, "result", { text: "找到一条相关的：#7，还开着。" });
+        await rest(alone.stub);
+      } finally {
+        down = false;
+        spy.mockRestore();
+      }
+      expect(world.commentWrites.filter((each) => each.body?.body?.startsWith("跟进的评论"))).toHaveLength(scenario === "normal" ? 1 : 0);
+      for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
+    });
+
+  }
+
+  describe("work handed over after authorising, with the organisation's installation", () => {
+    useGithubInstallation("81");
+    for (const scenario of SCENARIOS) {
+      it(`work handed over after authorising: ${scenario}`, async () => {
+        const ann = someone();
+        const alone = ann.at();
+        world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+        const id = world.repos.get(PRIVATE)!.id;
+        model.replies([call("hand_over", { worker: "sandbox", title: "看构建", brief: "看看构建为什么挂了。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+        const message = await alone.says(`看下 ${PRIVATE} 的构建为什么挂了`);
+        expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+        await happen(scenario, ann, alone.stub, message, PRIVATE);
+        let down = scenario === "unconfirmed";
+        const spy = registryDown(() => down);
+        try {
+          model.replies(...done("好"));
+          await consent(linkOn(alone.cards().at(-1)), ann.account);
+          await alone.settle();
+        } finally {
+          down = false;
+          spy.mockRestore();
+        }
+        const started = (await rowsOf(alone.stub, "SELECT id FROM tasks")).map((row: any) => row.id as string);
+        for (const each of started) left.push({ stub: alone.stub, id: each });
+        expect(started).toHaveLength(scenario === "normal" ? 1 : 0);
+        for (const pins of await pinsIn(alone.stub)) if (pins[PRIVATE.toLowerCase()] !== undefined) expect(pins[PRIVATE.toLowerCase()]).toBe(id);
+      });
+    }
+  });
+
+  it("live: a name that moves between two calls of one request is not gone on with", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    reported(PUBLIC, 7, "第一次读到的");
+    const id = world.repos.get(PUBLIC)!.id;
+    // The first read of the issue pins the name; then the name comes to mean another repository.
+    world.readHook = (path) => {
+      if (path.endsWith("/issues/7") && path.toLowerCase().includes(PUBLIC.toLowerCase())) {
+        world.readHook = undefined;
+        queueMicrotask(() => world.repos.set(PUBLIC, { ...world.repos.get(PUBLIC)!, id: id + 1000 }));
+      }
+      return undefined;
+    };
+    model.replies([call("github_read", { repo: PUBLIC, what: "issue", number: 7 })], [comments(PUBLIC, 7, "接着评论")], ...done("好"));
+    await alone.says(`看看 ${PUBLIC}#7，然后在下面评论`);
+    expect(world.commentWrites.filter((each) => each.body?.body?.startsWith("接着评论"))).toHaveLength(0);
+    for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
   });
 });

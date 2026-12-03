@@ -3244,6 +3244,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
   if (context.unsteered) {
     const own = await context.unsteered();
+    if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${none}. They can ask again` };
     if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${none}. They can ask again in a little while` };
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${none} in their name. If they still want it, they can ask again` };
   }
@@ -3258,7 +3259,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
       if (context.unsteered) {
         const own = await context.unsteered().catch(() => "later" as const);
         if (own === "later") return "later";
-        if (!own) return "no";
+        if (own !== true) return "no";
       }
       const again = await personHere(context, none).catch(() => ({ error: "later" }));
       return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
@@ -3502,6 +3503,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
   if (context.unsteered) {
     const own = await context.unsteered();
+    if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${NOTHING_ASKED}. They can ask again` };
     if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${NOTHING_ASKED}. They can ask again in a little while` };
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${NOTHING_ASKED} in their name. If they still want it, they can ask again` };
   }
@@ -3533,7 +3535,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
     if (context.unsteered) {
       const own = await context.unsteered().catch(() => "later" as const);
       if (own === "later") return "later";
-      if (!own) return (why = "withdrawn"), "no";
+      if (own !== true) return (why = "withdrawn"), "no";
     }
     const again = await personHere(context, NOTHING_ASKED).catch(() => ({ error: "later" }));
     if (!("error" in again)) return "yes";

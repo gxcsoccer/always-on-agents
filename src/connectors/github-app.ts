@@ -337,7 +337,7 @@ async function standsNow(env: Env, tenant: string, chat: string, link: ChatRepoL
  * repository, the installation gone); "unknown" where that could not be found out just now, which
  * is neither.
  */
-export async function linkedNow(env: Env, scope: string, repo: string): Promise<{ under: string; since: number } | "none" | "no" | "unknown"> {
+export async function linkedNow(env: Env, scope: string, repo: string): Promise<{ under: string; since: number; repo_id?: number } | "none" | "no" | "unknown"> {
   const [tenant, kind, ...rest] = scope.split(":");
   const id = rest.join(":");
   if (kind !== "chat") return "none";
@@ -346,7 +346,7 @@ export async function linkedNow(env: Env, scope: string, repo: string): Promise<
   if (!link) return "none";
   const stands = await standsNow(env, tenant, id, link);
   if (stands !== "yes") return stands;
-  return (await linked())?.version === link.version ? { under: `link:${link.version}`, since: link.linked_at } : "unknown";
+  return (await linked())?.version === link.version ? { under: `link:${link.version}`, since: link.linked_at, ...(typeof link.repo_id === "number" ? { repo_id: link.repo_id } : {}) } : "unknown";
 }
 
 /**

@@ -442,6 +442,7 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // every message this request rests on is theirs and still stands (after every wait above).
   if (context.unsteered) {
     const own = await context.unsteered();
+    if (own === "no basis") return { error: "this request was kept from before what it rests on was kept with it, so nothing is read in the person's name for it; they can ask again", [ENDED]: "unreadable: withdrawn" };
     if (own === "later") return later("identity");
     if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
   }
