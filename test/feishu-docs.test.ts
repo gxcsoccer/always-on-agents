@@ -846,7 +846,8 @@ describe("reading a Feishu document as the person who asked", () => {
     expect(readDocument.description).toContain("larkoffice.com");
   });
 
-  it("does not read on the strength of a reply to an answer written from several documents; a reply to one that read nothing is an ordinary follow-up; and a link pasted in the reply itself is read", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("does not read on the strength of a reply to an answer written from several documents; a reply to one that read nothing is an ordinary follow-up; and a link pasted in the reply itself is read", { timeout: 20_000 }, async () => {
     const tess = someone();
     for (const id of ["DocTessA0000000000001", "DocTessB0000000000001", "DocTessC0000000000001"]) feishu.docs.set(id, { readers: [tess.openId], text: `text of ${id}` });
     await authorised(tess, "DocTessA0000000000001");
@@ -973,7 +974,8 @@ describe("reading a Feishu document as the person who asked", () => {
     expect(feishu.looks).toEqual([]);
   });
 
-  it("takes a request without a link, written as a reply to the person's own message, to be about the document that message linked", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("takes a request without a link, written as a reply to the person's own message, to be about the document that message linked", { timeout: 20_000 }, async () => {
     const pia = someone();
     for (const id of ["DocPiaA00000000000001", "DocPiaB00000000000001"]) feishu.docs.set(id, { readers: [pia.openId], text: `text of ${id}` });
     await authorised(pia, "DocPiaA00000000000001");
@@ -3586,7 +3588,8 @@ describe("an authorisation that lasts", () => {
     expect(new Set(held.map((each: any) => each.credential.token)).size).toBe(1);
   });
 
-  it("ends the grant and asks again when a renewal is refused, lost, unreadable or wider than allowed", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("ends the grant and asks again when a renewal is refused, lost, unreadable or wider than allowed", { timeout: 20_000 }, async () => {
     const faults: [string, (person: ReturnType<typeof someone>) => Promise<void> | void, string | undefined][] = [
       ["the person took it back in Feishu", () => void [...feishu.refreshTokens.values()].forEach((each) => (each.state = "revoked")), "revoked"],
       ["no answer came", () => void (feishu.renewalFault = "no_answer"), "no_answer"],
