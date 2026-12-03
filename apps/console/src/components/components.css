@@ -295,3 +295,119 @@
 .empty-state > button {
   margin-top: 12px;
 }
+
+.workspace-toolbar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 52px;
+  flex: none;
+  gap: 10px;
+  padding: 4px 18px 4px 12px;
+  border-bottom: 1px solid var(--aoa-line);
+}
+.workspace-toolbar[data-detail] {
+  border-bottom-color: transparent;
+}
+.workspace-toolbar h1 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 15px/22px var(--aoa-ui);
+  letter-spacing: -0.015em;
+}
+.toolbar-leading,
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.toolbar-actions {
+  margin-left: auto;
+}
+.toolbar-context {
+  display: none;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: var(--aoa-type-caption);
+  color: var(--aoa-secondary);
+}
+.collapsed .toolbar-context {
+  display: block;
+}
+.workspace-toolbar :is(.to-chat, .work-crumb, .chat-all) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 7px;
+  color: var(--aoa-secondary);
+  font: var(--aoa-type-label);
+}
+.workspace-toolbar .mobile-toggle {
+  display: none;
+}
+@media (min-width: 901px) {
+  .shell:not(.collapsed) .workspace-toolbar .chat-all {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .workspace-toolbar .desktop-toggle {
+    display: none;
+  }
+  .workspace-toolbar .mobile-toggle {
+    display: inline-grid;
+  }
+  .toolbar-context {
+    display: block;
+  }
+}
+@media (max-width: 599px) {
+  .workspace-toolbar {
+    padding-inline: 6px 10px;
+    gap: 6px;
+  }
+  .workspace-toolbar h1 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 14px;
+    line-height: 19px;
+  }
+  .workspace-toolbar :is(.work-crumb, .to-chat) {
+    justify-content: center;
+    min-width: 32px;
+  }
+  .workspace-toolbar :is(.work-crumb, .to-chat) span {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .workspace-toolbar :is(button, .icon-button),
+  .drawer :is(.nav, .menu-trigger, .side-work button, .drawer-close) {
+    min-height: 44px;
+  }
+  .workspace-toolbar :is(.icon-button, .to-chat, .work-crumb),
+  .drawer-close {
+    min-width: 44px;
+  }
+}
+
+.narrow-work-status {
+  display: none;
+}
+@media (max-width: 599px) {
+  .workspace-toolbar[data-detail] > .work-state {
+    display: none;
+  }
+  .narrow-work-status {
+    display: flex;
+  }
+}

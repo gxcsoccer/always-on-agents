@@ -6,6 +6,8 @@ Run `pnpm --filter @aoa/console dev` from the repository root and open `/compone
 
 | Component | Used in | Contract |
 | --- | --- | --- |
+| WorkspaceSidebar | Conversation, work and settings | The workspace menu shows each role. Workspace settings belong above the account. The account menu shows the full address. The same component serves the desktop sidebar, icon rail and mobile drawer. |
+| WorkspaceToolbar | All signed-in pages | Place the navigation toggle first. Use one page title, with optional work status and page action. In the chat show workspace context when the sidebar is hidden. |
 | SectionTabs | Members, work detail and evidence | Place inside Radix Tabs.Root. Match values to panels. Supply an unavailable reason to disable an evidence tab and skip it during arrow-key navigation. |
 | IconButton | Settings, sidebar, steps, pagination and quote dismissal | Supply a label for its accessible name and tooltip. The default button type is button. |
 | WorkStatus / WorkStatusIcon | Sidebar, work list and detail | Pass the work state and needsMe. Use inline in lists and badge in headers. Icon-only rows supply the work name and status. |
@@ -21,3 +23,6 @@ The components use [Moon tokens](../../../../brand/spec/moon.css). [components.c
 - Open a work from the list, switch to its trace, reload and expand a record. Browser Back should return directly to the original list.
 - Select file changes on a step that has them, then select a step without changes. The step body should appear. Arrow keys should visit available panels.
 - In the gallery, switch work states, inspect a failed span and send a two-line sample. Repeat at a narrow width, in dark mode and with reduced motion.
+- Open the workspace menu with the keyboard and dismiss it with Escape. Focus returns to its trigger. Switch from an owner to a member and verify the settings row disappears.
+- In chat, each work has one link among the loaded messages. An open question takes priority, then a delivered terminal report, then the latest related message. Only the confirmed report uses the result label.
+- At 320px the detail title has up to two lines and the status sits beside the tabs. After closing the drawer, Tab continues from the navigation button.

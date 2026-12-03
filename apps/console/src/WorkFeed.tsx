@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
+import type { ReactNode } from "react";
+import { ArrowLeft, MessageSquare } from "lucide-react";
+import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
+import { WorkStatus } from "./components/WorkStatus";
 import { api, ApiError } from "./api";
 import { Composer } from "./components/Composer";
 import { WorkPage } from "./WorkPage";
@@ -59,6 +63,7 @@ export function useWorkFeed<T>(path: string | null, onExpired: () => void) {
 export function WorkView({
   agent,
   id,
+  navigation,
   all,
   chat,
   onExpired,
@@ -69,51 +74,70 @@ export function WorkView({
   selectPane: (value: string) => void;
   agent: string;
   id: string;
+  navigation: ReactNode;
   all: () => void;
   chat: () => void;
   onExpired: () => void;
 }) {
   const url = "agents/" + encodeURIComponent(agent) + "/works/" + encodeURIComponent(id);
   const { data, error, refresh } = useWorkFeed<WorkDetail>(url, onExpired);
-  if (!data)
-    return (
-      <div className="loading" role="status">
-        {error || "正在读取工作…"} {error && <button onClick={refresh}>重试</button>}
-      </div>
-    );
   return (
     <>
-      {error && (
-        <p role="alert" className="notice">
-          {error}
-        </p>
-      )}
-      <WorkPage
-        work={data}
-        pane={pane}
-        selectPane={selectPane}
-        all={all}
-        chat={chat}
-        submit={async (question, option) => {
-          try {
-            await api(url + "/decision", { question, option });
-          } finally {
-            refresh();
-          }
-        }}
-        composer={
-          data.canAdd && (
-            <Composer
-              name="这件工作"
-              small
-              send={async (text, id) => {
-                await api(url + "/notes", { id, text });
-                refresh();
-              }}
-            />
-          )
+      <WorkspaceToolbar
+        navigation={navigation}
+        title={data?.title ?? "工作详情"}
+        leading={
+          <button className="work-crumb" onClick={all} title="全部工作" aria-label="全部工作">
+            <ArrowLeft size={15} />
+            <span>工作</span>
+          </button>
+        }
+        status={data && <WorkStatus work={data} variant="badge" />}
+        action={
+          <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
+            <MessageSquare size={15} />
+            <span>回到对话</span>
+          </button>
         }
       />
+      {!data ? (
+        <div className="loading" role="status">
+          {error || "正在读取工作…"} {error && <button onClick={refresh}>重试</button>}
+        </div>
+      ) : (
+        <>
+          {error && (
+            <p role="alert" className="notice">
+              {error}
+            </p>
+          )}
+          <WorkPage
+            work={data}
+            pane={pane}
+            selectPane={selectPane}
+            chat={chat}
+            submit={async (question, option) => {
+              try {
+                await api(url + "/decision", { question, option });
+              } finally {
+                refresh();
+              }
+            }}
+            composer={
+              data.canAdd && (
+                <Composer
+                  name="这件工作"
+                  small
+                  send={async (text, id) => {
+                    await api(url + "/notes", { id, text });
+                    refresh();
+                  }}
+                />
+              )
+            }
+          />
+        </>
+      )}
     </>
   );
 }

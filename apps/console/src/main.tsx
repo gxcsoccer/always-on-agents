@@ -1,43 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Dialog, DropdownMenu } from "radix-ui";
-import {
-  ArrowLeft,
-  Settings,
-  LayoutGrid,
-  ListTodo,
-  Check,
-  ChevronDown,
-  MessageSquare,
-  Users,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Menu,
-  X,
-  LogOut,
-} from "lucide-react";
+import { Dialog } from "radix-ui";
+import { PanelLeftClose, PanelLeftOpen, Menu, X } from "lucide-react";
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import "./components/components.css";
 import { Chat, type Message } from "./Chat";
-import { Members, roleName } from "./Members";
-import type { MemberRole } from "../../../src/web/member-types";
+import { Members } from "./Members";
+import { canManageAgent, roleName, type Agent, type Viewer } from "./workspace";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
-import { WorkStatusIcon } from "./components/WorkStatus";
-import { OverflowTitle } from "./components/OverflowTitle";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { WorkspaceToolbar } from "./components/WorkspaceToolbar";
 import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
 import { WorkView, useWorkFeed } from "./WorkFeed";
-import { updatedLabel, WORK_PAGE_SIZE, type WorkSummary } from "./work";
+import type { WorkSummary } from "./work";
 
-type Agent = { id: string; name: string; role: MemberRole };
-interface Viewer {
-  email: string;
-  agents: Agent[];
-}
 interface Page {
   messages: Message[];
   more: boolean;
@@ -51,11 +32,9 @@ function Conversation({
   works,
   openWork,
   active,
-  allWorks,
 }: {
   agent: Agent;
   active: boolean;
-  allWorks: () => void;
   onExpired: () => void;
   works: WorkSummary[];
   openWork: (id: string) => void;
@@ -144,7 +123,6 @@ function Conversation({
       {loaded ? (
         <Chat
           active={active}
-          allWorks={allWorks}
           works={works}
           openWork={openWork}
           name={agent.name}
@@ -214,6 +192,15 @@ function App() {
     window.addEventListener("popstate", back);
     return () => window.removeEventListener("popstate", back);
   }, []);
+  useEffect(() => {
+    if (!drawer) return;
+    const narrow = matchMedia("(max-width: 900px)");
+    const closeOnDesktop = () => {
+      if (!narrow.matches) openDrawer(false);
+    };
+    narrow.addEventListener("change", closeOnDesktop);
+    return () => narrow.removeEventListener("change", closeOnDesktop);
+  }, [drawer]);
   const load = useCallback(async () => {
     try {
       setViewer(await api<Viewer>("session"));
@@ -255,7 +242,7 @@ function App() {
   const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const setListPage = (page: number) =>
     navigate("/a/" + agent!.id + "/works" + (page ? "?page=" + page : ""));
-  const canManage = agent?.role === "owner" || agent?.role === "admin";
+  const canManage = canManageAgent(agent);
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -331,181 +318,61 @@ function App() {
         </section>
       </main>
     );
-  const menu = (trigger: React.ReactNode, items: React.ReactNode, label: string) => (
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger className="menu-trigger" aria-label={label}>
-        {trigger}
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content className="menu" sideOffset={6}>
-          {items}
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
-  );
+  const area = !agent ? "account" : membersPage ? "settings" : worksPage ? "works" : "chat";
   const side = (compact: boolean) => (
+    <WorkspaceSidebar
+      viewer={viewer}
+      agent={agent}
+      compact={compact}
+      area={area}
+      workId={workId}
+      works={feed.data?.works}
+      navigate={navigate}
+      logout={logout}
+    />
+  );
+  const navigation = (
     <>
-      {agent && membersPage && canManage && (
-        <button
-          className="nav settings-back"
-          aria-label="回到工作"
-          onClick={() => navigate("/a/" + agent.id)}
-        >
-          <ArrowLeft size={16} />
-          {!compact && "回到工作"}
-        </button>
-      )}
-      {agent && membersPage && canManage && !compact && (
-        <strong className="settings-title">设置</strong>
-      )}
-      <div className={"side-top" + (membersPage && canManage ? " settings-agent" : "")}>
-        {menu(
-          <>
-            <img src={avatar} alt="" />
-            {!compact && (
-              <>
-                <span className="agent-identity">
-                  <strong>{agent?.name || "我的 agent"}</strong>
-                  {agent && !membersPage && <small>{roleName[agent.role]}</small>}
-                </span>
-                <ChevronDown size={14} />
-              </>
-            )}
-          </>,
-          viewer.agents.map((a) => (
-            <DropdownMenu.Item key={a.id} onSelect={() => navigate("/a/" + a.id)}>
-              <img className="menu-avatar" src={avatar} alt="" />
-              <span>{a.name}</span>
-              {a.id === agent?.id && <Check size={14} aria-label="当前 agent" />}
-            </DropdownMenu.Item>
-          )),
-          "切换 agent",
-        )}
-      </div>
-      {agent && (!membersPage || !canManage) && (
-        <button
-          className={"nav" + (!membersPage && !worksPage ? " selected" : "")}
-          aria-label="对话"
-          aria-current={!membersPage && !worksPage ? "page" : undefined}
-          onClick={() => navigate("/a/" + agent.id)}
-        >
-          <MessageSquare size={16} />
-          {!compact && "对话"}
-        </button>
-      )}
-      {agent && !membersPage && (
-        <>
-          {!compact && works.length > 0 && (
-            <div className="side-work">
-              <div className="work-group">
-                <span>工作</span>
-                {works.some((w) => w.needsMe) && (
-                  <small className="attention">
-                    {works.filter((w) => w.needsMe).length} 件需要你
-                  </small>
-                )}
-              </div>
-              {works.slice(0, WORK_PAGE_SIZE).map((w) => (
-                <div key={w.id}>
-                  <button
-                    title={w.title + " · " + w.state}
-                    aria-label={w.title + "，" + w.state}
-                    aria-current={workId === w.id ? "page" : undefined}
-                    onClick={() => openWork(w.id)}
-                  >
-                    <WorkStatusIcon work={w} />
-                    <OverflowTitle text={w.title} />
-                    <small className={w.needsMe ? "attention" : undefined}>
-                      {w.needsMe ? w.state : updatedLabel(w.updatedAt)}
-                    </small>
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          <button
-            className={"nav" + (worksPage && !workId ? " selected" : "")}
-            onClick={allWorks}
-            aria-current={worksPage && !workId ? "page" : undefined}
-            aria-label="全部工作"
-          >
-            <ListTodo size={16} />
-            {!compact && (
-              <>全部工作{feed.data && <small className="nav-count">{works.length}</small>}</>
-            )}
-          </button>
-        </>
-      )}
-      {agent && canManage && membersPage && (
-        <>
-          <button
-            className="nav selected"
-            aria-label="成员"
-            aria-current="page"
-            onClick={() => navigate("/a/" + agent.id + "/settings/members")}
-          >
-            <Users size={16} />
-            {!compact && "成员"}
-          </button>
-          {!compact && <span className="settings-group">账号</span>}
-          <button
-            className="nav"
-            aria-label="我的 agent"
-            onClick={() => navigate("/account/agents")}
-          >
-            <LayoutGrid size={16} />
-            {!compact && "我的 agent"}
-          </button>
-        </>
-      )}
-      <div className="side-bottom">
-        {menu(
-          <>
-            <span className="user-avatar">{viewer.email[0].toUpperCase()}</span>
-            {!compact && <span>{viewer.email}</span>}
-          </>,
-          <>
-            <DropdownMenu.Item onSelect={() => navigate("/account/agents")}>
-              我的 agent
-            </DropdownMenu.Item>
-            <DropdownMenu.Item onSelect={logout}>
-              <LogOut size={14} />
-              退出登录
-            </DropdownMenu.Item>
-          </>,
-          "账号菜单",
-        )}
-        {agent && canManage && !membersPage && (
-          <IconButton
-            className="icon"
-            label="设置"
-            onClick={() => navigate("/a/" + agent.id + "/settings/members")}
-          >
-            <Settings size={16} />
-          </IconButton>
-        )}
-        {!drawer && (
-          <IconButton
-            className="icon"
-            label={compact ? "展开侧栏" : "收起侧栏"}
-            onClick={() => collapse(!compact)}
-          >
-            {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-          </IconButton>
-        )}
-      </div>
+      <IconButton
+        className="desktop-toggle"
+        label={collapsed ? "展开侧栏" : "收起侧栏"}
+        aria-expanded={!collapsed}
+        aria-controls="workspace-sidebar"
+        onClick={() => collapse(!collapsed)}
+      >
+        {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+      </IconButton>
+      <Dialog.Trigger asChild>
+        <IconButton className="mobile-toggle" label="打开导航">
+          <Menu size={17} />
+        </IconButton>
+      </Dialog.Trigger>
     </>
   );
+  const pageTitle =
+    area === "chat"
+      ? "对话"
+      : area === "works"
+        ? "全部工作"
+        : area === "settings"
+          ? canManage
+            ? "成员"
+            : "成员管理"
+          : path.startsWith("/a/")
+            ? "无法打开此 agent"
+            : "我的 agent";
   return (
-    <div className={"shell" + (collapsed ? " collapsed" : "")}>
-      <aside className="sidebar" aria-label="导航">
-        {side(collapsed)}
-      </aside>
-      <main className="workspace">
-        <Dialog.Root open={drawer} onOpenChange={openDrawer}>
-          <Dialog.Trigger className="mobile-toggle" aria-label="打开导航">
-            <Menu size={17} />
-          </Dialog.Trigger>
+    <Dialog.Root open={drawer} onOpenChange={openDrawer}>
+      <div className={"shell" + (collapsed ? " collapsed" : "")}>
+        <aside
+          id="workspace-sidebar"
+          className="sidebar"
+          data-compact={collapsed}
+          aria-label="导航"
+        >
+          {side(collapsed)}
+        </aside>
+        <main className="workspace">
           <Dialog.Portal>
             <Dialog.Overlay className="overlay" />
             <Dialog.Content className="drawer">
@@ -517,98 +384,114 @@ function App() {
               {side(false)}
             </Dialog.Content>
           </Dialog.Portal>
-        </Dialog.Root>
-        {error && (
-          <p role="alert" className="notice">
-            {error}
-          </p>
-        )}
-        {agent ? (
-          membersPage ? (
-            canManage ? (
-              <Members
-                key={agent.id}
-                agent={agent.id}
-                role={agent.role}
-                viewerEmail={viewer.email}
-                onExpired={refreshIdentity}
-              />
-            ) : (
-              <section className="page">
-                <h1>成员管理</h1>
-                <p>只有所有者和管理员可以打开成员管理页。</p>
-                <button className="secondary" onClick={() => navigate("/a/" + agent.id)}>
-                  返回对话
-                </button>
-              </section>
-            )
-          ) : worksPage ? (
-            workId ? (
-              <WorkView
-                key={agent.id + "/" + workId}
-                agent={agent.id}
-                id={workId}
-                pane={pane}
-                selectPane={(value) =>
-                  navigate(
-                    path +
-                      (value === "链路" ? "?view=trace" : value === "工作台" ? "?view=bench" : ""),
-                    true,
-                  )
-                }
-                all={allWorks}
-                chat={() => navigate("/a/" + agent.id)}
-                onExpired={refreshIdentity}
-              />
-            ) : feed.data ? (
-              <>
-                {feed.error && (
-                  <p className="notice" role="alert">
-                    {feed.error} <button onClick={feed.refresh}>重试</button>
-                  </p>
-                )}
-                <WorkList
-                  chat={() => navigate("/a/" + agent.id)}
-                  rows={works}
-                  page={listPage}
-                  changePage={setListPage}
-                  open={openWork}
-                />
-              </>
-            ) : (
-              <div className="loading" role="status">
-                {feed.error || "正在读取工作…"}{" "}
-                {feed.error && <button onClick={feed.refresh}>重试</button>}
-              </div>
-            )
-          ) : null
-        ) : (
-          <section className="page">
-            <h1>{path.startsWith("/a/") ? "无法打开此 agent" : "我的 agent"}</h1>
-            {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
-            {viewer.agents.map((a) => (
-              <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
-                <img src={avatar} alt="" />
-                {a.name} <small>{roleName[a.role]}</small>
-              </button>
-            ))}
-          </section>
-        )}
-        {agent && (
-          <div className="conversation-pane" hidden={membersPage || worksPage}>
-            <Conversation
-              key={viewer.email + "/" + agent.id}
-              agent={agent}
-              active={!membersPage && !worksPage}
-              allWorks={allWorks}
-              onExpired={refreshIdentity}
-              works={works}
-              openWork={openWork}
+          {!(agent && workId) && (
+            <WorkspaceToolbar
+              navigation={navigation}
+              title={pageTitle}
+              context={agent?.name}
+              action={
+                area === "chat" && (
+                  <button className="chat-all" onClick={allWorks}>
+                    全部工作{feed.data && " " + works.length}
+                  </button>
+                )
+              }
             />
-          </div>
-        )}
-      </main>
-    </div>
+          )}
+          {error && (
+            <p role="alert" className="notice">
+              {error}
+            </p>
+          )}
+          {agent ? (
+            membersPage ? (
+              canManage ? (
+                <Members
+                  key={agent.id}
+                  agent={agent.id}
+                  role={agent.role}
+                  viewerEmail={viewer.email}
+                  onExpired={refreshIdentity}
+                />
+              ) : (
+                <section className="page">
+                  <p>只有所有者和管理员可以打开成员管理页。</p>
+                  <button className="secondary" onClick={() => navigate("/a/" + agent.id)}>
+                    返回对话
+                  </button>
+                </section>
+              )
+            ) : worksPage ? (
+              workId ? (
+                <WorkView
+                  key={agent.id + "/" + workId}
+                  agent={agent.id}
+                  id={workId}
+                  navigation={navigation}
+                  pane={pane}
+                  selectPane={(value) =>
+                    navigate(
+                      path +
+                        (value === "链路"
+                          ? "?view=trace"
+                          : value === "工作台"
+                            ? "?view=bench"
+                            : ""),
+                      true,
+                    )
+                  }
+                  all={allWorks}
+                  chat={() => navigate("/a/" + agent.id)}
+                  onExpired={refreshIdentity}
+                />
+              ) : feed.data ? (
+                <>
+                  {feed.error && (
+                    <p className="notice" role="alert">
+                      {feed.error} <button onClick={feed.refresh}>重试</button>
+                    </p>
+                  )}
+                  <WorkList
+                    chat={() => navigate("/a/" + agent.id)}
+                    rows={works}
+                    page={listPage}
+                    changePage={setListPage}
+                    open={openWork}
+                  />
+                </>
+              ) : (
+                <div className="loading" role="status">
+                  {feed.error || "正在读取工作…"}{" "}
+                  {feed.error && <button onClick={feed.refresh}>重试</button>}
+                </div>
+              )
+            ) : null
+          ) : (
+            <section className="page">
+              {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
+              {viewer.agents.map((a) => (
+                <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
+                  <img src={avatar} alt="" />
+                  {a.name} <small>{roleName[a.role]}</small>
+                </button>
+              ))}
+            </section>
+          )}
+          {agent && (
+            <div className="conversation-pane" hidden={membersPage || worksPage}>
+              <Conversation
+                key={viewer.email + "/" + agent.id}
+                agent={agent}
+                active={!membersPage && !worksPage}
+                onExpired={refreshIdentity}
+                works={works}
+                openWork={openWork}
+              />
+            </div>
+          )}
+        </main>
+      </div>
+    </Dialog.Root>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

@@ -11,6 +11,7 @@ export interface WorkSummary {
   needsMe: boolean;
   message: string | null;
   askMessage: string | null;
+  resultMessage?: string | null;
   replies: string[];
 }
 

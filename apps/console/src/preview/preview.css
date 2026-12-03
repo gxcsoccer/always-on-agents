@@ -34,3 +34,23 @@
   width: min(240px, 100%);
   text-align: left;
 }
+
+.preview-shell {
+  display: grid;
+  grid-template-columns: min(180px, 55%) minmax(0, 1fr);
+  border: 1px solid var(--aoa-line);
+  border-radius: var(--aoa-radius-row);
+}
+.preview-shell.collapsed {
+  grid-template-columns: 52px minmax(0, 1fr);
+}
+.preview-shell > aside {
+  min-width: 0;
+  min-height: 260px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--aoa-sidebar);
+  border-inline-end: 1px solid var(--aoa-line);
+}

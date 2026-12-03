@@ -10,11 +10,8 @@ import type {
 import { gmail } from "../../../src/web/member-types";
 import { api, ApiError } from "./api";
 
-export const roleName: Record<MemberRole, string> = {
-  owner: "所有者",
-  admin: "管理员",
-  member: "一般成员",
-};
+import { roleName } from "./workspace";
+
 type Form =
   | { kind: "invite" }
   | { kind: "confirm"; row: MemberEntry; change: MemberChange; label: string };
@@ -141,8 +138,7 @@ export function Members({
   }
 
   return (
-    <section className="member-page" aria-labelledby="members-title">
-      <h1 id="members-title">成员</h1>
+    <section className="member-page" aria-labelledby="workspace-title">
       <Tabs.Root
         defaultValue="members"
         className="member-tabs"

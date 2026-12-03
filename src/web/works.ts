@@ -15,6 +15,12 @@ const projection = `SELECT t.id,t.status,t.worker,t.created_at,t.updated_at,
  AND json_extract(msg.target,'$.address.session')=t.session_key AND (msg.idem GLOB ('ask:' || t.id || ':*') OR msg.run_id IN
  (SELECT r.run_id FROM task_run r WHERE r.task_id=t.id UNION SELECT i.run_id FROM inbox i WHERE i.source='worker'
  AND i.session_key=t.session_key AND json_extract(i.principal,'$.id')=t.id))) AS replies,
+ (SELECT 'a:' || msg.id FROM outbox msg WHERE t.status IN ('succeeded','failed','lost') AND msg.status='sent'
+ AND json_extract(msg.target,'$.connector')='web'
+ AND json_extract(msg.target,'$.address.session')=t.session_key AND msg.run_id IN
+ (SELECT i.run_id FROM inbox i WHERE i.source='worker' AND i.kind IN ('worker.result','worker.failed','worker.lost')
+ AND i.session_key=t.session_key AND json_extract(i.principal,'$.id')=t.id)
+ ORDER BY msg.sent_at DESC,msg.id DESC LIMIT 1) AS resultMessage,
  o.id AS askRow,o.idem AS askId,o.ask AS question,o.closed AS closed
  FROM tasks t JOIN task_where w ON w.task_id=t.id
  LEFT JOIN outbox o ON o.idem=json_extract(t.pending,'$.ask') AND o.status='sent'
@@ -51,6 +57,7 @@ interface WorkRow {
   request: string | null;
   message: string | null;
   replies: string;
+  resultMessage: string | null;
   askRow: number | null;
   askId: string | null;
   question: string | null;
@@ -68,6 +75,7 @@ function summary(row: WorkRow) {
     needsMe: !!row.question && !row.closed && row.status === "needs_input",
     message: row.message ? "p:" + row.message : null,
     replies: JSON.parse(row.replies) as string[],
+    resultMessage: row.resultMessage,
     askMessage: row.askRow ? "a:" + row.askRow : null,
   };
 }

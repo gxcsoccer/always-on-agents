@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Tabs } from "radix-ui";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import "../../../../brand/spec/moon.css";
 import "../style.css";
 import "../components/components.css";
@@ -12,6 +12,70 @@ import { IconButton } from "../components/IconButton";
 import { SectionTabs } from "../components/SectionTabs";
 import { TraceView } from "../components/TraceView";
 import { WorkStatus } from "../components/WorkStatus";
+
+import { WorkspaceSidebar } from "../components/WorkspaceSidebar";
+import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
+import type { Viewer } from "../workspace";
+
+const demoViewer: Viewer = {
+  email: "design.team@gmail.com",
+  agents: [
+    { id: "acme", name: "Acme", role: "owner" },
+    { id: "studio", name: "Studio", role: "member" },
+  ],
+};
+
+function ShellExample() {
+  const [path, navigate] = useState("/a/acme");
+  const [compact, collapse] = useState(false);
+  const [signedIn, signIn] = useState(true);
+  const [, , id, section] = path.split("/");
+  const agent = demoViewer.agents.find((a) => a.id === id);
+  const area = !agent
+    ? "account"
+    : section === "settings"
+      ? "settings"
+      : section === "works"
+        ? "works"
+        : "chat";
+  const title = { chat: "对话", settings: "成员", works: "全部工作", account: "我的 agent" }[area];
+  if (!signedIn)
+    return (
+      <button className="secondary" onClick={() => signIn(true)}>
+        重新打开示例
+      </button>
+    );
+  return (
+    <div className={"preview-shell" + (compact ? " collapsed" : "")}>
+      <aside data-compact={compact} aria-label="示例导航">
+        <WorkspaceSidebar
+          viewer={demoViewer}
+          agent={agent}
+          area={area}
+          compact={compact}
+          works={[]}
+          navigate={navigate}
+          logout={() => signIn(false)}
+        />
+      </aside>
+      <div>
+        <WorkspaceToolbar
+          title={title}
+          context={agent?.name}
+          navigation={
+            <IconButton
+              label={compact ? "展开侧栏" : "收起侧栏"}
+              aria-expanded={!compact}
+              onClick={() => collapse(!compact)}
+            >
+              {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            </IconButton>
+          }
+        />
+      </div>
+    </div>
+  );
+}
 
 const states = ["进行中", "待确认", "已完成", "失败", "已取消"];
 const spans = [
@@ -32,6 +96,10 @@ function Examples() {
   return (
     <main className="component-preview">
       <h1>工作台组件</h1>
+      <section>
+        <h2>工作台导航与账号</h2>
+        <ShellExample />
+      </section>
       <section>
         <h2>工作状态与图标按钮</h2>
         <div className="preview-controls">

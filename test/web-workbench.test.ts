@@ -504,6 +504,7 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   const work = works[0];
   expect(work).toMatchObject({ title: "Check tests", message: "p:" + message, state: "进行中" });
   expect(work.replies).toHaveLength(1);
+  expect(work).toMatchObject({ resultMessage: null });
   const url = root + "/works/" + work.id;
   await request(
     root + "/members",
@@ -606,6 +607,23 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   );
   await wake(brain);
   expect((await detail()).steps.map((e) => e.text)).toContain("已拒绝");
+  await brain.taskEvent(work.id, 4, "result", { text: "Checked the public test fixture." });
+  const done = await detail();
+  expect((await list()).works[0].replies).toContain(delivered.askMessage);
+  expect(done.state).toBe("已完成");
+  expect(done.steps.at(-1)?.text).toBe("Checked the public test fixture.");
+  expect(done).toMatchObject({ resultMessage: null });
+  model.replies([call("send_message", { text: "Here is the final test report." })], [say("")]);
+  await wake(brain);
+  const conversation = (await (await request(root + "/messages", undefined, owner)).json()) as {
+    messages: { id: string; text: string }[];
+  };
+  const report = conversation.messages.find(
+    (item) => item.text === "Here is the final test report.",
+  );
+  expect(report).toBeDefined();
+  expect((await list()).works[0]).toMatchObject({ resultMessage: report!.id });
+  expect((await list(guest)).works).toHaveLength(0);
   expect(
     (
       await request(
@@ -619,9 +637,4 @@ it("reopens the requester's web work, forwards one note, and executes only the c
       )
     ).status,
   ).toBe(202);
-  await brain.taskEvent(work.id, 4, "result", { text: "Checked the public test fixture." });
-  const done = await detail();
-  expect((await list()).works[0].replies).toContain(delivered.askMessage);
-  expect(done.state).toBe("已完成");
-  expect(done.steps.at(-1)?.text).toBe("Checked the public test fixture.");
 });

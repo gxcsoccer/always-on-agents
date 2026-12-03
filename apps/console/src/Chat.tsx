@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Prose } from "./Prose";
 import { dayOf, type WorkSummary } from "./work";
+import { chatWorkLinks } from "./chat-work";
 import { Composer } from "./components/Composer";
 import { CornerUpLeft } from "lucide-react";
 const clock = new Intl.DateTimeFormat("zh-CN", {
@@ -23,7 +24,6 @@ export function Chat({
   avatar,
   messages,
   active,
-  allWorks,
   send,
   older,
   works,
@@ -33,7 +33,6 @@ export function Chat({
   avatar: string;
   messages: Message[];
   active: boolean;
-  allWorks: () => void;
   older?: React.ReactNode;
   works: WorkSummary[];
   openWork: (id: string) => void;
@@ -41,12 +40,7 @@ export function Chat({
 }) {
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState<{ text: string }>();
-  const links = new Map<string, WorkSummary[]>();
-  for (const work of works) {
-    for (const message of new Set([work.message, work.askMessage, ...work.replies])) {
-      if (message) links.set(message, [...(links.get(message) ?? []), work]);
-    }
-  }
+  const links = chatWorkLinks(messages, works);
   const end = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
@@ -54,13 +48,6 @@ export function Chat({
   }, [active, messages.at(-1)?.id]);
   return (
     <section className="chat">
-      <header className="chat-head">
-        <strong>{name}</strong>
-        <small>网页私聊</small>
-        <button className="chat-all" onClick={allWorks}>
-          全部工作{works.length > 0 && " " + works.length}
-        </button>
-      </header>
       <div
         className="chat-scroll"
         onScroll={(e) => {
@@ -71,7 +58,7 @@ export function Chat({
         {messages.length === 0 ? (
           <div className="greeting">
             <img src={avatar} alt="" />
-            <h1>我是「{name}」</h1>
+            <h2>我是「{name}」</h2>
             <p>把第一件事交给我，做完会在这里告诉你。</p>
             <div className="examples">
               {["帮我梳理一个问题", "整理一份本周进展", "帮我提炼一段文字"].map((x) => (
@@ -107,15 +94,16 @@ export function Chat({
                     )}
                     <div className="message-tools">
                       <time dateTime={new Date(m.at).toISOString()}>{clock.format(m.at)}</time>
-                      {links.get(m.id)?.map((w) => (
+                      {links.get(m.id)?.map(({ work, label }, _, siblings) => (
                         <button
                           className="work-link"
-                          key={w.id}
-                          onClick={() => openWork(w.id)}
-                          title={w.title}
-                          aria-label={w.state + "，查看工作：" + w.title}
+                          key={work.id}
+                          onClick={() => openWork(work.id)}
+                          title={work.title}
+                          aria-label={label + "，" + work.title}
                         >
-                          {w.state} · 查看工作
+                          {label}
+                          {siblings.length > 1 && " · " + work.title}
                         </button>
                       ))}
                       <button

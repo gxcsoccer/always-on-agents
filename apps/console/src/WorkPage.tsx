@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
-  MessageSquare,
-  FileText,
-  UserRound,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, MessageSquare, FileText, UserRound } from "lucide-react";
 import { Prose } from "./Prose";
 import { EmptyState } from "./components/EmptyState";
 import { WorkStatus } from "./components/WorkStatus";
@@ -257,7 +250,6 @@ function Decision({
 
 export function WorkPage({
   work,
-  all,
   chat,
   submit,
   composer,
@@ -267,7 +259,6 @@ export function WorkPage({
   pane: string;
   selectPane: (value: string) => void;
   work: WorkDetail;
-  all: () => void;
   chat: () => void;
   submit: (id: string, option: string) => Promise<void>;
   composer?: React.ReactNode;
@@ -309,21 +300,6 @@ export function WorkPage({
   return (
     <Tabs.Root className="work-page" value={view} onValueChange={selectPane}>
       <header className="work-head">
-        <div className="title-row">
-          <button className="work-crumb" onClick={all} aria-label="全部工作">
-            <ArrowLeft size={16} />
-            <span>工作</span>
-          </button>
-          <span className="crumb-divider" aria-hidden="true">
-            /
-          </span>
-          <h1 title={work.title}>{work.title}</h1>
-          <WorkStatus work={work} variant="badge" />
-          <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
-            <MessageSquare size={14} aria-hidden="true" />
-            <span>回到对话</span>
-          </button>
-        </div>
         <div className="meta-row">
           <SectionTabs
             label="工作详情"
@@ -331,6 +307,9 @@ export function WorkPage({
               value,
             }))}
           />
+          <div className="narrow-work-status">
+            <WorkStatus work={work} variant="badge" />
+          </div>
           <small className="work-meta">
             <UserRound size={13} aria-hidden="true" />
             {[work.author, work.place, work.worker, work.repository]
@@ -411,8 +390,7 @@ export function WorkList({
   const current = Math.min(page, Math.max(0, pages - 1));
   const start = current * WORK_PAGE_SIZE;
   return (
-    <section className="work-list">
-      <h1>全部工作</h1>
+    <section className="work-list" aria-labelledby="workspace-title">
       <p className="list-scope">
         与我有关 <span>{rows.length}</span>
       </p>
