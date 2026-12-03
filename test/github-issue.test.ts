@@ -9698,6 +9698,28 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
     });
 
+    it("lends a token to write only on a fresh asking of the chat service: an in-place edit inside the short window a read may go by stops it (RFC #257 §24.4)", async () => {
+      for (const edited of [false, true]) {
+        const chat = edited ? "oc_res_write_edit" : "oc_res_write_same";
+        const { group } = await member(chat);
+        model.replies([call("hand_over", { worker: "sandbox", title: "改", brief: "改一下，推上去后开个草稿 PR。", continue_from: null, repository: `https://github.com/${PRIVATE}`, publish: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
+        const asked = await group.says(`改一下 ${PRIVATE} 的 README，推上去后开个草稿 PR`);
+        const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+        const record = JSON.parse((await rowsOf(group.stub, "SELECT record FROM task_lends WHERE task_id = ?", task))[0].record);
+        const work = { id: task, brain: scopeName({ tenant: TENANT, kind: "chat", id: chat }), repo: PRIVATE };
+        // A read just now: its answer kept for a short while.
+        expect(await lentToken(env as any, record, work)).toMatch(/^ghu_/);
+        // "推上去就好，先别开 PR", typed over it in place: Feishu sends nothing for it.
+        if (edited) world.editedAt.set(asked.replace(/^om_/, `om_${chat}_`), Date.now());
+        // Within that window: a token to write is asked afresh, and none is lent once it was edited.
+        const token = await lentToken(env as any, record, { ...work, write: true });
+        if (edited) expect(token).toBeUndefined();
+        else expect(token).toMatch(/^ghu_/);
+        await group.stub.taskEvent(task, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+        model.keep(0);
+      }
+    });
+
     it("holds the message she replied to as part of the request: changed after the work was handed over, nothing more is lent", async () => {
       const { ann } = await member("oc_res_parent");
       world.messages.set("om_parent_said", { chat: "oc_res_parent", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });

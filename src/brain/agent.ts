@@ -1063,10 +1063,11 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
-  async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
+  async delegationLive(taskId: string, expected?: { timer: string; made: number }, write = false): Promise<boolean> {
     // (Where what was lent is used: the requests it rests on, as they stand on their platform too; a short-lived answer
     // will do here, and anything not known withholds it.)
-    return (await this.#tasks.requestsHoldNow(taskId, { expected, cacheMs: 45_000 }).catch(() => "later" as const)) === "yes";
+    // (A token to write is lent only on a fresh asking: no answer kept from before goes for it.)
+    return (await this.#tasks.requestsHoldNow(taskId, { expected, cacheMs: write ? 0 : 45_000 }).catch(() => "later" as const)) === "yes";
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */

@@ -600,7 +600,8 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   // (Only as Feishu says it: no word of whether it was edited, nor its times, is no answer, not "unedited".)
   const updated = Number(found.update_time);
   const created = Number(found.create_time);
-  if (typeof found.updated !== "boolean" && !(Number.isFinite(updated) && Number.isFinite(created) && found.update_time !== undefined && found.create_time !== undefined)) return "unknown";
+  const stated = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value)) || (typeof value === "number" && Number.isFinite(value));
+  if (typeof found.updated !== "boolean" && !(stated(found.update_time) && stated(found.create_time))) return "unknown";
   const edited = found.updated === true || (Number.isFinite(updated) && Number.isFinite(created) && updated > created);
   return { edited, revision: Number.isFinite(updated) ? updated : 0 };
 }

@@ -710,7 +710,8 @@ export async function lentToken(env: Env, lend: PersonLend, task: { id: string; 
   if (lend.chat !== undefined && (await stillThere(env, lend)) !== "yes") return undefined;
   // Lent by what a timer was given to do: only while that stands, as the conversation it was lent in says now.
   // (And, whatever it was lent by, what it goes by of repositories taken as the person's (RFC #236): asked the same way.)
-  if ((await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation).catch(() => false)) !== true) return undefined;
+  // (To write, asked of the platform afresh, nothing kept from an earlier asking: a write is not undone by a later look.)
+  if ((await env.BRAIN.getByName(task.brain).delegationLive(task.id, lend.delegation, task.write === true).catch(() => false)) !== true) return undefined;
   // Every repository it was lent for, not only this one: what was lent stands for all of them or for none (as before
   // what the work comes to is said).
   // (To write: and that they may write to this one, as GitHub says now. Part of the same asking, not another.)
