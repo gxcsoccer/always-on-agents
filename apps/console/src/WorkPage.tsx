@@ -8,7 +8,11 @@ import {
   UserRound,
 } from "lucide-react";
 import { Prose } from "./Prose";
-import { WorkStatusIcon } from "./WorkStatusIcon";
+import { EmptyState } from "./components/EmptyState";
+import { WorkStatus } from "./components/WorkStatus";
+import { IconButton } from "./components/IconButton";
+import { SectionTabs } from "./components/SectionTabs";
+import { TraceView } from "./components/TraceView";
 import { WorkTimeline } from "./WorkTimeline";
 import { Slider, Tabs } from "radix-ui";
 import {
@@ -20,16 +24,18 @@ import {
   type WorkDetail,
 } from "./work";
 
-function Sections({ label, items }: { label: string; items: string[] }) {
-  return (
-    <Tabs.List className="tabs" aria-label={label}>
-      {items.map((item) => (
-        <Tabs.Trigger key={item} value={item}>
-          {item}
-        </Tabs.Trigger>
-      ))}
-    </Tabs.List>
-  );
+const evidenceTabs = [
+  { value: "步骤" },
+  { value: "改动", field: "changes", unavailable: "此步骤没有文件改动" },
+  { value: "计划", field: "plan", unavailable: "此步骤没有计划记录" },
+  { value: "产出", field: "outputs", unavailable: "此步骤没有产出记录" },
+] as const;
+
+function evidenceFor(step?: Step) {
+  return evidenceTabs.map((item) => ({
+    value: item.value,
+    unavailable: "field" in item && !step?.[item.field]?.length ? item.unavailable : undefined,
+  }));
 }
 
 function Evidence({ step, tab }: { step?: Step; tab: string }) {
@@ -114,12 +120,13 @@ function Bench({
   follow: () => void;
 }) {
   const dragStart = useRef(0);
-  const tabs = ["步骤", "改动", "计划", "产出"];
+  const tabs = evidenceFor(steps[position]);
+  const current = tabs.some((item) => item.value === tab && !item.unavailable) ? tab : "步骤";
   return (
     <aside className="bench" aria-label="工作台">
-      <Tabs.Root className="bench-tabs" value={tab} onValueChange={setTab}>
-        <Sections label="工作台" items={tabs} />
-        {tabs.map((name) => (
+      <Tabs.Root className="bench-tabs" value={current} onValueChange={setTab}>
+        <SectionTabs label="工作台" items={tabs} />
+        {tabs.map(({ value: name }) => (
           <Tabs.Content className="bench-body" value={name} key={name}>
             <Evidence key={steps[position]?.id} tab={name} step={steps[position]} />
           </Tabs.Content>
@@ -127,19 +134,19 @@ function Bench({
       </Tabs.Root>
       {steps.length > 0 && (
         <footer className="scrubber">
-          <button aria-label="上一步" disabled={position === 0} onClick={() => seek(position - 1)}>
+          <IconButton label="上一步" disabled={position === 0} onClick={() => seek(position - 1)}>
             <ChevronLeft size={15} aria-hidden="true" />
-          </button>
+          </IconButton>
           <span>
             {position + 1} / {steps.length}
           </span>
-          <button
-            aria-label="下一步"
+          <IconButton
+            label="下一步"
             disabled={position >= steps.length - 1}
             onClick={() => seek(position + 1)}
           >
             <ChevronRight size={15} aria-hidden="true" />
-          </button>
+          </IconButton>
           {steps.length > 1 && (
             <Slider.Root
               className="slider"
@@ -254,14 +261,17 @@ export function WorkPage({
   chat,
   submit,
   composer,
+  pane,
+  selectPane,
 }: {
+  pane: string;
+  selectPane: (value: string) => void;
   work: WorkDetail;
   all: () => void;
   chat: () => void;
   submit: (id: string, option: string) => Promise<void>;
   composer?: React.ReactNode;
 }) {
-  const [tab, setTab] = useState("过程");
   const [evidenceTab, setEvidenceTab] = useState("步骤");
   const [compact, setCompact] = useState(() => matchMedia("(max-width:1100px)").matches);
   useEffect(() => {
@@ -271,7 +281,7 @@ export function WorkPage({
     update();
     return () => width.removeEventListener("change", update);
   }, []);
-  const view = !compact && tab === "工作台" ? "过程" : tab;
+  const view = !compact && pane === "工作台" ? "过程" : pane;
   const [picked, pick] = useState<string | null>(null);
   const last = Math.max(0, work.steps.length - 1);
   const exact = work.steps.findIndex((s) => s.id === picked);
@@ -288,7 +298,7 @@ export function WorkPage({
     seek(i);
     setEvidenceTab("步骤");
     if (compact) {
-      setTab("工作台");
+      selectPane("工作台");
       requestAnimationFrame(() => {
         split.current
           ?.querySelector<HTMLElement>('.bench [role="tab"][aria-selected="true"]')
@@ -297,7 +307,7 @@ export function WorkPage({
     }
   }
   return (
-    <Tabs.Root className="work-page" value={view} onValueChange={setTab}>
+    <Tabs.Root className="work-page" value={view} onValueChange={selectPane}>
       <header className="work-head">
         <div className="title-row">
           <button className="work-crumb" onClick={all} aria-label="全部工作">
@@ -308,19 +318,18 @@ export function WorkPage({
             /
           </span>
           <h1 title={work.title}>{work.title}</h1>
-          <span className="badge work-state" data-state={work.state}>
-            <WorkStatusIcon work={work} />
-            {work.state}
-          </span>
+          <WorkStatus work={work} variant="badge" />
           <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
             <MessageSquare size={14} aria-hidden="true" />
             <span>回到对话</span>
           </button>
         </div>
         <div className="meta-row">
-          <Sections
+          <SectionTabs
             label="工作详情"
-            items={compact ? ["过程", "工作台", "链路"] : ["过程", "链路"]}
+            items={(compact ? ["过程", "工作台", "链路"] : ["过程", "链路"]).map((value) => ({
+              value,
+            }))}
           />
           <small className="work-meta">
             <UserRound size={13} aria-hidden="true" />
@@ -379,21 +388,7 @@ export function WorkPage({
         </div>
       </Tabs.Content>
       <Tabs.Content value="链路" className="trace">
-        <h2>链路</h2>
-        {!work.trace?.length ? (
-          <p className="empty">这件工作没有可查看的链路记录。</p>
-        ) : (
-          <ol>
-            {work.trace.map((span) => (
-              <li key={span.id}>
-                <strong>{span.name}</strong>
-                <small>
-                  {span.duration} ms · {span.state}
-                </small>
-              </li>
-            ))}
-          </ol>
-        )}
+        <TraceView spans={work.trace ?? []} />
       </Tabs.Content>
     </Tabs.Root>
   );
@@ -404,8 +399,10 @@ export function WorkList({
   page,
   changePage,
   open,
+  chat,
 }: {
   rows: WorkSummary[];
+  chat: () => void;
   page: number;
   changePage: (page: number) => void;
   open: (id: string) => void;
@@ -448,10 +445,7 @@ export function WorkList({
                     <small className="work-worker">{w.worker}</small>
                   </td>
                   <td className="work-status">
-                    <span className={w.needsMe ? "attention" : undefined}>
-                      <WorkStatusIcon work={w} />
-                      {w.state}
-                    </span>
+                    <WorkStatus work={w} />
                   </td>
                   <td className="work-author">{w.author}</td>
                   <td className="work-place">{w.place}</td>
@@ -469,23 +463,32 @@ export function WorkList({
           </table>
         </div>
       ) : (
-        <p className="empty">还没有工作。在对话里交给它第一件事。</p>
+        <EmptyState
+          icon={<MessageSquare size={20} />}
+          title="还没有工作"
+          description="在对话里，把第一件事交给它。"
+          action={
+            <button className="secondary" onClick={chat}>
+              去对话
+            </button>
+          }
+        />
       )}
       {pages > 1 && (
         <nav className="list-pager" aria-label="工作分页">
-          <button disabled={!current} onClick={() => changePage(current - 1)} aria-label="上一页">
+          <IconButton disabled={!current} onClick={() => changePage(current - 1)} label="上一页">
             <ChevronLeft size={16} />
-          </button>
+          </IconButton>
           <span>
             {current + 1} / {pages}
           </span>
-          <button
+          <IconButton
             disabled={current + 1 >= pages}
             onClick={() => changePage(current + 1)}
-            aria-label="下一页"
+            label="下一页"
           >
             <ChevronRight size={16} />
-          </button>
+          </IconButton>
         </nav>
       )}
     </section>

@@ -25,12 +25,21 @@ export interface Step {
   outputs?: string[];
 }
 
+export interface TraceSpan {
+  id: string;
+  traceId?: string;
+  name: string;
+  start: number;
+  duration: number;
+  state: string;
+}
+
 export interface WorkDetail extends WorkSummary {
   request: string;
   createdAt?: number;
   canAdd: boolean;
   steps: Step[];
-  trace?: { id: string; name: string; start: number; duration: number; state: string }[];
+  trace?: TraceSpan[];
   decision?: {
     id: string;
     question: string;

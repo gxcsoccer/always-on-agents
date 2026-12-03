@@ -1,3 +1,4 @@
+import { SectionTabs } from "./components/SectionTabs";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog, Tabs } from "radix-ui";
 import type {
@@ -151,19 +152,14 @@ export function Members({
           setError("");
         }}
       >
-        <Tabs.List className="member-tab-list" aria-label="成员">
-          <Tabs.Trigger value="members" disabled={busy}>
-            成员
-          </Tabs.Trigger>
-          <Tabs.Trigger value="requests" disabled={busy}>
-            申请
-          </Tabs.Trigger>
-        </Tabs.List>
-        <Tabs.Content value="requests" className="member-sections">
-          <p className="member-note">
-            群聊和仓库的加入申请尚未开放。现在可以在「成员」里邀请对方。
-          </p>
-        </Tabs.Content>
+        <SectionTabs
+          label="成员"
+          disabled={busy}
+          items={[
+            { value: "members", label: "成员" },
+            { value: "requests", label: "申请", unavailable: "群聊和仓库的加入申请尚未开放" },
+          ]}
+        />
         <Tabs.Content value="members" className="member-sections">
           <section className="member-section">
             <header className="member-heading">

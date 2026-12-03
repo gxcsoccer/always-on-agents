@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "./api";
-import { Composer } from "./Chat";
+import { Composer } from "./components/Composer";
 import { WorkPage } from "./WorkPage";
 import type { WorkDetail } from "./work";
 
@@ -62,7 +62,11 @@ export function WorkView({
   all,
   chat,
   onExpired,
+  pane,
+  selectPane,
 }: {
+  pane: string;
+  selectPane: (value: string) => void;
   agent: string;
   id: string;
   all: () => void;
@@ -86,6 +90,8 @@ export function WorkView({
       )}
       <WorkPage
         work={data}
+        pane={pane}
+        selectPane={selectPane}
         all={all}
         chat={chat}
         submit={async (question, option) => {

@@ -675,24 +675,8 @@ blockquote {
 .member-section {
   gap: 12px;
 }
-.member-tab-list {
-  display: flex;
-  gap: 18px;
+.member-tabs > .section-tabs {
   border-bottom: 1px solid var(--aoa-line);
-}
-.member-tab-list button {
-  font: 400 13px/20px var(--aoa-ui);
-  background: none;
-  color: var(--aoa-secondary);
-  padding: 6px 0 8px;
-  border-radius: 0;
-  border-bottom: 1.5px solid transparent;
-  margin-bottom: -1px;
-}
-.member-tab-list button[data-state="active"] {
-  color: var(--aoa-ink);
-  font-weight: 500;
-  border-bottom-color: currentColor;
 }
 .member-heading,
 .member-table-foot {
@@ -906,13 +890,6 @@ blockquote {
   flex: none;
   color: var(--aoa-secondary);
 }
-.side-work button span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex: 1;
-}
 .side-work button small {
   flex: none;
 }
@@ -935,7 +912,6 @@ blockquote {
 }
 .title-row,
 .meta-row,
-.work-page .tabs,
 .scrubber {
   display: flex;
   align-items: center;
@@ -980,22 +956,6 @@ blockquote {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-.work-page .tabs {
-  gap: 18px;
-}
-.work-page [role="tab"] {
-  border-radius: 0;
-  padding: 6px 0 8px;
-  border-bottom: 1.5px solid transparent;
-  font-size: 13px;
-  color: var(--aoa-secondary);
-  white-space: nowrap;
-}
-.work-page [role="tab"][aria-selected="true"] {
-  border-color: var(--aoa-ink);
-  color: var(--aoa-ink);
-  font-weight: 500;
 }
 .work-content,
 .work-split,
@@ -1065,7 +1025,6 @@ blockquote {
 .event-by,
 .event-meta,
 .evidence-heading,
-.work-state,
 .work-meta,
 .title-row .to-chat,
 .step-link {
@@ -1171,25 +1130,6 @@ blockquote {
   gap: 3px;
   display: inline-flex;
 }
-.work-state {
-  flex: none;
-  gap: 4px;
-}
-.work-state[data-state="已完成"] {
-  color: var(--aoa-ok);
-  background: var(--aoa-ok-soft);
-  border-color: transparent;
-}
-.work-state[data-state="待确认"] {
-  color: var(--aoa-accent);
-  background: var(--aoa-accent-soft);
-  border-color: transparent;
-}
-.work-state[data-state="失败"],
-.work-state[data-state="失去联系"] {
-  color: var(--aoa-warn);
-  background: var(--aoa-warn-soft);
-}
 .work-meta {
   gap: 6px;
   min-width: 0;
@@ -1285,7 +1225,7 @@ blockquote {
   display: flex;
   flex-direction: column;
 }
-.bench .tabs {
+.bench .section-tabs {
   padding: 6px 20px 0;
   border-bottom: 1px solid var(--aoa-line);
 }
@@ -1383,7 +1323,6 @@ blockquote {
   flex-direction: column;
 }
 .evidence-paper {
-  flex: 1;
   min-height: 3em;
   margin: 6px 0 0;
 }
@@ -1516,11 +1455,6 @@ blockquote {
   outline: 2px solid var(--aoa-focus);
   outline-offset: 2px;
 }
-.work-status span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
 .list-pager {
   display: flex;
   align-items: center;
@@ -1600,7 +1534,7 @@ blockquote {
     min-height: 38px;
     margin-left: -32px;
   }
-  .meta-row .tabs {
+  .meta-row .section-tabs {
     gap: 16px;
   }
   .title-row .work-state {

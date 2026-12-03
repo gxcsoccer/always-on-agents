@@ -19,13 +19,16 @@ import {
 import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
+import "./components/components.css";
 import { Chat, type Message } from "./Chat";
 import { Members, roleName } from "./Members";
 import type { MemberRole } from "../../../src/web/member-types";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
-import { WorkStatusIcon } from "./WorkStatusIcon";
+import { WorkStatusIcon } from "./components/WorkStatus";
+import { OverflowTitle } from "./components/OverflowTitle";
+import { IconButton } from "./components/IconButton";
 import { WorkList } from "./WorkPage";
 import { WorkView, useWorkFeed } from "./WorkFeed";
 import { updatedLabel, WORK_PAGE_SIZE, type WorkSummary } from "./work";
@@ -190,6 +193,8 @@ function App() {
   const [address, setAddress] = useState(location.pathname + location.search);
   const [path, query] = address.split("?");
   const requestedPage = Number(new URLSearchParams(query).get("page"));
+  const view = new URLSearchParams(query).get("view");
+  const pane = view === "trace" ? "链路" : view === "bench" ? "工作台" : "过程";
   const listPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0;
   const [collapsed, collapse] = useState(false);
   const [drawer, openDrawer] = useState(false);
@@ -404,11 +409,12 @@ function App() {
                 <div key={w.id}>
                   <button
                     title={w.title + " · " + w.state}
+                    aria-label={w.title + "，" + w.state}
                     aria-current={workId === w.id ? "page" : undefined}
                     onClick={() => openWork(w.id)}
                   >
                     <WorkStatusIcon work={w} />
-                    <span>{w.title}</span>
+                    <OverflowTitle text={w.title} />
                     <small className={w.needsMe ? "attention" : undefined}>
                       {w.needsMe ? w.state : updatedLabel(w.updatedAt)}
                     </small>
@@ -470,23 +476,22 @@ function App() {
           "账号菜单",
         )}
         {agent && canManage && !membersPage && (
-          <button
+          <IconButton
             className="icon"
-            aria-label="设置"
-            title="设置"
+            label="设置"
             onClick={() => navigate("/a/" + agent.id + "/settings/members")}
           >
             <Settings size={16} />
-          </button>
+          </IconButton>
         )}
         {!drawer && (
-          <button
+          <IconButton
             className="icon"
-            aria-label={compact ? "展开侧栏" : "收起侧栏"}
+            label={compact ? "展开侧栏" : "收起侧栏"}
             onClick={() => collapse(!compact)}
           >
             {compact ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-          </button>
+          </IconButton>
         )}
       </div>
     </>
@@ -543,6 +548,14 @@ function App() {
                 key={agent.id + "/" + workId}
                 agent={agent.id}
                 id={workId}
+                pane={pane}
+                selectPane={(value) =>
+                  navigate(
+                    path +
+                      (value === "链路" ? "?view=trace" : value === "工作台" ? "?view=bench" : ""),
+                    true,
+                  )
+                }
                 all={allWorks}
                 chat={() => navigate("/a/" + agent.id)}
                 onExpired={refreshIdentity}
@@ -554,7 +567,13 @@ function App() {
                     {feed.error} <button onClick={feed.refresh}>重试</button>
                   </p>
                 )}
-                <WorkList rows={works} page={listPage} changePage={setListPage} open={openWork} />
+                <WorkList
+                  chat={() => navigate("/a/" + agent.id)}
+                  rows={works}
+                  page={listPage}
+                  changePage={setListPage}
+                  open={openWork}
+                />
               </>
             ) : (
               <div className="loading" role="status">

@@ -1,0 +1,90 @@
+import { useState } from "react";
+import { createRoot } from "react-dom/client";
+import { Tabs } from "radix-ui";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import "../../../../brand/spec/moon.css";
+import "../style.css";
+import "../components/components.css";
+import "./preview.css";
+import { OverflowTitle } from "../components/OverflowTitle";
+import { Composer } from "../components/Composer";
+import { IconButton } from "../components/IconButton";
+import { SectionTabs } from "../components/SectionTabs";
+import { TraceView } from "../components/TraceView";
+import { WorkStatus } from "../components/WorkStatus";
+
+const states = ["进行中", "待确认", "已完成", "失败", "已取消"];
+const spans = [
+  { id: "sample-receive", name: "brain.web.receive", start: 1000, duration: 0, state: "ok" },
+  { id: "sample-start", name: "sandbox.start", start: 1030, duration: 210, state: "ok" },
+  { id: "sample-report", name: "brain.work.report", start: 1250, duration: 40, state: "error" },
+].map((span) => ({
+  ...span,
+  traceId: "sample-trace",
+  start: Date.UTC(2026, 0, 1, 1) + span.start,
+}));
+
+function Examples() {
+  const [selected, select] = useState(0);
+  const [sent, setSent] = useState("");
+  const state = states[selected];
+  const work = { state, needsMe: state === "待确认" };
+  return (
+    <main className="component-preview">
+      <h1>工作台组件</h1>
+      <section>
+        <h2>工作状态与图标按钮</h2>
+        <div className="preview-controls">
+          <IconButton
+            label="上一个状态"
+            disabled={selected === 0}
+            onClick={() => select(selected - 1)}
+          >
+            <ChevronLeft size={16} />
+          </IconButton>
+          <WorkStatus work={work} />
+          <WorkStatus work={work} variant="badge" />
+          <IconButton
+            label="下一个状态"
+            disabled={selected === states.length - 1}
+            onClick={() => select(selected + 1)}
+          >
+            <ChevronRight size={16} />
+          </IconButton>
+        </div>
+      </section>
+      <section>
+        <h2>侧栏长标题</h2>
+        <a className="preview-work" href="#trace-example">
+          <OverflowTitle text="检查公开仓库最新提交对命令行参数解析和回归测试覆盖率的影响" />
+          <WorkStatus work={work} />
+        </a>
+      </section>
+      <section>
+        <h2 id="trace-example">标签栏与执行链路</h2>
+        <Tabs.Root defaultValue="trace">
+          <SectionTabs
+            label="链路样例"
+            items={[
+              { value: "trace", label: "有记录" },
+              { value: "empty", label: "无记录" },
+              { value: "unavailable", label: "改动", unavailable: "此步骤没有文件改动" },
+            ]}
+          />
+          <Tabs.Content value="trace">
+            <TraceView spans={spans} />
+          </Tabs.Content>
+          <Tabs.Content value="empty">
+            <TraceView spans={[]} />
+          </Tabs.Content>
+        </Tabs.Root>
+      </section>
+      <section>
+        <h2>消息输入框</h2>
+        <Composer name="本地示例" send={async (text) => setSent(text)} />
+        {sent && <p role="status">本地已接收：{sent}</p>}
+      </section>
+    </main>
+  );
+}
+createRoot(document.getElementById("root")!).render(<Examples />);

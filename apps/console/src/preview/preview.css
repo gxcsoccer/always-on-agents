@@ -1,0 +1,36 @@
+.component-preview {
+  max-width: 960px;
+  padding: 40px 24px;
+  margin: auto;
+}
+.component-preview > section {
+  margin-top: 32px;
+  border-top: 1px solid var(--aoa-line);
+}
+.component-preview > section > h2 {
+  font: 600 16px/24px var(--aoa-ui);
+  margin: 20px 0 12px;
+}
+.preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.component-preview [role="tabpanel"] {
+  margin-top: 16px;
+}
+.component-preview .composer-wrap {
+  padding: 0;
+}
+
+.preview-work {
+  color: inherit;
+  text-decoration: none;
+  padding: 6px 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: min(240px, 100%);
+  text-align: left;
+}

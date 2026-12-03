@@ -1,7 +1,8 @@
-import { Fragment, useLayoutEffect, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Prose } from "./Prose";
 import { dayOf, type WorkSummary } from "./work";
-import { ArrowUp, CornerUpLeft, X } from "lucide-react";
+import { Composer } from "./components/Composer";
+import { CornerUpLeft } from "lucide-react";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
   minute: "2-digit",
@@ -15,117 +16,6 @@ export interface Message {
   at: number;
   seq: number;
   quote?: string | null;
-}
-
-export function Composer({
-  name,
-  quote,
-  quoteId,
-  clearQuote,
-  send,
-  initial,
-  small = false,
-}: {
-  name: string;
-  quote?: string;
-  quoteId?: string;
-  clearQuote?: () => void;
-  send: (text: string, id: string) => Promise<void>;
-  initial?: { text: string };
-  small?: boolean;
-}) {
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const input = useRef<HTMLTextAreaElement>(null);
-  const attempt = useRef({ text: "", id: "", busy: false });
-  useEffect(() => {
-    if (initial) {
-      setDraft(initial.text);
-      input.current?.focus();
-    }
-  }, [initial]);
-  useEffect(() => {
-    if (quote) input.current?.focus();
-  }, [quote, quoteId]);
-  useLayoutEffect(() => {
-    const el = input.current;
-    if (el && el.offsetWidth) {
-      el.style.height = "auto";
-      el.style.height = Math.min(220, el.scrollHeight) + "px";
-    }
-  }, [draft]);
-  async function post() {
-    const text = draft.trim();
-    if (!text || attempt.current.busy) return;
-    const identity = JSON.stringify([quoteId, text]);
-    if (attempt.current.text !== identity)
-      attempt.current = { text: identity, id: crypto.randomUUID(), busy: false };
-    attempt.current.busy = true;
-    setBusy(true);
-    setError("");
-    try {
-      await send(text, attempt.current.id);
-      setDraft("");
-      clearQuote?.();
-      attempt.current.text = "";
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "发送失败，内容已保留。");
-    } finally {
-      attempt.current.busy = false;
-      setBusy(false);
-      input.current?.focus();
-    }
-  }
-  return (
-    <form
-      className={"composer-wrap" + (small ? " small" : "")}
-      onSubmit={(e) => {
-        e.preventDefault();
-        void post();
-      }}
-    >
-      {error && <p role="alert">{error}</p>}
-      <div className="composer">
-        {quote && (
-          <div className="quote">
-            <span>{quote}</span>
-            <button type="button" aria-label="取消引用" onClick={clearQuote}>
-              <X size={14} />
-            </button>
-          </div>
-        )}
-        <textarea
-          rows={2}
-          ref={input}
-          aria-label={"发给 " + name}
-          placeholder={small ? "给这件工作补充一句…" : "交给它一件事，或者问它点什么…"}
-          maxLength={small ? 4000 : 16000}
-          readOnly={busy}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing &&
-              e.nativeEvent.keyCode !== 229
-            ) {
-              e.preventDefault();
-              void post();
-            }
-          }}
-        />
-        <div className="send-row">
-          <small>{small ? "补充到这件工作" : `发给 ${name}`}</small>
-          <button className="primary send" disabled={!draft.trim() || busy} aria-label="发送">
-            <ArrowUp size={15} />
-          </button>
-        </div>
-      </div>
-      {!small && <small className="hint">⏎ 发送 · ⇧⏎ 换行</small>}
-    </form>
-  );
 }
 
 export function Chat({
