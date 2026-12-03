@@ -26,6 +26,8 @@
 
 成员邀请提前到 M1 之后交付。所有者在成员页添加体验者的 Gmail，体验者从首页或 agent 链接用 Google 登录后直接加入。管理员可管理一般成员，已加入成员的身份绑定到 Google 账号 ID。邀请登记、撤回和移除的操作见[运维说明](../operations.zh-CN.md#添加体验成员)。M4 继续交付主动申请加入和团队工作可见范围。
 
+M2 已在 2026-12-03 的 `acme` 试点验收，运行代码为 `cea98cc`。从私聊交办对 `pallets/click@34e513b4` 的只读检查，重开后从侧栏和原消息进入同一工作，核对了测试文件与变更涉及的函数。第二件工作在执行中收到网页补充，关窗后继续执行，重开能看到补充和最终回执。试点沙盒当时缺少 Python，实际运行了 0 项 pytest 测试。批准、拒绝分别在有命令审批规则的本地真实沙盒验过。网页目前呈现工作事件、确认回执和已采集的 Brain 链路；逐行改动及测试产物在 M5 接入。
+
 ## 页面如何接到 Worker
 
 - `apps/console` 使用 React、Radix、Vite+，直接引用由 `design/tokens.json` 生成的 `brand/spec/moon.css`，Worker 同源提供静态资源。`/a/:agent`、`/a/:agent/works/:work`、`/a/:agent/settings/me`、`/account/devices`、`/account/agents` 等有独立地址。深链刷新、浏览器前进后退、切换 agent 都重走当前权限检查。静态路由只接管已知网页地址，保留 `/v1/*`、授权回调和 `/healthz` 的既有语义。
