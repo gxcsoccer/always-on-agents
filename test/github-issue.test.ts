@@ -9765,6 +9765,7 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
         const url = new URL(input instanceof Request ? input.url : input.toString());
         if (url.host !== "api.github.com") return existing(input, init);
         if (url.pathname === `/repos/${PRIVATE}/actions/jobs/8/logs`) return new Response(null, { status: 302, headers: { location: "https://results.example/log.txt" } });
+        if (url.pathname === `/repos/${PRIVATE}/code-scanning/alerts`) return Response.json({ message: "You have exceeded a secondary rate limit." }, { status: 403, headers: { "x-ratelimit-remaining": "4000" } });
         if (url.pathname === `/repos/${PRIVATE}/dependabot/alerts`) return new Response("", { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "0" } });
         if (url.pathname === `/repos/${PRIVATE}/secret-scanning/alerts`) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
         if (url.pathname === `/repos/${PRIVATE}/readme`) return new Response("plain text", { status: 200, headers: { "content-type": "text/plain" } });
@@ -9793,6 +9794,9 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       const limited = (await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/dependabot/alerts` })) as any;
       expect(limited.error).not.toContain("will not change");
       expect(limited.error).toContain("little while");
+      // GitHub's secondary limit, said in its message only: held off too, by the same classifier.
+      const secondary = (await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/code-scanning/alerts` })) as any;
+      expect(secondary.error).toContain("little while");
     });
   });
 
@@ -10384,16 +10388,18 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
   });
 
   it.each([
-    ["503", () => Response.json({ message: "unavailable" }, { status: 503 })],
-    ["a limit", () => new Response("", { status: 403, headers: { "retry-after": "30" } })],
-  ])("pauses a taking back on GitHub's %s, keeping what was done, and goes on when asked again", async (_name, failing) => {
+    ["503", () => Response.json({ message: "unavailable" }, { status: 503 }), "GitHub could not be asked just now"],
+    ["a limit", () => new Response("", { status: 403, headers: { "retry-after": "30" } }), "GitHub could not be asked just now"],
+    ["secondary limit message", () => Response.json({ message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again." }, { status: 403, headers: { "x-ratelimit-remaining": "4000" } }), "GitHub could not be asked just now"],
+    ["redirect", () => new Response(null, { status: 307, headers: { location: "https://api.github.com/repositories/101" } }), "could not be verified just now"],
+  ])("pauses a taking back on GitHub's %s, keeping what was done, and goes on when asked again", async (_name, failing, said) => {
     const { ann, call } = await person();
     const result = (await call(`pause-${_name}`, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1", "p2"] } })) as any;
     let looks = 0;
     world.readHook = (path) => (path.toLowerCase() === `/repos/${PUBLIC.toLowerCase()}` && ++looks === 2 ? failing() : undefined);
     const partly = (await undo(ann, result.undo.url)) as any;
     expect(partly).toMatchObject({ undone: true, taken_back: ["p1"], may_ask_again: true });
-    expect(partly.note).toContain("GitHub could not be asked just now");
+    expect(partly.note).toContain(said);
     expect(partly.note).not.toMatch(/no longer means|cannot see or change/);
     // While the issue is held by something under way: what is known, from the record, and nothing written.
     world.readHook = undefined;

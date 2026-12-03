@@ -3,7 +3,7 @@
  * name's state, the redaction (names or not) and why the rest stopped. Every combination of two and three names.
  */
 import { describe, expect, it } from "vitest";
-import { type UndoStep, undoReply } from "../src/connectors/github-grant";
+import { heldOff, type UndoStep, undoReply, undoStopped } from "../src/connectors/github-grant";
 
 const STATES: Record<string, UndoStep> = {
   done: { state: "done" },
@@ -87,4 +87,28 @@ describe("undoReply: Codex's five cases", () => {
     expect(reply.note).toContain("could not be read to find out in time");
     expect(reply.note).not.toContain("authorisation");
   });
+});
+
+describe("why the rest stopped, and the one classifier of GitHub holding off", () => {
+  it.each([
+    ["paused", "could not be asked just now", false],
+    ["unverified", "could not be verified just now", false],
+    ["changed", "authorisation", true],
+    ["no_access", "cannot see or change", true],
+    ["moved", "no longer means", true],
+  ])("%s", (code, words, permanent) => {
+    const said = undoStopped(code)!;
+    expect(said).toContain(words);
+    // Only a stop that is for good is said as one; a pause says it can be asked again.
+    expect(said.includes("asked again")).toBe(!permanent);
+  });
+
+  it.each([
+    ["429", new Response("", { status: 429 }), undefined, true],
+    ["403 Retry-After", new Response("", { status: 403, headers: { "retry-after": "30" } }), undefined, true],
+    ["403 nothing left", new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0" } }), undefined, true],
+    ["403 secondary limit message", new Response("", { status: 403, headers: { "x-ratelimit-remaining": "4000" } }), { message: "You have exceeded a secondary rate limit." }, true],
+    ["403 refusal", new Response("", { status: 403 }), { message: "Resource not accessible by integration" }, false],
+    ["404", new Response("", { status: 404 }), undefined, false],
+  ])("%s", (_name, response, body, held) => expect(heldOff(response, body)).toBe(held));
 });

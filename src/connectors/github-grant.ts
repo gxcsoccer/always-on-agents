@@ -371,6 +371,7 @@ export function undoStopped(code: string): string | undefined {
   if (code === "changed" || code === "unauthorised") return "the person's GitHub authorisation is not the one the change was made under any more";
   if (code === "no_access") return "the person cannot see or change that repository any more";
   if (code === "moved") return "that name no longer means the repository the change was made in";
+  if (code === "unverified") return "which repository that name means could not be verified just now (GitHub answered with a redirect, which is not followed); what is left can be asked again in a little while";
   if (code === "paused") return "GitHub could not be asked just now (busy or limiting requests); what is left can be asked again in a little while";
   return undefined;
 }
@@ -378,14 +379,24 @@ export function undoStopped(code: string): string | undefined {
 /** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
 export type ReadAnswer = { status: number; body: unknown; limited?: true };
 
-/** Whether GitHub is holding a request off, by its own headers: a 429, or a 403 that says so (nothing left, or when to come back). The one classifier of both read paths. */
-export function heldOff(response: Response): boolean {
-  return response.status === 429 || (response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+/**
+ * Whether GitHub is holding a request off (the one classifier of every read path, and of an undo's look at its
+ * repository): a 429; a 403 that says so by its headers (nothing left, or when to come back); or a 403 whose message
+ * says a rate limit was exceeded, as GitHub words its secondary limits, whatever the headers
+ * (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit).
+ */
+export function heldOff(response: Response, body?: unknown): boolean {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  if (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")) return true;
+  const message = String((body as { message?: unknown } | null)?.message ?? "");
+  return /rate limit/i.test(message);
 }
 
 /** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
 export async function readAnswer(response: Response): Promise<ReadAnswer> {
-  return { status: response.status, body: await response.json().catch(() => null), ...(heldOff(response) ? { limited: true as const } : {}) };
+  const body = await response.json().catch(() => null);
+  return { status: response.status, body, ...(heldOff(response, body) ? { limited: true as const } : {}) };
 }
 
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
@@ -1671,7 +1682,7 @@ export class GithubGrant extends DurableObject<Env> {
         }
       });
     };
-    let paused = false;
+    let paused: boolean | "unverified" = false;
     for (const [name, own] of ours) {
       const now = ((await this.ctx.storage.get<Op>(key))!.steps ?? {})[name] ?? { state: "planned" };
       if (now.state === "done" || now.state === "kept") continue;
@@ -1695,14 +1706,18 @@ export class GithubGrant extends DurableObject<Env> {
         break;
       }
       if (seenAnswer.status === 401) return await this.#refused(acting.version), this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
-      if (heldOff(seenAnswer) || seenAnswer.status >= 500) {
+      const seenBody = (await seenAnswer.json().catch(() => null)) as { id?: unknown } | null;
+      if (heldOff(seenAnswer, seenBody) || seenAnswer.status >= 500) {
         paused = true;
         break;
       }
-      const seenBody = (await seenAnswer.json().catch(() => null)) as { id?: unknown } | null;
+      // (A redirect, never followed: which repository the name means could not be verified just now. A pause, not an end.)
+      if (seenAnswer.status >= 300 && seenAnswer.status < 400) {
+        paused = "unverified";
+        break;
+      }
       if (seenAnswer.status === 200 && seenBody && typeof seenBody.id === "number" && seenBody.id !== target.repo_id) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "moved"));
       if (seenAnswer.status === 404 || seenAnswer.status === 403) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "no_access"));
-      if (seenAnswer.status >= 300 && seenAnswer.status < 400) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "moved"));
       if (seenAnswer.status !== 200 || seenBody?.id !== target.repo_id) {
         paused = true;
         break;
@@ -1758,7 +1773,7 @@ export class GithubGrant extends DurableObject<Env> {
       } else if (shown) await step(name, { state: "kept", why: "not_accepted" });
       else await step(name, sent && sent.status >= 500 ? { state: "retry", why: `github_${sent.status}` } : { state: "unknown", sent_at: sentAt });
     }
-    return this.#disclosedUndo(target, await this.#undoSetAnswer(key, paused ? "paused" : undefined));
+    return this.#disclosedUndo(target, await this.#undoSetAnswer(key, paused === "unverified" ? "unverified" : paused ? "paused" : undefined));
   }
 
   /**
