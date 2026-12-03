@@ -3549,31 +3549,73 @@ describe("doing for a person what they asked to have done once some work has bee
       await asks(alone, looks(BOTH));
       const request = (await rowsOf(alone.stub, "SELECT request FROM task_then ORDER BY rowid DESC LIMIT 1"))[0].request as string;
       await begun(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      // (What the runner writes of the one thing the request does, as it goes to do it: not let go, no end yet.)
+      await rowsOf(alone.stub, "INSERT INTO request_acts (request, tool, digest, at) VALUES (?, 'github_comment', 'd', 1)", request);
       return { request, call: `then:${request}` };
     };
     const LATER = async () => "later" as const;
     /** The Brain's side and the grant's, together. */
-    const state = async (each: { request: string; call: string }) => ({
-      claimed: (await rowsOf(alone.stub, "SELECT COUNT(*) AS n FROM request_acts WHERE request = ? AND (sending <> 0 OR result IS NOT NULL)", each.request))[0].n,
-      withdrawn: (await rowsOf(alone.stub, "SELECT withdrawn FROM task_then WHERE request = ?", each.request))[0].withdrawn,
-      stage: (await grant.op(each.call))?.stage,
-    });
+    const state = async (each: { request: string; call: string }) => {
+      const act = (await rowsOf(alone.stub, "SELECT sending, result FROM request_acts WHERE request = ?", each.request))[0];
+      return { sending: act.sending, result: act.result, withdrawn: (await rowsOf(alone.stub, "SELECT withdrawn FROM task_then WHERE request = ?", each.request))[0].withdrawn, stage: (await grant.op(each.call))?.stage };
+    };
     // Recovered: sent once.
     const first = await about("第一条。");
     expect(await grant.post(first.call, LATER)).toBe("not_yet");
-    expect(await state(first)).toEqual({ claimed: 0, withdrawn: 0, stage: "asked" });
+    expect(await state(first)).toEqual({ sending: 0, result: null, withdrawn: 0, stage: "asked" });
     expect(world.commentWrites).toHaveLength(0);
     expect(await grant.post(first.call, STANDS)).toMatchObject({ stage: "posted" });
+    // Let go to be sent only as it was claimed and sent (its end is the runner's to write, from what the call comes to).
+    expect(await state(first)).toEqual({ sending: 1, result: null, withdrawn: 0, stage: "posted" });
     expect(await grant.post(first.call, STANDS)).toMatchObject({ stage: "posted" });
     expect(world.commentWrites).toHaveLength(1);
     // Put off the same way, then taken back: still its to take back (nothing let go), and never sent.
     const second = await about("第二条。");
     expect(await grant.post(second.call, LATER)).toBe("not_yet");
-    expect(await state(second)).toEqual({ claimed: 0, withdrawn: 0, stage: "asked" });
+    expect(await state(second)).toEqual({ sending: 0, result: null, withdrawn: 0, stage: "asked" });
     await rowsOf(alone.stub, "UPDATE task_then SET withdrawn = 1 WHERE request = ?", second.request);
     expect(await grant.post(second.call, STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
-    expect(await state(second)).toEqual({ claimed: 0, withdrawn: 1, stage: "failed" });
+    expect(await state(second)).toEqual({ sending: 0, result: null, withdrawn: 1, stage: "failed" });
+    // Declined after the Brain's word (another took it meanwhile, say): the Brain's marking is given back.
+    const third = await about("第三条。");
+    expect(await alone.stub.aboutToSend(third.call)).toBe("go");
+    expect(await state(third)).toMatchObject({ sending: 1 });
+    await alone.stub.sendDeclined(third.call);
+    expect(await state(third)).toEqual({ sending: 0, result: null, withdrawn: 0, stage: "asked" });
     expect(world.commentWrites).toHaveLength(1);
+  });
+
+  it("claims what follows work only as it stands after every wait: a disconnect or a taking back that came first wins, nothing is sent, and the Brain's marking is given back (RFC #257 §4.3)", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    reported(PUBLIC, 7, "提醒的时区不对");
+    const grant = await ann.grant();
+    const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+    const about = async (text: string) => {
+      await asks(alone, looks(BOTH));
+      const request = (await rowsOf(alone.stub, "SELECT request FROM task_then ORDER BY rowid DESC LIMIT 1"))[0].request as string;
+      await begun(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      await rowsOf(alone.stub, "INSERT INTO request_acts (request, tool, digest, at) VALUES (?, 'github_comment', 'd', 1)", request);
+      return { request, call: `then:${request}` };
+    };
+    const sending = async (request: string) => (await rowsOf(alone.stub, "SELECT sending, result FROM request_acts WHERE request = ?", request))[0];
+    // Taken back (by the executor's own withdraw) while its last check was being asked: that end stays; nothing is sent.
+    const taken = await about("撤回赢了。");
+    expect(await grant.post(taken.call, async () => (await grant.withdraw(taken.call), "yes" as const))).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(await sending(taken.request)).toEqual({ sending: 0, result: null });
+    // The person disconnected while it was being checked: not the giving it was to go under; nothing is sent with the
+    // token it had, and the Brain's marking (made on its "go") is given back.
+    const dropped = await about("断开赢了。");
+    let checks = 0;
+    const answer = await grant.post(dropped.call, async () => (checks++, "yes" as const));
+    expect(checks).toBe(1);
+    expect(answer).toMatchObject({ stage: "posted" });
+    expect(world.commentWrites).toHaveLength(1);
+    const late = await about("断开之后。");
+    const after = await grant.post(late.call, async () => (await grant.drop(), "yes" as const));
+    expect(after).not.toMatchObject({ stage: "posted" });
+    expect(world.commentWrites).toHaveLength(1);
+    expect(await sending(late.request)).toEqual({ sending: 0, result: null });
   });
 
   it("decides in one place whether it is sent or taken back: let go, taking it back is told that it was too late", async () => {
@@ -9275,6 +9317,49 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       await group.settle();
       expect(posts()).toHaveLength(0);
     });
+
+    it("carried on once she authorises, its last check not confirmable just now: put off and waiting again, not ended; taken up again later by itself, and asked once (RFC #257 §4.3)", async () => {
+      const ann = someone();
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+      world.rpulls.set(KEY, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      world.assignable.add(`${PRIVATE}:bob`);
+      const group = ann.at("oc_col_not_yet");
+      model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), [say("")]);
+      await group.says(`给 ${PRIVATE}#5 请 bob review`);
+      expect(toolOutputs(modelCalls.at(-1))[0]).toMatchObject({ waiting: true });
+      // Carried on once she authorises: everything read for it, and then, at its last check, whether she is still in the
+      // chat cannot be found out just now (the chat's members not to be had from the moment the pull request is read).
+      world.readHook = (path) => {
+        if (path.toLowerCase().endsWith(`/repos/${PRIVATE}/pulls/5`.toLowerCase())) world.membersDown = true;
+        return undefined;
+      };
+      try {
+        const card = ann.onlyIn("oc_col_not_yet").at(-1) ?? ann.directly("interactive").at(-1);
+        expect((await consent(linkOn(card), ann.account)).status).toBe(200);
+        await group.settle();
+        expect(posts()).toHaveLength(0);
+        // Put off, not ended: waiting again, to be looked at a little later.
+        const kept = (await rowsOf(group.stub, "SELECT id, status, check_at FROM continuations ORDER BY created_at DESC LIMIT 1"))[0];
+        expect(kept.status).toBe("waiting");
+        expect(kept.check_at).toBeGreaterThan(Date.now());
+        // The chat answering again, and its time come: the runner takes it up again by itself, and bob is asked once.
+        world.readHook = undefined;
+        world.membersDown = false;
+        await rowsOf(group.stub, "UPDATE continuations SET check_at = 1 WHERE id = ?", kept.id);
+        model.replies(...done("请了"));
+        await wake(group.stub);
+        await group.settle();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+        // And never again.
+        await wake(group.stub);
+        await group.settle();
+        expect(posts()).toHaveLength(1);
+      } finally {
+        world.readHook = undefined;
+        world.membersDown = false;
+      }
+    });
   });
 
   it("a timer set to ask for reviews, as its setter's words bind it, says so when set, does it when it fires, and says it did", async () => {
@@ -10895,9 +10980,20 @@ describe("one acting basis per request, every path through the same scenarios (R
       }
       const made = world.writes.filter((each: any) => each.body?.title === "带着依据的请求");
       expect(made).toHaveLength(scenario === "normal" ? 1 : 0);
-      if (REASON[scenario]) expect(outputs()).toMatch(REASON[scenario]!);
       const request = (await rowsOf(alone.stub, "SELECT id FROM continuations ORDER BY created_at LIMIT 1"))[0].id as string;
       expect((await rootPins(alone.stub, request))[PUBLIC.toLowerCase()]).toBe(id);
+      if (scenario === "unconfirmed") {
+        // Not confirmable just now (RFC #257 §4.3): put off, not ended. It waits again, to be looked at a little later.
+        const kept = (await rowsOf(alone.stub, "SELECT status, check_at FROM continuations WHERE id = ?", request))[0];
+        expect(kept.status).toBe("waiting");
+        expect(kept.check_at).toBeGreaterThan(Date.now());
+        // Recovered, and its time come: taken up again by the runner, and sent exactly once.
+        await rowsOf(alone.stub, "UPDATE continuations SET check_at = 1 WHERE id = ?", request);
+        model.replies(...done("好"));
+        await wake(alone.stub);
+        await alone.settle();
+        expect(world.writes.filter((each: any) => each.body?.title === "带着依据的请求")).toHaveLength(1);
+      } else if (REASON[scenario]) expect(outputs()).toMatch(REASON[scenario]!);
     });
 
     it(`what follows work (a comment): ${scenario}`, async () => {

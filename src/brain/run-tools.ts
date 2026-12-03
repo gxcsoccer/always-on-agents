@@ -40,6 +40,9 @@ const MEMORY_PATH = /^[a-z0-9][a-z0-9_\-/]{0,150}\.md$/;
 export const SETTLED_NOTE = "The system has dealt with this itself and has told the person what they need to know. There is nothing more to do or say in this run.";
 const SETTLED_SILENT = "This ends here. Nothing has been said to the person about it, and there is nothing more to do or say in this run.";
 const UNUSABLE = { error: "the tool's answer could not be used; nothing was read and nothing waits" };
+/** How long a request whose last check could not be confirmed just now is put off before it is taken up again (RFC #257 §4.3). */
+export const NOT_YET_RETRY_MS = 60_000;
+
 export const READ_OUTSIDE = "this run has read text from outside through a tool. From then on it can only reply to the person with send_message and read again; no other tool can be used in it. If the person wants something else done, they can ask for it in a new message";
 
 /** What a run's tools need from the Brain they are part of. */
@@ -75,7 +78,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "againAt" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice" | "whereTo">;
   /** What a group watches, to be said there by the system (see Watch.list). */
   watchList(name: string, dest: { connector: string; app_id: string; chat: string }): void;
@@ -148,11 +151,11 @@ export class RunTools {
    * result of a task whose following was put off. It keeps when it first came, so that what was
    * to follow is not given longer to be done by being put off.
    */
-  #again(run: RunRow): void {
+  #again(run: RunRow, at?: number): void {
     const event = this.#b.requests.basis(run.id)[0];
     if (!event) return;
     const data = JSON.parse(event.data ?? "{}") as Record<string, unknown>;
-    this.#s.insertEvent({ source: event.source, source_id: `${event.source_id}:again:${run.id}`, kind: event.kind, session_key: event.session_key, principal: JSON.parse(event.principal) as never, text: event.text ?? "", data: { ...data, first_at: typeof data.first_at === "number" ? data.first_at : event.received_at } });
+    (at === undefined ? (each: Parameters<BrainStore["insertEvent"]>[0]) => this.#s.insertEvent(each) : (each: Parameters<BrainStore["insertEvent"]>[0]) => this.#b.requests.againAt(`${event.source_id}:again:${run.id}`, each, at))({ source: event.source, source_id: `${event.source_id}:again:${run.id}`, kind: event.kind, session_key: event.session_key, principal: JSON.parse(event.principal) as never, text: event.text ?? "", data: { ...data, first_at: typeof data.first_at === "number" ? data.first_at : event.received_at } });
   }
 
   /** What of a request's one thing already waits, or is being carried on, is called off. */
@@ -895,13 +898,17 @@ export class RunTools {
           // Put off, not refused: the person has said something that has to be taken up first. It
           // comes round again after that, by itself: the task's result is brought once more, or the
           // request goes back to waiting and is said to be ready.
+          // Or (RFC #257 §4.3) it could not be confirmed just now that the request still stands (`retry`): the same, a
+          // little later, not at once (it is not something said that clears it, but a moment's wait).
           if (typeof result === "object" && result !== null && (result as { held?: unknown }).held === true) {
+            const later = (result as { retry?: unknown }).retry === true ? Date.now() + NOT_YET_RETRY_MS : undefined;
             delete (result as { held?: unknown }).held;
+            delete (result as { retry?: unknown }).retry;
             (result as { put_off?: true }).put_off = true;
-            if (after) this.#again(run);
+            if (after) this.#again(run, later);
             // Any request carried on, whatever it was kept for: back to waiting as it was.
             else if (carried) {
-              this.#b.requests.putOff(carried.id, run.id);
+              this.#b.requests.putOff(carried.id, run.id, later);
               waits = true;
               this.#b.outside.delete(callId);
               this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);

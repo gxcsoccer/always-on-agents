@@ -166,6 +166,8 @@ export function handedOverTo(record: { tool: string; args: string }): string | u
 
 /** Notes of ways in that may be before nobody (see `Requests.#mayBeUnshown`): kept under this, each with when it is next looked at. */
 const UNSHOWN = "unshown:";
+/** What follows work, put off until a time, by name (see Requests.againAt). */
+const AGAIN = "again_at:";
 const UNSHOWN_AGAIN_MS = 30_000;
 const UNSHOWN_FOR_MS = 60 * 60_000;
 const unshownAt = (value: string): { next: number; until: number } => {
@@ -203,6 +205,8 @@ export class Requests implements Wakes {
       const ahead = looks.filter((at) => at > now);
       candidates.push(ahead.length === looks.length ? Math.min(...ahead) : Math.min(now + 60_000, ...ahead));
     }
+    // And what follows work put off until a time (see `againAt`).
+    for (const kept of this.#s.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", AGAIN, `${AGAIN}\uffff`)) candidates.push(Math.max(now, (JSON.parse(kept.value) as { at: number }).at));
     // And soon, where going to someone directly is still to be written down (see `deadlines`).
     if (this.#unredirected(now).length > 0) candidates.push(now + 2_000);
     // And where whoever made a way in is still to be told that it is before nobody.
@@ -631,14 +635,24 @@ export class Requests implements Wakes {
    * on and how long, all stay; nothing is said to anyone. It is said to be ready at once, and is
    * taken up when its turn comes, after their words.
    */
-  putOff(id: string, by: string): void {
+  putOff(id: string, by: string, at?: number): void {
     const record = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND status = 'resuming'", id)[0];
     if (!record) return;
     // (Which run was carrying it on stays written on it, as when it is told to wait again: that
     // run is still this request's and nothing else until it ends, and can say and do nothing
     // more. The next to take it up writes itself there.)
-    this.#s.sql.exec("UPDATE continuations SET status = 'waiting', claimed_at = NULL, check_at = NULL WHERE id = ?", id);
-    this.hint(record, `put_off:${by}`);
+    // Put off until a given time (RFC #257 §4.3: what it rests on could not be confirmed just now): looked at again then,
+    // by its next check, not at once.
+    this.#s.sql.exec("UPDATE continuations SET status = 'waiting', claimed_at = NULL, check_at = ? WHERE id = ?", at ?? null, id);
+    if (at === undefined) this.hint(record, `put_off:${by}`);
+  }
+
+  /**
+   * What follows work, put off until `at` (RFC #257 §4.3): its task's result brought again then, not before. Kept once
+   * by its name; brought by the wake-up that comes for it.
+   */
+  againAt(name: string, event: Parameters<BrainStore["insertEvent"]>[0], at: number): void {
+    this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `${AGAIN}${name}`, JSON.stringify({ at, event }));
   }
 
   /** A reason to ask a waiting request's condition again. Never more than that. */
@@ -666,6 +680,15 @@ export class Requests implements Wakes {
    * deadline never stand in for each other, whichever comes first.
    */
   deadlines(now: number): void {
+    // What follows work, put off until now: brought again.
+    for (const kept of this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", AGAIN, `${AGAIN}\uffff`)) {
+      const { at, event } = JSON.parse(kept.value) as { at: number; event: Parameters<BrainStore["insertEvent"]>[0] };
+      if (at > now) continue;
+      this.#s.transaction(() => {
+        this.#s.insertEvent(event);
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", kept.key);
+      });
+    }
     // A way in certainly not shown where the person asked, whose going to them directly instead
     // was not written down when that was found out: done now, for requests still waiting in time.
     for (const waiting of this.#unredirected(now)) this.#redirect(waiting);

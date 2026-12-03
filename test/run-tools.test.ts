@@ -503,7 +503,7 @@ describe("a run's tools", () => {
         settings.carried = { id: "req9", status: "resuming", call_id: "c1", tool: "feishu_read_document", args: JSON.stringify({ url: "u" }), generation: 1, claimed_at: Date.now() };
         tool.answer = async () => ({ held: true, error: "put off" });
         expect(await tools().connectorTool("c1", "feishu_read_document", {})).toEqual({ error: "put off", put_off: true });
-        expect(of("putOff")).toEqual([["req9", "r1"]]);
+        expect(of("putOff")).toEqual([["req9", "r1", undefined]]);
         // Nothing was read, nothing is kept anew, and the run does nothing more.
         expect(of("wait")).toEqual([]);
         expect(outside.has("c1")).toBe(false);

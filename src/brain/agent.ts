@@ -798,6 +798,16 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /**
+   * The executor said "go" was not followed by a send (RFC #257 §4.3): its claim was declined (ended, taken back or
+   * claimed meanwhile, or its giving changed). What follows work is given back as not being sent, so that it stands as
+   * the executor's record does: still to be taken back, or ended by what that call comes to.
+   */
+  sendDeclined(call: string): void {
+    if (!call.startsWith("then:")) return;
+    this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", call.slice("then:".length));
+  }
+
+  /**
    * Called by a connector that has something to say in one of this scope's conversations that is
    * its own to say and nobody's answer: what became of something set up outside the conversation
    * (a chat linked to a repository, say). Said once for a name, however often it is called with
