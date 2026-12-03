@@ -3539,6 +3539,43 @@ describe("doing for a person what they asked to have done once some work has bee
     expect(await alone.stub.aboutToSend("call_of_her_own_message")).toBe("go");
   });
 
+  it("puts off what follows work where its last check cannot be confirmed just now: nothing claimed on either side, it can still be taken back, and recovered it is sent once (RFC #257 §4.3)", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    reported(PUBLIC, 7, "提醒的时区不对");
+    const grant = await ann.grant();
+    const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+    const about = async (text: string) => {
+      await asks(alone, looks(BOTH));
+      const request = (await rowsOf(alone.stub, "SELECT request FROM task_then ORDER BY rowid DESC LIMIT 1"))[0].request as string;
+      await begun(grant, ann.who, `then:${request}`, { repo: PUBLIC, repo_id: 101, private: false, title: "", body: text, kind: "comment", number: 7 }, brain);
+      return { request, call: `then:${request}` };
+    };
+    const LATER = async () => "later" as const;
+    /** The Brain's side and the grant's, together. */
+    const state = async (each: { request: string; call: string }) => ({
+      claimed: (await rowsOf(alone.stub, "SELECT COUNT(*) AS n FROM request_acts WHERE request = ? AND (sending <> 0 OR result IS NOT NULL)", each.request))[0].n,
+      withdrawn: (await rowsOf(alone.stub, "SELECT withdrawn FROM task_then WHERE request = ?", each.request))[0].withdrawn,
+      stage: (await grant.op(each.call))?.stage,
+    });
+    // Recovered: sent once.
+    const first = await about("第一条。");
+    expect(await grant.post(first.call, LATER)).toBe("not_yet");
+    expect(await state(first)).toEqual({ claimed: 0, withdrawn: 0, stage: "asked" });
+    expect(world.commentWrites).toHaveLength(0);
+    expect(await grant.post(first.call, STANDS)).toMatchObject({ stage: "posted" });
+    expect(await grant.post(first.call, STANDS)).toMatchObject({ stage: "posted" });
+    expect(world.commentWrites).toHaveLength(1);
+    // Put off the same way, then taken back: still its to take back (nothing let go), and never sent.
+    const second = await about("第二条。");
+    expect(await grant.post(second.call, LATER)).toBe("not_yet");
+    expect(await state(second)).toEqual({ claimed: 0, withdrawn: 0, stage: "asked" });
+    await rowsOf(alone.stub, "UPDATE task_then SET withdrawn = 1 WHERE request = ?", second.request);
+    expect(await grant.post(second.call, STANDS)).toMatchObject({ stage: "failed", why: "withdrawn" });
+    expect(await state(second)).toEqual({ claimed: 0, withdrawn: 1, stage: "failed" });
+    expect(world.commentWrites).toHaveLength(1);
+  });
+
   it("decides in one place whether it is sent or taken back: let go, taking it back is told that it was too late", async () => {
     const ann = someone();
     const alone = await authorised(ann);
@@ -4522,6 +4559,37 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
         expect(world.pullWrites).toHaveLength(writes);
       });
 
+      it("marks it ready, and takes that back, only once its last check stands: not confirmable just now, nothing is claimed, and the same call asked again sends it once (RFC #257 §4.3)", async () => {
+        const { ann, work } = await ready();
+        await work.open();
+        const brain = scopeName({ tenant: TENANT, kind: "user", id: ann.openId });
+        const LATER = async () => "later" as const;
+        // Ready: every read done, then the last check cannot be confirmed: nothing sent, the step left planned.
+        let before = world.mutations.length;
+        expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_later", LATER)).toEqual({ state: "not_yet" });
+        expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("planned");
+        expect(world.mutations.length - before).toBe(0);
+        expect(world.pulls[0].draft).toBe(true);
+        // Recovered: the same call is gone on with, and sent exactly once; asked again, never again.
+        expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_later", STANDS)).toMatchObject({ state: "done", check: "confirmed" });
+        expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_later", STANDS)).toMatchObject({ state: "done" });
+        expect(world.mutations.length - before).toBe(1);
+        expect(world.pulls[0].draft).toBe(false);
+        // Taking that step back, the same way.
+        before = world.mutations.length;
+        expect(await (await ann.grant()).undo(URL_, brain, SESSION, true, "call_undo_later", LATER)).toMatchObject({ state: "not_yet" });
+        expect(world.mutations.length - before).toBe(0);
+        expect(world.pulls[0].draft).toBe(false);
+        expect(await (await ann.grant()).undo(URL_, brain, SESSION, true, "call_undo_later", STANDS)).toMatchObject({ state: "undone" });
+        expect(await (await ann.grant()).undo(URL_, brain, SESSION, true, "call_undo_later", STANDS)).toMatchObject({ state: "undone" });
+        expect(world.mutations.length - before).toBe(1);
+        expect(world.pulls[0].draft).toBe(true);
+        // Withdrawn at the last check: that is its end, said as such, and nothing is sent.
+        before = world.mutations.length;
+        expect(await (await ann.grant()).pullReady(URL_, brain, SESSION, true, "call_ready_gone", async () => "no" as const)).toEqual({ state: "withdrawn" });
+        expect(world.mutations.length - before).toBe(0);
+      });
+
       it("lets nothing pass a write still under way on its line: a taking back waits for it (4)", async () => {
         const { ann, work } = await ready();
         await work.open();
@@ -4988,14 +5056,36 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
      */
     describe("every personal-credential writer, through the same scenarios", () => {
       type Answer = boolean | "later" | "no basis";
-      const SCENARIOS: { name: string; answers: Answer[]; reason?: RegExp }[] = [
-        { name: "normal", answers: [true] },
-        { name: "withdrawn at its first check", answers: [false], reason: /taken back or changed/ },
-        { name: "not confirmable at its first check", answers: ["later"], reason: /could not be confirmed just now/ },
-        { name: "kept from before bases were", answers: ["no basis"], reason: /kept from before/ },
-        { name: "valid at its first check, withdrawn before the send", answers: [true, false], reason: /taken back or changed/ },
-        { name: "valid at its first check, not confirmable before the send", answers: [true, "later"], reason: /just now/ },
+      type Outcome = "done" | "withdrawn" | "not_yet" | "pre_basis";
+      const SCENARIOS: { name: string; answers: Answer[]; outcome: Outcome }[] = [
+        { name: "normal", answers: [true], outcome: "done" },
+        { name: "withdrawn at its first check", answers: [false], outcome: "withdrawn" },
+        { name: "not confirmable at its first check", answers: ["later"], outcome: "not_yet" },
+        { name: "kept from before bases were", answers: ["no basis"], outcome: "pre_basis" },
+        { name: "valid at its first check, withdrawn before the send", answers: [true, false], outcome: "withdrawn" },
+        { name: "valid at its first check, not confirmable before the send", answers: [true, "later"], outcome: "not_yet" },
       ];
+      /** What a tool's answer says it came to: one kind, told apart exactly (never one taken for another). */
+      const outcomeOf = (result: Record<string, unknown>): Outcome | "other" => {
+        const error = typeof result.error === "string" ? result.error : undefined;
+        if (!error) return "done";
+        const kinds: [Outcome, RegExp][] = [
+          ["not_yet", /could not be confirmed just now that the person's request still stands as they wrote it/],
+          ["withdrawn", /taken back or changed since/],
+          ["pre_basis", /kept from before what it rests on was kept with it/],
+        ];
+        const found = kinds.filter(([, re]) => re.test(error));
+        return found.length === 1 ? found[0]![0] : "other";
+      };
+      /** How the executor keeps the step, where it keeps one under the call: never claimed where it was not sent. */
+      const STATE: Record<Outcome, (op: any) => boolean> = {
+        done: (op) => op === undefined || op.stage === "posted" || op.log === "confirmed",
+        // (Not confirmable just now: left as asked, nothing claimed, to be gone on with once asked again.)
+        not_yet: (op) => op === undefined || op.stage === "asked" || op.log === "planned",
+        // (Withdrawn: its end, as such.)
+        withdrawn: (op) => op === undefined || (op.stage === "failed" && op.why === "withdrawn") || (op.log === "refused" && op.ended === "withdrawn"),
+        pre_basis: (op) => op === undefined,
+      };
       type Fixture = (ann: ReturnType<typeof someone>, work: Awaited<ReturnType<typeof ready>>["work"], as: (answers: Answer[]) => any) => Promise<Record<string, unknown>>;
       const FIXTURES: Record<string, Fixture> = {
         github_create_issue: async () => ({ repo: PUBLIC, title: "每个写入都走同一条路", body: "正文" }),
@@ -5046,16 +5136,19 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             const args = await FIXTURES[name]!(ann, work, as);
             calls = 0;
             const before = world.mutations.length;
-            const result = (await tool(name).run(as(scenario.answers), args)) as Record<string, unknown>;
+            const context = as(scenario.answers);
+            const result = (await tool(name).run(context, args)) as Record<string, unknown>;
             const sent = world.mutations.slice(before);
-            if (!scenario.reason) {
+            expect(outcomeOf(result), JSON.stringify(result)).toBe(scenario.outcome);
+            const op = await (await ann.grant()).op(context.callId);
+            expect(STATE[scenario.outcome](op), JSON.stringify(op)).toBe(true);
+            if (scenario.outcome === "done") {
               expect(sent, JSON.stringify(result)).toHaveLength(1);
               // (Both checks were reached: the first, and the one at the send boundary.)
               expect(calls).toBeGreaterThanOrEqual(2);
               return;
             }
             expect(sent, JSON.stringify(result)).toEqual([]);
-            expect(JSON.stringify(result)).toMatch(scenario.reason);
           });
         }
       }
@@ -9992,6 +10085,32 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(result).toMatchObject({ done: true, added: ["p2"] });
     expect(result.note).toContain("p1");
     expect(result.added).not.toContain("p1");
+  });
+
+  it("takes back one name at a time, each only once everything read for it is done and its last check stands: withdrawn while the second is prepared, the first stays taken back and the second is not sent (RFC #257 §4.3)", async () => {
+    const { ann, call } = await person();
+    const result = (await call("labels-two", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1", "p2"] } })) as any;
+    expect(result).toMatchObject({ done: true, added: ["p1", "p2"] });
+    const before = world.editWrites.length;
+    // The identity rule's answers, in the order they are asked: the tool's entry, the first name's send, the second's.
+    const answers: (boolean | "later")[] = [true, true, false];
+    let asked = 0;
+    const unsteered = async () => answers[Math.min(asked++, answers.length - 1)];
+    const answer = (await githubUndo.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId: "undo-two", sessionKey: "s1", unsteered } as any, { url: result.undo.url })) as any;
+    expect(asked).toBe(3);
+    const sent = world.editWrites.slice(before);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ method: "DELETE" });
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["p2"]);
+    // Said as it is: the first taken back, and why the rest was not.
+    expect(answer).toMatchObject({ undone: true });
+    expect(JSON.stringify(answer)).toContain("p1");
+    expect(JSON.stringify(answer)).toMatch(/taken back or changed since/);
+    // The first stays taken back in its receipt; asked again with all standing, only the second is sent.
+    const again = (await githubUndo.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId: "undo-two-again", sessionKey: "s1", unsteered: async () => true } as any, { url: result.undo.url })) as any;
+    expect(again).toMatchObject({ undone: true });
+    expect(world.editWrites.slice(before)).toHaveLength(2);
+    expect(world.labels.get(`${PUBLIC}#5`) ?? []).toEqual([]);
   });
 
   it("does not take back what was changed again since: someone removed and re-added it", async () => {

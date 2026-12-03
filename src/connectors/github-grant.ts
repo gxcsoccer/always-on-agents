@@ -124,7 +124,7 @@ const undoReceipt = (op: Op) => op.kind === "pull_undo";
 const neededBy = (kept: [string, Op][]) => new Set(kept.filter(([, each]) => unsettled(each)).flatMap(([, each]) => [each.opened, each.undoes].filter((one): one is string => typeof one === "string")));
 
 /** What taking something back came to. (unconfirmed: a pull request's step was asked to be put back, and reading it back after did not show it so.) */
-export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "unverifiable" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain" | "withdrawn"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove"; /** Each name's state, the names left out where they may not be said (see undoReply). */ steps?: { name?: string; step: UndoStep }[]; stopped?: string };
+export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "unverifiable" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain" | "withdrawn" | "not_yet"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[]; /** A change of labels or assignees taken back: which way the change itself went. */ verb?: "add" | "remove"; /** Each name's state, the names left out where they may not be said (see undoReply). */ steps?: { name?: string; step: UndoStep }[]; stopped?: string };
 
 /**
  * The last check before a write in a person's name is sent (RFC #257 §4.2, §4.3, §24.4): the identity rule bound to the
@@ -138,7 +138,7 @@ export type Recheck = () => Promise<"yes" | "no" | "later">;
 export type PullAnswer =
   | { state: "done"; number: number; url: string; already?: true; check: "confirmed" | "differs" | "unconfirmed"; differs?: string[] }
   | { state: "refused"; why: Why; number?: number; url?: string; detail?: string }
-  | { state: "unknown" | "unauthorised" | "later" | "changed" | "no_access" | "failed" | "full" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" };
+  | { state: "unknown" | "unauthorised" | "later" | "changed" | "no_access" | "failed" | "full" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" | "not_yet" };
 
 /** One request for reviews (RFC #243), as it is kept. */
 export interface ReviewersRecord {
@@ -171,7 +171,7 @@ export interface ReviewersRecord {
 export type ReviewersAnswer =
   | { state: "done"; number: number; url: string; check: "confirmed" | "differs"; ours: string[]; others: { target: string; why: string }[]; unknown: string[]; skipped: { target: string; why: string }[]; nothing?: string }
   | { state: "refused"; why: string; detail?: string }
-  | { state: "unknown" | "uncertain" | "later" | "changed" | "unauthorised" | "no_access" | "full" | "batch" | "busy" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" | "closed" | "merged" | "no_pull" | "pending" };
+  | { state: "unknown" | "uncertain" | "later" | "not_yet" | "changed" | "unauthorised" | "no_access" | "full" | "batch" | "busy" | "none" | "presumed_unwritten" | "abandoned" | "withdrawn" | "closed" | "merged" | "no_pull" | "pending" };
 
 /** A request for reviews answered from what is written down of it. */
 export function reviewersAnswerFrom(op: Op): ReviewersAnswer {
@@ -377,6 +377,7 @@ export function undoReply(steps: { name?: string; step: UndoStep }[], opts: { ve
 /** Why the rest of a taking back stopped, in words, where it did (the authorisation, the repository, GitHub busy): never a guess. */
 export function undoStopped(code: string): string | undefined {
   if (code === "withdrawn") return "the message this request rests on was taken back or changed since";
+  if (code === "not_yet") return "it could not be confirmed just now that the request still stands; nothing more was sent, and what is left can be asked again in a little while";
   if (code === "changed" || code === "unauthorised") return "the person's GitHub authorisation is not the one the change was made under any more";
   if (code === "no_access") return "the person cannot see or change that repository any more";
   if (code === "moved") return "that name no longer means the repository the change was made in";
@@ -452,7 +453,7 @@ export class GithubGrant extends DurableObject<Env> {
   #renewing?: Promise<Acting | "later" | undefined>;
   /** Confirmations of an account under way in this instance: each waits for the one before it. */
   #installing: Promise<unknown> = Promise.resolve();
-  #posting = new Map<string, Promise<Op | "unauthorised" | "later" | "unconfirmed" | "held" | undefined>>();
+  #posting = new Map<string, Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined>>();
 
   /** Makes an invitation for this person to authorise, for one request. */
   async invite(who: Who, redirect: string, generation: number, what: { brain: string; call: string; text: string; where: "private" | "chat"; action?: string }): Promise<"superseded" | "full" | { nonce: string; expires_at: number; generation: number }> {
@@ -780,10 +781,9 @@ export class GithubGrant extends DurableObject<Env> {
         if (!it) return { state: at.status === 403 ? "no_access" : "failed", op };
         if (!ours(it.body, it.user?.id)) return { state: "none", op };
         if (!(await stands())) return { state: "changed", op };
-        // (The last check, just before it is changed: the request it is done for still stands.)
-        const still = await recheck();
-        if (still !== "yes") return { state: still === "later" ? "later" : "withdrawn", op };
-        const gone = await github(held.token, `/repos/${op.repo}/issues/comments/${op.comment.id}`, { method: "DELETE" });
+        const out = await this.#claimAndSend({ recheck, claim: async () => true }, () => github(held.token, `/repos/${op.repo}/issues/comments/${op.comment!.id}`, { method: "DELETE" }));
+        if ("not" in out) return { state: out.not === "not_yet" ? "not_yet" : "withdrawn", op };
+        const gone = out.sent;
         if (gone.status === 401) return await this.#refused(held.version), { state: "changed", op };
         if (gone.status === 204) return done("undone");
         return { state: gone.status === 403 ? "no_access" : gone.status === 404 || gone.status === 410 ? "unknown" : "failed", op };
@@ -797,9 +797,9 @@ export class GithubGrant extends DurableObject<Env> {
       if (it.html_url !== op.issue.url || !ours(it.body, it.user?.id)) return { state: "none", op };
       if (it.state === "closed") return (await stands()) ? done("already") : { state: "changed", op };
       if (!(await stands())) return { state: "changed", op };
-      const still = await recheck();
-      if (still !== "yes") return { state: still === "later" ? "later" : "withdrawn", op };
-      const closed = await github(held.token, `/repos/${op.repo}/issues/${op.issue.number}`, { method: "PATCH", body: JSON.stringify({ state: "closed", state_reason: "not_planned" }) });
+      const out = await this.#claimAndSend({ recheck, claim: async () => true }, () => github(held.token, `/repos/${op.repo}/issues/${op.issue!.number}`, { method: "PATCH", body: JSON.stringify({ state: "closed", state_reason: "not_planned" }) }));
+      if ("not" in out) return { state: out.not === "not_yet" ? "not_yet" : "withdrawn", op };
+      const closed = out.sent;
       if (closed.status === 401) return await this.#refused(held.version), { state: "changed", op };
       if (closed.ok && ((await closed.json().catch(() => null)) as { state?: unknown } | null)?.state === "closed") return done("undone");
       return { state: closed.status === 403 ? "no_access" : closed.ok || closed.status === 404 ? "unknown" : "failed", op };
@@ -938,7 +938,7 @@ export class GithubGrant extends DurableObject<Env> {
     await this.#advance(key, { before, after, pull: { number: pull.number, url: pull.url } });
     // Already so: done, and nothing of it to take back.
     if (differences(before, after).length === 0) return await this.#advance(key, { log: "confirmed" }), this.#answerOf(key);
-    await this.#write(key, of, ours, recheck, () => step.write(pull, after));
+    if ((await this.#write(key, of, ours, recheck, () => step.write(pull, after))) === "not_yet") return { state: "not_yet" };
     return this.#answerOf(key);
   }
 
@@ -1073,7 +1073,8 @@ export class GithubGrant extends DurableObject<Env> {
     await this.#advance(key, { before: now, after: back });
     // Sent: only what is put back.
     const put = Object.fromEntries(fields.filter((field) => field === "title" || field === "body").map((field) => [field, back[field]])) as { title?: string; body?: string };
-    await this.#write(key, of, ours, recheck, () => (step.kind === "pull" ? patchPull(acting, step.repo, pull.number, { state: "closed" }) : step.kind === "pull_edit" ? patchPull(acting, step.repo, pull.number, put) : draftPull(acting, pull.node_id, true)));
+    const wrote = await this.#write(key, of, ours, recheck, () => (step.kind === "pull" ? patchPull(acting, step.repo, pull.number, { state: "closed" }) : step.kind === "pull_edit" ? patchPull(acting, step.repo, pull.number, put) : draftPull(acting, pull.node_id, true)));
+    if (wrote === "not_yet") return { state: "not_yet", op: step };
     if ((await this.ctx.storage.get<Op>(key))?.log === "confirmed") await this.#advance(targetKey, { undone: { at: Date.now() } });
     return this.#undoAnswerOf(key);
   }
@@ -1182,25 +1183,27 @@ export class GithubGrant extends DurableObject<Env> {
       await this.#advance(key, { rv: { ...rv, before, author: pull.author, node_id: pull.node_id, skipped, targets, nothing: "none_left", attributed: { users: {}, teams: {} } }, log: "confirmed" });
       return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     }
-    // Last, just before it is sent: what the caller rests on, and the giving it is sent under (§2 I3a).
-    const still = await recheck();
-    if (still === "later") return { state: "later" };
-    if (still === "no") return this.#endReviewers(key, "withdrawn");
-    if (!(await this.#stillActing(of))) return this.#endReviewers(key, "changed");
-    // Claimed by this call, at once: planned → maybe_sent, or nothing (let go meanwhile, or moved on): never sent twice.
-    // The wake-up that settles it is set in the same step, so that whatever becomes of the sending, it is settled.
-    const claimed = await this.ctx.storage.transaction(async (txn) => {
-      const now = await txn.get<Op>(key);
-      if (!now || now.log !== "planned") return false;
-      // (Owed a word of what it comes to, from here, unless this very call settles it and answers it: see #tellOwed.)
-      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now(), rv: { ...now.rv!, pending: true } } satisfies Op);
-      const at = Date.now() + LAND_MS;
-      const set = await txn.getAlarm();
-      if (set === null || set > at) await txn.setAlarm(at);
-      return true;
-    });
-    if (!claimed) return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
-    const sent = await sendReviewers(acting.token, op.repo, op.number!, "POST", targets);
+    // Last, just before it is sent: what the caller rests on, and the giving it is sent under (§2 I3a); then claimed by
+    // this call, at once: planned → maybe_sent, or nothing (let go meanwhile, or moved on): never sent twice. The
+    // wake-up that settles it is set in the same step, so that whatever becomes of the sending, it is settled.
+    const claim = () =>
+      this.ctx.storage.transaction(async (txn) => {
+        const now = await txn.get<Op>(key);
+        if (!now || now.log !== "planned") return false;
+        // (Owed a word of what it comes to, from here, unless this very call settles it and answers it: see #tellOwed.)
+        await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now(), rv: { ...now.rv!, pending: true } } satisfies Op);
+        const at = Date.now() + LAND_MS;
+        const set = await txn.getAlarm();
+        if (set === null || set > at) await txn.setAlarm(at);
+        return true;
+      });
+    const out = await this.#claimAndSend({ recheck, of, claim }, () => sendReviewers(acting.token, op.repo, op.number!, "POST", targets));
+    if ("not" in out) {
+      if (out.not === "not_yet") return { state: "not_yet" };
+      if (out.not === "withdrawn" || out.not === "changed") return this.#endReviewers(key, out.not);
+      return reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
+    }
+    const sent = out.sent;
     if (sent.state === "refused") return await this.#advance(key, { log: "refused", ended: "refused", why: `github_${sent.status}`, ...(sent.detail ? { detail: sent.detail } : {}) }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     if (sent.state === "unauthorised") return await this.#refused(acting.version), await this.#advance(key, { log: "refused", ended: "changed" }), reviewersAnswerFrom((await this.ctx.storage.get<Op>(key))!);
     // (Not answered: looked at again by this object's own wake-up, by reading only, until it is settled.)
@@ -1364,25 +1367,25 @@ export class GithubGrant extends DurableObject<Env> {
       await this.#advance(key, { log: "confirmed" }, { key: targetKey, more: { undone: { at: Date.now() } } });
       return this.#undoAnswerOf(key);
     }
-    // Last, just before it is sent: the place and the person there (§2 I3b), and the giving it is sent under.
-    {
-      const still = await recheck();
-      if (still === "later") return { state: "later" };
-      if (still === "no") return await this.#end(key, "withdrawn"), this.#undoAnswerOf(key);
+    // Last, just before it is sent (§2 I3b, RFC #257 §4.3): the request, the giving, then claimed and sent.
+    const claim = () =>
+      this.ctx.storage.transaction(async (txn) => {
+        const at = await txn.get<Op>(key);
+        if (!at || at.log !== "planned") return false;
+        await txn.put(key, { ...at, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+        // (Settled by this object's own wake-up, whatever becomes of the sending: set in the same step.)
+        const wake = Date.now() + LAND_MS;
+        const set = await txn.getAlarm();
+        if (set === null || set > wake) await txn.setAlarm(wake);
+        return true;
+      });
+    const out = await this.#claimAndSend({ recheck, of, claim }, () => sendReviewers(acting.token, step.repo, step.number!, "DELETE", remove));
+    if ("not" in out) {
+      if (out.not === "not_yet") return { state: "not_yet" };
+      if (out.not === "withdrawn" || out.not === "changed") return await this.#end(key, out.not), this.#undoAnswerOf(key);
+      return this.#undoAnswerOf(key);
     }
-    if (!(await this.#stillActing(of))) return await this.#end(key, "changed"), this.#undoAnswerOf(key);
-    const claimed = await this.ctx.storage.transaction(async (txn) => {
-      const at = await txn.get<Op>(key);
-      if (!at || at.log !== "planned") return false;
-      await txn.put(key, { ...at, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
-      // (Settled by this object's own wake-up, whatever becomes of the sending: set in the same step.)
-      const wake = Date.now() + LAND_MS;
-      const set = await txn.getAlarm();
-      if (set === null || set > wake) await txn.setAlarm(wake);
-      return true;
-    });
-    if (!claimed) return this.#undoAnswerOf(key);
-    const sent = await sendReviewers(acting.token, step.repo, step.number!, "DELETE", remove);
+    const sent = out.sent;
     if (this.failWritesAfterSend > 0) (this.failWritesAfterSend--, (this.failWrites = 1));
     if (sent.state === "refused") return await this.#advance(key, { log: "refused", ended: "refused", why: `github_${sent.status}`, ...(sent.detail ? { detail: sent.detail } : {}) }), this.#undoAnswerOf(key);
     if (sent.state === "unauthorised") return await this.#refused(acting.version), await this.#advance(key, { log: "refused", ended: "changed" }), this.#undoAnswerOf(key);
@@ -1515,35 +1518,30 @@ export class GithubGrant extends DurableObject<Env> {
     // (What would be sent, built before anything is claimed: one that cannot be made is refused with nothing claimed.)
     const request = setRequest(kind, op.repo, op.number!, edit.verb, targets);
     if (!request) return end("not_accepted");
-    // Last, just before it is sent: the place and the person there, and the giving it is sent under.
-    const still = await recheck();
-    if (still === "later") return { state: "later" };
-    if (still === "no") return end("withdrawn");
-    if (!(await this.#stillActing(of))) return end("changed");
-    // (Still wanted where it was asked: what the person has said since is heard first.)
-    if (op.brain) {
-      const say = await this.env.BRAIN.getByName(op.brain).aboutToSend(key.slice("op:".length)).catch(() => "unreachable" as const);
-      if (say === "unreachable") return { state: "later" };
-      if (say === "withdrawn") return end("withdrawn");
-      if (say === "held") return { state: "held" };
+    // Last, just before it is sent: the place and the person there, the giving it is sent under, and (where it was asked
+    // for there) still wanted, what the person has said since heard first; then claimed, at once: planned → maybe_sent,
+    // with the wake-up that settles it, in one step. Never sent twice.
+    const claim = () =>
+      this.ctx.storage.transaction(async (txn) => {
+        const now = await txn.get<Op>(key);
+        if (!now || now.log !== "planned") return false;
+        await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now(), account: of.account, mark: of.mark } satisfies Op);
+        const wake = Date.now() + LAND_MS;
+        const set = await txn.getAlarm();
+        if (set === null || set > wake) await txn.setAlarm(wake);
+        return true;
+      });
+    const out = await this.#claimAndSend({ recheck, of, brain: op.brain ? { name: op.brain, call: key.slice("op:".length) } : undefined, claim }, () =>
+      // (No answer, undefined: it may have been taken.)
+      github(held.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) }).catch(() => undefined),
+    );
+    if ("not" in out) {
+      if (out.not === "not_yet") return { state: "not_yet" };
+      if (out.not === "held") return { state: "held" };
+      if (out.not === "withdrawn" || out.not === "changed") return end(out.not);
+      return { state: "kept", op: (await this.ctx.storage.get<Op>(key))! };
     }
-    // Claimed, at once: planned → maybe_sent, with the wake-up that settles it, in one step. Never sent twice.
-    const claimed = await this.ctx.storage.transaction(async (txn) => {
-      const now = await txn.get<Op>(key);
-      if (!now || now.log !== "planned") return false;
-      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now(), account: of.account, mark: of.mark } satisfies Op);
-      const wake = Date.now() + LAND_MS;
-      const set = await txn.getAlarm();
-      if (set === null || set > wake) await txn.setAlarm(wake);
-      return true;
-    });
-    if (!claimed) return { state: "kept", op: (await this.ctx.storage.get<Op>(key))! };
-    let sent: Response | undefined;
-    try {
-      sent = await github(held.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) });
-    } catch {
-      // No answer: it may have been taken.
-    }
+    const sent: Response | undefined = out.sent;
     if (sent?.status === 401) return await this.#refused(held.version), await this.#advance(key, { log: "refused", ended: "changed" }), { state: "kept", op: (await this.ctx.storage.get<Op>(key))! };
     if (sent && [403, 404, 410, 422].includes(sent.status)) return end(sent.status === 403 ? "no_triage" : sent.status === 422 ? "not_accepted" : "no_target");
     const present = sent?.ok ? membersOf(kind, await sent.json().catch(() => null)) : undefined;
@@ -1696,7 +1694,7 @@ export class GithubGrant extends DurableObject<Env> {
         }
       });
     };
-    let paused: boolean | "unverified" = false;
+    let paused: boolean | "unverified" | "not_yet" = false;
     for (const [name, own] of ours) {
       const now = ((await this.ctx.storage.get<Op>(key))!.steps ?? {})[name] ?? { state: "planned" };
       if (now.state === "done" || now.state === "kept") continue;
@@ -1704,11 +1702,6 @@ export class GithubGrant extends DurableObject<Env> {
       const acting = await this.#acting(of);
       if (acting === "later") break;
       if (typeof acting === "string") return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
-      {
-        const still = await recheck();
-        if (still === "later") break;
-        if (still === "no") return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "withdrawn"));
-      }
       const get = getWith(acting.token);
       // The repository, by the one classifier of GitHub's answers (heldOff): held off or failing is a pause (what is
       // done stands, the rest can be asked again); only a verified other repository, or a plain refusal, ends it.
@@ -1758,20 +1751,26 @@ export class GithubGrant extends DurableObject<Env> {
         await step(name, { state: "kept", why: may });
         continue;
       }
-      if (!(await this.#stillActing(of))) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
       const request = setRequest(kind, target.repo, target.number!, edit.verb === "add" ? "remove" : "add", [name]);
       if (!request) {
         await step(name, { state: "kept", why: "failed" });
         continue;
       }
       const sentAt = Date.now();
-      await step(name, { state: "sending", sent_at: sentAt });
-      let sent: Response | undefined;
-      try {
-        sent = await github(acting.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) });
-      } catch {
-        // No answer.
+      // Every name, after everything read for it: the request it is done for, the giving, then claimed and sent.
+      const out = await this.#claimAndSend({ recheck, of, claim: async () => (await step(name, { state: "sending", sent_at: sentAt }), true) }, () =>
+        // (No answer: undefined.)
+        github(acting.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) }).catch(() => undefined),
+      );
+      if ("not" in out) {
+        // (Not confirmable just now: this name and the rest left as they are, to be asked again; what is done stands.)
+        if (out.not === "not_yet") {
+          paused = "not_yet";
+          break;
+        }
+        return this.#disclosedUndo(target, await this.#undoSetAnswer(key, out.not === "withdrawn" ? "withdrawn" : "changed"));
       }
+      const sent: Response | undefined = out.sent;
       if (sent?.status === 401) return await this.#refused(acting.version), await step(name, { state: "retry", why: "changed" }), this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
       if (sent && [403, 404, 410, 422].includes(sent.status)) {
         await step(name, { state: "kept", why: sent.status === 403 ? "no_triage" : "failed" });
@@ -1787,7 +1786,7 @@ export class GithubGrant extends DurableObject<Env> {
       } else if (shown) await step(name, { state: "kept", why: "not_accepted" });
       else await step(name, sent && sent.status >= 500 ? { state: "retry", why: `github_${sent.status}` } : { state: "unknown", sent_at: sentAt });
     }
-    return this.#disclosedUndo(target, await this.#undoSetAnswer(key, paused === "unverified" ? "unverified" : paused ? "paused" : undefined));
+    return this.#disclosedUndo(target, await this.#undoSetAnswer(key, paused === "unverified" || paused === "not_yet" ? paused : paused ? "paused" : undefined));
   }
 
   /**
@@ -1965,23 +1964,20 @@ export class GithubGrant extends DurableObject<Env> {
    * sent); maybe_sent written down, with when, before it is sent; then refused where GitHub turned it away outright,
    * unconfirmed where nothing says whether it was taken, and otherwise judged by reading it back (see #judged).
    */
-  async #write(key: string, of: { generation: number; mark: string; account: number }, ours: Ours, recheck: Recheck | "work", send: () => Promise<Wrote>): Promise<void> {
-    // The send boundary: the request it is done for still stands (a person's own asking), checked last before anything is claimed.
-    if (recheck !== "work") {
-      const still = await recheck();
-      if (still !== "yes") return void (await this.#end(key, still === "later" ? "later" : "withdrawn"));
-    }
-    if (!(await this.#stillActing(of))) return void (await this.#end(key, "changed"));
+  async #write(key: string, of: { generation: number; mark: string; account: number }, ours: Ours, recheck: Recheck | "work", send: () => Promise<Wrote>): Promise<"not_yet" | void> {
     // Claimed by this call, at once (one transaction): planned → maybe_sent, or nothing. Let go meanwhile (settled as
     // never done), or moved on by anything else: never sent.
-    const claimed = await this.ctx.storage.transaction(async (txn) => {
-      const now = await txn.get<Op>(key);
-      if (!now || now.log !== "planned") return false;
-      await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
-      return true;
-    });
-    if (!claimed) return;
-    const wrote = await send();
+    const claim = () =>
+      this.ctx.storage.transaction(async (txn) => {
+        const now = await txn.get<Op>(key);
+        if (!now || now.log !== "planned") return false;
+        await txn.put(key, { ...now, log: "maybe_sent", stage: stageOf("maybe_sent"), sent_at: Date.now() } satisfies Op);
+        return true;
+      });
+    const out = await this.#claimAndSend({ recheck, of, claim }, send);
+    // (Not confirmable just now: left planned, nothing claimed; the same call asked again goes on from there.)
+    if ("not" in out) return out.not === "not_yet" ? "not_yet" : out.not === "claimed" || out.not === "held" ? undefined : void (await this.#end(key, out.not));
+    const wrote = out.sent;
     if (wrote.state === "refused") return void (await this.#advance(key, { log: "refused", ended: "refused", why: wrote.why, ...(wrote.detail ? { detail: wrote.detail } : {}) }));
     if (wrote.state === "unauthorised" || wrote.state === "no_access" || wrote.state === "failed") return void (await this.#advance(key, { log: "refused", ended: wrote.state === "unauthorised" ? "changed" : wrote.state }));
     if (wrote.state === "unknown") return void (await this.#advance(key, { log: "unconfirmed" }));
@@ -2098,6 +2094,36 @@ export class GithubGrant extends DurableObject<Env> {
   #lines = new Map<string, Promise<unknown>>();
 
   /** The check made just before anything is written (the design's invariant 4): the giving it is done under still stands, as the same account. */
+  /**
+   * The one way a step of the executor is claimed and sent (RFC #257 §4.3): called once every read for the step is done,
+   * and nothing else marks a step as being sent. In this order, with nothing between the last check and the claim but
+   * the claim's own checks: the last check bound to the request (`recheck`; sandbox work's own steps: "work"); the
+   * giving it is sent under (`of`); the Brain's last word where it was asked for there (`brain`: it marks its own
+   * request as being sent only on "go", in the same step); then the claim (`claim`: one transaction, false where the
+   * step was let go or moved on meanwhile); only then the send.
+   *
+   * Not sent: "not_yet" (it could not be confirmed just now that the request stands, or the Brain could not be asked:
+   * nothing claimed, the step left as it was, to be sent once asked again); "withdrawn" (the request it rests on no
+   * longer stands: final); "changed" (not the giving it was to go under); "held" (the person said something not taken
+   * up yet); "claimed" (let go, or claimed by another call meanwhile).
+   */
+  async #claimAndSend<T>(step: { recheck: Recheck | "work"; of?: { generation: number; mark: string; account: number }; brain?: { name: string; call: string }; claim: () => Promise<boolean> }, send: () => Promise<T>): Promise<{ sent: T } | { not: "not_yet" | "withdrawn" | "changed" | "held" | "claimed" }> {
+    if (step.recheck !== "work") {
+      const still = await step.recheck().catch(() => "later" as const);
+      if (still === "later") return { not: "not_yet" };
+      if (still === "no") return { not: "withdrawn" };
+    }
+    if (step.of && !(await this.#stillActing(step.of))) return { not: "changed" };
+    if (step.brain) {
+      const say = await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call).catch(() => "unreachable" as const);
+      if (say === "unreachable") return { not: "not_yet" };
+      if (say === "withdrawn") return { not: "withdrawn" };
+      if (say === "held") return { not: "held" };
+    }
+    if (!(await step.claim())) return { not: "claimed" };
+    return { sent: await send() };
+  }
+
   async #stillActing(of: { generation: number; mark: string; account: number }): Promise<boolean> {
     if (!this.#stands(await this.#load(), of)) return false;
     const held = await this.#token();
@@ -2343,7 +2369,7 @@ export class GithubGrant extends DurableObject<Env> {
    * sending. "unauthorised": there is no token to act with (any more); nothing was created.
    * "later": whether there is one cannot be told just now; nothing was created, and it can be asked again.
    */
-  post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "unconfirmed" | "held" | undefined> {
+  post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined> {
     const under = this.#posting.get(call);
     if (under) return under;
     const going = this.#post(call, recheck).finally(() => this.#posting.delete(call));
@@ -2351,7 +2377,7 @@ export class GithubGrant extends DurableObject<Env> {
     return going;
   }
 
-  async #post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "unconfirmed" | "held" | undefined> {
+  async #post(call: string, recheck: Recheck): Promise<Op | "unauthorised" | "later" | "not_yet" | "held" | undefined> {
     const op = await this.op(call);
     if (!op || op.stage === "posted" || op.stage === "failed") return op;
     const end = async (stage: Op["stage"], more: Partial<Op> = {}) => {
@@ -2416,31 +2442,6 @@ export class GithubGrant extends DurableObject<Env> {
     // The last thing before the send: what it was asked under still stands, and its time is not up.
     if (!(await stands())) return end("failed", { why: "changed" });
     if (Date.now() >= op.deadline) return end("failed", { why: "late" });
-    // And it is still wanted, asked of where it was asked for, now: what was to follow some work
-    // may have been taken back, or the person may have said something since that has not been
-    // taken up. Where it lets this go it writes that down in the same step, and from then on
-    // whoever takes it back is told it was too late: the one record both go by is there.
-    if (op.brain) {
-      let say: "go" | "held" | "withdrawn";
-      try {
-        say = await this.env.BRAIN.getByName(op.brain).aboutToSend(call);
-      } catch {
-        return end("failed", { why: "unreachable" });
-      }
-      if (say === "withdrawn") return end("failed", { why: "withdrawn" });
-      // Put off: it is kept as it was asked, to be sent when it is asked for again.
-      if (say === "held") return "held";
-    }
-    // The last check before the send, bound to the request (RFC #257 §4.3): its message still stands as written.
-    // Not confirmable just now: kept as asked, nothing sent.
-    {
-      const still = await recheck();
-      if (still === "no") return end("failed", { why: "withdrawn" });
-      if (still === "later") return "unconfirmed";
-      // That took a moment: what it was asked under still stands, and its time is not up.
-      if (!(await stands())) return end("failed", { why: "changed" });
-      if (Date.now() >= op.deadline) return end("failed", { why: "late" });
-    }
     // As which account: what is looked for later is this account's and no other's.
     op.account = held.account;
     // And under which giving of the authorisation: that of the very token it is sent with, read from the record that
@@ -2453,14 +2454,36 @@ export class GithubGrant extends DurableObject<Env> {
       await this.ctx.storage.put("grant", giving);
     }
     op.mark = giving.grant.mark;
-    await this.ctx.storage.put(`op:${call}`, { ...op, stage: "posting" } satisfies Op);
-    let sent: Response | undefined;
-    try {
-      const text = `${op.body}\n\n${mark}`.trim();
-      sent = await github(held.token, comment ? `/repos/${op.repo}/issues/${op.number}/comments` : `/repos/${op.repo}/issues`, { method: "POST", body: JSON.stringify(comment ? { body: text } : { title: op.title, body: text }) });
-    } catch {
-      // No answer: it may have been taken.
+    // Then, after everything read for it, by the one way a step is claimed and sent (RFC #257 §4.3): the request it was
+    // asked under still stands (not confirmable just now: kept as asked, nothing claimed); still wanted where it was
+    // asked for, now (what was to follow some work may have been taken back, or the person may have said something not
+    // taken up yet: there it lets this go, or marks its request as being sent, in one step, and from then on whoever
+    // takes it back is told it was too late); then claimed (posting), and sent.
+    const out = await this.#claimAndSend(
+      {
+        recheck,
+        brain: op.brain ? { name: op.brain, call } : undefined,
+        // (Nothing fallible after the Brain's word: what is checked is checked above, so its request is marked as being
+        // sent only where this is then sent.)
+        claim: async () => (await this.ctx.storage.put(`op:${call}`, { ...op, stage: "posting" } satisfies Op), true),
+      },
+      async () => {
+        try {
+          const text = `${op.body}\n\n${mark}`.trim();
+          return await github(held.token, comment ? `/repos/${op.repo}/issues/${op.number}/comments` : `/repos/${op.repo}/issues`, { method: "POST", body: JSON.stringify(comment ? { body: text } : { title: op.title, body: text }) });
+        } catch {
+          // No answer: it may have been taken.
+          return undefined;
+        }
+      },
+    );
+    if ("not" in out) {
+      if (out.not === "not_yet") return "not_yet";
+      if (out.not === "held") return "held";
+      if (out.not === "withdrawn") return end("failed", { why: "withdrawn" });
+      return end("failed", { why: "changed" });
     }
+    const sent = out.sent;
     if (sent?.status === 201) {
       const made = (await sent.json().catch(() => null)) as { number?: unknown; id?: unknown; html_url?: unknown } | null;
       if (made && typeof made.html_url === "string") {
@@ -2821,7 +2844,7 @@ export function intentOf(kind: "labels" | "assignees", edit: Pick<Edit, "verb" |
 const issueLine = (op: Pick<Op, "repo_id" | "number">) => `issue:${op.repo_id}#${op.number}`;
 
 /** What one change of labels or assignees is answered: from its record (`kept`), or why it cannot be gone on with now. */
-export type SetAnswer = { state: "kept"; op: Op } | { state: "receipt"; outcome: SetOutcome } | { state: "unauthorised" | "later" | "held" | "busy" | "full" | "none" };
+export type SetAnswer = { state: "kept"; op: Op } | { state: "receipt"; outcome: SetOutcome } | { state: "unauthorised" | "later" | "not_yet" | "held" | "busy" | "full" | "none" };
 /** What a change of labels or assignees let go of came to, kept for good under its call: its end alone, nothing of what it was of. */
 export type SetOutcome = "done" | "done_unattributed" | "partial" | "unchanged" | "not_done" | "not_known" | "abandoned";
 /** A change's end as its receipt keeps it, from its own name-by-name results (no names): the same distinctions its full answer made. */
@@ -3302,6 +3325,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     if (answer.state === "full") return { error: `too many changes are still being kept track of for this person; ${none}. Try again later` };
     if (answer.state === "none") return changed(kind);
     if (answer.state === "later") return { error: `GitHub could not be asked just now; ${none}. They can ask again in a little while` };
+    if (answer.state === "not_yet") return context.after || context.resuming ? { held: true, error: `${UNCONFIRMED(none)}. It comes round again by itself: do not do it another way` } : { error: UNCONFIRMED(none) };
     const op = await grant.op(context.callId);
     const until = op?.deadline ?? Date.now() + LIMIT_MS;
     if (Date.now() >= until) return { error: why(kind, "late") };
@@ -3354,7 +3378,10 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (op.generation !== standing.generation) return changed(kind);
   // (One left as not known is looked for again, where there is a token to look with.)
   const done = op.stage === "failed" ? op : standing.authorised === "later" ? "later" : standing.authorised || op.stage === "lost" ? await grant.post(context.callId, lastCheck(context, none)) : "unauthorised";
-  if (done === "unconfirmed") return { error: UNCONFIRMED(none) };
+  // Not confirmable just now that the request stands: nothing claimed or sent, and kept as asked. What follows work, or
+  // a request carried on: put off, to come round again by itself (it stays pending, and can still be taken back).
+  // Asked now: they can ask again.
+  if (done === "not_yet") return context.after || context.resuming ? { held: true, error: `${UNCONFIRMED(none)}. It comes round again by itself: do not do it another way` } : { error: UNCONFIRMED(none) };
   if (done === undefined) return changed(kind);
   // Once it was sent, or may have been, nothing that fails afterwards says that it was not created.
   if ((op.stage === "posting" || op.stage === "lost") && typeof done === "string") return { error: uncertain(kind) };
@@ -3569,7 +3596,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   // (GitHub no longer taking the authorisation of whoever set the reminder: the lapse it is, said as one.)
   if (context.delegated && (answer.state === "changed" || answer.state === "unauthorised") && (await grant.standing().catch(() => undefined))?.authorised === false) return { ...said, lapsed: "authorisation" };
   if (answer.state === "no_access") return { ...said, ...told("timerNoAccess") };
-  if (answer.state === "later" || answer.state === "busy") return { ...said, ...told("delegationUnknown") };
+  if (answer.state === "later" || answer.state === "not_yet" || answer.state === "busy") return { ...said, ...told("delegationUnknown") };
   // (A reminder called off, or what it rests on taken back: nothing more is said; the person or the chat changed: that.)
   if (answer.state === "withdrawn") return why === "gone" ? { ...said, ...told("delegationGone") } : why === "outside" ? { ...said, ...told("delegationOutside") } : said;
   return said;
@@ -3602,6 +3629,8 @@ function reviewersSaid(answer: ReviewersAnswer, repo: string, number: number): R
     case "busy":
     case "later":
       return { error: `this could not be gone on with just now; ${NOTHING_ASKED} yet. They can ask again in a little while` };
+    case "not_yet":
+      return { error: UNCONFIRMED(NOTHING_ASKED) };
     case "unknown":
     case "uncertain":
       return { error: `it could not be confirmed whether reviews were asked for; nothing more was sent, so that it is not asked twice. They can look at ${url}` };
@@ -3672,6 +3701,9 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     const stopped = undoStopped(state);
     return { undone: false, url, note: stopped ? `Nothing was taken back: ${stopped}.` : "What became of this taking back is not available just now; they can ask again in a little while." };
   }
+  // Not confirmable just now that the request still stands: nothing was sent, nothing claimed; asked again, gone on with.
+  if (state === "not_yet") return { error: UNCONFIRMED("nothing was taken back") };
+  if (state === "withdrawn") return { error: WITHDRAWN("nothing was taken back") };
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
   if (kind === "reviewers") {
     const names = (t?: Targets) => [...(t?.users ?? []).map((u) => `@${u}`), ...(t?.teams ?? []).map((u) => `@${u} (team)`)];
@@ -3685,7 +3717,6 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     if (state === "presumed_unwritten") return { error: "the taking back was never confirmed, and long after it was sent they were still asked, so it is taken as not done; they can ask again, or remove the reviewers on GitHub themselves" };
     if (state === "abandoned") return { error: "the taking back was never done (it could not be gone on with at the time); nothing was changed. They can ask again" };
   }
-  if (state === "withdrawn") return { error: WITHDRAWN("nothing was taken back") };
   if (state === "nothing_left") return { error: "nothing of that pull request is left that was done from here and can be taken back (each step is taken back once, and only one that changed something and was seen done as written); nothing was changed. They can change it on GitHub themselves" };
   // A step of a draft pull request: the latest one done from here that can be taken back, and said as what it was.
   const stepKind = kind ?? op?.kind;
@@ -3811,6 +3842,7 @@ async function readyAct(context: ToolContext, args: Record<string, unknown>): Pr
   const grant = env.GITHUB_GRANTS.getByName(await grantName(here.who));
   const done = await grant.pullReady(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, lastCheck(context, "it was not marked ready"));
   if (done.state === "withdrawn") return { error: WITHDRAWN("it was not marked ready") };
+  if (done.state === "not_yet") return { error: UNCONFIRMED("it was not marked ready") };
   if (done.state === "done" && done.already) return { ready: true, url, already: true, note: "It was already ready for review (someone marked it so); nothing was done, and there is nothing of this to take back." };
   if (done.state === "done" && done.check === "confirmed") return { ready: true, url, note: "It is marked ready for review, as the person. It can be made a draft again with github_undo and its link." };
   if (done.state === "done" && done.check === "unconfirmed") return { error: "GitHub took it, but it could not be read back just after to see it so: it is not said to be done yet. They can look at it on GitHub, or ask again in a little while" };
