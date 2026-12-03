@@ -5082,17 +5082,43 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
             });
           };
           const writes = world.mutations.length;
-          model.replies([call("github_ready_pr", { url })], ...done("过期了"));
+          model.replies([call("github_ready_pr", { url }, "call_ready_a")], ...done("过期了"));
           await alone.says("可以 review 了");
           expect(await logOf(ann, (row) => row.kind === "pull_ready")).toBe("refused");
           expect(world.mutations.length - writes).toBe(0);
           expect(world.pulls[0].draft).toBe(true);
-          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: "this request to mark it ready ran out of time before anything was sent to GitHub: nothing was changed, and it is still a draft. If they still want it ready for review, they can ask again and it will be marked ready" }]);
-          // Asked again: marked ready.
-          model.replies([call("github_ready_pr", { url })], ...done("已转为可 review"));
+          const LATE = "This request expired before it sent a change to GitHub. If you still want the PR marked ready for review, you can ask again.";
+          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: LATE }]);
+          // Asked again (B): marked ready.
+          model.replies([call("github_ready_pr", { url }, "call_ready_b")], ...done("已转为可 review"));
           await alone.says("再试一次");
           expect(world.pulls[0].draft).toBe(false);
           expect(world.mutations.length - writes).toBe(1);
+          // The first request (A) made again: said of itself, still true now that it is ready (nothing about it being a draft); nothing more sent.
+          model.replies([call("github_ready_pr", { url }, "call_ready_a")], ...done("那次过期了"));
+          await alone.says("刚才那次呢");
+          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: LATE }]);
+          expect(world.mutations.length - writes).toBe(1);
+          // Taking that back, the same way: the first asking (C) runs out of time while it is read; the next (D) takes it back.
+          world.duringPullRead = async () => {
+            world.duringPullRead = undefined;
+            await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+              for (const [key, each] of await state.storage.list<any>({ prefix: "op:" })) if (each.kind === "pull_undo" && each.log === "planned") await state.storage.put(key, { ...each, deadline: 1 });
+            });
+          };
+          const UNDO_LATE = "This request expired before it sent a change to GitHub. If you still want it taken back, you can ask again.";
+          model.replies([call("github_undo", { url }, "call_undo_c")], ...done("过期了"));
+          await alone.says("撤回");
+          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: UNDO_LATE }]);
+          expect(world.pulls[0].draft).toBe(false);
+          model.replies([call("github_undo", { url }, "call_undo_d")], ...done("撤回了"));
+          await alone.says("再撤回");
+          expect(world.pulls[0].draft).toBe(true);
+          expect(world.mutations.length - writes).toBe(2);
+          model.replies([call("github_undo", { url }, "call_undo_c")], ...done("那次过期了"));
+          await alone.says("刚才那次撤回呢");
+          expect(toolOutputs(modelCalls.at(-2))).toEqual([{ error: UNDO_LATE }]);
+          expect(world.mutations.length - writes).toBe(2);
         });
 
         it("a step whose record was let go before it was claimed is never sent: it and every asking again say it was never done", async () => {

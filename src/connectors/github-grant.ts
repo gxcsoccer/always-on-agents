@@ -3809,7 +3809,8 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   }
   // Not confirmable just now that the request still stands: nothing was sent, nothing claimed; asked again, gone on with.
   if (state === "not_yet") return notYet(context, "nothing was taken back");
-  if (state === "late") return { error: "this taking back ran out of time before anything was sent to GitHub: nothing was changed. If they still want it taken back, they can ask again" };
+  // (Said of this request alone, whatever has been done since.)
+  if (state === "late") return { error: "This request expired before it sent a change to GitHub. If you still want it taken back, you can ask again." };
   if (state === "withdrawn") return { error: WITHDRAWN("nothing was taken back") };
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
   if (kind === "reviewers") {
@@ -3961,7 +3962,8 @@ async function readyAct(context: ToolContext, args: Record<string, unknown>): Pr
   const done = await grant.pullReady(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, lastCheck(context, "it was not marked ready"));
   if (done.state === "withdrawn") return { error: WITHDRAWN("it was not marked ready") };
   if (done.state === "not_yet") return notYet(context, "it was not marked ready");
-  if (done.state === "late") return { error: "this request to mark it ready ran out of time before anything was sent to GitHub: nothing was changed, and it is still a draft. If they still want it ready for review, they can ask again and it will be marked ready" };
+  // (Said of this request alone, whatever has been done since: asked again later, it may well have been marked ready by another.)
+  if (done.state === "late") return { error: "This request expired before it sent a change to GitHub. If you still want the PR marked ready for review, you can ask again." };
   if (done.state === "done" && done.already) return { ready: true, url, already: true, note: "It was already ready for review (someone marked it so); nothing was done, and there is nothing of this to take back." };
   if (done.state === "done" && done.check === "confirmed") return { ready: true, url, note: "It is marked ready for review, as the person. It can be made a draft again with github_undo and its link." };
   if (done.state === "done" && done.check === "unconfirmed") return { error: "GitHub took it, but it could not be read back just after to see it so: it is not said to be done yet. They can look at it on GitHub, or ask again in a little while" };
