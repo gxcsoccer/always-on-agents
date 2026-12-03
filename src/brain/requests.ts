@@ -105,6 +105,8 @@ export interface RequestsHost {
   env: Env;
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
+  /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
+  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
   /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
   standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
@@ -1181,9 +1183,14 @@ export class Requests implements Wakes {
         if (lentOn) {
           const raw = this.#s.meta(lentOn[1]);
           if (raw === undefined) return "what it was lent on, a person's request, is no longer kept";
-          const now = await requestsHold(this.#s, JSON.parse(raw) as string[], () => this.#b.settleHolders());
+          const ids = JSON.parse(raw) as string[];
+          const held = await requestsHold(this.#s, ids, () => this.#b.settleHolders());
+          // (And as they stand on their platform now, asked afresh before what it came to goes out.)
+          const now = held === "yes" ? await this.#b.platformStands(ids) : held;
           if (now === "later") throw new Error("whether the request it was lent on still stands could not be found out just now");
           if (now === "no") return "the request it was lent on was taken back or changed";
+          // (An edit found just now is recorded: read again as it stands, with nothing waited on after.)
+          if ((await requestsHold(this.#s, ids, async () => undefined)) !== "yes") return "the request it was lent on was taken back or changed";
           continue;
         }
         const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);

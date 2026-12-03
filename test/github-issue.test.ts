@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
-import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
+import { MAX_CARD_BYTES, currentRevisionFeishu, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -306,9 +306,10 @@ function installWorld() {
         const kept = world.messages.get(asked[1]);
         // (A message that did reach the agent: as the chat service says of it now, edited in place or not.)
         if (!kept && world.editedAt.has(asked[1])) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: String(world.editedAt.get(asked[1])), updated: true }] } });
+        if (!kept && asked[1].startsWith("om_bare_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1] }] } });
         if (!kept && asked[1].startsWith("om_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: "1000", updated: false }] } });
         if (!kept) return Response.json({ code: 230011, msg: "not found" });
-        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG } }] } });
+        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG }, create_time: "1000", update_time: String(world.editedAt.get(asked[1]) ?? 1000), updated: world.editedAt.has(asked[1]) }] } });
       }
       // Who is in a chat: everyone the test has not had leave it, on as many pages as the test says.
       const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
@@ -9668,6 +9669,35 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
     });
 
+    it("an edit made in place on the chat service after the work started, which no event reports: no token once it is asked again, no result taken, nothing said (RFC #257 §24.4)", async () => {
+      for (const edited of [false, true]) {
+        const { group } = await member(edited ? "oc_res_silent_edit" : "oc_res_silent_same");
+        model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+        const asked = await group.says("把今天的 issue 都看一下，结果发群里");
+        const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+        expect(((await (env as any).TASKS.getByName(task).calls()) as { method: string }[]).filter((each) => each.method === "start")).toHaveLength(1);
+        // "别把结果发群里", typed over it in place while the work runs: Feishu sends nothing for it.
+        if (edited) world.editedAt.set(asked.replace(/^om_/, "om_oc_res_silent_edit_"), Date.now());
+        // What was lent, asked for again once a short-lived answer is past.
+        vi.useFakeTimers({ now: Date.now() + 60_000, toFake: ["Date"] });
+        try {
+          expect(await group.stub.delegationLive(task)).toBe(!edited);
+        } finally {
+          vi.useRealTimers();
+        }
+        // What it found: taken and said only where the request still stands.
+        model.keep(0);
+        const before = modelCalls.length;
+        model.replies([call("work_status", { work_id: task })], [say("")], [say("")]);
+        await group.stub.taskEvent(task, 1, "result", { text: edited ? "找到三条" : "找到两条" });
+        await rest(group.stub);
+        const seen = JSON.stringify(modelCalls.slice(before).map((each: any) => toolOutputs(each)));
+        if (edited) expect(seen).not.toContain("找到三条");
+        else expect(seen).toContain("找到两条");
+        model.keep(0);
+      }
+    });
+
     it("holds the message she replied to as part of the request: changed after the work was handed over, nothing more is lent", async () => {
       const { ann } = await member("oc_res_parent");
       world.messages.set("om_parent_said", { chat: "oc_res_parent", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });
@@ -12027,6 +12057,13 @@ describe("one acting basis per request, every path through the same scenarios (R
     });
 
   }
+
+  it("takes an answer of the chat service that says neither whether a message was edited nor when, or one it cannot ask through, as not known", async () => {
+    const scope = { tenant: TENANT, kind: "chat" as const, id: "oc_bare" };
+    expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_bare_1")).toBe("unknown");
+    expect(await currentRevisionFeishu(env as any, scope, { data: {} }, "feishu:message:om_plain_1")).toBe("unknown");
+    expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_plain_1")).toMatchObject({ edited: false });
+  });
 
   it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {
     for (const edited of [false, true]) {

@@ -54,7 +54,7 @@ export interface RunToolsHost {
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
   /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
   settleSending(request: string): Promise<"settled" | "unknown">;
   /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's noticeShowable). */

@@ -88,7 +88,7 @@ export interface TasksHost {
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
   /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
   aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -447,14 +447,26 @@ export class Tasks implements Wakes {
     return this.#s.meta(`start_sent:${taskId}`) !== undefined || this.#a.wasSent(taskId);
   }
 
-  /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
-  async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
+  /**
+   * The one check of the requests work lent a person's own rests on (RFC #257 §24.4): liveNow, and then each request's
+   * messages as they stand on their platform now. At a start, as its result comes in and before it goes out, asked
+   * afresh; where what was lent is used, a short-lived answer will do (`cacheMs`). "later": withhold.
+   */
+  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<"yes" | "no" | "later"> {
+    const live = await this.liveNow(taskId, options.expected);
+    if (live !== "yes") return live;
     const requests = taskRequests(this.#s, taskId);
     if (requests === undefined) return "yes";
-    const live = await this.liveNow(taskId).catch(() => "later" as const);
-    if (live !== "yes") return live;
-    // (And, at a start, the requests' messages as they stand on their platform now.)
-    return this.#b.platformStands(requests).catch(() => "later" as const);
+    const platform = await this.#b.platformStands(requests, options.cacheMs).catch(() => "later" as const);
+    if (platform !== "yes") return platform;
+    // (An edit found just now is recorded: read again as it stands.)
+    return this.liveNow(taskId, options.expected);
+  }
+
+  /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
+  async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
+    if (taskRequests(this.#s, taskId) === undefined) return "yes";
+    return this.requestsHoldNow(taskId).catch(() => "later" as const);
   }
 
   async liveNow(taskId: string, expected?: { timer: string; made: number }): Promise<"yes" | "no" | "later"> {
@@ -1801,7 +1813,8 @@ export class Tasks implements Wakes {
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
         // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
-        const live = await this.liveNow(taskId);
+        // (As its result comes in: the requests it rests on, asked of their platform afresh too.)
+        const live = await this.requestsHoldNow(taskId);
         if (live === "later") throw new Error("whether the request this work was lent on still stands could not be found out just now; the report is to come again");
         if ((bound !== undefined && !worker) || live === "no" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)

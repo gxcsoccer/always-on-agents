@@ -597,8 +597,10 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
   if (!found) return "unknown";
   if (found.deleted === true) return "gone";
+  // (Only as Feishu says it: no word of whether it was edited, nor its times, is no answer, not "unedited".)
   const updated = Number(found.update_time);
   const created = Number(found.create_time);
+  if (typeof found.updated !== "boolean" && !(Number.isFinite(updated) && Number.isFinite(created) && found.update_time !== undefined && found.create_time !== undefined)) return "unknown";
   const edited = found.updated === true || (Number.isFinite(updated) && Number.isFinite(created) && updated > created);
   return { edited, revision: Number.isFinite(updated) ? updated : 0 };
 }

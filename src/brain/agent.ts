@@ -122,7 +122,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       settleHolders: () => this.#holdersOwed(),
-      platformStands: (ids) => this.#platformStands(ids),
+      platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
       aside,
       direct,
       lapsed: (sessionKey, timer) => {
@@ -201,7 +201,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
-      platformStands: (ids) => this.#platformStands(ids),
+      platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
       settleSending: (request) => this.settleSending(request),
       noticeShowable: async (id) => {
         const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
@@ -254,6 +254,7 @@ export class BrainAgent extends DurableObject<Env> {
     });
     this.#requests = new Requests(this.#store, {
       settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids) => this.#platformStands(ids),
       standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       // Read each time, as everywhere else in this class: not the value at construction.
       get env() {
@@ -797,7 +798,10 @@ export class BrainAgent extends DurableObject<Env> {
    * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot say is
    * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
    */
-  async #platformStands(ids: string[]): Promise<"yes" | "no" | "later"> {
+  // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
+  readonly #platformSeen = new Map<string, number>();
+
+  async #platformStands(ids: string[], cacheMs = 0): Promise<"yes" | "no" | "later"> {
     const subjects = new Set<string>();
     for (const id of ids) {
       const basis = basisOf(this.#store, resolveBasis(this.#store, id));
@@ -808,10 +812,11 @@ export class BrainAgent extends DurableObject<Env> {
     for (const subject of subjects) {
       const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
       if (!named) continue;
-      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.)
+      if (cacheMs > 0 && Date.now() - (this.#platformSeen.get(subject) ?? 0) < cacheMs) continue;
+      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.
+      // None to ask through: the connector is asked with nothing, and one that can say answers that it cannot now.)
       const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
-      if (!row) continue;
-      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row.data ?? "{}") as Record<string, unknown> }, subject);
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row?.data ?? "{}") as Record<string, unknown> }, subject);
       if (now === "unsupported") continue;
       if (now === "unknown") {
         later = true;
@@ -825,6 +830,7 @@ export class BrainAgent extends DurableObject<Env> {
         this.#revisions.revise(subject, Math.max(1, now.revision), false, `edited:${now.revision}`);
         return "no";
       }
+      this.#platformSeen.set(subject, Date.now());
     }
     return later ? "later" : "yes";
   }
@@ -1058,7 +1064,9 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
   async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
-    return (await this.#tasks.liveNow(taskId, expected)) === "yes";
+    // (Where what was lent is used: the requests it rests on, as they stand on their platform too; a short-lived answer
+    // will do here, and anything not known withholds it.)
+    return (await this.#tasks.requestsHoldNow(taskId, { expected, cacheMs: 45_000 }).catch(() => "later" as const)) === "yes";
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */
