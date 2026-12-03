@@ -18,7 +18,7 @@ import { githubTokenFor } from "./github-app";
 import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
-import { githubRead } from "./github-read";
+import { githubApi, githubRead } from "./github-read";
 import { githubWatchRepo, materialGoneOf, openedOf, updateOf } from "./github-watch";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubReadyPr, githubRequestReviewers, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
 import { type CodeReview, type Connector, DeliveryDeferred, type OutboundMessage, type Receipt, type Standing } from "./types";
@@ -32,7 +32,7 @@ export const githubConnector: Connector = {
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubRead, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo],
+  tools: [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo],
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);

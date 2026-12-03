@@ -14,7 +14,7 @@ import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
 import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
-import { githubRead } from "../src/connectors/github-read";
+import { apiAsked, githubApi, githubRead, routeWrite } from "../src/connectors/github-read";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -70,6 +70,14 @@ const world = {
   comments: [] as { repo: string; number: number; id: number; html_url: string; body: string; user: { id: number } }[],
   /** Every comment asked of GitHub. */
   commentWrites: [] as { repo: string; number: number; body: any; bearer: string }[],
+  /** Labels and assignees of issues, by "owner/name#n", and every change of them asked of GitHub. */
+  labels: new Map<string, string[]>(),
+  assignees: new Map<string, string[]>(),
+  editWrites: [] as { method: string; path: string; body?: any }[],
+  /** How a change of labels or assignees is answered, where a test says: turned away, or taken and never answered. */
+  editAnswer: undefined as undefined | "forbidden" | "lost",
+  /** Logins GitHub will not assign (silently left out, as GitHub does). */
+  unassignable: new Set<string>(),
   /** Issues nobody may comment on. */
   locked: new Set<string>(),
   /** How GitHub answers when asked about an issue, where not as usual: by status. */
@@ -188,6 +196,11 @@ function installWorld() {
   world.writes.length = 0;
   world.comments.length = 0;
   world.commentWrites.length = 0;
+  world.labels.clear();
+  world.assignees.clear();
+  world.editWrites.length = 0;
+  world.editAnswer = undefined;
+  world.unassignable.clear();
   world.locked.clear();
   world.looked.clear();
   world.dropAnswers = 0;
@@ -435,6 +448,29 @@ function installWorld() {
       }
       return Response.json({ ...found, user: { id: found.user.id } });
     }
+    // Labels and assignees of one issue.
+    const edits = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/(labels|assignees)(?:\/([^/]+))?$/.exec(url.pathname);
+    if (edits && init?.method && init.method !== "GET") {
+      const key = `${edits[1].toLowerCase()}#${edits[2]}`;
+      if (!world.issues.some((each) => `${each.repo}#${each.number}` === key)) return Response.json({ message: "Not Found" }, { status: 404 });
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      world.editWrites.push({ method: init.method, path: url.pathname, ...(body ? { body } : {}) });
+      if (world.editAnswer === "forbidden") return Response.json({ message: "Must have triage access" }, { status: 403 });
+      const lower = (list: string[]) => list.map((each) => each.toLowerCase());
+      if (edits[3] === "labels") {
+        const now = world.labels.get(key) ?? [];
+        const next = init.method === "POST" ? [...now, ...body.labels.filter((each: string) => !lower(now).includes(each.toLowerCase()))] : now.filter((each) => each.toLowerCase() !== decodeURIComponent(edits[4] ?? "").toLowerCase());
+        world.labels.set(key, next);
+        if (world.editAnswer === "lost") return Promise.reject(new Error("network"));
+        return Response.json(next.map((name) => ({ name })));
+      }
+      const now = world.assignees.get(key) ?? [];
+      const asked = (body.assignees as string[]).filter((each) => !world.unassignable.has(each.toLowerCase()));
+      const next = init.method === "POST" ? [...now, ...asked.filter((each) => !lower(now).includes(each.toLowerCase()))] : now.filter((each) => !lower(body.assignees).includes(each.toLowerCase()));
+      world.assignees.set(key, next);
+      if (world.editAnswer === "lost") return Promise.reject(new Error("network"));
+      return Response.json({ number: Number(edits[2]), assignees: next.map((login) => ({ login })) }, { status: init.method === "POST" ? 201 : 200 });
+    }
     // One issue, and its comments.
     const one = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)(\/comments)?$/.exec(url.pathname);
     if (one) {
@@ -453,7 +489,7 @@ function installWorld() {
         Object.assign(issue, JSON.parse(String(init.body)));
         return Response.json(issue);
       }
-      if (!one[3]) return Response.json({ number, title: issue.title, html_url: issue.html_url, body: issue.body, user: issue.user, state: issue.state ?? "open", locked: world.locked.has(`${name}#${number}`), ...((issue as { pull?: boolean }).pull ? { pull_request: { url: issue.html_url } } : {}) });
+      if (!one[3]) return Response.json({ number, title: issue.title, html_url: issue.html_url, body: issue.body, user: issue.user, state: issue.state ?? "open", locked: world.locked.has(`${name}#${number}`), labels: (world.labels.get(`${name}#${number}`) ?? []).map((each) => ({ name: each })), assignees: (world.assignees.get(`${name}#${number}`) ?? []).map((login) => ({ login })), ...((issue as { pull?: boolean }).pull ? { pull_request: { url: issue.html_url } } : {}) });
       if ((init?.method ?? "GET") === "GET") {
         if (world.listingDown) return Response.json({ message: "down" }, { status: 502 });
         const page = Number(url.searchParams.get("page") ?? 1);
@@ -9625,5 +9661,164 @@ describe("the shadow log at github_read's real call sites (RFC #257 step 1, Code
     const lines = await searchLogged(true, { what: "issue", number: 7 }, "/repos/{repo}/…");
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) expect(line).toMatchObject({ place: "unattended", credential: "installation", expected: "unknown", agrees: null });
+  });
+});
+
+describe("github_api: reads of one repository (RFC #257 step 2)", () => {
+  it("takes only a GET path the policy classifies as a read of the named repository", () => {
+    expect(apiAsked(PRIVATE, `/repos/${PRIVATE}/pulls/5/files?per_page=50`)).toEqual({ what: "api", path: `/repos/${PRIVATE}/pulls/5/files?per_page=50` });
+    expect(apiAsked("Acme/Core", `/repos/${PRIVATE}/actions/jobs/8/logs`)).toMatchObject({ what: "api" });
+    expect(apiAsked(PRIVATE, "/repos/acme/other/issues")).toEqual(expect.stringContaining("repository named"));
+    expect(apiAsked(PRIVATE, `/repos/${PRIVATE}/issues/5/comments`)).toMatchObject({ what: "api" });
+    expect(apiAsked(PRIVATE, "/search/code?q=x")).toEqual(expect.stringContaining("repository named"));
+    expect(apiAsked(PRIVATE, `/repos/${PRIVATE}/../other/issues`)).toEqual(expect.stringContaining("API path"));
+    expect(apiAsked(PRIVATE, `repos/${PRIVATE}/issues`)).toEqual(expect.stringContaining("API path"));
+    expect(apiAsked(PRIVATE, `/repos/${PRIVATE}/issues #x`)).toEqual(expect.stringContaining("API path"));
+    expect(apiAsked(PRIVATE, undefined)).toEqual(expect.stringContaining("API path"));
+  });
+
+  it("sends nothing for a write the policy does not let through", async () => {
+    const sent = vi.fn();
+    vi.stubGlobal("fetch", sent);
+    try {
+      const outcome = vi.fn();
+      const result = await githubApi.run({ outcome } as any, { method: "PUT", repo: PRIVATE, path: `/repos/${PRIVATE}/pulls/5/merge`, body: {} });
+      expect(result).toMatchObject({ error: expect.stringContaining("nothing was sent") });
+      expect(sent).not.toHaveBeenCalled();
+      expect(outcome).toHaveBeenCalledWith("error");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  describe("under the chat's link", () => {
+    const installation = "78";
+    useGithubInstallation(installation);
+
+    it("reads with the installation's token, says so, and records the chat link as what it rests on", async () => {
+      const existing = globalThis.fetch;
+      const reads: { path: string; token: string | null }[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : input.toString());
+        if (url.host !== "api.github.com") return existing(input, init);
+        if (url.pathname === `/repos/${PRIVATE}/labels`) {
+          reads.push({ path: url.pathname + url.search, token: new Headers(init?.headers).get("authorization") });
+          return Response.json([{ name: "bug" }]);
+        }
+        return existing(input, init);
+      });
+      const ann = someone();
+      const chat = "oc_api_link";
+      await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
+      const ctx = { env: env as any, scope: { tenant: TENANT, kind: "chat" as const, id: chat }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG },
+        said: [{ text: PRIVATE, data: {} }], recent: [], callId: "api-test", identified: vi.fn(), outcome: vi.fn() };
+      const result = await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/labels?per_page=5` });
+      expect(result).toMatchObject({ by: "installation", status: 200, body: [{ name: "bug" }] });
+      expect(reads).toEqual([{ path: `/repos/${PRIVATE}/labels?per_page=5`, token: expect.stringMatching(/\S/) }]);
+      expect(ctx.identified).toHaveBeenCalledWith(expect.objectContaining({ repo: PRIVATE, what: "api" }), "github:102", expect.anything());
+      expect(ctx.outcome).toHaveBeenCalledWith("read");
+    });
+  });
+
+});
+
+
+describe("github_api: low-impact writes through the one executor (RFC #257 step 2, §5)", () => {
+  it("routes a write only by what the policy makes of it, and only for the repository named", () => {
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/comments`, { body: "hi" })).toEqual({ kind: "comment", args: { repo: PUBLIC, number: 5, body: "hi" } });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues`, { title: "t", body: "b" })).toEqual({ kind: "issue", args: { repo: PUBLIC, title: "t", body: "b" } });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/labels`, { labels: ["bug", { name: "p1" }] })).toEqual({ kind: "labels", args: { repo: PUBLIC, number: 5, verb: "add", items: ["bug", "p1"] } });
+    expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/5/labels/good%20first`, null)).toEqual({ kind: "labels", args: { repo: PUBLIC, number: 5, verb: "remove", items: ["good first"] } });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/pulls/5/requested_reviewers`, { reviewers: ["x"] })).toMatchObject({ error: expect.stringContaining("github_request_reviewers") });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/assignees`, { assignees: ["bob"] })).toEqual({ kind: "assignees", args: { repo: PUBLIC, number: 5, verb: "add", items: ["bob"] } });
+    // Removing every label at once replaces what others put there: not made here.
+    expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/5/labels`, null)).toMatchObject({ error: expect.stringContaining("one at a time") });
+    // High-impact: waits for the approval of a later step; nothing is sent.
+    expect(routeWrite("PUT", PUBLIC, `/repos/${PUBLIC}/pulls/5/merge`, {})).toMatchObject({ error: expect.stringContaining("high-impact") });
+    expect(routeWrite("PATCH", PUBLIC, `/repos/${PUBLIC}/issues/5`, { state: "closed" })).toMatchObject({ error: expect.stringContaining("high-impact") });
+    expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/comments/9`, null)).toMatchObject({ error: expect.stringContaining("high-impact") });
+    // Not classified, another repository, not a write, not a body.
+    expect(routeWrite("PUT", PUBLIC, `/repos/${PUBLIC}/collaborators/x`, {})).toMatchObject({ error: expect.stringContaining("does not let") });
+    expect(routeWrite("POST", PUBLIC, "/repos/acme/elsewhere/issues/5/comments", { body: "x" })).toMatchObject({ error: expect.stringContaining("repository named") });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/comments`, ["x"])).toMatchObject({ error: expect.stringContaining("JSON object") });
+    expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/pulls`, { title: "x", head: "h", base: "main" })).toMatchObject({ error: expect.stringContaining("does not let") });
+  });
+
+  async function person() {
+    const ann = someone();
+    await authorised(ann);
+    reported(PUBLIC, 5, "重连后消息重复");
+    const call = (callId: string, args: Record<string, unknown>) =>
+      githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: `${PUBLIC}#5`, data: {} }], recent: [], callId, outcome: vi.fn() } as any, args);
+    return { ann, call };
+  }
+
+  it("adds labels as the person, sends only what would change, and says how to take it back", async () => {
+    const { call } = await person();
+    world.labels.set(`${PUBLIC}#5`, ["bug"]);
+    const result = (await call("labels-1", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug", "p1"] } })) as any;
+    expect(world.editWrites).toEqual([{ method: "POST", path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } }]);
+    expect(result).toMatchObject({ done: true, added: ["p1"], number: 5, undo: [{ method: "DELETE", path: `/repos/${PUBLIC}/issues/5/labels/p1` }] });
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["bug", "p1"]);
+    // The same call again (a request carried on): never sent again.
+    await call("labels-1", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug", "p1"] } });
+    expect(world.editWrites).toHaveLength(1);
+    // Taken back by its inverse, through the same tool and executor.
+    const undone = (await call("labels-undo", { method: "DELETE", repo: PUBLIC, path: result.undo[0].path, body: null })) as any;
+    expect(undone).toMatchObject({ done: true, removed: ["p1"] });
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["bug"]);
+  });
+
+  it("sends nothing where it is already so", async () => {
+    const { call } = await person();
+    world.assignees.set(`${PUBLIC}#5`, ["bob"]);
+    const result = await call("assign-same", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["@Bob"] } });
+    expect(result).toMatchObject({ done: true, changed: [] });
+    expect(world.editWrites).toHaveLength(0);
+  });
+
+  it("says only what GitHub's answer shows done: an assignee GitHub left out was not assigned", async () => {
+    const { call } = await person();
+    world.unassignable.add("carol");
+    const result = await call("assign-some", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["bob", "carol"] } });
+    expect(result).toMatchObject({ done: true, added: ["bob"], undo: [{ method: "DELETE", body: { assignees: ["bob"] } }] });
+    expect((result as any).note).toContain("carol");
+    // None taken: nothing was written.
+    world.unassignable.add("dave");
+    expect(await call("assign-none", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["dave"] } })).toMatchObject({ error: expect.stringContaining("did not accept") });
+  });
+
+  it("turned away by GitHub, says nothing was changed", async () => {
+    const { call } = await person();
+    world.editAnswer = "forbidden";
+    expect(await call("labels-403", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })).toMatchObject({ error: expect.stringContaining("triage") });
+  });
+
+  it("with no answer, looks once, read only: so now is said as so, but not as its own doing, and offers no undo; never sent again", async () => {
+    const { call } = await person();
+    world.editAnswer = "lost";
+    const result = (await call("labels-lost", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(result).toMatchObject({ done: true, added: ["p1"] });
+    expect(result.undo).toBeUndefined();
+    expect(result.note).toContain("could not be confirmed");
+    world.editAnswer = undefined;
+    await call("labels-lost", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } });
+    expect(world.editWrites).toHaveLength(1);
+  });
+
+  it("makes a comment by the same path as github_comment", async () => {
+    const { call } = await person();
+    const result = await call("comment-api", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/comments`, body: { body: "看过了" } });
+    expect(result).toMatchObject({ posted: true, number: 5 });
+    expect(world.commentWrites).toHaveLength(1);
+  });
+
+  it("sends nothing for a high-impact or unknown write", async () => {
+    const { call } = await person();
+    const before = world.writes.length;
+    expect(await call("merge", { method: "PUT", repo: PUBLIC, path: `/repos/${PUBLIC}/pulls/5/merge`, body: {} })).toMatchObject({ error: expect.stringContaining("nothing was sent") });
+    expect(await call("collab", { method: "PUT", repo: PUBLIC, path: `/repos/${PUBLIC}/collaborators/x`, body: {} })).toMatchObject({ error: expect.stringContaining("nothing was sent") });
+    expect(world.writes.length).toBe(before);
+    expect(world.editWrites).toHaveLength(0);
   });
 });
