@@ -432,6 +432,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    * no one. What it reads of public repositories elsewhere is the risk that decision accepted.
    */
   async #graphql(request: Request, url: URL): Promise<Response> {
+    // (Only the one endpoint, as it is: nothing the guest adds to its address goes out.)
+    if (url.search !== "" || url.hash !== "") return this.#refuse(request, url, "a GraphQL request is made to https://api.github.com/graphql itself, with nothing added to its address; nothing was sent");
     const raw = await readBounded(request, MAX_GRAPHQL_BYTES);
     if (!raw) return this.#refuse(request, url, "that GraphQL request is too large");
     let asked: { query?: unknown; variables?: unknown; operationName?: unknown };
@@ -465,11 +467,12 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     const body = JSON.stringify({ query: asked.query, ...(asked.variables ? { variables: asked.variables } : {}), ...(asked.operationName ? { operationName: asked.operationName } : {}) });
     let answer: Response;
     try {
-      answer = await githubFetch(url, { method: "POST", headers, body, redirect: "manual" }, { entry: "sandbox", credential: "installation" });
+      answer = await githubFetch(GRAPHQL_ENDPOINT, { method: "POST", headers, body, redirect: "manual" }, { entry: "sandbox", credential: "installation" });
     } catch {
       return new Response("GitHub could not be reached just now; nothing was read\n", { status: 502 });
     }
-    return passed(answer, await answer.arrayBuffer());
+    // Passed on as it comes, never held whole here: an answer cut off on the way arrives cut off, as a broken stream, and is not completed.
+    return passed(answer, answer.body);
   }
 
   async #authorize(repo: string, refs: RefUpdate[]): Promise<{ state: "allow" | "deny" | "timeout"; reason: string }> {
@@ -500,6 +503,7 @@ export const WRITES_ELSEWHERE =
 export const GRAPHQL_HERE =
   "GitHub's GraphQL API is not available for this task (it reads with GraphQL only under the organisation's own installation for the repository it was started on); read with the REST API instead (GET https://api.github.com/repos/<owner>/<name>/..., or gh api repos/<owner>/<name>/...)";
 const MAX_GRAPHQL_BYTES = 256 * 1024;
+const GRAPHQL_ENDPOINT = "https://api.github.com/graphql";
 
 /** GitHub gives no more than this many results of one search, however many it found: past that, reading every page it gives is not reading them all. */
 const SEARCH_GIVES_AT_MOST = 1_000;

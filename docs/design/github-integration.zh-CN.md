@@ -455,3 +455,8 @@ Codex 批准 v5（4facf51）后的一处措辞：公开读取限流的处理写�
   - GET/HEAD：原有的仓库范围规则之外，再经策略模块归一化，必须是读；影子日志记真实凭据种类（个人借出 / 安装 / 匿名）。
 - 签名提交不在本步：其批准对象（§8.2）依赖第 7 步的批准机制，与 #242 一起做。
 - 沙箱提示词同步：可用 `gh` 读取；要写的内容写进报告。
+
+**按 Codex 对 #260 的评审修正（f1394ea 之后）：**
+- 实测（本机 Colima 构建的镜像，Debian 的 gh 2.23.0，用一个只读、只覆盖一个仓库的安装令牌读本仓库）：`gh pr view N`、`gh issue view N` 的默认视图失败（查询里带 Projects classic 的 `projectCards`，GitHub 已停用）；`--json` 指定字段的读取、`gh pr list`/`gh issue list --json`、`gh search issues --repo`（REST 搜索）、`gh api` 都成功。`gh pr checks`、`gh run list` 在公开仓库可用，私有仓库没有 Actions/Checks 读权限，可能读不到。所以沙箱提示词改为：读取一律用 `--json` 指定字段；判断"有没有"只能用 REST 搜索（`gh search issues --repo …` 或 `/search/issues`），并读完每一页；`gh issue list --search` 走 GraphQL，不算查过；工作流运行和日志可能读不到；账号和通知类命令（`gh auth status`、`gh api user`、`gh status`）不支持，不为它们放宽身份。
+- 经 GraphQL 的搜索从不记为"查过"的证据，只有 REST 搜索的分页记录算（有测试）。
+- GraphQL 只发往固定的 `https://api.github.com/graphql`，地址上带任何额外参数都拒绝；应答按流转发，不整体读入内存；中途断开就以断开的流交给客户端，不补全。

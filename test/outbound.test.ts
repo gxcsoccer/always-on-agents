@@ -598,6 +598,18 @@ describe("GitHub's API over the proxy", () => {
     expect(forwarded).toHaveLength(0);
   });
 
+  it("never counts a search made through GraphQL as having looked: only the REST search is evidence that something is not there", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo" });
+    // As gh issue list --search asks it: a GraphQL search, complete and empty as GitHub answers it.
+    const asked = { query: "query($q: String!) { search(query: $q, type: ISSUE, first: 30) { issueCount nodes { ... on Issue { number } } } }", variables: { q: "repo:acme/demo dup" } };
+    expect((await send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify(asked) })).status).toBe(200);
+    expect(await recorded("noteGithubRead")).toEqual([]);
+    // As gh search issues --repo asks it: the REST search, which is counted.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send("https://api.github.com/search/issues?q=repo%3Aacme%2Fdemo+dup")).status).toBe(200);
+    expect((await recorded("noteGithubRead")).map((each: any) => each.kind)).toEqual(["search"]);
+  });
+
   it("lets one GraphQL query through, only under the task's own installation token (the user's decision of 2026-12-03)", async () => {
     const { send } = await proxyFor({ repository: "acme/demo" });
     const query = { query: "query($n: Int!) { repository(owner: \"acme\", name: \"demo\") { issue(number: $n) { title } } }", variables: { n: 1 }, extra: "dropped" };
@@ -619,6 +631,8 @@ describe("GitHub's API over the proxy", () => {
     const refused = await none.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) });
     expect(refused.status).toBe(403);
     expect(await refused.text()).toContain("REST API");
+    // Only to the one endpoint, as it is: nothing added to its address.
+    expect((await send("https://api.github.com/graphql?x=1", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
     const personal = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
     expect((await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
     expect(forwarded.length).toBe(before);
