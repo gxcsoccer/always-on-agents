@@ -29,6 +29,7 @@ describe("operations, by effect and not by path (§4.1)", () => {
     ["DELETE", "/repos/acme/core/issues/comments/9", undefined, "comment.delete", "high"],
     ["POST", "/repos/acme/core/pulls", { title: "x", head: "h", base: "main", draft: true }, "pull.create_draft", "low"],
     ["HEAD", "/repos/acme/core/contents/secret/file.txt", undefined, "repo.read", "read"],
+    ["HEAD", "/search/issues?q=x", undefined, "search", "read"],
     ["GET", "/repositories/42/issues/5", undefined, "repo.read", "read"],
     ["GET", "/search/repositories?q=x", undefined, "search", "read"],
     ["POST", "/app/installations/3/access_tokens", {}, "app.token", "app"],
@@ -175,6 +176,10 @@ describe("the one credential table (§3.1)", () => {
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: true })).toEqual({ use: "installation" });
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: false })).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ unknown: expect.any(String) });
+    // A high-impact write there too (§6(b)): never without the asker's write access.
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: false })).toMatchObject({ refuse: expect.any(String) });
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ unknown: expect.any(String) });
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: true })).toEqual({ use: "installation" });
     expect(credentialFor(write("a/c"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "private" })).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "public" })).toEqual({ use: "anonymous" });
