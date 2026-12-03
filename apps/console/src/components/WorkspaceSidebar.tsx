@@ -15,7 +15,7 @@ export function useSidebarMenuFocus() {
     const pointer = () => root.setAttribute("data-pointer-input", "");
     const keyboard = () => root.removeAttribute("data-pointer-input");
     const hoverItem = (event: PointerEvent) => {
-      if (root.hasAttribute("data-pointer-input") || !(event.movementX || event.movementY)) return;
+      if (root.hasAttribute("data-pointer-input")) return;
       if (event.target instanceof Element && event.target.closest('.menu [role="menuitem"]'))
         pointer();
     };
