@@ -14,8 +14,10 @@ export type Tier = "read" | "low" | "high" | "subscribe" | "app";
 export type Operation = {
   kind: string;
   tier: Tier;
-  /** owner/name in lower case, where the request is of one repository. */
+  /** owner/name in lower case, where the request is of one repository named so. */
   repo?: string;
+  /** The repository's id, where the request names it by id (/repositories/{id}/…). */
+  repoId?: number;
   /** The path with every value taken out: what may be logged (§11). */
   route: string;
 };
@@ -27,14 +29,32 @@ type Rule = { method: string; path: RegExp; route: string; kind: string; tier: T
 const R = "/repos/(?<owner>[^/]+)/(?<name>[^/]+)";
 const rule = (method: string, path: string, route: string, kind: string, tier: Tier, body?: Rule["body"]): Rule => ({ method, path: new RegExp(`^${path}$`, "i"), route, kind, tier, ...(body ? { body } : {}) });
 
-/** A review's effect is in its body, not its path (§4.1): COMMENT is low; APPROVE and REQUEST_CHANGES are high. */
+/**
+ * A review's effect is in its body, not its path (§4.1): COMMENT is low; APPROVE and REQUEST_CHANGES are high. A
+ * review created with no event is PENDING (a draft only its author sees), not a comment; a body that cannot be read is
+ * not classified.
+ */
 const reviewEvent = (body: unknown): { kind: string; tier: Tier } | undefined => {
-  const event = body && typeof body === "object" ? (body as { event?: unknown }).event : undefined;
-  if (event === undefined || event === "COMMENT") return { kind: "review.comment", tier: "low" };
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const event = (body as { event?: unknown }).event;
+  if (event === undefined) return { kind: "review.pending", tier: "low" };
+  return submitted(event);
+};
+
+/** Submitting a pending review: the event is required, and says what it does. */
+const reviewSubmit = (body: unknown): { kind: string; tier: Tier } | undefined =>
+  body && typeof body === "object" && !Array.isArray(body) ? submitted((body as { event?: unknown }).event) : undefined;
+
+const submitted = (event: unknown): { kind: string; tier: Tier } | undefined => {
+  if (event === "COMMENT") return { kind: "review.comment", tier: "low" };
   if (event === "APPROVE") return { kind: "review.approve", tier: "high" };
   if (event === "REQUEST_CHANGES") return { kind: "review.request_changes", tier: "high" };
   return undefined;
 };
+
+/** Only a draft pull request is a low-impact write (§4.1); one that is not said to be a draft is not classified. */
+const pullCreate = (body: unknown): { kind: string; tier: Tier } | undefined =>
+  body && typeof body === "object" && (body as { draft?: unknown }).draft === true ? { kind: "pull.create_draft", tier: "low" } : undefined;
 
 /** An issue or pull request edited: closing or reopening is high (§12-2); title, body, labels and the like are low. */
 const issueEdit = (body: unknown): { kind: string; tier: Tier } | undefined => {
@@ -52,7 +72,8 @@ const RULES: Rule[] = [
   // Writes, named one by one. More specific paths first.
   rule("POST", `${R}/issues/\\d+/comments`, "/repos/{repo}/issues/{n}/comments", "comment.create", "low"),
   rule("PATCH", `${R}/issues/comments/\\d+`, "/repos/{repo}/issues/comments/{id}", "comment.edit", "low"),
-  rule("DELETE", `${R}/issues/comments/\\d+`, "/repos/{repo}/issues/comments/{id}", "comment.delete", "low"),
+  // Any deletion is high (§4.1). Taking back a comment of our own is a separate inverse operation of the executor (§5).
+  rule("DELETE", `${R}/issues/comments/\\d+`, "/repos/{repo}/issues/comments/{id}", "comment.delete", "high"),
   rule("POST", `${R}/issues/\\d+/labels`, "/repos/{repo}/issues/{n}/labels", "labels.add", "low"),
   rule("PUT", `${R}/issues/\\d+/labels`, "/repos/{repo}/issues/{n}/labels", "labels.set", "low"),
   rule("DELETE", `${R}/issues/\\d+/labels(/[^/]+)?`, "/repos/{repo}/issues/{n}/labels", "labels.remove", "low"),
@@ -64,10 +85,10 @@ const RULES: Rule[] = [
   rule("DELETE", `${R}/pulls/\\d+/requested_reviewers`, "/repos/{repo}/pulls/{n}/requested_reviewers", "reviewers.remove", "low"),
   rule("POST", `${R}/pulls/\\d+/comments`, "/repos/{repo}/pulls/{n}/comments", "review.inline_comment", "low"),
   rule("POST", `${R}/pulls/\\d+/reviews`, "/repos/{repo}/pulls/{n}/reviews", "review", "high", reviewEvent),
-  rule("POST", `${R}/pulls/\\d+/reviews/\\d+/events`, "/repos/{repo}/pulls/{n}/reviews/{id}/events", "review", "high", reviewEvent),
+  rule("POST", `${R}/pulls/\\d+/reviews/\\d+/events`, "/repos/{repo}/pulls/{n}/reviews/{id}/events", "review", "high", reviewSubmit),
   rule("PUT", `${R}/pulls/\\d+/merge`, "/repos/{repo}/pulls/{n}/merge", "pull.merge", "high"),
   rule("PATCH", `${R}/pulls/\\d+`, "/repos/{repo}/pulls/{n}", "pull.edit", "low", issueEdit),
-  rule("POST", `${R}/pulls`, "/repos/{repo}/pulls", "pull.create", "low"),
+  rule("POST", `${R}/pulls`, "/repos/{repo}/pulls", "pull.create", "low", pullCreate),
   rule("POST", `${R}/actions/runs/\\d+/rerun-failed-jobs`, "/repos/{repo}/actions/runs/{id}/rerun-failed-jobs", "actions.rerun_failed", "high"),
   rule("POST", `${R}/actions/runs/\\d+/rerun`, "/repos/{repo}/actions/runs/{id}/rerun", "actions.rerun", "high"),
   rule("POST", `${R}/actions/jobs/\\d+/rerun`, "/repos/{repo}/actions/jobs/{id}/rerun", "actions.rerun_job", "high"),
@@ -76,6 +97,9 @@ const RULES: Rule[] = [
   rule("DELETE", `${R}/git/refs/.+`, "/repos/{repo}/git/refs/{ref}", "ref.delete", "high"),
   // Reads of a repository: anything it holds, with GET.
   rule("GET", `${R}(/.*)?`, "/repos/{repo}/…", "repo.read", "read"),
+  rule("HEAD", `${R}(/.*)?`, "/repos/{repo}/…", "repo.read", "read"),
+  // The same, by the repository's id (as watches read): which repository it is, the id says, not the path's words.
+  rule("GET", "/repositories/(?<id>\\d+)(/.*)?", "/repositories/{id}/…", "repo.read", "read"),
   // Reads that are of no one repository (§4.1, discovery).
   rule("GET", "/search/(repositories|issues|code|commits)", "/search/{kind}", "search", "read"),
   rule("GET", "/(user|user/repos|user/installations|installation/repositories)", "/user…", "discover", "read"),
@@ -96,20 +120,17 @@ export function classifyRest(method: string, path: string, body?: unknown): Clas
     const found = each.path.exec(clean);
     if (!found) continue;
     const repo = found.groups?.owner && found.groups?.name ? `${found.groups.owner}/${found.groups.name}`.toLowerCase() : undefined;
+    const repoId = found.groups?.id ? Number(found.groups.id) : undefined;
     const effect = each.body ? each.body(body) : { kind: each.kind, tier: each.tier };
     if (!effect) return { ok: false, route: each.route, why: "the effect of this request cannot be told from its body" };
-    return { ok: true, op: { kind: effect.kind, tier: effect.tier, route: each.route, ...(repo ? { repo } : {}) } };
+    return { ok: true, op: { kind: effect.kind, tier: effect.tier, route: each.route, ...(repo ? { repo } : {}), ...(repoId !== undefined ? { repoId } : {}) } };
   }
-  return { ok: false, route: `${upper} ${templateOf(clean)}`, why: "not an operation the policy knows" };
+  // (Nothing of an unknown path is logged: any part of it may be a name, a file's path or a branch, §11.)
+  return { ok: false, route: UNKNOWN_ROUTE, why: "not an operation the policy knows" };
 }
 
-/** A path with its values taken out, for the log: owner, name, numbers and long hex go. */
-function templateOf(path: string): string {
-  return path
-    .replace(/^\/repos\/[^/]+\/[^/]+/i, "/repos/{repo}")
-    .replace(/\/\d+(?=\/|$)/g, "/{n}")
-    .replace(/\/[0-9a-f]{7,40}(?=\/|$)/gi, "/{sha}");
-}
+/** What the log says of the path of a request the policy does not know: a fixed value, whatever the path was. */
+export const UNKNOWN_ROUTE = "{unknown}";
 
 /** The GraphQL mutation fields known, by what they do (§4.1). Only these may be the one write field of a mutation. */
 const MUTATIONS: Record<string, { kind: string; tier: Tier }> = {
@@ -130,115 +151,150 @@ const MUTATIONS: Record<string, { kind: string; tier: Tier }> = {
 };
 
 /**
- * Classifies a GraphQL document (§4.1), coarsely: exactly one operation; a query is a read; a mutation must have
- * exactly one top-level field, known by name, with no alias and no fragment spread at the top. Anything else
- * (several operations, a subscription, fragments at the top of a mutation, an unknown field, text that cannot be
- * read) is not classified.
+ * Classifies a GraphQL document (§4.1). The whole document is parsed first (the executable grammar of the GraphQL
+ * spec: operations, fragments, selection sets, arguments, variables, directives, values); one that does not parse is
+ * not classified. Then: exactly one operation; a query is a read; a mutation is the only definition and has exactly
+ * one top-level field, known by name, with no alias, and not a fragment. Anything else is not classified.
  */
 export function classifyGraphql(document: unknown): Classified {
   const route = "POST /graphql";
   if (typeof document !== "string" || document.length === 0 || document.length > 100_000) return { ok: false, route, why: "no document to read" };
   const tokens = tokenize(document);
-  if (!tokens) return { ok: false, route, why: "the document cannot be read" };
-  // Top-level definitions: each starts at depth 0 with a keyword or a bare selection set.
-  const definitions: { keyword: string; start: number }[] = [];
-  let depth = 0;
-  // A keyword's definition is waiting for its selection set: its "{" opens it and is not a definition of its own.
-  let pending = false;
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (depth === 0) {
-      if (token === "query" || token === "mutation" || token === "subscription" || token === "fragment") {
-        definitions.push({ keyword: token, start: i });
-        pending = true;
-      } else if (token === "{") {
-        // A bare selection set is a query (shorthand).
-        if (!pending) definitions.push({ keyword: "query", start: i - 1 });
-        pending = false;
-      }
-    }
-    if (token === "{") depth++;
-    else if (token === "}") depth--;
-    if (depth < 0) return { ok: false, route, why: "the document cannot be read" };
-  }
-  if (depth !== 0) return { ok: false, route, why: "the document cannot be read" };
-  const operations = definitions.filter((each) => each.keyword !== "fragment");
+  const parsed = tokens ? parseDocument(tokens) : undefined;
+  if (!parsed) return { ok: false, route, why: "the document cannot be read" };
+  const operations = parsed.filter((each) => each.type !== "fragment");
   if (operations.length !== 1) return { ok: false, route, why: "a document must have exactly one operation" };
   const operation = operations[0]!;
-  if (operation.keyword === "query") return { ok: true, op: { kind: "graphql.query", tier: "read", route } };
-  if (operation.keyword !== "mutation") return { ok: false, route, why: "only queries and mutations are known" };
-  if (definitions.length !== 1) return { ok: false, route, why: "a mutation may not come with fragments" };
-  const fields = topFields(tokens, operation.start);
-  if (!fields) return { ok: false, route, why: "the document cannot be read" };
-  if (fields.length !== 1) return { ok: false, route, why: "a mutation may have exactly one write field" };
-  const field = fields[0]!;
-  if (field.alias || field.spread) return { ok: false, route, why: "a mutation's field may not be aliased or spread" };
+  if (operation.type === "query") return { ok: true, op: { kind: "graphql.query", tier: "read", route } };
+  if (operation.type !== "mutation") return { ok: false, route, why: "only queries and mutations are known" };
+  if (parsed.length !== 1) return { ok: false, route, why: "a mutation may not come with fragments" };
+  if (operation.selections.length !== 1) return { ok: false, route, why: "a mutation may have exactly one write field" };
+  const field = operation.selections[0]!;
+  if (field.kind !== "field" || field.alias) return { ok: false, route, why: "a mutation's field may not be aliased or a fragment" };
   const known = MUTATIONS[field.name];
   if (!known) return { ok: false, route, why: "not a mutation the policy knows" };
   return { ok: true, op: { kind: known.kind, tier: known.tier, route: `${route} ${field.name}` } };
 }
 
-/** Punctuators and names, with strings, block strings and comments taken out. Undefined where it cannot be read. */
-function tokenize(text: string): string[] | undefined {
-  const out: string[] = [];
+type Token = { t: "punct" | "name" | "value"; v: string };
+type Selection = { kind: "field"; name: string; alias: boolean } | { kind: "spread" } | { kind: "inline" };
+type Definition = { type: "query" | "mutation" | "subscription" | "fragment"; selections: Selection[] };
+
+/**
+ * GraphQL's lexical tokens (spec §2.1): punctuators, names, and values (strings, block strings, numbers) as one token
+ * each. Ignored: the spec's whitespace (tab, space), line terminators (LF, CR, CRLF), commas, comments, the BOM.
+ * Undefined for anything else, or a string not closed on its line.
+ */
+function tokenize(text: string): Token[] | undefined {
+  const out: Token[] = [];
   let i = 0;
   while (i < text.length) {
     const c = text[i]!;
-    if (/\s|,/.test(c) || c === "﻿") { i++; continue; }
-    if (c === "#") { while (i < text.length && text[i] !== "\n") i++; continue; }
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "," || c === "﻿") { i++; continue; }
+    if (c === "#") { while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i++; continue; }
     if (text.startsWith('"""', i)) {
-      const end = text.indexOf('"""', i + 3);
-      if (end < 0) return undefined;
-      out.push("$str"); i = end + 3; continue;
+      i += 3;
+      for (;;) {
+        if (i >= text.length) return undefined;
+        if (text.startsWith('\\"""', i)) { i += 4; continue; }
+        if (text.startsWith('"""', i)) { i += 3; break; }
+        i++;
+      }
+      out.push({ t: "value", v: "$str" });
+      continue;
     }
     if (c === '"') {
       i++;
-      while (i < text.length && text[i] !== '"') { if (text[i] === "\\") i++; if (text[i] === "\n") return undefined; i++; }
-      if (i >= text.length) return undefined;
-      out.push("$str"); i++; continue;
+      for (;;) {
+        if (i >= text.length || text[i] === "\n" || text[i] === "\r") return undefined;
+        if (text[i] === "\\") { i += 2; continue; }
+        if (text[i] === '"') { i++; break; }
+        i++;
+      }
+      out.push({ t: "value", v: "$str" });
+      continue;
     }
-    if (text.startsWith("...", i)) { out.push("..."); i += 3; continue; }
-    if ("{}()[]:!$@=|&".includes(c)) { out.push(c); i++; continue; }
-    const name = /^[_A-Za-z][_0-9A-Za-z]*/.exec(text.slice(i));
-    if (name) { out.push(name[0]); i += name[0].length; continue; }
-    const number = /^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));
-    if (number) { out.push("$num"); i += number[0].length; continue; }
+    if (text.startsWith("...", i)) { out.push({ t: "punct", v: "..." }); i += 3; continue; }
+    if ("{}()[]:!$@=|&".includes(c)) { out.push({ t: "punct", v: c }); i++; continue; }
+    const name = /^[_A-Za-z][_0-9A-Za-z]*/.exec(text.slice(i, i + 1024));
+    if (name) { out.push({ t: "name", v: name[0] }); i += name[0].length; continue; }
+    const number = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?(?![_A-Za-z.\d])/.exec(text.slice(i, i + 1024));
+    if (number) { out.push({ t: "value", v: "$num" }); i += number[0].length; continue; }
     return undefined;
   }
   return out;
 }
 
-/** The fields at the top of the selection set of the operation starting at `start`: name, whether aliased or a spread. */
-function topFields(tokens: string[], start: number): { name: string; alias: boolean; spread: boolean }[] | undefined {
-  let i = start + 1;
-  // Skip the operation's name, variables and directives up to its selection set.
-  let paren = 0;
-  while (i < tokens.length && !(tokens[i] === "{" && paren === 0)) {
-    if (tokens[i] === "(") paren++;
-    else if (tokens[i] === ")") paren--;
-    i++;
-  }
-  if (tokens[i] !== "{") return undefined;
-  i++;
-  const fields: { name: string; alias: boolean; spread: boolean }[] = [];
+/** The executable definitions of a document (spec §2.2–§2.12), or undefined where it does not parse. */
+function parseDocument(tokens: Token[]): Definition[] | undefined {
+  let i = 0;
+  const fail = (): never => { throw new Error("parse"); };
+  const peek = (v?: string, t?: Token["t"]) => { const k = tokens[i]; return !!k && (v === undefined || k.v === v) && (t === undefined || k.t === t); };
+  const punct = (v: string) => (peek(v, "punct") ? (i++, true) : false);
+  const expect = (v: string) => { if (!punct(v)) fail(); };
+  const name = (): string => { const k = tokens[i]; if (!k || k.t !== "name") fail(); i++; return k!.v; };
   let depth = 0;
-  for (; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (token === "{" || token === "(") { depth++; continue; }
-    if (token === "}" || token === ")") {
-      if (depth === 0) break;
-      depth--;
-      continue;
+  const deeper = () => { if (++depth > 64) fail(); };
+  const value = (constant: boolean): void => {
+    deeper();
+    if (punct("$")) { if (constant) fail(); name(); }
+    else if (punct("[")) { while (!punct("]")) value(constant); }
+    else if (punct("{")) { while (!punct("}")) { name(); expect(":"); value(constant); } }
+    else if (peek(undefined, "value") || peek(undefined, "name")) i++;
+    else fail();
+    depth--;
+  };
+  const args = () => { if (punct("(")) { if (punct(")")) fail(); while (!punct(")")) { name(); expect(":"); value(false); } } };
+  const directives = (constant: boolean) => { while (punct("@")) { name(); if (punct("(")) { if (punct(")")) fail(); while (!punct(")")) { name(); expect(":"); value(constant); } } } };
+  const type = (): void => { deeper(); if (punct("[")) { type(); expect("]"); } else name(); punct("!"); depth--; };
+  const selectionSet = (): Selection[] => {
+    deeper();
+    expect("{");
+    const out: Selection[] = [];
+    do {
+      if (punct("...")) {
+        if (peek("on", "name")) { i++; name(); directives(false); selectionSet(); out.push({ kind: "inline" }); }
+        else if (peek("{") || peek("@")) { directives(false); selectionSet(); out.push({ kind: "inline" }); }
+        else { name(); directives(false); out.push({ kind: "spread" }); }
+        continue;
+      }
+      let field = name();
+      let alias = false;
+      if (punct(":")) { field = name(); alias = true; }
+      args();
+      directives(false);
+      if (peek("{", "punct")) selectionSet();
+      out.push({ kind: "field", name: field, alias });
+    } while (!punct("}"));
+    depth--;
+    return out;
+  };
+  try {
+    const definitions: Definition[] = [];
+    while (i < tokens.length) {
+      if (peek("{", "punct")) { definitions.push({ type: "query", selections: selectionSet() }); continue; }
+      const keyword = name();
+      if (keyword === "fragment") {
+        if (name() === "on") fail();
+        if (name() !== "on") fail();
+        name();
+        directives(false);
+        definitions.push({ type: "fragment", selections: selectionSet() });
+        continue;
+      }
+      if (keyword !== "query" && keyword !== "mutation" && keyword !== "subscription") fail();
+      if (peek(undefined, "name")) name();
+      if (punct("(")) {
+        if (punct(")")) fail();
+        while (!punct(")")) { expect("$"); name(); expect(":"); type(); if (punct("=")) value(true); directives(true); }
+      }
+      directives(false);
+      definitions.push({ type: keyword as Definition["type"], selections: selectionSet() });
     }
-    if (depth !== 0) continue;
-    if (token === "...") { fields.push({ name: tokens[i + 1] ?? "", alias: false, spread: true }); i++; continue; }
-    if (token === "@") { i++; continue; } // a directive's name
-    if (/^[_A-Za-z]/.test(token)) {
-      if (tokens[i + 1] === ":") { fields.push({ name: tokens[i + 2] ?? "", alias: true, spread: false }); i += 2; continue; }
-      fields.push({ name: token, alias: false, spread: false });
-    }
+    return definitions.length > 0 ? definitions : undefined;
+  } catch {
+    return undefined;
   }
-  return fields;
 }
 
 /** Classifies a request to api.github.com of either kind. */
@@ -261,7 +317,7 @@ export type Place =
   | { kind: "unattended"; chosen: CredentialKind };
 
 export type CredentialFacts = {
-  /** The repository's visibility, where the request is of one. */
+  /** The repository's visibility, where the request is of one. Undefined: not known. */
   visibility?: "public" | "private";
   /** Whether the tenant's installation covers it (the personal path to a private repository needs it). */
   covered?: boolean;
@@ -269,39 +325,63 @@ export type CredentialFacts = {
   personal?: boolean;
   /** Whether the requester's identity may be used now (§4.2: the run was not steered). */
   unsteered?: boolean;
+  /** In a repository conversation: whether whoever asked has write access to that repository, checked now. */
+  writer?: boolean;
 };
 
-export type Choice = { use: CredentialKind } | { refuse: string };
+/** One credential; or refused, with why; or not decidable from what is known (a fact it rests on is missing). */
+export type Choice = { use: CredentialKind } | { refuse: string } | { unknown: string };
 
 /**
  * The credential a request goes with (§3.1): one choice per cell, and a failure stops rather than reaching for a
- * stronger identity. High-impact writes also need approval (§6), which is not decided here.
+ * stronger identity. Where a fact the cell rests on is not known, the answer is "unknown", never a guess either way.
+ * High-impact writes also need approval (§6), which is not decided here.
  */
 export function credentialFor(op: Operation, place: Place, facts: CredentialFacts): Choice {
   if (op.tier === "app") return { use: "installation" };
+  if (op.tier === "subscribe") return { unknown: "subscriptions are decided by the watch's own basis (§7)" };
   const repo = op.repo;
+  // Of a repository by id only, which one it is (and so whether it is linked here) is not known from the request.
+  if (op.repoId !== undefined && place.kind !== "unattended") return { unknown: "the repository is named by id" };
+  const anyRepo = repo !== undefined;
   const personal = (): Choice => {
-    if (!facts.personal) return { refuse: "needs the requester's own authorisation" };
+    if (facts.personal === false) return { refuse: "needs the requester's own authorisation" };
     if (facts.unsteered === false) return { refuse: "another person's message joined this run: ask the requester to confirm" };
-    if (op.tier === "read" && facts.visibility === "private" && facts.covered === false) return { refuse: "the repository is not connected to the organisation" };
+    if (op.tier === "read" && anyRepo && facts.visibility === "private" && facts.covered === false) return { refuse: "the repository is not connected to the organisation" };
+    if (facts.personal === undefined) return { unknown: "whether the requester has authorised is not known" };
+    if (facts.unsteered === undefined) return { unknown: "whether another person joined this run is not known" };
+    if (op.tier === "read" && anyRepo && facts.visibility === "private" && facts.covered !== true) return { unknown: "whether the repository is connected to the organisation is not known" };
     return { use: "personal" };
   };
+  // A read of one repository whose visibility is not known cannot be placed in a column.
+  if (op.tier === "read" && anyRepo && facts.visibility === undefined && place.kind !== "repo_conversation" && place.kind !== "unattended") {
+    const linked = place.kind === "internal_group" && place.linked.map((each) => each.toLowerCase()).includes(repo);
+    if (!linked) return { unknown: "the repository's visibility is not known" };
+  }
+  const discovery = op.kind === "search" || op.kind === "discover";
   switch (place.kind) {
     case "external_group":
-      if (op.tier === "read" && (facts.visibility === "public" || !repo)) return { use: "anonymous" };
+      if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return { refuse: "nothing private and no writes in a chat with people from outside" };
     case "repo_conversation":
-      if (repo && repo !== place.repo.toLowerCase()) return { refuse: "a repository conversation acts only on its own repository" };
+      if (anyRepo && repo !== place.repo.toLowerCase()) return { refuse: "a repository conversation acts only on its own repository" };
+      if (op.tier === "low") {
+        if (facts.writer === false) return { refuse: "whoever asked cannot write to this repository" };
+        if (facts.writer === undefined) return { unknown: "whether whoever asked can write to this repository is not known" };
+      }
       return { use: "installation" };
     case "unattended":
       if (op.tier === "high") return { refuse: "high-impact writes are never delegated" };
+      if (discovery) return { refuse: "nothing is searched unattended" };
+      // Low-impact writes only in the setter's own name, within what was delegated (§3.1, §4.4).
+      if (op.tier === "low") return place.chosen === "personal" ? personal() : { refuse: "unattended writes go only in the setter's own name" };
       return { use: place.chosen };
     case "internal_group":
-      if (repo && place.linked.map((each) => each.toLowerCase()).includes(repo) && op.tier === "read") return { use: "installation" };
-      if (op.tier === "read" && (facts.visibility === "public" || (!repo && op.kind !== "discover"))) return { use: "anonymous" };
+      if (anyRepo && place.linked.map((each) => each.toLowerCase()).includes(repo) && op.tier === "read") return { use: "installation" };
+      if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
     case "dm":
-      if (op.tier === "read" && (facts.visibility === "public" || (!repo && op.kind !== "discover"))) return { use: "anonymous" };
+      if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
   }
 }
@@ -313,15 +393,31 @@ export type CallRecord = {
   method: string;
   path: string;
   body?: unknown;
-  /** Which credential really went with it. */
   /** Which credential really went with it ("token" where the caller did not say which kind). */
   credential: CredentialKind | "app" | "token";
   status?: number;
+  /** Where and for whom, from trusted context only (never from the request): what the expected decision rests on. */
+  context?: { place: Place; facts: CredentialFacts };
 };
 
-/** What the log says of one call: metadata only (no query values, no bodies, no tokens). */
+/**
+ * What the log says of one call: metadata only (no query values, no bodies, no tokens, no names). Next to what really
+ * went, what the policy would have decided: the operation, and the credential the table expects from trusted context
+ * ("unknown" where there is no such context or a fact is missing). Nothing is refused on its account.
+ */
 export function shadowOf(call: CallRecord): Record<string, unknown> {
   const verdict = classify(call.method, call.path, call.body);
+  const expected: Choice | undefined = verdict.ok && call.context ? credentialFor(verdict.op, call.context.place, call.context.facts) : undefined;
+  const expectation = !verdict.ok
+    ? { expected: "refuse", expected_why: verdict.why }
+    : !expected
+      ? { expected: "unknown", expected_why: "no trusted context given for this call" }
+      : "use" in expected
+        ? { expected: expected.use }
+        : "refuse" in expected
+          ? { expected: "refuse", expected_why: expected.refuse }
+          : { expected: "unknown", expected_why: expected.unknown };
+  const agrees = expectation.expected === "unknown" || call.credential === "token" ? null : "use" in (expected ?? {}) ? (expected as { use: string }).use === call.credential : false;
   return {
     github_policy: "shadow",
     entry: call.entry,
@@ -329,9 +425,11 @@ export function shadowOf(call: CallRecord): Record<string, unknown> {
     route: verdict.ok ? verdict.op.route : verdict.route,
     kind: verdict.ok ? verdict.op.kind : null,
     tier: verdict.ok ? verdict.op.tier : null,
-    would: verdict.ok ? "classify" : "refuse",
-    ...(verdict.ok ? {} : { why: verdict.why }),
+    place: call.context?.place.kind ?? null,
     credential: call.credential,
+    ...expectation,
+    // Whether what really went is what the table expects: null where that is not known; false where it would be refused.
+    agrees,
     ...(call.status !== undefined ? { status: call.status } : {}),
   };
 }

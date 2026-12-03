@@ -6,7 +6,7 @@
  */
 import { shadowOf, type CallRecord } from "./github-policy";
 
-export type CallMeta = { entry: CallRecord["entry"]; credential?: CallRecord["credential"] | "token" };
+export type CallMeta = { entry: CallRecord["entry"]; credential?: CallRecord["credential"] | "token"; context?: CallRecord["context"] };
 
 const API = "https://api.github.com";
 
@@ -36,5 +36,5 @@ function record(input: string | URL | Request, init: RequestInit | undefined, me
       body = undefined;
     }
   }
-  console.log(JSON.stringify(shadowOf({ entry: meta.entry, method, path: url.pathname, body, credential: credential as CallRecord["credential"], status })));
+  console.log(JSON.stringify(shadowOf({ entry: meta.entry, method, path: url.pathname, body, credential: credential as CallRecord["credential"], status, ...(meta.context ? { context: meta.context } : {}) })));
 }

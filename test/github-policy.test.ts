@@ -3,7 +3,7 @@
  * credential table, and the shadow record.
  */
 import { describe, expect, it } from "vitest";
-import { classify, classifyGraphql, classifyRest, credentialFor, shadowOf, type Operation } from "../src/connectors/github-policy";
+import { classify, classifyGraphql, classifyRest, credentialFor, shadowOf, UNKNOWN_ROUTE, type Operation } from "../src/connectors/github-policy";
 
 const op = (method: string, path: string, body?: unknown): Operation => {
   const found = classify(method, path, body);
@@ -25,6 +25,11 @@ describe("operations, by effect and not by path (§4.1)", () => {
     ["PUT", "/repos/acme/core/pulls/5/merge", { merge_method: "squash" }, "pull.merge", "high"],
     ["POST", "/repos/acme/core/actions/runs/9/rerun-failed-jobs", undefined, "actions.rerun_failed", "high"],
     ["DELETE", "/repos/acme/core/git/refs/heads/x", undefined, "ref.delete", "high"],
+    // Any deletion is high, a comment's too (taking back our own is the executor's inverse operation, §5).
+    ["DELETE", "/repos/acme/core/issues/comments/9", undefined, "comment.delete", "high"],
+    ["POST", "/repos/acme/core/pulls", { title: "x", head: "h", base: "main", draft: true }, "pull.create_draft", "low"],
+    ["HEAD", "/repos/acme/core/contents/secret/file.txt", undefined, "repo.read", "read"],
+    ["GET", "/repositories/42/issues/5", undefined, "repo.read", "read"],
     ["GET", "/search/repositories?q=x", undefined, "search", "read"],
     ["POST", "/app/installations/3/access_tokens", {}, "app.token", "app"],
   ])("%s %s is %s (%s)", (method, path, body, kind, tier) => {
@@ -40,6 +45,24 @@ describe("operations, by effect and not by path (§4.1)", () => {
     expect(op("POST", "/repos/a/b/pulls/1/reviews", { event: "APPROVE" })).toMatchObject({ kind: "review.approve", tier: "high" });
     expect(op("POST", "/repos/a/b/pulls/1/reviews", { event: "REQUEST_CHANGES" })).toMatchObject({ kind: "review.request_changes", tier: "high" });
     expect(classifyRest("POST", "/repos/a/b/pulls/1/reviews", { event: "DISMISS" }).ok).toBe(false);
+    // With no event GitHub makes a PENDING review, seen by its author only: not a comment.
+    expect(op("POST", "/repos/a/b/pulls/1/reviews", { body: "x" })).toMatchObject({ kind: "review.pending", tier: "low" });
+    // A body that cannot be read is not taken as anything.
+    expect(classifyRest("POST", "/repos/a/b/pulls/1/reviews", undefined).ok).toBe(false);
+    // Submitting a pending review says what it does, or is not classified.
+    expect(op("POST", "/repos/a/b/pulls/1/reviews/3/events", { event: "APPROVE" })).toMatchObject({ kind: "review.approve", tier: "high" });
+    expect(classifyRest("POST", "/repos/a/b/pulls/1/reviews/3/events", {}).ok).toBe(false);
+  });
+
+  it("takes only a draft pull request as a low-impact write", () => {
+    expect(classifyRest("POST", "/repos/a/b/pulls", { title: "x", head: "h", base: "main" }).ok).toBe(false);
+    expect(classifyRest("POST", "/repos/a/b/pulls", { draft: false }).ok).toBe(false);
+    expect(classifyRest("POST", "/repos/a/b/pulls", undefined).ok).toBe(false);
+  });
+
+  it("knows a repository read by id, without a name", () => {
+    expect(op("GET", "/repositories/42/pulls/5")).toMatchObject({ repoId: 42, route: "/repositories/{id}/…" });
+    expect(op("GET", "/repositories/42/pulls/5").repo).toBeUndefined();
   });
 
   it("does not know a write it has no rule for, and an edit whose fields it cannot place", () => {
@@ -48,10 +71,11 @@ describe("operations, by effect and not by path (§4.1)", () => {
     expect(classifyRest("PATCH", "/repos/a/b/pulls/1", { base: "main" }).ok).toBe(false);
   });
 
-  it("logs a route with the values taken out", () => {
+  it("logs a route with the values taken out, and a fixed value for any path it does not know", () => {
     const found = classifyRest("PUT", "/repos/secret-org/secret-repo/collaborators/someone");
     expect(found.ok).toBe(false);
-    expect(found.route).not.toMatch(/secret/);
+    expect(found.route).toBe(UNKNOWN_ROUTE);
+    expect(classifyRest("GET", "/secret-org/some-file-name").route).toBe(UNKNOWN_ROUTE);
     expect(op("GET", "/repos/secret-org/secret-repo/issues/12").route).toBe("/repos/{repo}/…");
   });
 });
@@ -62,6 +86,8 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     expect(classifyGraphql("{ viewer { login } }")).toMatchObject({ ok: true, op: { tier: "read" } });
     // A field named like a keyword, inside a selection, is a field.
     expect(classifyGraphql("query { search(query: \"mutation\", type: ISSUE, first: 1) { issueCount } }")).toMatchObject({ ok: true });
+    // Line endings of every kind, comments, block strings, fragments, directives, lists and objects.
+    expect(classifyGraphql("# a\r\nquery Q($n: [Int!]! = [1, 2]) @x {\r  repository(owner: \"a\", name: \"b\") { ...F @include(if: true) ... on Repository { id } }\r\n}\rfragment F on Repository { description(f: {a: [\"\"\"x\\\"\"\"y\"\"\"]}) }")).toMatchObject({ ok: true, op: { tier: "read" } });
   });
 
   it("places a mutation by its one known field", () => {
@@ -78,6 +104,15 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     ["an unknown mutation", "mutation { deleteRepository(input: {}) { clientMutationId } }"],
     ["text that cannot be read", "mutation { addComment(input: {body: \"unterminated }"],
     ["nothing", ""],
+    ["a query with no selection set", "query"],
+    ["a named query with no selection set", "query Q($a: Int)"],
+    ["an unclosed selection set", "query { viewer { login }"],
+    ["an argument with no value", "query { viewer(x:) { login } }"],
+    ["a mutation hidden in an inline fragment", "mutation { ... on Mutation { addComment(input: {}) { clientMutationId } } }"],
+    ["a string broken by a carriage return", "query { search(query: \"a\rb\") { issueCount } }"],
+    ["a comment that ends at a carriage return, then a second operation", "query { viewer { login } } # x\rmutation { addComment(input: {}) { clientMutationId } }"],
+    ["a character GraphQL does not allow", "query { viewer { login } } \u00a0"],
+    ["a fragment named on", "query { ...on } fragment on on X { a }"],
   ])("does not classify %s", (_name, document) => expect(classifyGraphql(document).ok).toBe(false));
 
   it("routes POST /graphql through the document", () => {
@@ -117,7 +152,10 @@ describe("the one credential table (§3.1)", () => {
   });
 
   it("keeps a repository conversation to its own repository, and an external chat to public reads", () => {
-    expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toEqual({ use: "installation" });
+    // A low-impact write there needs whoever asked to have write access, checked now; not known is not a yes.
+    expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: true })).toEqual({ use: "installation" });
+    expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: false })).toMatchObject({ refuse: expect.any(String) });
+    expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ unknown: expect.any(String) });
     expect(credentialFor(write("a/c"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "private" })).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "public" })).toEqual({ use: "anonymous" });
@@ -127,19 +165,70 @@ describe("the one credential table (§3.1)", () => {
     expect(credentialFor(merge("a/b"), { kind: "unattended", chosen: "personal" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "unattended", chosen: "installation" }, {})).toEqual({ use: "installation" });
   });
+
+  it("searches nothing unattended, and writes unattended only in the setter's own name", () => {
+    const search = { kind: "search", tier: "read" as const, route: "" };
+    expect(credentialFor(search, { kind: "unattended", chosen: "installation" }, {})).toMatchObject({ refuse: expect.any(String) });
+    expect(credentialFor(write("a/b"), { kind: "unattended", chosen: "installation" }, {})).toMatchObject({ refuse: expect.any(String) });
+    expect(credentialFor(write("a/b"), { kind: "unattended", chosen: "personal" }, { personal: true, unsteered: true })).toEqual({ use: "personal" });
+  });
+
+  it("says unknown, never a guess, where a fact the cell rests on is missing", () => {
+    // A private repository whose connection to the organisation is not verified.
+    expect(credentialFor(read("a/b"), { kind: "dm" }, { visibility: "private", personal: true, unsteered: true })).toMatchObject({ unknown: expect.stringContaining("connected") });
+    // Visibility not known.
+    expect(credentialFor(read("a/b"), { kind: "dm" }, { personal: true, unsteered: true, covered: true })).toMatchObject({ unknown: expect.any(String) });
+    // Whether the requester has authorised, or whether the run was steered, not known.
+    expect(credentialFor(write("a/b"), { kind: "dm" }, { unsteered: true })).toMatchObject({ unknown: expect.any(String) });
+    expect(credentialFor(write("a/b"), { kind: "dm" }, { personal: true })).toMatchObject({ unknown: expect.any(String) });
+    // A repository named by id only: whether it is linked here is not known from the request.
+    expect(credentialFor({ kind: "repo.read", tier: "read", route: "", repoId: 4 }, { kind: "internal_group", linked: ["a/b"] }, {})).toMatchObject({ unknown: expect.any(String) });
+  });
 });
 
 describe("the shadow record (§11, step 1)", () => {
   it("says what the policy would decide, with metadata only", () => {
     const record = shadowOf({ entry: "grant", method: "post", path: "/repos/acme/core/issues/5/comments", body: { body: "private words" }, credential: "personal", status: 201 });
-    expect(record).toMatchObject({ github_policy: "shadow", entry: "grant", method: "POST", route: "/repos/{repo}/issues/{n}/comments", kind: "comment.create", tier: "low", would: "classify", credential: "personal", status: 201 });
+    expect(record).toMatchObject({ github_policy: "shadow", entry: "grant", method: "POST", route: "/repos/{repo}/issues/{n}/comments", kind: "comment.create", tier: "low", credential: "personal", status: 201 });
     expect(JSON.stringify(record)).not.toMatch(/private words|acme|core/);
+  });
+
+  it("without trusted context, expects nothing: unknown", () => {
+    expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "anonymous" })).toMatchObject({ expected: "unknown", agrees: null, place: null });
+  });
+
+  it("with trusted context, sets the credential that went next to the one the table expects", () => {
+    const linked = { place: { kind: "internal_group" as const, linked: ["a/b"] }, facts: { visibility: "private" as const } };
+    expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "installation", context: linked })).toMatchObject({ place: "internal_group", expected: "installation", agrees: true });
+    expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "personal", context: linked })).toMatchObject({ expected: "installation", agrees: false });
+    // The table would refuse: what went disagrees, whatever it was.
+    const outside = { place: { kind: "external_group" as const }, facts: { visibility: "private" as const } };
+    expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "installation", context: outside })).toMatchObject({ expected: "refuse", agrees: false });
+    // A token of a kind not named: not known whether it agrees.
+    expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "token", context: linked })).toMatchObject({ agrees: null });
   });
 
   it("marks what enforcement would refuse", () => {
     const record = shadowOf({ entry: "sandbox", method: "DELETE", path: "/repos/acme/core", credential: "installation" });
-    expect(record).toMatchObject({ would: "refuse", kind: null });
+    expect(record).toMatchObject({ expected: "refuse", kind: null, route: UNKNOWN_ROUTE, agrees: false });
     expect(JSON.stringify(record)).not.toMatch(/acme|core/);
+  });
+
+  it.each([
+    ["HEAD", "/repos/acme/core/contents/sekrit-plan.md"],
+    ["GET", "/repos/acme/core/git/ref/heads/sekrit-branch"],
+    ["PUT", "/repos/acme/core/contents/sekrit-plan.md"],
+    ["DELETE", "/repos/acme/core/issues/5/labels/sekrit-label"],
+    ["GET", "/orgs/acme/teams/sekrit-team/members"],
+    ["GET", "/users/sekrit-login"],
+    ["GET", "/orgs/sekrit-org/repos"],
+    ["POST", "/repos/acme/core/actions/workflows/sekrit.yml/dispatches"],
+    ["DELETE", "/repos/acme/core/git/refs/heads/sekrit-branch"],
+    ["GET", "/sekrit/anything/at/all"],
+    ["PATCH", "/repos/acme/core/pulls/sekrit"],
+  ])("puts no part of the path's own words in the log: %s %s", (method, path) => {
+    const line = JSON.stringify(shadowOf({ entry: "sandbox", method, path, credential: "installation", status: 200 }));
+    expect(line).not.toMatch(/sekrit|acme|core/);
   });
 });
 
