@@ -10334,6 +10334,26 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps);
     expect(after.p1).toMatchObject({ state: "done", event: expect.any(Number) });
     expect(world.editWrites.length).toBe(writes);
+    // The change itself is marked taken back: asked again, it no longer offers to be.
+    const replay = (await call("alarm-undo", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    expect(replay.undo).toBeUndefined();
+    expect(world.editWrites.length).toBe(writes);
+  });
+
+  it("stops looking at a lost taking back once the authorisation it was made under is gone for good, saying neither way", async () => {
+    const { ann, call } = await person();
+    const result = (await call("gone-undo", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editAnswer = "lost";
+    world.editHook = (method) => ((world.eventsLag = method === "DELETE"), undefined);
+    await undo(ann, result.undo.url);
+    world.editAnswer = undefined;
+    world.editHook = undefined;
+    const grant = await ann.grant();
+    await grant.drop();
+    await runDurableObjectAlarm(grant);
+    const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps, alarm: await state.storage.getAlarm() }));
+    expect(after.steps.p1).toEqual({ state: "kept", why: "unverifiable" });
+    expect(after.alarm).toBeNull();
   });
 
   it("makes a comment by the same path as github_comment", async () => {

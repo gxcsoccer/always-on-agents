@@ -1727,6 +1727,21 @@ export class GithubGrant extends DurableObject<Env> {
       }
       const settled = await this.#onLine(issueLine(target), false, async () => {
         const acting = await this.#acting({ generation: target.generation, mark: target.mark!, account: target.account! });
+        // The giving it was made under is gone for good (given up, or given anew): it can never be looked at under it again.
+        // Each name not known ends as "cannot be verified", said as neither taken back nor not; nothing more is looked at.
+        // (Not to be had just now: looked at again; but every state has its end, a day on.)
+        const unknownSteps = Object.entries((await this.ctx.storage.get<Op>(key))?.steps ?? {}).filter(([, step]) => step.state === "sending" || step.state === "unknown");
+        const old = unknownSteps.every(([, step]) => Date.now() >= (step.sent_at ?? 0) + SETTLE_WITHIN_MS);
+        if (acting === "changed" || (typeof acting !== "object" && old)) {
+          await this.ctx.storage.transaction(async (txn) => {
+            const record = (await txn.get<Op>(key))!;
+            const steps = { ...record.steps };
+            for (const [name] of unknownSteps) steps[name] = { state: "kept", why: "unverifiable" };
+            await txn.put(key, { ...record, steps } satisfies Op);
+          });
+          await this.#undoSetAnswer(key);
+          return true;
+        }
         if (typeof acting !== "object") return false;
         const get = getWith(acting.token);
         const kind = target.kind as EditKind;
@@ -1749,6 +1764,8 @@ export class GithubGrant extends DurableObject<Env> {
             await txn.put(key, { ...record, steps: { ...record.steps, [name]: next === "never_took" ? { state: "retry", why: "never_took" } : next } } satisfies Op);
           });
         }
+        // (The change itself marked taken back by the same rule an explicit call goes by: every name at its end, one done.)
+        await this.#undoSetAnswer(key);
         return !open;
       });
       if (!settled) left = true;
@@ -3496,7 +3513,7 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   const { state, op, why, detail, check, kind, removed, kept, items, verb } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
   // A change of labels or assignees (RFC #257 §5): only what GitHub's events showed as its own, and still as it left it.
   if (kind === "labels" || kind === "assignees") {
-    const leftWhy: Record<string, string> = { changed_since: "was changed again since, by someone", incomplete: "could not be checked just now", no_triage: "could not be changed back (GitHub did not let the person)", failed: "could not be changed back from here", not_accepted: "was not changed back (GitHub's answer does not show it so)", already_so: "is already as it was, but not by this (someone else changed it)", unattributed: "is back as it was, but whose doing that was is not known", unknown: "was asked to be changed back and it is not known yet whether that took", later: "could not be gone on with just now" };
+    const leftWhy: Record<string, string> = { changed_since: "was changed again since, by someone", incomplete: "could not be checked just now", no_triage: "could not be changed back (GitHub did not let the person)", failed: "could not be changed back from here", not_accepted: "was not changed back (GitHub's answer does not show it so)", already_so: "is already as it was, but not by this (someone else changed it)", unattributed: "is back as it was, but whose doing that was is not known", unverifiable: "could not be checked under the authorisation the change was made under (that was given up or given anew), so whether it was taken back is not said", unknown: "was asked to be changed back and it is not known yet whether that took", later: "could not be gone on with just now" };
     const left = (kept ?? []).map((each) => `${each.target} ${leftWhy[each.why] ?? each.why}${each.why === "unknown" || each.why === "later" ? "" : ", so was left as is"}`);
     const back = verb === "add" ? "taken off again" : "put back";
     if (state === "undone") return { undone: true, url, note: `Taken back as the person: ${(items ?? []).join(", ")} ${back}.${left.length ? ` ${left.join("; ")}.` : ""}` };
