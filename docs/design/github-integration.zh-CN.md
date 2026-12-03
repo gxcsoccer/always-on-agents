@@ -720,6 +720,22 @@ v5（4facf51）获批后的一处措辞：公开读取限流的处理写清楚�
 ### 24.8 并入 #256 的 R7.2、R7.3
 
 - **R7.2**：定时任务在以设置人名义读取的仓库上建议 reviewer 时，走"方案"：`github_request_reviewers`（`propose: true`）加带方案的 `send_message`，什么都不写；只限它以设置人名义读的仓库。设置人回复接受即按方案确切条目执行（§2 R3）。别人回复同一条方案（"按你的建议"）：不写入，也不当作他本人的请求（在判断之前就拒绝）。为此，以设置人名义读取的定时任务也会拿到这个工具用来提方案；真正的写入仍只按它被授予的写元组。
-- **R7.3**：`github_read` 在本系统自己的步骤上停下（身份规则、群成员、授权状态、邀请、群绑定）时，说明是本系统在读取之前停下，GitHub 没有被询问、也没有拒绝，并给出可以照说的话；真正问 GitHub 没问到时仍说 GitHub 暂时问不到。
+- **R7.3**：`github_read` 在本系统自己的步骤上停下（身份规则、群成员、授权状态、邀请、群绑定）时，说明是本系统在读取之前停下了操作，所请求的内容没有被读取，GitHub 也没有拒绝（读取方式的判断可能已经查过仓库的元数据，所以不说"GitHub 没被询问"），并给出可以照说的话；真正问 GitHub 没问到时仍说 GitHub 暂时问不到。
 
 **第五轮（按 e813567 的评审）**：接受方案时说的条件按判断结果当作上限，不再看措辞：每个条目的条件取冻结条件与判断条件中更严的一个（"好，只处理还没人评审的 PR"即使没有出现 "reviewer" 字样，也按"只在还没有 reviewer 时"执行）；判断为其它条件或说不清就不做。按字面匹配条件的规则已删除。
+
+**R7.2 补齐（按 6aa28f2 的评审）**：定时任务提方案之前，先看它被授予的、仍成立（未暂停、未撤回）的那一项，再去解析名字；解析出的编号必须等于该项冻结的编号，否则不提方案，按已有的暂停与确认流程请设置人确认一次（仓库改名后同名换了仓库）。提出的方案把该项记进本次触发的行事依据，所以方案消息和读取得到的内容一样，发出前都要核对。不在范围内的名字一律给同一句话，不泄露连接状态。
+
+### 24.9 验收场景（§24.3）与测试的对应
+
+| # | 场景 | 测试（`test/github-issue.test.ts`，除非另注） |
+|---|---|---|
+| 1 | 等待期间撤回或修改 | "one acting basis per request" 下各路径的 recall / edit 场景；"still stops what waits on her request once she takes that message back" |
+| 2 | 续做时名字换成别的仓库 | 同上的 rename 场景；"does not go on with a name that has come to mean another repository while the request waited" |
+| 3 | 没有绑定 vs 绑定失效/未知 | "acceptance (RFC #257 §24.3, 3)"；多仓库与续做时的绑定分流见 lend 测试 |
+| 4 | 设置与触发之间读取方式变化 | §24.5.4 各项（暂停并请设置人确认）；"reads, in a timer's run, nothing outside what it was set to read" |
+| 5 | 两个旧仓库中一个缺证据 | "one set before items were kept: each repository on its own list asks once and is confirmed in turn" |
+| 6 | 重复或过期的确认 | "pauses it, asks its setter once … another's reply and a second reply count for nothing"；过期见 `test/reminder-confirm.test.ts` |
+| 7 | 只接受方案中一个 PR | "acceptance (RFC #257 §24.3, 7)"；条件上限见"好，只处理还没人评审的 PR" |
+
+上线与真实环境验收见 `docs/deploy/github-integration-step4.zh-CN.md`。

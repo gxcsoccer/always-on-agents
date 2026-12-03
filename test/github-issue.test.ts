@@ -7408,6 +7408,35 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(logged.filter((each) => each.includes("github_read_later")).map((each) => JSON.parse(each).step)).toEqual([expect.any(String)]);
   });
 
+  it("acceptance (RFC #257 §24.3, 3): no link reads with her own; a link that no longer stands, or cannot be told, never falls back to hers", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "第七个");
+    await authorised(ann);
+    // No link: hers.
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
+    await ann.at("oc_acc_none").says("看下第 7 个 issue");
+    expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ number: 7, title: "第七个" });
+    // A link that no longer stands (made through an app that is no longer this tenant's): not read, not as hers either.
+    await registry().linkChatRepo(TENANT, "oc_acc_lapsed", PRIVATE, { repo_id: 102, app_id: "cli_gone", tenant_key: ORG });
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读不了"));
+    await ann.at("oc_acc_lapsed").says("看下第 7 个 issue");
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).not.toContain("第七个");
+    // (Turned down by the link, as the operator's record has it: never read as hers in its place.)
+    expect(JSON.stringify(await rowsOf(ann.at("oc_acc_lapsed").stub, "SELECT detail FROM audit WHERE action = 'tool.ended'"))).toContain("chat link");
+    // One that cannot be told just now: the same.
+    await registry().linkChatRepo(TENANT, "oc_acc_unknown", PRIVATE, { repo_id: 102, app_id: CHAT_APP, tenant_key: ORG });
+    world.chatsDown = true;
+    try {
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("稍后"));
+      await ann.at("oc_acc_unknown").says("看下第 7 个 issue");
+    } finally {
+      world.chatsDown = false;
+    }
+    expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).not.toContain("第七个");
+    expect(JSON.stringify(await rowsOf(ann.at("oc_acc_unknown").stub, "SELECT detail FROM audit WHERE action = 'tool.ended'"))).toMatch(/later: /);
+  });
+
   it("says, where this system stopped before asking GitHub, that it stopped, not that GitHub refused (#256 R7.3)", async () => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
@@ -7420,8 +7449,8 @@ describe("reading a repository's issues and files (github_read)", () => {
       world.chatsDown = false;
     }
     const said = String(toolOutputs(modelCalls.at(-2))[0].error);
-    expect(said).toContain("This system stopped before reading anything");
-    expect(said).toContain("GitHub was not asked and did not refuse");
+    expect(said).toContain("This system stopped the operation before reading anything");
+    expect(said).toContain("The requested content was not read, and GitHub did not refuse it");
     expect(said).not.toContain("GitHub could not be asked");
   });
 
@@ -9952,6 +9981,27 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(writes.at(-1).marks).toHaveLength(1);
     });
 
+    it("acceptance (RFC #257 §24.3, 7): of a proposal on two pull requests she accepts one; only that one is asked, as shown, as her", async () => {
+      const { ann, group } = await member("oc_col_one");
+      world.rpulls.set(`${PRIVATE}#6`, { author: 4242, state: "open", merged: false, users: [], teams: [], reviewed: [], events: [] });
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_two"), proposes({ number: 6, reviewers: ["carol"] }, "rv_two_b")], [carries("proposal_rv_two")], [say("")]);
+      await group.says(`给 ${PRIVATE} 的 PR 看看谁 review 合适`);
+      const proposal = lastSent();
+      expect(JSON.stringify(world.sent.at(-1))).toContain("2. acme/core #6");
+      const keepSecond = writesJudged({ via: "accepted_proposal", keep: [{ item: 2, users: ["carol"], teams: [] }], repo: PRIVATE });
+      // The first, which she did not keep: not asked.
+      model.replies([fromProposal("proposal_rv_two", 1)], keepSecond, ...done("不行"));
+      await group.replies(proposal, "只要第二个");
+      expect(posts()).toHaveLength(0);
+      // The second: asked once, as her, on #6, exactly as shown.
+      model.replies([fromProposal("proposal_rv_two", 2)], keepSecond, ...done("已请"));
+      await group.replies(proposal, "只要第二个");
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].path).toContain("/pulls/6/");
+      expect(posts()[0].body).toEqual({ reviewers: ["carol"], team_reviewers: [] });
+      expect(world.tokens.get(posts()[0].bearer)).toMatchObject({ account: ann.account });
+    });
+
     it("好，只处理还没人评审的 PR, to a proposal with no condition: held to as she said it, in plain words (RFC #257 §24.3 condition 4)", async () => {
       const { group } = await member("oc_col_cond");
       model.replies([proposes({ reviewers: ["bob"] }, "rv_cond")], [carries("proposal_rv_cond")], [say("")]);
@@ -9961,6 +10011,22 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       world.rpulls.set(KEY, { ...world.rpulls.get(KEY)!, users: [{ login: "carol", id: 77 }] as never });
       model.replies([fromProposal("proposal_rv_cond", 1)], writesJudged({ via: "accepted_proposal", keep: "all", repo: PRIVATE, condition: "no_reviewer" }), ...done("好"));
       await group.replies(proposal, "好，只处理还没人评审的 PR");
+      expect(posts()).toHaveLength(0);
+    });
+
+    it("a reminder proposes nothing on a repository that has taken over the name it was set to read: paused, and its setter asked (#256 R7.2)", async () => {
+      const { group } = await member("oc_col_remind_moved");
+      model.replies([call("set_timer", { delay_seconds: 60, note: "看看没有 reviewer 的 PR", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [] })], [say("")]);
+      await group.says(`每天看看 ${PRIVATE} 没有 reviewer 的 PR`);
+      // Renamed away, and another repository now goes by its name.
+      world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, id: 9_102 });
+      const before = modelCalls.length;
+      model.replies([proposes({ reviewers: ["bob"] }, "rv_moved")], [say("")]);
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
+      await rest(group.stub);
+      expect(String(toolOutputs(modelCalls[before + 1])[0].error)).toContain("now means another repository");
+      expect(await rowsOf(group.stub, "SELECT id FROM proposals")).toEqual([]);
+      expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'reminder_pause:%'")).toHaveLength(1);
       expect(posts()).toHaveLength(0);
     });
 
@@ -11721,7 +11787,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
       await alone.settle();
       const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
       expect(first).not.toContain("要等确认之后才读");
-      expect(first).toContain("This system stopped before reading anything");
+      expect(first).toContain("This system stopped the operation before reading anything");
     } finally {
       down = false;
       spy.mockRestore();
@@ -11770,7 +11836,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     expect(sent[0]).not.toContain(`feishu:message:om_${ann.openId}_1`);
     const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
     expect(first).not.toContain("排在第五十一个");
-    expect(first).toContain("This system stopped before reading anything");
+    expect(first).toContain("This system stopped the operation before reading anything");
     // Asked again once the registry answers: a new request, which reads. (Not the original request carried on: that ended at "later".)
     model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
     await alone.says(`再看看 ${PRIVATE}#7`);

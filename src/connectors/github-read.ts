@@ -26,7 +26,7 @@ const API = "https://api.github.com";
 const LATER = "GitHub could not be asked just now; nothing was read. The person can ask again in a little while";
 // (Where this system stopped before asking GitHub anything (RFC #257 / #256 R7.3): said as that, never as GitHub's refusal.)
 const STOPPED_HERE =
-  "This system stopped before reading anything: it could not confirm just now everything a read in the person's name needs (that the request still stands as theirs, that they are still in this chat, how their authorisation stands). GitHub was not asked and did not refuse. Tell them so in those terms, e.g. \"我这边暂时没能确认，还没去读；过一会儿再试一次\", not that GitHub refused or that they lack access";
+  "This system stopped the operation before reading anything: it could not confirm just now everything a read in the person's name needs (that the request still stands as theirs, that they are still in this chat, how their authorisation stands). The requested content was not read, and GitHub did not refuse it. Tell them so in those terms, e.g. \"我这边暂时没能确认，还没去读；过一会儿再试一次\", not that GitHub refused or that they lack access";
 // (The steps that are this system's own, before GitHub is asked.)
 const OWN_STEPS = new Set(["authorisation", "chat app", "chat link", "chat", "identity", "invitation"]);
 /** Said the same of every repository that cannot be read here, whatever the reason: whether there is such a repository, and whether it is the organisation's, is not told this way. */

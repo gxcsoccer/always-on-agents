@@ -3634,11 +3634,14 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   // A proposal (design §2 R3): nothing is asked; the item is kept with the run's proposal, for one message to carry.
   if (args.propose === true) {
     if (!context.propose) return { error: `a proposal is made only in answer to a person's own request; ${NOTHING_ASKED}` };
+    // (Whether it may be proposed on at all, first: before anything of the name is looked up.)
+    const outOfScope = context.proposeScope?.(repo);
+    if (outOfScope) return { error: `${outOfScope}; nothing was proposed` };
     const repository = await repositoryOf(env, scope.tenant, repo);
     if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; nothing was proposed` };
     if (repository === "not_connected") return { error: `that repository is not one this organisation has connected here; nothing was proposed` };
     if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; nothing was proposed. Ask the person which repository they mean` };
-    const made = context.propose({ repo: repository.name.toLowerCase(), repo_id: repository.id, number, users, teams, condition });
+    const made = await context.propose({ repo: repository.name.toLowerCase(), repo_id: repository.id, number, users, teams, condition });
     if ("error" in made) return { error: `${made.error}; nothing was proposed` };
     return { proposed: true, proposal: made.id, items: made.items, ...(made.replaced ? { replaced: made.replaced, replaced_note: `This replaced what the proposal had for ${repo}#${number} (under the other condition): ${[...made.replaced.users, ...made.replaced.teams].join(", ")}. Say so if it matters to them.` } : {}), note: `Nothing was asked yet: this is a proposal of ${made.items} pull request(s). Send it in one message: send_message with proposal "${made.id}" and a sentence of your own; the system adds the numbered list to it, so do not list it yourself. They accept it by replying to that message ("确认", "好"), or narrow it ("只要第一个").` };
   }
