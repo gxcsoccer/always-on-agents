@@ -22,8 +22,9 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
+import { stillShowable } from "../connectors/github-read";
 import { collectAnchors, delegationOf, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
-import { UNDELIVERED_FOR_MS, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
+import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -570,6 +571,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#runner.owed(Date.now());
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
+      this.#reminderStrands(Date.now());
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
@@ -622,6 +624,9 @@ export class BrainAgent extends DurableObject<Env> {
     }
     // What is still owed for a run that was ended without its record being read is seen to again before long.
     if (this.#runner.owes()) candidates.push(now + 30_000);
+    // (A reminder that fired once, with an item whose notice never got there: looked at again in a while.)
+    const strands = strandedWake(this.#store, now);
+    if (strands !== null) candidates.push(strands);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
@@ -811,6 +816,26 @@ export class BrainAgent extends DurableObject<Env> {
     return "go";
   }
 
+  /** See reminder-confirm.ts stranded: asked again, or ended and said so, without details. */
+  #reminderStrands(now: number): void {
+    const { asks, ends } = strandedOf(this.#store, now);
+    for (const last of asks) {
+      const note = this.#store.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", last.timer)[0]?.note ?? "";
+      this.#store.transaction(() => {
+        const again = askConfirm(this.#store, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing });
+        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, "its earlier notice did not get there"), undefined, last.place ? { target: last.place } : undefined);
+      });
+    }
+    for (const end of ends) {
+      this.#store.transaction(() => {
+        if (this.#store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", end.timer)[0]?.status !== "done") return;
+        this.#store.sql.exec("UPDATE timers SET status = 'cancelled' WHERE id = ?", end.timer);
+        confirmCalledOff(this.#store, end.timer);
+        this.#outbox.notify(`reminder_not_run:${end.timer}`, end.session_id, null, this.#outbox.notice("reminderNotRun", end.session_id), undefined, end.place ? { target: end.place } : undefined);
+      });
+    }
+  }
+
   /** See OutboxHost.confirmGate. */
   async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
@@ -828,14 +853,17 @@ export class BrainAgent extends DurableObject<Env> {
     if (pending.state !== "asked") return "void";
     // (Waited too long to be delivered: given up, and asked again at the next firing.)
     if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
-    // (A person's own chat with the agent: theirs alone. A chat: of the organisation's own, with them still in it, now.)
-    if (this.#store.scope().kind !== "chat") return "send";
     const d = delegationOf(this.#store, pending.timer)!;
-    const now = d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
-    // (As it stands after that wait: called off, answered or given up meanwhile, it does not go.)
+    // (Its details go only where it was set: one kept with no place is never sent with details to wherever else.)
+    if (!d.place || !pending.place) return "plain";
+    // Who would see it: a person's own chat with the agent is theirs alone; a chat, of the organisation's own with them
+    // still in it, now. And what it shows: still to be shown there (the repository still read as it was shown).
+    const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
+    const shown = now === "yes" ? await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const) : "no";
+    // (As it stands after those waits: called off, answered or given up meanwhile, it does not go.)
     const after = standing();
     if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
-    if (now === "yes" && after.state === "asked") return "send";
+    if (now === "yes" && shown === "yes" && after.state === "asked") return "send";
     return "plain";
   }
 

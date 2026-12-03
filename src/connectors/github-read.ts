@@ -500,6 +500,23 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
 }
 
+/**
+ * Whether what a notice of a reminder's item would show (the repository's name and number, and the account) may still be
+ * shown where it was set (RFC #257 §4.5): the item as it would be granted now is the very one shown, by its own identity
+ * (anyone may still read it; the chat's link to it still stands as it was; the setter can still read it with the same
+ * account). "unknown" where that cannot be found out just now: then it is not shown.
+ */
+export async function stillShowable(env: Env, scope: Scope, origin: Record<string, string>, setter: string, place: string | null, item: ReminderGrant): Promise<"yes" | "no" | "unknown"> {
+  const identity = await readingIdentity(env, scope, item.repo).catch(() => ({ kind: "undetermined" as const, step: "repository" }));
+  if (identity.kind === "undetermined") return "unknown";
+  const now = await reminderGrant(env, scope, origin, setter, place, item.repo, identity).catch(() => "later" as const);
+  if (now === "later") return "unknown";
+  if (now === "no" || now.repo_id !== item.repo_id || now.basis.kind !== item.basis.kind) return "no";
+  if (now.basis.kind === "personal" && item.basis.kind === "personal") return now.basis.account === item.basis.account ? "yes" : "no";
+  if (now.basis.kind === "chat-bound" && item.basis.kind === "chat-bound") return now.basis.under === item.basis.under && now.basis.installation === item.basis.installation ? "yes" : "no";
+  return "yes";
+}
+
 /** What a reminder's item that does not stand now is answered: paused, until whoever set it confirms it again (RFC #257 §24.5). */
 export const PAUSED = "This reminder is not reading this repository any more for now: it was set to read it in one way (as anyone, under this chat's link, or with the setter's own authorisation), and that no longer holds as it was set, so nothing was read. Whoever set it is asked to confirm it again; do not read it another way.";
 /** A repository a reminder was not set to read. */

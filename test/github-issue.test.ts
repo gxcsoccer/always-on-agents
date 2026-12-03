@@ -8276,6 +8276,66 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(redacted.delivered).toBeUndefined();
     });
 
+    it("a reply to one notice that the model takes to mean another: the cues disagree, which is asked, and nothing is written", async () => {
+      const { group } = await member("oc_rem_conflict");
+      model.replies([sets("看两个", 86_400, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 和 ${VAULT}`);
+      moved(PRIVATE, 913);
+      moved(VAULT, 914);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" }), reads({ repo: VAULT, what: "search", query: "x" })], ...done("都没读"));
+      await fire(group.stub);
+      const asked = await pendingsOf(group.stub);
+      const of = (repo: string) => asked.find((each: any) => each.item.repo === repo);
+      model.replies([call("confirm_reminder", { notice: of(VAULT).id })], ...done("是哪一个？"));
+      await group.replies(idOf(of(PRIVATE)), "另一个可以");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      expect((await pendingsOf(group.stub)).every((each: any) => each.state === "asked")).toBe(true);
+    });
+
+    it("does not show what the setter can no longer read: a notice waiting to be sent goes without details once she has lost access", async () => {
+      const { ann, group } = await member("oc_rem_lost");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      moved(PRIVATE, 915);
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      // (Her authorisation given up meanwhile: she can no longer read it with it.)
+      await (await ann.grant()).drop();
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect(group.heard().some((each) => /915/.test(each))).toBe(false);
+      expect((await pendingsOf(group.stub))[0].state).toBe("redacted");
+    });
+
+    it("a reminder that fired once, its notice never getting there: asked again a few times apart, then ended and its place told, without details; what ran is not run again", async () => {
+      const { group } = await member("oc_rem_strand");
+      model.replies([sets("看一次", null, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`一分钟后看看 ${PRIVATE} 和 ${VAULT}`);
+      moved(VAULT, 916);
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" }), reads({ repo: VAULT, what: "search", query: "x" })], ...done("看了一个"));
+      await fire(group.stub);
+      const runsBefore = (await rowsOf(group.stub, "SELECT COUNT(*) AS n FROM runs"))[0].n;
+      for (let tries = 0; tries < 3; tries++) {
+        // (Each waits past its time to be delivered, and is given up; then, apart, asked again.)
+        await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%' AND json_extract(value, '$.state') = 'asked'", Date.now() - 3 * 86_400_000);
+        await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+        await rest(group.stub);
+        await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%' AND json_extract(value, '$.state') = 'undelivered'", Date.now() - 3 * 86_400_000);
+        await wake(group.stub);
+      }
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect((await rowsOf(group.stub, "SELECT status FROM timers"))[0].status).toBe("cancelled");
+      expect(group.heard().some((each) => each.includes("could not finish") || each.includes("没能完成"))).toBe(true);
+      expect(group.heard().some((each) => /916/.test(each))).toBe(false);
+      // (Nothing of it was run again.)
+      expect((await rowsOf(group.stub, "SELECT COUNT(*) AS n FROM runs"))[0].n).toBe(runsBefore);
+    });
+
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {
       const { group } = await member("oc_rem_off");
       model.replies([sets("看一次", null, [VAULT])], [say("")]);

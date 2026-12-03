@@ -144,7 +144,12 @@ export function answered(store: BrainStore, person: string, session: string, pla
   const here = placeOf(place);
   const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS);
   // A direct reply answers the notice it replies to, and nothing else: one that replies to anything else answers none.
-  if (reply.repliesTo) return open.find((each) => each.delivered!.subject === reply.repliesTo) ?? "none";
+  // (The model taking it to mean another notice than the one it replies to: the cues disagree, and which is asked.)
+  if (reply.repliesTo) {
+    const direct = open.find((each) => each.delivered!.subject === reply.repliesTo);
+    if (direct && reply.notice !== undefined && reply.notice !== direct.id) return "which";
+    return direct ?? "none";
+  }
   // Quoting none: only by when it was written, as the chat service says (not when it arrived), after the notice was delivered;
   // and, where the model says which notice it means, only that one (still open, theirs, here).
   if (reply.at === undefined) return "none";
@@ -210,6 +215,42 @@ export function sameItem(shown: ReminderGrant, now: ReminderGrant): boolean {
   if (shown.basis.kind === "personal" && now.basis.kind === "personal") return shown.basis.account === now.basis.account;
   if (shown.basis.kind === "chat-bound" && now.basis.kind === "chat-bound") return shown.basis.under === now.basis.under && shown.basis.installation === now.basis.installation;
   return true;
+}
+
+/** How often a reminder that fired once is asked again about an item whose notice never got there, and how far apart. */
+const STRANDED_TRIES = 3;
+const STRANDED_EVERY_MS = 10 * 60_000;
+
+/**
+ * A reminder that fired once and is over, with a paused item whose notice never got there (RFC #257 §24.5): no firing
+ * will come to ask again, so it is asked again here, a few times apart; then the reminder is ended, and its place told,
+ * without details, that it did not run and is to be set again. Nothing that already ran is run again. `asks`: what to
+ * ask again (the last notice's item, shown as it was); `ends`: the reminders to end.
+ */
+export function stranded(store: BrainStore, now = Date.now()): { asks: PendingConfirm[]; ends: { timer: string; session_id: string; place: string | null }[] } {
+  const asks: PendingConfirm[] = [];
+  const ends: { timer: string; session_id: string; place: string | null }[] = [];
+  const paused = store.rows<{ key: string }>("SELECT key FROM meta WHERE key >= ? AND key < ?", PAUSE, `${PAUSE}\uffff`).map((row) => row.key.slice(PAUSE.length));
+  for (const at of paused) {
+    const split = at.indexOf(":");
+    const [timer, repo] = [at.slice(0, split), at.slice(split + 1)];
+    const row = store.rows<{ status: string; every_s: number | null }>("SELECT status, every_s FROM timers WHERE id = ?", timer)[0];
+    if (!row || row.status !== "done" || row.every_s !== null || openFor(store, timer, repo, now)) continue;
+    const tried = pendings(store).filter((each) => each.timer === timer && each.item.repo === repo).sort((a, b) => a.at - b.at);
+    const last = tried.at(-1);
+    if (!last || last.state !== "undelivered") continue;
+    // (Every notice asked of it counts, whatever became of it since: as many as that, and it is ended.)
+    if (tried.length >= STRANDED_TRIES) {
+      if (!ends.some((each) => each.timer === timer)) ends.push({ timer, session_id: last.session_id, place: last.place });
+    } else if (now >= last.at + STRANDED_EVERY_MS) asks.push(last);
+  }
+  return { asks, ends };
+}
+
+/** When a stranded one is next to be looked at (see stranded). */
+export function strandedWake(store: BrainStore, now = Date.now()): number | null {
+  const { asks, ends } = stranded(store, now + STRANDED_EVERY_MS);
+  return asks.length + ends.length > 0 ? now + STRANDED_EVERY_MS : null;
 }
 
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */

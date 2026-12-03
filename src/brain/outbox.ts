@@ -83,6 +83,7 @@ const NOTICES = {
   repoReplaced: { en: "This reminder did not ask for reviews this time: the repository going by that name is no longer the one it was set for.", zh: "这次提醒没有请求 review：这个名字对应的仓库已经不是设置提醒时的那一个。" },
   timerNoAccess: { en: "This reminder did not ask for reviews this time: whoever set it may no longer ask for reviews in that repository.", zh: "这次提醒没有请求 review：设置人已经不能在那个仓库请求 review。" },
   timerReviewers: { en: "Asked {who} to review {url} with the GitHub authorisation of whoever set this reminder. To take it back, whoever set it can say \"撤销 {url}\".", zh: "已用设置人的 GitHub 授权在 {url} 请求 {who} review。要撤回，请设置人说“撤销 {url}”。" },
+  reminderNotRun: { en: "A reminder set here could not finish: part of it was waiting for whoever set it to confirm, and that could not reach them. It has ended; they can set it again if it is still wanted.", zh: "这里设置的一个定时提醒没能完成：其中一部分在等设置人确认，但确认通知一直没能送到。这个提醒已结束；如果还需要，设置人可以重新设置。" },
   reminderNeedsSetter: { en: "A reminder set here needs whoever set it to look at it again; the details are not shown here now. They can set it again where it can be shown.", zh: "这里设置的一个定时提醒需要设置人重新处理；现在不适合在这里显示细节。设置人可以在合适的地方重新设置它。" },
   timerOutOfScope: { en: "This reminder reads only the repositories confirmed when it was set, and what it was to read this time is not one of them.", zh: "这个提醒只读设置时确认过的仓库，这次要读的不在其中。" },
 } as const;
