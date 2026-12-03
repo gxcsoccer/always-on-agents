@@ -3,6 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import type { Env } from "../src/env";
+import worker from "../src/index";
 import { registry } from "../src/registry";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
@@ -234,4 +235,29 @@ it("reconnects and pages backwards across messages sharing the same timestamp wi
   expect(
     (await page("?after=" + cursor(newest.messages.at(-1)!))).messages.map((row) => row.id),
   ).toEqual(["p:" + late]);
+});
+
+it("serves the current shell on a bookmarked route even when the browser validates an earlier build", async () => {
+  const assets = {
+    fetch: async (request: Request) => {
+      expect(new URL(request.url).pathname).toBe("/");
+      expect(request.headers.has("if-none-match")).toBe(false);
+      return new Response(request.method === "HEAD" ? null : "current bundle", {
+        headers: { ETag: '"new"', "Cache-Control": "public,max-age=3600" },
+      });
+    },
+  };
+  for (const path of ["/", "/a/web-claim", "/account/agents"]) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = await worker.fetch(
+        new Request(origin + path, { method, headers: { "If-None-Match": '"old"' } }),
+        { ...env, ASSETS: assets } as unknown as Env,
+        {} as ExecutionContext,
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(response.headers.has("etag")).toBe(false);
+      expect(await response.text()).toBe(method === "HEAD" ? "" : "current bundle");
+    }
+  }
 });

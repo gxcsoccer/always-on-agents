@@ -24,7 +24,14 @@ export default {
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
       if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
-        return env.ASSETS.fetch(new Request(new URL("/", url), request));
+        // Each release names a different script. An old shell validator must not select a
+        // 304 for the new deep link, or the browser can request a bundle that was retired.
+        const asset = await env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));
+        const shell = new Response(asset.body, asset);
+        shell.headers.set("Cache-Control", "no-store");
+        shell.headers.delete("ETag");
+        shell.headers.delete("Last-Modified");
+        return shell;
       }
       if (path[0] !== "v1") return json({ error: "not found" }, 404);
 
