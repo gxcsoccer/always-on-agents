@@ -579,18 +579,113 @@ describe("GitHub's API over the proxy", () => {
     expect((await send("https://api.github.com/repos/acme/demo/issues", { method: "POST", body: "{}" })).status).toBe(403);
     expect((await send("https://api.github.com/repos/acme/demo/issues/1/comments", { method: "POST", body: "{}" })).status).toBe(403);
     expect((await send("https://api.github.com/graphql", { method: "POST", body: "{}" })).status).toBe(403);
+    // Said why, and what to do instead (RFC #257 §8.2): writes go back through the agent; GraphQL is read as REST.
+    const labels = await send("https://api.github.com/repos/acme/demo/issues/1/labels", { method: "POST", body: "{\"labels\":[\"bug\"]}" });
+    expect(labels.status).toBe(403);
+    expect(await labels.text()).toContain("say in your report exactly what should be written");
+    expect(await (await send("https://api.github.com/graphql", { method: "POST", body: "{\"query\":\"mutation { addComment(input: {}) { clientMutationId } }\"}" })).text()).toContain("say in your report");
     expect((await send("https://api.github.com/repos/acme/other/issues")).status).toBe(403);
     expect((await send("https://api.github.com/user")).status).toBe(403);
     expect((await send("https://api.github.com:8443/repos/acme/demo/issues")).status).toBe(403);
     expect((await send("http://api.github.com/repos/acme/demo/issues")).status).toBe(403);
     expect((await send("https://api.github.com/repos/acme/demo/compare/main...someone:topic")).status).toBe(403);
     expect(forwarded).toHaveLength(0);
-    expect(await recorded("observe")).toHaveLength(8);
+    expect(await recorded("observe")).toHaveLength(10);
     // A task with no repository reads none.
     const bare = await proxyFor({});
     expect((await bare.send(issues)).status).toBe(403);
     expect((await bare.send(search("bug"))).status).toBe(403);
     expect(forwarded).toHaveLength(0);
+  });
+
+  it("never counts a search made through GraphQL as having looked: only the REST search is evidence that something is not there", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo" });
+    // As gh issue list --search asks it: a GraphQL search, complete and empty as GitHub answers it.
+    const asked = { query: "query($q: String!) { search(query: $q, type: ISSUE, first: 30) { issueCount nodes { ... on Issue { number } } } }", variables: { q: "repo:acme/demo dup" } };
+    expect((await send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify(asked) })).status).toBe(200);
+    expect(await recorded("noteGithubRead")).toEqual([]);
+    // As gh 2.23.0's gh search prs --repo asks it (its own REST URL, with the type filter it adds): the REST search, counted, of what it asked.
+    answers.push(() => Response.json({ total_count: 1, incomplete_results: false, items: [{ number: 260, pull_request: {}, repository_url: "https://api.github.com/repos/acme/demo" }] }));
+    expect((await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo+type%3Apr")).status).toBe(200);
+    const sent = new URL(forwarded.at(-1)!.url);
+    expect(sent.searchParams.get("q")).toContain("type:pr");
+    expect((await recorded("noteGithubRead")).map((each: any) => each.kind)).toEqual(["search"]);
+  });
+
+  it("with a person's own authorisation, turns a search that names no kind away as no search, with how to ask it", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
+    const before = forwarded.length;
+    // As gh search issues --include-prs asks it: no kind named.
+    const both = await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo");
+    expect(both.status).toBe(400);
+    expect(await both.text()).toContain("search issues and pull requests separately");
+    expect(forwarded.length).toBe(before);
+    expect(await recorded("noteGithubRead")).toEqual([expect.objectContaining({ status: 400, rejected: true })]);
+    // Coarse: one plain kind and nothing that could mean another (Codex's examples, and a quoted value).
+    for (const q of ['dup type:"Issue report" repo:acme/demo', "dup is:issue OR is:pull-request repo:acme/demo", "dup is:issue NOT bug repo:acme/demo", "dup -is:pr repo:acme/demo", "dup is:issue type:pr repo:acme/demo"]) {
+      const refused = await send(`https://api.github.com/search/issues?${new URLSearchParams({ q })}`);
+      expect([q, refused.status]).toEqual([q, 400]);
+    }
+    expect(forwarded.length).toBe(before);
+    expect((await recorded("noteGithubRead")).every((each: any) => each.rejected === true && each.status === 400)).toBe(true);
+    // Each kind on its own goes through.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send("https://api.github.com/search/issues?page=1&per_page=30&q=dup+repo%3Aacme%2Fdemo+type%3Apr")).status).toBe(200);
+    expect(forwarded.length).toBe(before + 1);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue repo:acme/demo" })}`)).status).toBe(200);
+    // As real gh 2.23.0 sends a label with spaces: with gh's own type:issue, sent; the same label with --include-prs (no real kind), refused; a label saying OR is a label.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"uses is:pr filter" repo:acme/demo type:issue' })}`)).status).toBe(200);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"uses is:pr filter" repo:acme/demo' })}`)).status).toBe(400);
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"frontend OR backend" repo:acme/demo type:issue' })}`)).status).toBe(200);
+    // gh 2.23.0 with --state: a state is not a kind. Its real URLs (GH_DEBUG=api of the 2.23.0 release), issues and pull requests, open and closed.
+    for (const query of ["dup+repo%3Aacme%2Fdemo+state%3Aopen+type%3Aissue", "dup+repo%3Aacme%2Fdemo+state%3Aclosed+type%3Aissue", "dup+repo%3Aacme%2Fdemo+state%3Aopen+type%3Apr", "dup+repo%3Aacme%2Fdemo+state%3Aclosed+type%3Apr"]) {
+      answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+      expect([query, (await send(`https://api.github.com/search/issues?page=1&per_page=30&q=${query}`)).status]).toEqual([query, 200]);
+    }
+    for (const q of ["dup is:open is:issue repo:acme/demo", "dup is:merged is:pr repo:acme/demo", "dup state:open reason:completed is:issue repo:acme/demo"]) {
+      answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+      expect([q, (await send(`https://api.github.com/search/issues?${new URLSearchParams({ q })}`)).status]).toEqual([q, 200]);
+    }
+    // Still not: a state without a kind, or a negated state.
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:open repo:acme/demo" })}`)).status).toBe(400);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue -is:open repo:acme/demo" })}`)).status).toBe(400);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue -state:open repo:acme/demo" })}`)).status).toBe(400);
+    // A quoted value that reads like a kind is a value, not a second kind: one kind, sent.
+    answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue label:"is:pr" repo:acme/demo' })}`)).status).toBe(200);
+    // And a quoted type: value is turned away (it is a type: qualifier, whatever it says).
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue type:"pr" repo:acme/demo' })}`)).status).toBe(400);
+  });
+
+  it("lets one GraphQL query through, only under the task's own installation token (the user's decision of 2026-12-03)", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo" });
+    const query = { query: "query($n: Int!) { repository(owner: \"acme\", name: \"demo\") { issue(number: $n) { title } } }", variables: { n: 1 }, extra: "dropped" };
+    const answer = await send("https://api.github.com/graphql", { method: "POST", headers: { authorization: "token provided-by-worker", "content-type": "application/json" }, body: JSON.stringify(query) });
+    expect(answer.status).toBe(200);
+    const sent = forwarded.at(-1)!;
+    expect(sent.url).toBe("https://api.github.com/graphql");
+    expect(sent.headers.get("authorization")).toBe("Bearer test-read-token");
+    expect(JSON.parse(sent.body)).toEqual({ query: query.query, variables: { n: 1 } });
+    const before = forwarded.length;
+    // Never a mutation, never two operations, never what does not parse.
+    for (const document of ["mutation { addComment(input: {}) { clientMutationId } }", "query A { viewer { login } } query B { viewer { id } }", "query { viewer { login }"]) {
+      expect((await send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: document }) })).status).toBe(403);
+    }
+    expect((await send("https://api.github.com/graphql", { method: "POST", body: "not json" })).status).toBe(400);
+    expect(forwarded.length).toBe(before);
+    // With no installation token of its own (lent none, or a person's): nothing, and never as no one.
+    const none = await proxyFor({ repository: "acme/demo", unlent: true });
+    const refused = await none.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) });
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).toContain("REST API");
+    // Only to the one endpoint, as it is: nothing added to its address.
+    expect((await send("https://api.github.com/graphql?x=1", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
+    const personal = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
+    expect((await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
+    expect(forwarded.length).toBe(before);
   });
 
   it("lets nothing through once the task has ended, also when it ends while a credential is asked for", async () => {

@@ -102,6 +102,7 @@ const RULES: Rule[] = [
   rule("GET", "/repositories/(?<id>\\d+)(/.*)?", "/repositories/{id}/…", "repo.read", "read"),
   // Reads that are of no one repository (§4.1, discovery).
   rule("GET", "/search/(repositories|issues|code|commits)", "/search/{kind}", "search", "read"),
+  rule("HEAD", "/search/(repositories|issues|code|commits)", "/search/{kind}", "search", "read"),
   rule("GET", "/(user|user/repos|user/installations|installation/repositories)", "/user…", "discover", "read"),
   rule("GET", "/(orgs|users)/[^/]+/repos", "/{owner}/repos", "discover", "read"),
   rule("GET", "/orgs/[^/]+/teams/[^/]+(/.*)?", "/orgs/{org}/teams/{team}…", "team.read", "read"),
