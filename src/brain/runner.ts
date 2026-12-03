@@ -1191,7 +1191,7 @@ export class Runner {
       if (!reads && acts.length === 0) return undefined;
       // (One given only writes reads still what needs nobody's word to read here (anyone may, or this chat is linked to it),
       // to find what to write on: never in anyone's name, the names it reads by being none.)
-      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos : [], tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 ? { acts } : {}) } };
+      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos : [], ...(d.grants ? { grants: reads ? d.grants : [] } : {}), tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 ? { acts } : {}) } };
     }
     const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;
     return this.actingOn(this.#b.requests.basis(runId), resumed?.recent, resumed?.anchors);

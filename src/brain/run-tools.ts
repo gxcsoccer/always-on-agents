@@ -13,13 +13,13 @@ import { type Anchor, type Bound, type Judgement, type ProposalItem, bindWrites,
 import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
-import { readingIdentity } from "../connectors/github-read";
+import { readingIdentity, reminderGrant } from "../connectors/github-read";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
-import type { WriteTuple } from "../connectors/types";
+import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
 import type { Worker } from "../workers";
@@ -184,10 +184,10 @@ export class RunTools {
    * those tools, where it was set, and the identifiers of the revisions of the messages it was made from. Nothing where
    * the run acts for nobody that way, or nothing is named.
    */
-  #delegation(run: RunRow, at: number, names: string[], anchors: Anchor[], writes: (WriteTuple & { marks: Mark[] })[] = []): Delegation | undefined {
+  #delegation(run: RunRow, at: number, names: string[], anchors: Anchor[], writes: (WriteTuple & { marks: Mark[] })[] = [], grants: ReminderGrant[] = []): Delegation | undefined {
     const acting = this.#b.actingFor(run.id);
-    // (Made where it reads something in their name, or writes something (RFC #243): either alone is enough.)
-    if (!acting || acting.delegated || (names.length === 0 && writes.length === 0)) return undefined;
+    // (Made where it reads something, item by item (RFC #257 §24.5), or writes something (RFC #243): either alone is enough.)
+    if (!acting || acting.delegated || (names.length === 0 && writes.length === 0 && grants.length === 0)) return undefined;
     // (One that reads nothing is given nothing to read with, and rests on nothing of reading: only its writes (RFC #243).)
     // (The tools of theirs that read, as they were offered them, kept whatever it reads: one given only writes reads with
     // them only what needs nobody's word (RFC #243). Whether it reads in their name goes by the repositories given alone.)
@@ -204,7 +204,7 @@ export class RunTools {
     });
     const made: Mark[] = [];
     // (What an anchor was taken on, at the revision it was taken on, first: a later word of the same message is checked against it.)
-    for (const mark of names.length === 0 ? [] : [...anchors.flatMap((each) => each.marks), ...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied]) {
+    for (const mark of names.length === 0 && grants.length === 0 ? [] : [...anchors.flatMap((each) => each.marks), ...basis.map(markOf).filter((each): each is Mark => each !== undefined), ...replied]) {
       if (made.some((each) => each.subject === mark.subject)) continue;
       const known = this.#s.rows<{ revision: number; deleted: number; holder: string }>("SELECT revision, deleted, holder FROM revisions WHERE subject = ?", mark.subject)[0];
       if (known?.deleted) return undefined;
@@ -228,6 +228,8 @@ export class RunTools {
       actions: ["read", "say"],
       made_from: made,
       ...(writes.length > 0 ? { writes } : {}),
+      // (Each item as it was bound, by the person this run acts for, where it was set.)
+      grants: grants.map((each) => ({ ...each, setter: acting.person, place })),
       created_at: at,
     };
   }
@@ -237,11 +239,22 @@ export class RunTools {
    * each written out in what they said this time or in the message they replied to; or one they wrote out here lately
    * that the judgement made apart is sure they mean. The rest are not confirmed, and the reminder is not set.
    */
-  async #readsOf(run: RunRow, reads: string[], historyFor: (acting: Acting, repo: string) => Promise<Anchor | "later" | undefined>): Promise<{ names: string[]; anchors: Anchor[]; unconfirmed: string[]; later?: true }> {
+  async #readsOf(run: RunRow, reads: string[], historyFor: (acting: Acting, repo: string) => Promise<Anchor | "later" | undefined>): Promise<{ names: string[]; grants: ReminderGrant[]; anchors: Anchor[]; unconfirmed: string[]; later?: true }> {
     const acting = this.#b.actingFor(run.id);
     const names: string[] = [];
     const anchors: Anchor[] = [];
     const unconfirmed: string[] = [];
+    // (Each one it may read, bound to the one identity it is read with, as it would be read here now (RFC #257 §24.5).)
+    const grants: ReminderGrant[] = [];
+    const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
+    const grantOf = async (repo: string, identity: Awaited<ReturnType<typeof readingIdentity>>): Promise<boolean> => {
+      if (!acting || acting.delegated) return false;
+      const made = await reminderGrant(this.#b.env, this.#s.scope(), acting.origin, acting.person, place, repo, identity).catch(() => "later" as const);
+      if (made === "later") return (later = true), false;
+      if (made === "no") return unconfirmed.push(repo), false;
+      grants.push(made);
+      return true;
+    };
     let later = false;
     const said = acting && !acting.delegated ? [...acting.said.map((each) => each.text), ...this.#pointed(this.#b.requests.basis(run.id)).map((each) => each.text)] : [];
     for (const repo of reads) {
@@ -256,21 +269,41 @@ export class RunTools {
         later = true;
         continue;
       }
-      if (identity.kind === "public" || identity.kind === "chat-bound") continue;
+      if (identity.kind === "public" || identity.kind === "chat-bound") {
+        await grantOf(repo, identity);
+        continue;
+      }
       if (identity.kind === "chat-elsewhere") {
         unconfirmed.push(repo);
         continue;
       }
       if (acting && !acting.delegated && said.some((text) => reposIn(text).includes(repo))) {
-        names.push(repo);
+        if (await grantOf(repo, identity)) names.push(repo);
         continue;
       }
       const anchor = acting && !acting.delegated ? await historyFor(acting, repo) : undefined;
       if (anchor === "later") later = true;
-      else if (anchor) (names.push(repo), anchors.push(anchor));
-      else unconfirmed.push(repo);
+      else if (anchor) {
+        if (await grantOf(repo, identity)) (names.push(repo), anchors.push(anchor));
+      } else unconfirmed.push(repo);
     }
-    return { names, anchors, unconfirmed, ...(later ? { later: true as const } : {}) };
+    return { names, grants, anchors, unconfirmed, ...(later ? { later: true as const } : {}) };
+  }
+
+  /** The repositories a timer writes on, to be read to find what to write (RFC #257 §24.5): those anyone may read, or this chat is linked to, bound as items. */
+  async #writeReads(run: RunRow, writes: WriteTuple[], have: ReminderGrant[]): Promise<ReminderGrant[]> {
+    const acting = this.#b.actingFor(run.id);
+    if (!acting || acting.delegated) return [];
+    const place = this.#s.rows<{ target: string | null }>("SELECT target FROM run_place WHERE run_id = ?", run.id)[0]?.target ?? null;
+    const out: ReminderGrant[] = [];
+    for (const repo of [...new Set(writes.map((each) => each.repo.toLowerCase()))]) {
+      if (have.some((each) => each.repo === repo) || out.some((each) => each.repo === repo)) continue;
+      const identity = await readingIdentity(this.#b.env, this.#s.scope(), repo).catch(() => ({ kind: "undetermined" as const, step: "repository" }));
+      if (identity.kind !== "public" && identity.kind !== "chat-bound") continue;
+      const made = await reminderGrant(this.#b.env, this.#s.scope(), acting.origin, acting.person, place, repo, identity).catch(() => "later" as const);
+      if (typeof made === "object") out.push(made);
+    }
+    return out;
   }
 
   /** The authorisation of whoever set a timer lapsed: said where the timer was set, once for that timer (see delegation.ts). */
@@ -559,7 +592,7 @@ export class RunTools {
     // A timer set, with what it was settled it reads (see setTimer). What it reads, the timer, where it was set and the
     // word of it said there go in one step: a reminder that was to read something is set reading it, or not set at all.
     // A replayed call finds the one it set and sets nothing new.
-    const setIt = (id: string, fresh: boolean, settled: { names: string[]; anchors: Anchor[]; unconfirmed: string[]; later?: true; writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
+    const setIt = (id: string, fresh: boolean, settled: { names: string[]; grants?: ReminderGrant[]; anchors: Anchor[]; unconfirmed: string[]; later?: true; writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
       const acting = this.#b.actingFor(run.id);
       // What it was to do in their name (RFC #243 §4.1): where that cannot be, nothing is set, and the model is told why.
       if (settled.writesLater) return { ok: false, set: false, note: "Nothing was set: what it is to do in their name could not be confirmed just now. Try again in a little while." };
@@ -573,8 +606,9 @@ export class RunTools {
         // What it is given to do in the name of the one person this run acts for, by their own words (not a timer's own
         // run: what such a run sets acts for nobody): see delegation.ts. Only what it was set to read.
         const writes = settled.writes ?? [];
-        const made = settled.names.length > 0 || writes.length > 0 ? this.#delegation(run, Date.now(), settled.names, settled.anchors, writes) : undefined;
-        if ((settled.names.length > 0 || writes.length > 0) && !made) return { ok: false, set: false, note: "Nothing was set: what it would read or do rests on a message that was taken back or changed just now, or nothing can be done in their name from here. Ask them to say it again." };
+        const grants = settled.grants ?? [];
+        const made = settled.names.length > 0 || writes.length > 0 || grants.length > 0 ? this.#delegation(run, Date.now(), settled.names, settled.anchors, writes, grants) : undefined;
+        if ((settled.names.length > 0 || writes.length > 0 || grants.length > 0) && !made) return { ok: false, set: false, note: "Nothing was set: what it would read or do rests on a message that was taken back or changed just now, or nothing can be done in their name from here. Ask them to say it again." };
         this.#s.transaction(() => {
           // (Set meanwhile by the same call made again: that one stands, and nothing more is set.)
           if (this.#s.rows("SELECT 1 FROM timers WHERE id = ?", id).length > 0) return;
@@ -822,7 +856,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -1125,7 +1159,12 @@ export class RunTools {
         // person's to read is not left to be found out when it fires; the reminder is not set, and they are asked now.
         // (One that reads none, or a replayed call, is set at once, as ever.)
         if (fresh && (reads.length > 0 || acts.length > 0))
-          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads, historyFor) : { names: [], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts, { call: callId, note, repeats: repeat !== null }) : {}]).then(([settled, writes]) => setIt(id, fresh, { ...settled, ...writes }, delaySeconds, note, repeat, stopAfterReminding));
+          return Promise.all([reads.length > 0 ? this.#readsOf(run, reads, historyFor) : { names: [], grants: [] as ReminderGrant[], anchors: [], unconfirmed: [] }, acts.length > 0 ? writesForTimer(acts, { call: callId, note, repeats: repeat !== null }) : {}]).then(async ([settled, writes]) => {
+            // (What it writes on, it reads to find what to write: as anyone, or under this chat's link, where that is how
+            // it would be read; never in the setter's name for that alone. Each bound as any other item.)
+            const extra = await this.#writeReads(run, (writes as { writes?: WriteTuple[] }).writes ?? [], settled.grants ?? []);
+            return setIt(id, fresh, { ...settled, ...writes, grants: [...(settled.grants ?? []), ...extra] }, delaySeconds, note, repeat, stopAfterReminding);
+          });
         return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
       },
       listTimers: () => ({

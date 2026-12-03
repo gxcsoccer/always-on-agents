@@ -1953,8 +1953,10 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** Pull request facts read as this person (see github-read.ts). */
-  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async readPullFacts(repo: string, repoId: number, asked: { what: "ci" | "reviewers"; number: number }, expect?: { account: number }): Promise<{ facts: Record<string, unknown> | { error: string }; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const sees = await this.sees(repo, repoId);
+    // (Where it is read for a reminder, by the one account it was set with: another account's is never used for it.)
+    if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
@@ -2746,8 +2748,9 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number }): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const sees = await this.sees(repo, repoId);
+    if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";

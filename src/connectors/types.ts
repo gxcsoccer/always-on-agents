@@ -284,6 +284,20 @@ export function isWaiting(result: unknown): result is Waiting {
  * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
  * model chooses), and at most how many at a time on one pull request.
  */
+/**
+ * What a timer may read one repository with, bound when it was set (or confirmed) (RFC #257 §24.5): the repository by
+ * name and number, and the one identity it is read with, never another.
+ * - anonymous: a public repository, read as anyone;
+ * - chat-bound: under the chat's link to it, of that version and installation;
+ * - personal: with the setter's own authorisation, as it was proved able to read it (account, generation, mark: the
+ *   account is what is compared, by the user's decision; the rest is kept for the record).
+ */
+export type GrantBasis =
+  | { kind: "anonymous" }
+  | { kind: "chat-bound"; under: string; installation: string }
+  | { kind: "personal"; account: number; generation: number; mark: string };
+export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string } };
+
 export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
 
 export interface ConnectorTool {
@@ -414,6 +428,8 @@ export interface ToolContext {
    */
   delegated?: {
     names: string[];
+    /** What it may read, item by item, each with its own identity (RFC #257 §24.5); none: one set before these were kept. */
+    grants?: ReminderGrant[];
     timer: string;
     /** Whether what it reads in the person's name by still stands (its reading's basis; or, reading by none, its writing's). */
     stands: () => boolean;

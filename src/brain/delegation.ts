@@ -11,7 +11,7 @@ import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
-import type { WriteTuple } from "../connectors/types";
+import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
 export type Mark = { subject: string; revision: number; holder: string };
@@ -33,6 +33,8 @@ export interface Delegation {
    * it rests on. Stands apart from the reading: either may lapse alone.
    */
   writes?: (WriteTuple & { marks: Mark[] })[];
+  /** What it may read, item by item, each bound to its own identity (RFC #257 §24.5). None: one set before these were kept. */
+  grants?: ReminderGrant[];
   created_at: number;
 }
 
@@ -72,7 +74,7 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
 /** Whether a timer was given anything to read at all (RFC #243): one given only writes is not one that reads, whatever stands. */
 export function readsGiven(d: Delegation): boolean {
   // (By the repositories given to read alone: a tool to read with, and nothing to read, reads nothing.)
-  return d.repos.length > 0;
+  return d.repos.length > 0 || (d.grants ?? []).length > 0;
 }
 
 /** Whether the timer itself stands, apart from what it reads or writes (RFC #243): it is the one set then, and not called off. */

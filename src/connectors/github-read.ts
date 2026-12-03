@@ -20,7 +20,7 @@ import { searchOf } from "./github-search";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
 import { type GithubGrant, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
-import type { ConnectorTool, ToolContext } from "./types";
+import type { ConnectorTool, GrantBasis, ReminderGrant, ToolContext } from "./types";
 
 const API = "https://api.github.com";
 const LATER = "GitHub could not be asked just now; nothing was read. The person can ask again in a little while";
@@ -44,7 +44,7 @@ const ok = (status: number) => status >= 200 && status < 300;
 const ENDED = Symbol("ended");
 /** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
 const OUTCOMES = new RegExp(
-  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised|name moved|withdrawn)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|identity|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
+  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised|name moved|withdrawn|paused|not granted)|later: (?:repository|chat app|public probe|public read|chat link|installation token|installation read|chat|authorisation|identity|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
 );
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
@@ -289,6 +289,35 @@ export async function readingIdentity(env: Env, scope: Scope, repo: string): Pro
   return { kind: "personal", repository };
 }
 
+/**
+ * What a timer set now may read one repository with (RFC #257 §24.5), from how it would be read here now (`identity`):
+ * the repository by its number, and the one identity it is to be read with. Anyone's (public): by the number found.
+ * Under this chat's link: that link's version and its installation (none known: nothing granted). The setter's own:
+ * proved able to read it, now, with their authorisation (sees), and that authorisation's account, generation and
+ * mark. "later": not to be found out just now; "no": not to be granted.
+ */
+export async function reminderGrant(env: Env, scope: Scope, origin: Record<string, string>, setter: string, place: string | null, repo: string, identity: ReadingIdentity): Promise<ReminderGrant | "later" | "no"> {
+  const item = (repoId: number, basis: GrantBasis): ReminderGrant => ({ repo: repo.toLowerCase(), repo_id: repoId, basis, setter, place, actions: ["read"] });
+  if (identity.kind === "undetermined") return "later";
+  if (identity.kind === "public") {
+    const id = typeof identity.repository === "object" ? identity.repository.id : identity.id;
+    return id === undefined ? "later" : item(id, { kind: "anonymous" });
+  }
+  if (identity.kind === "chat-bound") {
+    if (!identity.repository.installation) return "no";
+    return item(identity.repository.id, { kind: "chat-bound", under: identity.link.under, installation: identity.repository.installation });
+  }
+  if (identity.kind !== "personal" || identity.repository === "not_connected") return "no";
+  const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
+  if (app === "unreachable") return "later";
+  if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return "no";
+  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: setter }));
+  const sees = await grant.sees(repo, identity.repository.id).catch(() => "unreachable" as const);
+  if (sees === "later" || sees === "unreachable") return "later";
+  if (typeof sees !== "object") return "no";
+  return item(identity.repository.id, { kind: "personal", account: sees.account, generation: sees.generation, mark: sees.mark });
+}
+
 // A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
 // token once, and only if a failed check points to a job. Missing access keeps the check visible.
 function installationJobs(env: Env, tenant: string, repo: string): Get {
@@ -316,6 +345,10 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const delegationOver = () => context.delegated !== undefined && !context.delegated.stands();
   // (What needs nobody's word to read here, anyone's or the chat's: by the reminder still standing to do anything.)
   const reminderOver = () => context.delegated !== undefined && !(context.delegated.live ?? context.delegated.stands)();
+
+  // By what a timer was given to do (RFC #257 §24.5): item by item, each only with the identity it was bound to, and
+  // nothing else first (no reading as anyone, or under the chat's link, ahead of it).
+  if (context.delegated) return readForReminder(context, repo, asked, paths, reminderOver);
 
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const identity = await readingIdentity(env, scope, repo);
@@ -379,7 +412,6 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const repository = identity.kind === "personal" ? identity.repository : "not_connected";
   // (By what a timer was given to do in someone's name: their own authorisation only for what was confirmed in setting it
   // (RFC #236). What anyone may read, or what this chat is linked to, is read as above, within the place it was set.)
-  if (context.delegated && !context.delegated.names.includes(repo)) return { error: "This reminder reads, with the authorisation of whoever set it, only the repositories confirmed when it was set, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it.", [ENDED]: "unreadable: not named", scope: "outside" };
   if (scope.kind !== "user" && scope.kind !== "chat") return refuse("place");
   if (!setUp(env) || !redirectUri(env)) return refuse("not set up");
   const app = await registry(env).feishuApp(origin.app_id ?? "");
@@ -456,12 +488,94 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (context.delegated) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
     return { ...refuse(done), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
   }
-  if (done === "no_access" || done === "unauthorised") return refuse(done);
-  // (Under a delegation: the person's own authorisation used, and well. A lapse after this is said again.)
-  context.delegated?.used?.();
+  if (done === "no_access" || done === "unauthorised" || done === "other_account") return refuse(done === "other_account" ? "unauthorised" : done);
   // Tied to what it was read under: said only while that still stands (the same giving, the same repository as the
   // organisation's, and where several people talk, a chat of the organisation's own with them still in it).
   context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: readCondition(name, repo, repository.id, done.account, done.mark), generation: done.generation });
+  return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
+}
+
+/** What a reminder's item that does not stand now is answered: paused, until whoever set it confirms it again (RFC #257 §24.5). */
+export const PAUSED = "This reminder is not reading this repository any more for now: it was set to read it in one way (as anyone, under this chat's link, or with the setter's own authorisation), and that no longer holds as it was set, so nothing was read. Whoever set it is asked to confirm it again; do not read it another way.";
+/** A repository a reminder was not set to read. */
+export const NOT_GRANTED = "This reminder reads only the repositories confirmed when it was set, each in the one way it was set with, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it, and do not read it another way.";
+
+/**
+ * A reminder's reading of one repository (RFC #257 §24.5): only one of the items it was given, and only with that
+ * item's own identity, checked now against how it was bound. One set before items were kept (no list) is paused as a
+ * whole for each repository, to be confirmed. What cannot be found out just now is skipped this time (never asked to be
+ * confirmed again for that); what no longer holds as bound is paused.
+ */
+async function readForReminder(context: ToolContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean): Promise<unknown> {
+  const { env, scope, origin } = context;
+  const paused = (why: string, item?: ReminderGrant) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why }, [ENDED]: `unreadable: paused` });
+  const grants = context.delegated!.grants;
+  if (grants === undefined) return paused("set before its items were kept");
+  const item = grants.find((each) => each.repo === repo);
+  // (Said once where it was set, by the system: see the timer's "outside" notice.)
+  if (!item) return { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
+  if (reminderOver()) return refuse("delegation over");
+  const pullFacts = asked.what === "ci" ? ciFacts : reviewerFacts;
+  const identity = await readingIdentity(env, scope, repo);
+  if (identity.kind === "undetermined") return later(identity.step);
+  const idNow = typeof identity.repository === "object" ? identity.repository.id : identity.kind === "public" ? identity.id : undefined;
+  if (idNow === undefined) return later("repository");
+  // (The name meaning another repository than the one bound: paused; never read as the other one.)
+  if (idNow !== item.repo_id) return paused("name moved", item);
+  const place: Place = { kind: "unattended" };
+  const basis = item.basis;
+  if (basis.kind === "anonymous") {
+    if (identity.kind !== "public") return paused("no longer public", item);
+    if (asked.what === "reviewers" || asked.what === "ci") {
+      const facts = await pullFacts(getWith(undefined), repo, asked.number);
+      return facts === "unreachable" ? later("public read") : bounded(facts);
+    }
+    const answers = await readWith(undefined, paths, { credential: "anonymous", context: { place, facts: { visibility: "public" }, repo } });
+    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
+  }
+  if (basis.kind === "chat-bound") {
+    if (identity.kind !== "chat-bound") return identity.kind === "public" || identity.kind === "personal" || identity.kind === "chat-elsewhere" ? paused("chat link gone", item) : later("chat link");
+    if (identity.link.under !== basis.under || identity.repository.installation !== basis.installation) return paused("chat link changed", item);
+    const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read").catch(() => "unreachable" as const);
+    if (token === "unreachable" || !token) return later("installation token");
+    if (asked.what === "reviewers" || asked.what === "ci") {
+      const get = getWith(token.token);
+      const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo)) : await reviewerFacts(get, repo, asked.number);
+      if (facts === "unreachable") return later("installation read");
+      context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: basis.under }), generation: 0 });
+      return bounded(facts);
+    }
+    const answers = await readWith(token.token, paths, { credential: "installation", context: { place, facts: { visibility: "private" }, repo } });
+    if (answers === "unreachable") return later("installation read");
+    context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: basis.under }), generation: 0 });
+    return bounded(shaped(repo, asked, answers, "installation"));
+  }
+  // With the setter's own authorisation: the one account it was set with (a new authorisation of the same account
+  // serves, by the user's decision; another account never), where they still are (a chat of the organisation's own,
+  // with them still in it).
+  if (scope.kind !== "user" && scope.kind !== "chat") return refuse("place");
+  if (!setUp(env)) return refuse("not set up");
+  const app = await registry(env).feishuApp(origin.app_id ?? "").catch(() => "unreachable" as const);
+  if (app === "unreachable") return later("chat app");
+  if (!app || app.tenant !== scope.tenant || !origin.tenant_key) return refuse("chat app");
+  if (scope.kind === "chat") {
+    const now = await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key);
+    if (now === "unknown") return later("chat");
+    if (now !== "yes") return refuse("place");
+  }
+  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person }));
+  const standing = await grant.standing().catch(() => undefined);
+  if (!standing || standing.authorised === "later") return later("authorisation");
+  // (No authorisation now: skipped, and the lapse said once, as ever. Not paused: nothing to confirm.)
+  if (standing.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+  const done = (await (asked.what === "reviewers" || asked.what === "ci" ? grant.readPullFacts(repo, item.repo_id, asked, { account: basis.account }) : grant.read(repo, item.repo_id, asked, { account: basis.account })).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
+  if (done === "later" || done === "unreachable") return later(`grant ${done}`);
+  if (done === "other_account") return paused("another account", item);
+  if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
+  if (done === "no_access" || done === "unauthorised") return paused(done === "no_access" ? "cannot read it now" : "authorisation refused", item);
+  context.delegated?.used?.();
+  const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
+  context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: readCondition(name, repo, item.repo_id, done.account, done.mark), generation: done.generation });
   return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
 }
 

@@ -7082,7 +7082,8 @@ describe("CI reads through github_read", () => {
     const ann = someone();
     world.repos.get(PRIVATE)!.members = [ann.account];
     await authorised(ann);
-    const ctx = { ...context(ann), delegated: { names: [PRIVATE], timer: "tmr_ci", stands: () => true, used: vi.fn() } };
+    // (A reminder's item, bound to her own authorisation as it was set (RFC #257 §24.5).)
+    const ctx = { ...context(ann), delegated: { names: [PRIVATE], grants: [{ repo: PRIVATE, repo_id: 102, basis: { kind: "personal", account: ann.account, generation: 1, mark: "set" }, setter: ann.openId, place: null, actions: ["read"] }], timer: "tmr_ci", stands: () => true, used: vi.fn() } };
     const { reads } = githubCI({ refusedAt });
     const result = await githubRead.run(ctx, args);
     if (refusedAt) {
@@ -7977,14 +7978,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await start("probe_no")).toMatchObject({ state: "refused" });
   });
 
-  it("reads, in a timer's run, with her authorisation nothing outside what she named; what anyone may read, or the chat is linked to, is read within the place as ever (RFC #236 §5, revising Codex's review of faf9f2d, 2)", async () => {
+  it("reads, in a timer's run, nothing outside what it was set to read: not even what anyone may read, or the chat is linked to; each one set to be read is read in the one way it was set with (RFC #257 §24.5, revising RFC #236 §5)", async () => {
     const { group } = await member("oc_timer_bounds");
     await registry().linkChatRepo(TENANT, "oc_timer_bounds", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
     reported(PUBLIC, 3, "公开的");
     model.replies([sets()], [say("")]);
     await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+    // Not set to read them: nothing read, however they would be read.
     for (const repo of [PUBLIC, VAULT]) {
       model.replies([reads({ repo, what: "search", query: "的" })], ...done("不行"));
+      await fire(group.stub);
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("only the repositories confirmed when it was set");
+    }
+    // Set to read them too: each read, as anyone and under the chat's link, as it was set.
+    model.replies([sets("也看看这两个", 86_400, [PUBLIC, VAULT])], [say("")]);
+    await group.says(`也帮我盯着 ${PUBLIC} 和 ${VAULT}`);
+    const items = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0].delegation).grants;
+    expect(items.map((each: any) => [each.repo, each.basis.kind])).toEqual([[PUBLIC.toLowerCase(), "anonymous"], [VAULT.toLowerCase(), "chat-bound"]]);
+    await rowsOf(group.stub, "UPDATE timers SET status = 'cancelled' WHERE id <> (SELECT id FROM timers ORDER BY created_at DESC LIMIT 1)");
+    for (const repo of [PUBLIC, VAULT]) {
+      model.replies([reads({ repo, what: "search", query: "的" })], ...done("好"));
       await fire(group.stub);
       expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
     }
@@ -9714,9 +9727,9 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(stub);
     expect(offered(modelCalls[before])).toContain("github_request_reviewers");
-    // (What needs nobody's word is still read, by its writing standing: its reading lapsed is not this.)
-    expect(toolOutputs(modelCalls[before + 1])[0]).toMatchObject({ repo: PUBLIC });
-    // (Reading on, it may: only what needs nobody's word; nothing of hers, its reading having lapsed.)
+    // (Its reading lapsed: nothing is read, not even what anyone may read, which it was never set to read (RFC #257 §24.5).)
+    expect(String(toolOutputs(modelCalls[before + 1])[0].error)).toContain("only the repositories confirmed");
+    // (Its writing, resting on her own words, still stands.)
     expect(posts()).toHaveLength(1);
     // What the run says of it goes out by what it was done by (its writing), not by the reading that lapsed.
     expect(toolOutputs(modelCalls[before + 1])[1]).toMatchObject({ done: true, asked: ["bob"] });
@@ -10192,7 +10205,8 @@ describe("the shadow log at github_read's real call sites (RFC #257 step 1, Code
     const ann = someone();
     const ctx = { env: env as any, scope: { tenant: TENANT, kind: "chat" as const, id: chat }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG },
       said: [{ text: PRIVATE, data: {} }], recent: [], callId: `shadow-${chat}`, identified: vi.fn(), outcome: vi.fn(),
-      ...(delegated ? { delegated: { names: [PRIVATE], stands: () => true, live: () => true } } : {}) };
+      // (A reminder's item, bound to the chat's link as it was set (RFC #257 §24.5).)
+      ...(delegated ? { delegated: { names: [PRIVATE], grants: [{ repo: PRIVATE, repo_id: 102, basis: { kind: "chat-bound", under: `link:${(await registry().chatRepos(TENANT, chat)).find((each: any) => each.repo === PRIVATE)!.version}`, installation }, setter: ann.openId, place: null, actions: ["read"] }], stands: () => true, live: () => true } } : {}) };
     const log = vi.spyOn(console, "log");
     try {
       await githubRead.run(ctx as any, { repo: PRIVATE, ...what });

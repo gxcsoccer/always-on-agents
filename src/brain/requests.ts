@@ -4,6 +4,7 @@
  * from outside the Brain.
  */
 import { type ApprovalQuestion, type CodeReview, type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
+import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
 import { type Target, isPrivateSession } from "../events";
 import type { Item } from "../model/openai";
@@ -147,7 +148,7 @@ export type Acting = {
   /** For a request carried on, or what follows a task: the repositories it was found to rest on, as found then (RFC #236). */
   anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[];
   /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
-  delegated?: { timer: string; made: number; names: string[]; tools: string[]; /** The writes it may still make (RFC #243), by action. */ acts?: string[] };
+  delegated?: { timer: string; made: number; names: string[]; /** Item by item (RFC #257 §24.5); none: set before these were kept. */ grants?: ReminderGrant[]; tools: string[]; /** The writes it may still make (RFC #243), by action. */ acts?: string[] };
 };
 
 /** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
