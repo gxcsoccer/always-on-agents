@@ -1566,6 +1566,14 @@ export class Runner {
           // carry it out, so that nothing of it has to be read again or typed out anew.
           // (Only for this run's own message, replying directly to it: an older turn, or a reply only to where a thread
           // began, keeps the placeholder.)
+          // A kept answer of ours (it rested on a private read), replied to directly by this very run, unedited since: the
+          // repositories it named, and nothing else of it, so that they can be meant by it (design §2 R7.1).
+          if (acting && row.run_id === runId && directNow.length > 0) {
+            const raw = this.#s.rows<{ text: string | null; restricted: number | null; receipt_subject: string | null }>("SELECT text, restricted, receipt_subject FROM said WHERE outbox_id = ?", each.outbox_id)[0];
+            const edited = raw?.receipt_subject ? this.#s.rows("SELECT 1 FROM revisions WHERE subject = ? AND (revision > 0 OR deleted = 1)", raw.receipt_subject).length > 0 : true;
+            const named = raw && raw.restricted !== null && raw.restricted !== 0 && raw.receipt_subject && directNow.includes(raw.receipt_subject) && !edited ? [...new Set(reposIn(raw.text ?? ""))] : [];
+            if (named.length > 0) entries.push({ item: { role: "user", content: `[System: that message of yours named these repositories: ${named.join(", ")}. Its other words are not shown; where they mean one of these by it, it is named.]` }, starts: false });
+          }
           const items = acting && row.run_id === runId && directNow.length > 0 ? this.#s.rows<{ id: string; repo: string; number: number; users: string; teams: string; condition: string }>(`SELECT id, repo, number, users, teams, condition FROM proposals WHERE outbox_id = ? AND person = ? AND said_subject IN (${directNow.map(() => "?").join(",")}) ORDER BY seq`, each.outbox_id, acting.person, ...directNow) : [];
           if (items.length > 0) {
             const list = items.map((item, n) => `${n + 1}. ${item.repo} #${item.number}: ${[...(JSON.parse(item.users) as string[]), ...(JSON.parse(item.teams) as string[]).map((team) => `@${team}`)].join(", ")}${item.condition === "no_reviewer" ? " (only if it has no reviewer yet)" : ""}`).join("\n");

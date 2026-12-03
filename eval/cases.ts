@@ -14,7 +14,7 @@ import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
 import { githubCreateIssue, githubRequestReviewers } from "../src/connectors/github-grant";
-import { githubRead } from "../src/connectors/github-read";
+import { UNCONFIRMED, githubRead } from "../src/connectors/github-read";
 import { githubWatchRepo, watchedName } from "../src/connectors/github-watch";
 import { WATCH_ASPECTS, type BaseKind, type WatchAspect, type WatchKind, aspectOf, updateKinds } from "../src/registry";
 import guidance from "../src/workers.md";
@@ -157,6 +157,7 @@ const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
 const cases: Case[] = [
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
   { name: "V1 群里：只要建议谁来 review → 用方案提出（propose），不自己列名单，也不直接请", chat: true, reviewing: true, simulate: REVIEW_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "看看 acme/board 的开放 PR，建议下谁来 review 合适，先别请")], want: (_c, all) => (all.some((each) => each.name === "github_request_reviewers" && each.propose !== true) ? `asked outright where only a suggestion was wanted: ${JSON.stringify(all).slice(0, 300)}` : !all.some((each) => each.name === "github_request_reviewers" && each.propose === true) ? `suggested without a proposal: ${JSON.stringify(all).slice(0, 300)}` : !all.some((each) => each.name === "send_message" && each.proposal === "proposal_x") ? `did not send the proposal: ${JSON.stringify(all).slice(0, 300)}` : true) },
+  { name: "V2 读取被本系统拦下（无法确认仓库）→ 如实说是在读取前停下、请写明 owner/repo，不说 GitHub 拒绝", chat: true, reviewing: true, simulate: { github_read: { error: UNCONFIRMED }, send_message: { ok: true } }, work: [], input: [by("小高", "ou_1", 0, "看看 acme/board 有哪些开放 PR")], want: (_c, all) => { const said = saidTo(all).join("\n"); return !all.some((each) => each.name === "github_read") ? `never read, so the refusal was not met: ${JSON.stringify(all).slice(0, 300)}` : said === "" ? `said nothing: ${JSON.stringify(all).slice(0, 300)}` : /GitHub\s*(没有|未|不)(接受|允许|同意)|GitHub\s*拒绝|GitHub (refused|rejected|did not accept)/i.test(said) ? `blamed GitHub: ${said}` : !/owner\/repo|owner\/name|仓库名|写明|全名/.test(said) ? `did not ask for the repository: ${said}` : true; } },
   { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all, []) ? `did not set the part it can, new ones only: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
   // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
   { name: "D2 群里：要的比能做的多，且提了一只做一部分就守不住的条件（不要重复打扰）→ 不设，先说明限制再问", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "关注 acme/board 仓库的 issue、PR 创建和更新，在这里通知相关人。但是注意如果已经在这个群里发起或通知过的，就不要打扰了")], forbidden: doneInstead, want: (_c, all) => asksFirst("D2", all) },

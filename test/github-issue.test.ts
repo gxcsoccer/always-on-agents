@@ -6532,6 +6532,30 @@ describe("reading a repository's issues and files (github_read)", () => {
     expect(await holds()).toEqual({ state: "gone" });
   });
 
+  it("a kept answer of ours she replies to: the model is given the repositories it named, and none of its words (design §2 R7.1)", async () => {
+    const ann = someone();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    await authorised(ann);
+    reported(PRIVATE, 7, "初始化");
+    const group = ann.at("oc_read_kept");
+    // Written from a private read: kept from the group's history as it is (restricted), its turn not kept either.
+    model.replies([reads({ repo: PRIVATE, what: "search", query: "初始化" })], ...done(`周报写好了，后续请看 ${PRIVATE}`));
+    await group.says(`看看 ${PRIVATE} 写个周报`);
+    const report = `om_sent_${world.sent.length}`;
+    expect(await rowsOf(group.stub, "SELECT restricted FROM said WHERE receipt_subject = ?", `feishu:message:${report}`)).toEqual([{ restricted: 1 }]);
+    const before = modelCalls.length;
+    model.replies(...done("好的"));
+    await group.replies(report, "这个仓库有哪些开放 PR？");
+    const first = JSON.stringify(modelCalls[before]);
+    expect(first).toContain(`named these repositories: ${PRIVATE}`);
+    expect(first).not.toContain("周报写好了");
+    // Her next message, replying to nothing: not given again.
+    const after = modelCalls.length;
+    model.replies(...done("好的"));
+    await group.says("谢谢");
+    expect(JSON.stringify(modelCalls.slice(after))).not.toContain("named these repositories");
+  });
+
   it("takes a repository named in the message she replied to, the agent's own included, as named by her", async () => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
@@ -9040,6 +9064,16 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     await group.replies(report, "按你的建议分配 reviewer");
     expect(posts()).toHaveLength(1);
     expect(posts()[0].body).toEqual({ reviewers: ["bob"], team_reviewers: [] });
+  });
+
+  it("a reply to a message of ours with no proposal, standing on its own (action and repository), is carried out as R2 (design §2 R7.2)", async () => {
+    const { group } = await member("oc_rv_confirm_own");
+    model.replies(...done("好的，我看看"));
+    await group.says("帮我看看最近的 PR");
+    const ours = `om_sent_${world.sent.length}`;
+    model.replies([requests({ reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("已请"));
+    await group.replies(ours, `我确认，给 ${PRIVATE} 的 PR #5 请 @bob 做 reviewer。`);
+    expect(posts()).toHaveLength(1);
   });
 
   it("a reminder proposes only for what it reads in its setter's name (design §2 R7.2)", async () => {

@@ -510,7 +510,9 @@ export class RunTools {
       // A reply that goes by a suggestion of ours ("按你的建议", "确认") where no list was made for them to accept: not
       // carried out on the strength of anything else, nor of the agent choosing anew (design §2 R7.2).
       const ours = replied ? this.#s.rows("SELECT 1 FROM said a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.id = ?", replied, run.session_id).length > 0 : false;
-      if (ours && !proposal && SUGGESTED.test(acting.said.map((each) => each.text).join("\n"))) return keep({ why: "their reply goes by a suggestion of yours that carries no list made for them to accept; ask them to say which pull requests and whom, or to reply to a proposal of yours made for them", marks });
+      // (Only where the reply leans on the suggestion: one that names the repository itself stands on its own, as R2.)
+      const ownWords = acting.said.map((each) => each.text).join("\n");
+      if (ours && !proposal && reposIn(ownWords).length === 0 && SUGGESTED.test(ownWords)) return keep({ why: "their reply goes by a suggestion of yours that carries no list made for them to accept; ask them to say which pull requests and whom, or to reply to a proposal of yours made for them", marks });
       const candidates = (acting.candidates ?? []).map((each) => each.repo);
       const handles = basis.flatMap((event) => ((JSON.parse(event.data ?? "{}") as { handles?: unknown }).handles as unknown[] | undefined) ?? []).map(String);
       const own = acting.said.map((each) => each.text);
