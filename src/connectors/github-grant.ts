@@ -340,7 +340,8 @@ type Issued = { access_token: string; expires_in?: number; refresh_token?: strin
 const same = (a: Who, b: Who) => a.tenant === b.tenant && a.chat_app_id === b.chat_app_id && a.tenant_key === b.tenant_key && a.open_id === b.open_id;
 export const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" });
 /** One call to GitHub's API. A redirect is not followed: the token goes to the address asked and no other. */
-export const github = (token: string, path: string, init: RequestInit = {}) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant", credential: "personal" });
+/** (Used with a person's token and with installation tokens alike: the kind is not said here, so the log says "token".) */
+export const github = (token: string, path: string, init: RequestInit = {}) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant" });
 
 function tokensOf(issued: Issued, now: number) {
   // An App whose tokens do not run out gives no lifetime and nothing to renew with.

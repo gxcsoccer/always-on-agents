@@ -9585,3 +9585,38 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     }
   });
 });
+
+
+describe("the shadow log at github_read's real call sites (RFC #257 step 1, Codex's re-review of a55a1fa)", () => {
+  const installation = "79";
+  useGithubInstallation(installation);
+
+  async function searchLogged(delegated: boolean) {
+    const chat = delegated ? "oc_shadow_timer" : "oc_shadow_linked";
+    await registry().linkChatRepo(TENANT, chat, PRIVATE, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
+    const ann = someone();
+    const ctx = { env: env as any, scope: { tenant: TENANT, kind: "chat" as const, id: chat }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG },
+      said: [{ text: PRIVATE, data: {} }], recent: [], callId: `shadow-${chat}`, identified: vi.fn(), outcome: vi.fn(),
+      ...(delegated ? { delegated: { names: [PRIVATE], stands: () => true, live: () => true } } : {}) };
+    const log = vi.spyOn(console, "log");
+    try {
+      await githubRead.run(ctx as any, { repo: PRIVATE, what: "search", query: "bug" });
+      return log.mock.calls.map((each) => String(each[0])).filter((each) => each.includes('"github_policy"')).map((each) => JSON.parse(each)).filter((each) => each.route === "/search/{kind}");
+    } finally {
+      log.mockRestore();
+    }
+  }
+
+  it("logs an ordinary search in a chat linked to the repository as the installation, expected and agreeing", async () => {
+    const lines = await searchLogged(false);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line).toMatchObject({ place: "internal_group", credential: "installation", expected: "installation", agrees: true });
+    expect(JSON.stringify(lines)).not.toContain(PRIVATE);
+  });
+
+  it("logs a reminder's search as unattended, which the table would refuse, while the reading itself still runs", async () => {
+    const lines = await searchLogged(true);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) expect(line).toMatchObject({ place: "unattended", credential: "installation", expected: "refuse", agrees: false });
+  });
+});

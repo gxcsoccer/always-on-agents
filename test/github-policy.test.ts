@@ -86,6 +86,8 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     expect(classifyGraphql("{ viewer { login } }")).toMatchObject({ ok: true, op: { tier: "read" } });
     // A field named like a keyword, inside a selection, is a field.
     expect(classifyGraphql("query { search(query: \"mutation\", type: ISSUE, first: 1) { issueCount } }")).toMatchObject({ ok: true });
+    // Every escape the spec has.
+    expect(classifyGraphql("query { search(query: \"\\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u00e9 \\u{1F600}\") { issueCount } }")).toMatchObject({ ok: true, op: { tier: "read" } });
     // Line endings of every kind, comments, block strings, fragments, directives, lists and objects.
     expect(classifyGraphql("# a\r\nquery Q($n: [Int!]! = [1, 2]) @x {\r  repository(owner: \"a\", name: \"b\") { ...F @include(if: true) ... on Repository { id } }\r\n}\rfragment F on Repository { description(f: {a: [\"\"\"x\\\"\"\"y\"\"\"]}) }")).toMatchObject({ ok: true, op: { tier: "read" } });
   });
@@ -113,6 +115,16 @@ describe("GraphQL, read coarsely (§4.1)", () => {
     ["a comment that ends at a carriage return, then a second operation", "query { viewer { login } } # x\rmutation { addComment(input: {}) { clientMutationId } }"],
     ["a character GraphQL does not allow", "query { viewer { login } } \u00a0"],
     ["a fragment named on", "query { ...on } fragment on on X { a }"],
+    // Names every plain object carries are not mutations the table knows.
+    ["an inherited name: constructor", "mutation { constructor { x } }"],
+    ["an inherited name: toString", "mutation { toString }"],
+    ["an inherited name: __proto__", "mutation { __proto__ { x } }"],
+    ["an inherited name: hasOwnProperty", "mutation { hasOwnProperty(x: 1) { y } }"],
+    // Escapes the spec does not have, and control characters in strings.
+    ["an invalid escape", "query { search(query: \"a\\qb\") { issueCount } }"],
+    ["a short unicode escape", "query { search(query: \"\\u12\") { issueCount } }"],
+    ["a control character in a string", "query { search(query: \"a\u0001b\") { issueCount } }"],
+    ["a control character in a block string", "query { search(query: \"\"\"a\u0001b\"\"\") { issueCount } }"],
   ])("does not classify %s", (_name, document) => expect(classifyGraphql(document).ok).toBe(false));
 
   it("routes POST /graphql through the document", () => {
@@ -206,6 +218,15 @@ describe("the shadow record (§11, step 1)", () => {
     expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "installation", context: outside })).toMatchObject({ expected: "refuse", agrees: false });
     // A token of a kind not named: not known whether it agrees.
     expect(shadowOf({ entry: "brain", method: "GET", path: "/repos/a/b/issues/1", credential: "token", context: linked })).toMatchObject({ agrees: null });
+  });
+
+  it("decides a search the caller confined to one repository as of that repository, and never logs which", () => {
+    const linked = { place: { kind: "internal_group" as const, linked: ["acme/core"] }, facts: { visibility: "private" as const }, repo: "acme/core" };
+    const search = shadowOf({ entry: "brain", method: "GET", path: "/search/issues", credential: "installation", context: linked });
+    expect(search).toMatchObject({ kind: "search", place: "internal_group", expected: "installation", agrees: true });
+    expect(JSON.stringify(search)).not.toMatch(/acme|core/);
+    const timer = shadowOf({ entry: "brain", method: "GET", path: "/search/issues", credential: "installation", context: { ...linked, place: { kind: "unattended", chosen: "installation" } } });
+    expect(timer).toMatchObject({ place: "unattended", expected: "refuse", agrees: false });
   });
 
   it("marks what enforcement would refuse", () => {

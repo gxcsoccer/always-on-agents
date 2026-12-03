@@ -17,6 +17,7 @@ import { chatLendCondition } from "./github-lend";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { searchOf } from "./github-search";
+import type { Place } from "./github-policy";
 import { type GithubGrant, grantName, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
 
@@ -142,11 +143,11 @@ function bounded(answer: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Reads with a token GitHub is asked with as it is, or with none. */
-async function readWith(token: string | undefined, paths: string[], context?: CallMeta["context"]): Promise<{ status: number; body: unknown }[] | "unreachable"> {
+async function readWith(token: string | undefined, paths: string[], audit?: Pick<CallMeta, "credential" | "context">): Promise<{ status: number; body: unknown }[] | "unreachable"> {
   const answers: { status: number; body: unknown }[] = [];
   for (const path of paths) {
     try {
-      const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain", ...(context ? { context } : {}) });
+      const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain", ...(audit?.credential ? { credential: audit.credential } : {}), ...(audit?.context ? { context: audit.context } : {}) });
       answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
     } catch {
       return "unreachable";
@@ -255,9 +256,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
-    // (What the shadow log expects, from what is known for certain here: in a private chat, a public repository. In a chat,
-    // whether it is the organisation's own and whether this repository is linked to it are not settled on this path.)
-    const answers = await readWith(undefined, paths, scope.kind === "user" ? { place: { kind: "dm" }, facts: { visibility: "public" } } : undefined);
+    // (What the shadow log expects, from what is known for certain here: a public repository, read by a reminder or in a
+    // private chat. In a chat otherwise, whether it is the organisation's own and whether this repository is linked to
+    // it are not settled on this path: no context, so "unknown".)
+    const place: Place | undefined = context.delegated ? { kind: "unattended", chosen: "anonymous" } : scope.kind === "user" ? { kind: "dm" } : undefined;
+    const answers = await readWith(undefined, paths, { credential: "anonymous", ...(place ? { context: { place, facts: { visibility: "public" }, repo } } : {}) });
     return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
   }
   if (identity.kind === "chat-elsewhere") return refuse("chat link elsewhere");
@@ -285,7 +288,9 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
         context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
         return bounded(facts);
       }
-      const answers = await readWith(token.token, paths, { place: { kind: "internal_group", linked: [repo] }, facts: { visibility: "private" } });
+      // (A reminder's reading is unattended, with the credential chosen as it was set: the chat's link. Searches are confined to this repository by readPaths.)
+      const place: Place = context.delegated ? { kind: "unattended", chosen: "installation" } : { kind: "internal_group", linked: [repo] };
+      const answers = await readWith(token.token, paths, { credential: "installation", context: { place, facts: { visibility: "private" }, repo } });
       if (answers === "unreachable") return later("installation read");
       context.identified?.({ repo, ...asked }, `github:${repository.id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: link.under }), generation: 0 });
       return bounded(shaped(repo, asked, answers, "installation"));

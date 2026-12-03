@@ -171,7 +171,8 @@ export function classifyGraphql(document: unknown): Classified {
   if (operation.selections.length !== 1) return { ok: false, route, why: "a mutation may have exactly one write field" };
   const field = operation.selections[0]!;
   if (field.kind !== "field" || field.alias) return { ok: false, route, why: "a mutation's field may not be aliased or a fragment" };
-  const known = MUTATIONS[field.name];
+  // (Only the table's own names: nothing a plain object carries for every name, such as "constructor" or "toString".)
+  const known = Object.hasOwn(MUTATIONS, field.name) ? MUTATIONS[field.name] : undefined;
   if (!known) return { ok: false, route, why: "not a mutation the policy knows" };
   return { ok: true, op: { kind: known.kind, tier: known.tier, route: `${route} ${field.name}` } };
 }
@@ -196,6 +197,7 @@ function tokenize(text: string): Token[] | undefined {
       i += 3;
       for (;;) {
         if (i >= text.length) return undefined;
+        if (text.charCodeAt(i) < 0x20 && !"\t\n\r".includes(text[i]!)) return undefined;
         if (text.startsWith('\\"""', i)) { i += 4; continue; }
         if (text.startsWith('"""', i)) { i += 3; break; }
         i++;
@@ -207,7 +209,16 @@ function tokenize(text: string): Token[] | undefined {
       i++;
       for (;;) {
         if (i >= text.length || text[i] === "\n" || text[i] === "\r") return undefined;
-        if (text[i] === "\\") { i += 2; continue; }
+        // No control character but tab in a string (spec §2.9.4).
+        if (text.charCodeAt(i) < 0x20 && text[i] !== "\t") return undefined;
+        if (text[i] === "\\") {
+          // The escapes the spec has, and only those: \" \\ \/ \b \f \n \r \t, \uXXXX, \u{X…}.
+          const rest = text.slice(i + 1, i + 12);
+          const length = /^["\\/bfnrt]/.test(rest) ? 1 : /^u[0-9A-Fa-f]{4}/.test(rest) ? 5 : (/^u\{[0-9A-Fa-f]{1,6}\}/.exec(rest)?.[0].length ?? 0);
+          if (length === 0) return undefined;
+          i += 1 + length;
+          continue;
+        }
         if (text[i] === '"') { i++; break; }
         i++;
       }
@@ -396,8 +407,12 @@ export type CallRecord = {
   /** Which credential really went with it ("token" where the caller did not say which kind). */
   credential: CredentialKind | "app" | "token";
   status?: number;
-  /** Where and for whom, from trusted context only (never from the request): what the expected decision rests on. */
-  context?: { place: Place; facts: CredentialFacts };
+  /**
+   * Where and for whom, from trusted context only (never from the request): what the expected decision rests on.
+   * `repo`: the one repository a request with no repository in its path (a search) was confined to by the caller.
+   * Used for the decision only; never logged.
+   */
+  context?: { place: Place; facts: CredentialFacts; repo?: string };
 };
 
 /**
@@ -407,7 +422,9 @@ export type CallRecord = {
  */
 export function shadowOf(call: CallRecord): Record<string, unknown> {
   const verdict = classify(call.method, call.path, call.body);
-  const expected: Choice | undefined = verdict.ok && call.context ? credentialFor(verdict.op, call.context.place, call.context.facts) : undefined;
+  // A search the caller confined to one repository is decided as of that repository (§3.1: by the repository it is of).
+  const op = verdict.ok && verdict.op.repo === undefined && verdict.op.kind === "search" && call.context?.repo ? { ...verdict.op, repo: call.context.repo.toLowerCase() } : verdict.ok ? verdict.op : undefined;
+  const expected: Choice | undefined = op && call.context ? credentialFor(op, call.context.place, call.context.facts) : undefined;
   const expectation = !verdict.ok
     ? { expected: "refuse", expected_why: verdict.why }
     : !expected
