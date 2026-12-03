@@ -366,11 +366,12 @@ export function undoReply(steps: { name?: string; step: UndoStep }[], opts: { ve
   };
 }
 
-/** Why the rest of a taking back stopped, in words, where it did (the authorisation, the repository): never a guess. */
-async function undoStopped(state: UndoAnswer["state"], _steps: { step: UndoStep }[]): Promise<string | undefined> {
-  if (state === "changed" || state === "unauthorised") return "the person's GitHub authorisation is not the one the change was made under any more";
-  if (state === "no_access") return "the person cannot see or change that repository any more";
-  if (state === "moved") return "that name no longer means the repository the change was made in";
+/** Why the rest of a taking back stopped, in words, where it did (the authorisation, the repository, GitHub busy): never a guess. */
+export function undoStopped(code: string): string | undefined {
+  if (code === "changed" || code === "unauthorised") return "the person's GitHub authorisation is not the one the change was made under any more";
+  if (code === "no_access") return "the person cannot see or change that repository any more";
+  if (code === "moved") return "that name no longer means the repository the change was made in";
+  if (code === "paused") return "GitHub could not be asked just now (busy or limiting requests); what is left can be asked again in a little while";
   return undefined;
 }
 
@@ -701,7 +702,13 @@ export class GithubGrant extends DurableObject<Env> {
       const found = kept.find(([, each]) => (each.kind === "labels" || each.kind === "assignees") && each.edit?.handle === change && each.target?.url === url.replace(/#change-[0-9a-f]{12}$/, "") && (each.log === "confirmed" || each.log === "differs" || each.log === "uncertain") && (anywhere || (each.brain === brain && each.session === session)));
       if (!found) return { state: "none" };
       const [key, op] = found;
-      return this.#onLine(issueLine(op), { state: "later", op, kind: op.kind } as UndoAnswer, () => this.#undoSet(key, recheck));
+      // (The issue held by something under way: nothing is written, but what is known of the taking back is said, from its record, read only.)
+      if (await this.#held(issueLine(op))) {
+        const undoKey = `op:undo:${key.slice("op:".length)}`;
+        if (!(await this.ctx.storage.get<Op>(undoKey))) return { state: "later", kind: op.kind };
+        return this.#disclosedUndo(op, await this.#undoSetAnswer(undoKey, undefined, true));
+      }
+      return this.#onLine(issueLine(op), { state: "later", kind: op.kind } as UndoAnswer, () => this.#undoSet(key, recheck));
     }
     const found = kept.find(([, each]) => each.stage === "posted" && !PULL_KINDS.has(each.kind ?? "") && (each.issue?.url === url || each.comment?.url === url) && (anywhere || (each.brain === brain && each.session === session)));
     if (!found) return { state: "none" };
@@ -1664,6 +1671,7 @@ export class GithubGrant extends DurableObject<Env> {
         }
       });
     };
+    let paused = false;
     for (const [name, own] of ours) {
       const now = ((await this.ctx.storage.get<Op>(key))!.steps ?? {})[name] ?? { state: "planned" };
       if (now.state === "done" || now.state === "kept") continue;
@@ -1677,10 +1685,28 @@ export class GithubGrant extends DurableObject<Env> {
         if (still === "no") return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
       }
       const get = getWith(acting.token);
-      const seen = await get(`/repos/${target.repo}`);
-      if (seen === "unreachable") break;
-      if (seen.status === 401) return await this.#refused(acting.version), this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
-      if (seen.status !== 200 || (seen.body as { id?: unknown } | null)?.id !== target.repo_id) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, seen.status === 404 || seen.status === 403 ? "no_access" : "moved"));
+      // The repository, by the one classifier of GitHub's answers (heldOff): held off or failing is a pause (what is
+      // done stands, the rest can be asked again); only a verified other repository, or a plain refusal, ends it.
+      let seenAnswer: Response;
+      try {
+        seenAnswer = await github(acting.token, `/repos/${target.repo}`);
+      } catch {
+        paused = true;
+        break;
+      }
+      if (seenAnswer.status === 401) return await this.#refused(acting.version), this.#disclosedUndo(target, await this.#undoSetAnswer(key, "changed"));
+      if (heldOff(seenAnswer) || seenAnswer.status >= 500) {
+        paused = true;
+        break;
+      }
+      const seenBody = (await seenAnswer.json().catch(() => null)) as { id?: unknown } | null;
+      if (seenAnswer.status === 200 && seenBody && typeof seenBody.id === "number" && seenBody.id !== target.repo_id) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "moved"));
+      if (seenAnswer.status === 404 || seenAnswer.status === 403) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "no_access"));
+      if (seenAnswer.status >= 300 && seenAnswer.status < 400) return this.#disclosedUndo(target, await this.#undoSetAnswer(key, "moved"));
+      if (seenAnswer.status !== 200 || seenBody?.id !== target.repo_id) {
+        paused = true;
+        break;
+      }
       const at = await get(`/repositories/${target.repo_id}/issues/${target.number}`);
       const members = at !== "unreachable" && at.status === 200 ? membersOf(kind, at.body) : undefined;
       const read = await editEventsSince(get, `/repositories/${target.repo_id}`, target.number!, own.at - SKEW_MS, kind);
@@ -1732,7 +1758,7 @@ export class GithubGrant extends DurableObject<Env> {
       } else if (shown) await step(name, { state: "kept", why: "not_accepted" });
       else await step(name, sent && sent.status >= 500 ? { state: "retry", why: `github_${sent.status}` } : { state: "unknown", sent_at: sentAt });
     }
-    return this.#disclosedUndo(target, await this.#undoSetAnswer(key));
+    return this.#disclosedUndo(target, await this.#undoSetAnswer(key, paused ? "paused" : undefined));
   }
 
   /**
@@ -1849,19 +1875,19 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** What a taking back of a change of labels or assignees is answered, from its one record. */
-  async #undoSetAnswer(key: string, stopped?: UndoAnswer["state"]): Promise<UndoAnswer> {
+  async #undoSetAnswer(key: string, stopped?: string, readOnly = false): Promise<UndoAnswer> {
     const record = (await this.ctx.storage.get<Op>(key))!;
     const steps = Object.entries(record.steps ?? {});
     const done = steps.filter(([, each]) => each.state === "done").map(([name]) => name);
     const kept = steps.filter(([, each]) => each.state === "kept").map(([target, each]) => ({ target, why: each.why ?? "failed" }));
     const open = steps.filter(([, each]) => !["done", "kept"].includes(each.state)).map(([name, each]) => ({ target: name, why: each.state === "unknown" || each.state === "sending" ? "unknown" : each.why ?? "later" }));
-    if (open.length === 0 && record.undoes) {
+    if (!readOnly && open.length === 0 && record.undoes) {
       const target = await this.ctx.storage.get<Op>(record.undoes);
       if (target && !target.undone && done.length > 0) await this.ctx.storage.put(record.undoes, { ...target, undone: { at: Date.now() } } satisfies Op);
     }
     // The whole, by §22's one table: any done, "undone" (each other name said as it is); none done but one that cannot
     // be verified, "unverifiable"; any not settled, "later"; otherwise "nothing_left".
-    const state: UndoAnswer["state"] = stopped ?? (done.length > 0 ? "undone" : open.length > 0 ? "later" : kept.some((each) => each.why === "unverifiable") ? "unverifiable" : "nothing_left");
+    const state: UndoAnswer["state"] = done.length > 0 ? "undone" : open.length > 0 ? "later" : kept.some((each) => each.why === "unverifiable") ? "unverifiable" : "nothing_left";
     const verb = record.undoes ? (await this.ctx.storage.get<Op>(record.undoes))?.edit?.verb : undefined;
     return { state, op: record, kind: record.target_kind, items: done, kept: [...kept, ...open], ...(verb ? { verb } : {}), steps: steps.map(([name, step]) => ({ name, step })), ...(stopped ? { stopped } : {}) };
   }
@@ -3574,15 +3600,15 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     const again = await personHere(context, "nothing was taken back").catch(() => ({ error: "later" }));
     return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
   };
-  const { state, op, why, detail, check, kind, removed, kept, items, verb, steps } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
+  const { state, op, why, detail, check, kind, removed, kept, items, verb, steps, stopped: stoppedCode } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
   // A change of labels or assignees (RFC #257 §5): only what GitHub's events showed as its own, and still as it left it.
   if (kind === "labels" || kind === "assignees" || /#change-[0-9a-f]{12}$/.test(url)) {
-    if (steps) return { url, ...undoReply(steps, { verb, already: state === "already", stopped: (await undoStopped(state, steps)) ?? undefined }) };
+    if (steps) return { url, ...undoReply(steps, { verb, already: state === "already", stopped: stoppedCode ? undoStopped(stoppedCode) : undefined }) };
     // (No names' states to go by: nothing of it was begun to be taken back.)
     if (state === "nothing_left") return { undone: false, url, note: "None of this change was confirmed as this request's own, so nothing of it is taken back from here. Say how it is now; they can change it on GitHub themselves." };
     if (state === "none") return { undone: false, url, note: "That is not a change made for this person through this, in this conversation (or it is no longer kept), so nothing was taken back." };
-    const stopped = await undoStopped(state, []);
-    return { undone: false, url, note: stopped ? `Nothing was taken back: ${stopped}.` : "Nothing was taken back just now; they can ask again in a little while." };
+    const stopped = undoStopped(state);
+    return { undone: false, url, note: stopped ? `Nothing was taken back: ${stopped}.` : "What became of this taking back is not available just now; they can ask again in a little while." };
   }
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
   if (kind === "reviewers") {

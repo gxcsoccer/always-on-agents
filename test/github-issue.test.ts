@@ -10383,6 +10383,43 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(world.editWrites.length).toBe(writes);
   });
 
+  it.each([
+    ["503", () => Response.json({ message: "unavailable" }, { status: 503 })],
+    ["a limit", () => new Response("", { status: 403, headers: { "retry-after": "30" } })],
+  ])("pauses a taking back on GitHub's %s, keeping what was done, and goes on when asked again", async (_name, failing) => {
+    const { ann, call } = await person();
+    const result = (await call(`pause-${_name}`, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1", "p2"] } })) as any;
+    let looks = 0;
+    world.readHook = (path) => (path.toLowerCase() === `/repos/${PUBLIC.toLowerCase()}` && ++looks === 2 ? failing() : undefined);
+    const partly = (await undo(ann, result.undo.url)) as any;
+    expect(partly).toMatchObject({ undone: true, taken_back: ["p1"], may_ask_again: true });
+    expect(partly.note).toContain("GitHub could not be asked just now");
+    expect(partly.note).not.toMatch(/no longer means|cannot see or change/);
+    // While the issue is held by something under way: what is known, from the record, and nothing written.
+    world.readHook = undefined;
+    const grant = await ann.grant();
+    const repoId = world.repos.get(PUBLIC)!.id;
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.put(`lease:issue:${repoId}#5`, { until: Date.now() + 60_000 }));
+    const writes = world.editWrites.length;
+    const held = (await undo(ann, result.undo.url, "while-held")) as any;
+    expect(held).toMatchObject({ undone: true, taken_back: ["p1"], may_ask_again: true });
+    expect(world.editWrites.length).toBe(writes);
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.delete(`lease:issue:${repoId}#5`));
+    expect(await undo(ann, result.undo.url, "again")).toMatchObject({ undone: true, taken_back: ["p1", "p2"] });
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual([]);
+  });
+
+  it("while the issue is held, with no taking back begun yet, says its state is not available, and writes nothing", async () => {
+    const { ann, call } = await person();
+    const result = (await call("held-fresh", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    const grant = await ann.grant();
+    const repoId = world.repos.get(PUBLIC)!.id;
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => state.storage.put(`lease:issue:${repoId}#5`, { until: Date.now() + 60_000 }));
+    const writes = world.editWrites.length;
+    expect(((await undo(ann, result.undo.url)) as any).note).toContain("not available just now");
+    expect(world.editWrites.length).toBe(writes);
+  });
+
   it("makes a comment by the same path as github_comment", async () => {
     const { call } = await person();
     const result = await call("comment-api", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/comments`, body: { body: "看过了" } });
