@@ -171,14 +171,16 @@ small,
 .menu-trigger,
 .side-work button {
   position: relative;
-  display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--aoa-space-2);
   padding-inline: var(--aoa-space-2);
 }
+.nav,
+.menu-trigger {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+}
 .nav > svg,
-.side-work button > svg,
 .menu-trigger > :first-child {
   justify-self: center;
 }
@@ -906,11 +908,12 @@ blockquote {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  padding: 14px 10px 6px;
+  padding: 14px var(--aoa-space-2) 6px;
   font: var(--aoa-type-label);
   color: var(--aoa-secondary);
 }
 .side-work button {
+  display: flex;
   width: 100%;
   height: var(--aoa-space-row);
   min-width: 0;
@@ -919,6 +922,9 @@ blockquote {
 }
 .side-work > div {
   min-width: 0;
+}
+.side-work .overflow-title {
+  flex: 1;
 }
 .side-work svg {
   flex: none;

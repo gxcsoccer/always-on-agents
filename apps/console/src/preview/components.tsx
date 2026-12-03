@@ -27,11 +27,36 @@ const demoViewer: Viewer = {
   ],
 };
 
+const sampleUpdatedAt = Date.now();
+const sidebarWorks = [
+  {
+    id: "review",
+    title: "确认发布范围",
+    state: "待确认",
+    needsMe: true,
+    updatedAt: sampleUpdatedAt,
+  },
+  {
+    id: "test",
+    title: "运行回归测试",
+    state: "进行中",
+    needsMe: false,
+    updatedAt: sampleUpdatedAt,
+  },
+  {
+    id: "report",
+    title: longWorkTitle,
+    state: "已完成",
+    needsMe: false,
+    updatedAt: sampleUpdatedAt,
+  },
+];
+
 function ShellExample() {
   const [path, navigate] = useState("/a/acme");
   const [compact, collapse] = useState(false);
   const [signedIn, signIn] = useState(true);
-  const [, , id, section] = path.split("/");
+  const [, , id, section, workId] = path.split("/");
   const agent = demoViewer.agents.find((a) => a.id === id);
   const area = !agent
     ? "account"
@@ -40,7 +65,9 @@ function ShellExample() {
       : section === "works"
         ? "works"
         : "chat";
-  const title = { chat: "对话", settings: "成员", works: "全部工作", account: "我的 agent" }[area];
+  const title =
+    sidebarWorks.find((work) => work.id === workId)?.title ??
+    { chat: "对话", settings: "成员", works: "全部工作", account: "我的 agent" }[area];
   if (!signedIn)
     return (
       <button className="secondary" onClick={() => signIn(true)}>
@@ -55,7 +82,8 @@ function ShellExample() {
           agent={agent}
           area={area}
           compact={compact}
-          works={[]}
+          works={id === "acme" ? sidebarWorks : []}
+          workId={workId}
           navigate={navigate}
           logout={() => signIn(false)}
         />

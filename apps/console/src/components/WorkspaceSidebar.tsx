@@ -46,7 +46,7 @@ export function WorkspaceSidebar({
   compact: boolean;
   area: "chat" | "works" | "settings" | "account";
   workId?: string;
-  works?: WorkSummary[];
+  works?: Pick<WorkSummary, "id" | "title" | "state" | "needsMe" | "updatedAt">[];
   navigate: (path: string) => void;
   logout: () => void;
 }) {
@@ -154,8 +154,8 @@ export function WorkspaceSidebar({
                       aria-current={workId === w.id ? "page" : undefined}
                       onClick={() => navigate(base + "/works/" + encodeURIComponent(w.id))}
                     >
-                      <WorkStatusIcon work={w} />
                       <OverflowTitle text={w.title} />
+                      {w.state !== "已完成" && <WorkStatusIcon work={w} />}
                       <small className={w.needsMe ? "attention" : undefined}>
                         {w.needsMe ? w.state : updatedLabel(w.updatedAt)}
                       </small>
