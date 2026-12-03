@@ -188,6 +188,11 @@ export function anchorsInUse(store: BrainStore): string[] {
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (A request that waits holds what it went by: its anchors, and what a write it is to make was bound to.)
+  // (And the person's own messages a waiting request rests on, whether or not it went by a repository taken as someone's: RFC #257 §4.3.)
+  const waitingOwn = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => {
+    const ids = (JSON.parse(row.events) as { said?: number[] }).said ?? [];
+    return ids.length === 0 ? [] : store.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).flatMap((each) => markOf(each)?.subject ?? []);
+  });
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)
@@ -206,7 +211,7 @@ export function anchorsInUse(store: BrainStore): string[] {
       return key ? of(JSON.stringify({ anchors: JSON.parse(store.meta(key) ?? "[]") })) : [];
     }),
   );
-  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...writing, ...going])];
+  return [...new Set([...running, ...waiting, ...waitingOwn, ...following, ...handed, ...trying, ...writing, ...going])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */

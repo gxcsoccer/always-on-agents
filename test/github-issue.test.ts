@@ -1361,7 +1361,8 @@ describe("whether someone may write to a repository, asked before their approval
   const inChat = (person: ReturnType<typeof someone>, repo = PUBLIC) => grantWrites(env as any, "feishu", CHAT, { person: person.openId, data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, repo);
   const onGithub = (account: unknown, repo = PUBLIC) => grantWrites(env as any, "github", REPO, { person: "whoever", data: { account } }, repo);
 
-  it("is what GitHub says of their own account, where they have connected one here", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("is what GitHub says of their own account, where they have connected one here", { timeout: 20_000 }, async () => {
     const [ann, bob, cal] = [someone(), someone(), someone()];
     await authorised(ann);
     await authorised(bob);
@@ -10440,5 +10441,47 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(await call("collab", { method: "PUT", repo: PUBLIC, path: `/repos/${PUBLIC}/collaborators/x`, body: {} })).toMatchObject({ error: expect.stringContaining("nothing was sent") });
     expect(world.writes.length).toBe(before);
     expect(world.editWrites).toHaveLength(0);
+  });
+});
+
+describe("the identity rule and a request's repositories pinned (RFC #257 step 4, §24)", () => {
+  const reads = (args: Record<string, unknown>) => call("github_read", args);
+
+  it("reads nothing in the person's name once the message the request rests on was recalled while it waited", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "只有里面的人知道的事");
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    const said = await alone.says(`看看 ${PRIVATE}#7 说了什么`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    // Recalled while it waits for her to authorise.
+    await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: said, chat_id: `oc_${ann.openId}`, recall_time: String(Date.now()), recall_type: "message_owner" } });
+    model.replies(...done("好"));
+    await consent(linkOn(alone.cards().at(-1)), ann.account);
+    await alone.settle();
+    const outputs = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
+    expect(outputs).not.toContain("只有里面的人知道的事");
+    expect(outputs).toContain("taken back or changed since");
+  });
+
+  it("does not go on with a name that has come to mean another repository while the request waited", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
+    reported(PRIVATE, 7, "原来那个仓库的");
+    model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+    await alone.says(`看看 ${PRIVATE}#7 说了什么`);
+    expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+    // The name now means another repository (renamed away, another created under it).
+    const was = world.repos.get(PRIVATE)!;
+    world.repos.set(PRIVATE, { ...was, id: was.id + 1000 });
+    await registry().linkGithubRepo(PRIVATE, TENANT);
+    model.replies(...done("好"));
+    await consent(linkOn(alone.cards().at(-1)), ann.account);
+    await alone.settle();
+    const outputs = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
+    expect(outputs).not.toContain("原来那个仓库的");
+    expect(outputs).toContain("means a different repository than it did earlier in this request");
   });
 });

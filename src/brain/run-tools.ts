@@ -643,6 +643,9 @@ export class RunTools {
     const unsteeredFor = (acting: Acting, events: InboxRow[]) => async (): Promise<boolean | "later"> => {
       if (acting.delegated || events.length === 0) return false;
       // (Its own messages, heard here as they came: taken back or edited, this conversation hears of it as a message's revision.)
+      // (A request that waited held its messages with the registry, so that word of one being taken back reaches here: settled first, where it is owed.)
+      const subjects = events.flatMap((each) => markOf(each)?.subject ?? []);
+      if (subjects.some((subject) => syncing(this.#s, subject))) await this.#b.settleHolders().catch(() => undefined);
       return events.every((each) => markNow(this.#s, each) !== undefined);
     };
     // A request's repositories, pinned by name to their numbers on first use, for as long as the request lasts: kept
@@ -945,6 +948,8 @@ export class RunTools {
           }
           // Nothing was read. The answer the model gets is written here, not by the tool.
           const kept = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: evidence() }, key, name, result.waiting, replaced ? { ...replaced, by: callId } : undefined, ...(after ? [after.made] : []));
+          // (Its own messages held while it waits, so that word of one being taken back meanwhile reaches here: RFC #257 §4.3.)
+          toSync(this.#s, (after ? after.made : this.#b.requests.basis(run.id)).flatMap((each) => markOf(each)?.subject ?? []));
           // Only once the request is kept: one that could not be is an ordinary failure of the call.
           waits = true;
           this.#b.outside.delete(callId);
