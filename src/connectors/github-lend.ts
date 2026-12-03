@@ -184,10 +184,31 @@ function earlierOf(earlier: Handed | undefined): { on: On[]; lent: boolean } | "
 }
 
 export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call?: string; look?: true }): Promise<Prepared> {
+  // Every number a trusted look found for the work's repositories is given back with what is prepared, whatever it is
+  // (RFC #257 §24.4): the Brain pins them with the request, in one place, before the work is written down.
+  const numbers: Record<string, number> = {};
+  const prepared = await lendFor(env, about, numbers);
+  if (prepared.kind === "refused" || about.look) return prepared;
+  const before = earlierOf(about.earlier);
+  const onEarlier = typeof before === "object" ? before.on.map((each) => each.repo) : [];
+  for (const repo of [...new Set([...reposOf(about.options), ...onEarlier].map((each) => each.toLowerCase()))]) {
+    if (numbers[repo] !== undefined) continue;
+    // (One no look of the tenant's covered: anyone may read it, or it waits; its number as a stranger finds it, where that can be had.)
+    const number = await publicNumber(repo);
+    if (number !== "unknown") numbers[repo] = number;
+  }
+  for (const [repo, id] of Object.entries(numbers)) {
+    const pinned = about.actor?.pins?.[repo];
+    if (pinned !== undefined && pinned !== id) return refused(MOVED);
+  }
+  return Object.keys(numbers).length > 0 && (prepared.kind === "ordinary" || prepared.kind === "bound" || prepared.kind === "waiting") ? { ...prepared, pins: { ...(prepared as { pins?: Record<string, number> }).pins, ...numbers } } : prepared;
+}
+
+async function lendFor(env: Env, about: Parameters<typeof lendForStart>[1], numbers: Record<string, number>): Promise<Prepared> {
   const { scope } = about;
   const repos = reposOf(about.options);
   if (!repos.every((each) => /^[\w.-]+\/[\w.-]+$/.test(each))) return ORDINARY;
-  if (about.continueFrom !== null) return continuing(env, about, repos);
+  if (about.continueFrom !== null) return continuing(env, { ...about, numbers }, repos);
   // (What is to be changed is among what the work is on.)
   const changes = Array.isArray(about.options.publish) ? about.options.publish.map(nameOf) : [];
   if (changes.some((each) => !repos.includes(each))) return refused(`publish names only repositories the work is on; nothing was started`);
@@ -199,6 +220,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     const name = scopeName(scope);
     const stands = await linkedNow(env, name, repos[0]);
     // (The request's pinned number for the name, also where the chat's link is what the work goes by: RFC #257 §24.4.)
+    if (typeof stands === "object" && stands.repo_id !== undefined) numbers[repos[0]!.toLowerCase()] = stands.repo_id;
     const pinned = about.actor?.pins?.[repos[0]!.toLowerCase()];
     if (typeof stands === "object" && pinned !== undefined && stands.repo_id !== undefined && stands.repo_id !== pinned) return refused(MOVED);
     if (typeof stands === "object") return { kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo: repos[0], under: stands.under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true };
@@ -206,7 +228,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     if (stands === "unknown") return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repos[0]), condition: `github|link|${repos[0]}`, generation: 0, until: Date.now() + 60 * 60_000 } };
     if (about.options.link_chat === true) return linkForStart(env, { ...about, repo: repos[0] });
   }
-  return personForStart(env, about, repos);
+  return personForStart(env, { ...about, numbers }, repos);
 }
 
 /**
@@ -215,7 +237,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
  * them (the worker then starts it anew, with nothing of what was left: see the sandbox worker), and the model is told so.
  * Otherwise as ever: what it goes on from is the worker's to look at.
  */
-async function continuing(env: Env, about: Parameters<typeof lendForStart>[1], asked: string[]): Promise<Prepared> {
+async function continuing(env: Env, about: Parameters<typeof lendForStart>[1] & { numbers?: Record<string, number> }, asked: string[]): Promise<Prepared> {
   // What the earlier work is on, as the Brain kept it with that work as it was handed over (with what that inherited in
   // turn): the same whether it has ended, is under way or waits its turn (work from before that was kept counts as on
   // nothing, and its own repositories are then read as anyone would). Whether it read with the asker's: by what it was bound to.
@@ -245,7 +267,7 @@ const FRESH_PUBLIC =
   "This is started as new work in an empty sandbox, not from what the earlier piece left: that piece read with the asker's own GitHub authorisation, and work that does keeps no files. Every repository is one anyone may read now, so it reads them as anyone would. Put in the brief what it needs to know from before."
 
 /** The same, for the person's own authorisation: in their own conversation, or a group chat of the organisation's own. */
-async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options?: Record<string, unknown>; actor?: Actor; call?: string; look?: true }, repos: string[], inherited?: On[]): Promise<Prepared> {
+async function personForStart(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options?: Record<string, unknown>; actor?: Actor; call?: string; look?: true; numbers?: Record<string, number> }, repos: string[], inherited?: On[]): Promise<Prepared> {
   // (Going on from earlier work: `inherited`, which repositories were lent the asker's on a message of theirs, by its reference.)
   const namedOnlyWhereLent = inherited !== undefined;
   const { scope, actor } = about;
@@ -306,6 +328,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       if (open[at] === true) return "open" as const;
       const repository = await repositoryOf(env, scope.tenant, repo, "read");
       if (repository === "unknown") return "later" as const;
+      if (repository !== "not_connected" && about.numbers) about.numbers[repo.toLowerCase()] = repository.id;
       if (repository !== "not_connected" && !repository.private && !changes.includes(repo)) return "open" as const;
       // (Where even a stranger's look could not be made, that is what is said of one that cannot be read: someone who can
       // read it is not held up by that.)

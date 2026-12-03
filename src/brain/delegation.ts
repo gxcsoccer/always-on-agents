@@ -188,15 +188,17 @@ export function anchorsInUse(store: BrainStore): string[] {
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (A request that waits holds what it went by: its anchors, and what a write it is to make was bound to.)
-  // (And the messages of every request's acting basis that has had to wait, while it lasts: RFC #257 §24.4, see basis.ts.)
-  const basis = (value: string) => {
-    const kept = JSON.parse(value) as { held?: boolean; marks?: Mark[] };
-    return kept.held ? (kept.marks ?? []).map((mark) => mark.subject) : [];
+  // (And the messages of every request's acting basis that has had to wait, while its request lasts: RFC #257 §24.4,
+  // see basis.ts. Reached by the one id each is kept under: what follows work by the hand-over's, any other by its own.)
+  const canonical = (id: string) => (id.startsWith("then:") ? (store.meta(`then_basis:${id.slice("then:".length)}`) ?? id) : (store.meta(`basis_of:${id}`) ?? id));
+  const basisMarks = (id: string) => {
+    const kept = JSON.parse(store.meta(`basis:${canonical(id)}`) ?? "null") as { held?: boolean; marks?: Mark[] } | null;
+    return kept?.held ? (kept.marks ?? []).map((mark) => mark.subject) : [];
   };
   const waitingOwn = [
-    ...store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN continuations c ON m.key = 'basis:' || c.id WHERE m.key LIKE 'basis:%' AND c.status IN ('waiting', 'resuming', 'answering')"),
-    ...store.rows<{ value: string }>("SELECT b.value FROM meta t JOIN meta b ON b.key = 'basis:' || t.value JOIN task_then n ON t.key = 'then_basis:' || n.request WHERE t.key LIKE 'then_basis:%' AND n.withdrawn = 0"),
-  ].flatMap((row) => basis(row.value));
+    ...store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").map((row) => row.id),
+    ...store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('failed', 'lost', 'cancelled') AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)").map((row) => `then:${row.request}`),
+  ].flatMap(basisMarks);
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)

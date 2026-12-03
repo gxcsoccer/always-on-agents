@@ -41,7 +41,7 @@ import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
-import { basisHolds, pinsOf, thenBasis } from "./basis";
+import { basisHolds, collectBases, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -779,8 +779,8 @@ export class BrainAgent extends DurableObject<Env> {
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited, or never frozen: nothing is sent; its hold not
     // confirmed yet: put off.
-    const basisId = call.startsWith("then:") ? thenBasis(this.#store, call.slice("then:".length)) : call;
-    const holds = await basisHolds(this.#store, basisId, () => this.#holdersOwed());
+    const basisId = resolveBasis(this.#store, call);
+    const holds = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
     if (holds === "no") return "withdrawn";
     if (holds === "later") return "held";
     // (Never frozen: a kept request or what follows work from before bases were kept is not gone on with; a call of a
@@ -842,6 +842,12 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Where this conversation stands on the messages its timers were made from, told to the registry until it has it (see syncHolders). */
   async #holdersOwed(): Promise<void> {
+    // (Bases of requests that have ended let go first, in one step with their holds: what is settled next lets them go.)
+    try {
+      collectBases(this.#store);
+    } catch {
+      // (Let go of next time.)
+    }
     await syncHolders(this.#store, this.#store.scopeName(), registry(this.env), (subject) => this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "")).catch(() => undefined);
   }
 

@@ -10636,8 +10636,19 @@ describe("one acting basis per request, every path through the same scenarios (R
       world.repos.set(repo, { ...was, id: was.id + 1000 });
     }
   };
-  /** Every basis kept by the conversation: its pins. */
-  const pinsIn = async (stub: any) => (await rowsOf(stub, "SELECT value FROM meta WHERE key LIKE 'basis:%'")).map((row: any) => JSON.parse(row.value).pins as Record<string, number>);
+  /** A basis by id, as kept. */
+  const basisAt = async (stub: any, id: string) => JSON.parse((await rowsOf(stub, "SELECT value FROM meta WHERE key = ?", `basis:${id}`))[0]?.value ?? "null");
+  /** The pins of the root basis the request reached by `id` goes by (its one id, then where its pins are kept). */
+  const rootPins = async (stub: any, id: string): Promise<Record<string, number>> => {
+    const meta = async (key: string) => (await rowsOf(stub, "SELECT value FROM meta WHERE key = ?", key))[0]?.value as string | undefined;
+    const canonical = id.startsWith("then:") ? ((await meta(`then_basis:${id.slice(5)}`)) ?? id) : ((await meta(`basis_of:${id}`)) ?? id);
+    const basis = await basisAt(stub, canonical);
+    expect(basis, `the basis of ${id}`).not.toBeNull();
+    return basis.pinsRef ? (await basisAt(stub, basis.pinsRef))?.pins ?? {} : basis.pins;
+  };
+  /** What a scenario other than "normal" is to be told as, at the last step. */
+  const REASON: Record<Scenario, RegExp | undefined> = { normal: undefined, recall: /taken back or changed/, edit: /taken back or changed/, unconfirmed: /could not be (confirmed|asked) just now|could not be found out just now|little while/, rename: /different repository|not one this organisation has connected|cannot be read/ };
+  const outputs = () => JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
 
   for (const scenario of SCENARIOS) {
     it(`carried after authorising (an issue): ${scenario}`, async () => {
@@ -10660,7 +10671,9 @@ describe("one acting basis per request, every path through the same scenarios (R
       }
       const made = world.writes.filter((each: any) => each.body?.title === "带着依据的请求");
       expect(made).toHaveLength(scenario === "normal" ? 1 : 0);
-      for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
+      if (REASON[scenario]) expect(outputs()).toMatch(REASON[scenario]!);
+      const request = (await rowsOf(alone.stub, "SELECT id FROM continuations ORDER BY created_at LIMIT 1"))[0].id as string;
+      expect((await rootPins(alone.stub, request))[PUBLIC.toLowerCase()]).toBe(id);
     });
 
     it(`what follows work (a comment): ${scenario}`, async () => {
@@ -10684,7 +10697,9 @@ describe("one acting basis per request, every path through the same scenarios (R
         spy.mockRestore();
       }
       expect(world.commentWrites.filter((each) => each.body?.body?.startsWith("跟进的评论"))).toHaveLength(scenario === "normal" ? 1 : 0);
-      for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
+      if (REASON[scenario]) expect(outputs()).toMatch(REASON[scenario]!);
+      const request = (await rowsOf(alone.stub, "SELECT request FROM task_then LIMIT 1"))[0].request as string;
+      expect((await rootPins(alone.stub, `then:${request}`))[PUBLIC.toLowerCase()]).toBe(id);
     });
 
   }
@@ -10706,7 +10721,9 @@ describe("one acting basis per request, every path through the same scenarios (R
         try {
           model.replies(...done("好"));
           await consent(linkOn(alone.cards().at(-1)), ann.account);
-          await alone.settle();
+          // (Not confirmed yet is not known yet: the request is kept to be tried again, so settling it does not end here.)
+          if (scenario === "unconfirmed") await Promise.race([alone.settle(), new Promise((resolve) => setTimeout(resolve, 1500))]);
+          else await alone.settle();
         } finally {
           down = false;
           spy.mockRestore();
@@ -10714,9 +10731,29 @@ describe("one acting basis per request, every path through the same scenarios (R
         const started = (await rowsOf(alone.stub, "SELECT id FROM tasks")).map((row: any) => row.id as string);
         for (const each of started) left.push({ stub: alone.stub, id: each });
         expect(started).toHaveLength(scenario === "normal" ? 1 : 0);
-        for (const pins of await pinsIn(alone.stub)) if (pins[PRIVATE.toLowerCase()] !== undefined) expect(pins[PRIVATE.toLowerCase()]).toBe(id);
+        // (A hand-over carried on says why it was not started where it was asked, in the system's words; one not known yet is kept to be tried again.)
+        if (scenario === "unconfirmed") expect((await rowsOf(alone.stub, "SELECT status FROM continuations ORDER BY created_at LIMIT 1"))[0].status).toMatch(/waiting|resuming/);
+        else if (REASON[scenario]) expect(outputs() + JSON.stringify(alone.heard())).toMatch(REASON[scenario]!);
+        const request = (await rowsOf(alone.stub, "SELECT id FROM continuations ORDER BY created_at LIMIT 1"))[0].id as string;
+        expect((await rootPins(alone.stub, request))[PRIVATE.toLowerCase()]).toBe(id);
       });
     }
+  });
+
+  it("live: a write in the person's name asks the registry, where a recall need not have reached this conversation", async () => {
+    const ann = someone();
+    const alone = await authorised(ann);
+    const before = world.writes.length;
+    // The message is taken back where it was written; the registry keeps that, and nothing here holds it, so this conversation is not told.
+    const event = alone.event(`在 ${PUBLIC} 提个 issue：被撤回的请求`);
+    await alone.stub.ingest(event);
+    await registry().noteRecalled(`feishu:message:${(event as any).source_id ?? (event as any).data?.message_id ?? ""}`).catch(() => undefined);
+    const subject = (await rowsOf(alone.stub, "SELECT source_id FROM inbox ORDER BY id DESC LIMIT 1"))[0].source_id as string;
+    await registry().noteRecalled(`feishu:message:${subject}`);
+    model.replies([opens(PUBLIC, "被撤回的请求")], ...done("好"));
+    await rest(alone.stub);
+    expect(world.writes.length).toBe(before);
+    expect(outputs()).toMatch(/taken back or changed/);
   });
 
   it("live: a name that moves between two calls of one request is not gone on with", async () => {
@@ -10735,6 +10772,8 @@ describe("one acting basis per request, every path through the same scenarios (R
     model.replies([call("github_read", { repo: PUBLIC, what: "issue", number: 7 })], [comments(PUBLIC, 7, "接着评论")], ...done("好"));
     await alone.says(`看看 ${PUBLIC}#7，然后在下面评论`);
     expect(world.commentWrites.filter((each) => each.body?.body?.startsWith("接着评论"))).toHaveLength(0);
-    for (const pins of await pinsIn(alone.stub)) if (pins[PUBLIC.toLowerCase()] !== undefined) expect(pins[PUBLIC.toLowerCase()]).toBe(id);
+    expect(outputs()).toMatch(/different repository/);
+    const run = (await rowsOf(alone.stub, "SELECT id FROM runs ORDER BY started_at DESC LIMIT 1"))[0].id as string;
+    expect((await basisAt(alone.stub, `run:${run}`))?.pins?.[PUBLIC.toLowerCase()]).toBe(id);
   });
 });

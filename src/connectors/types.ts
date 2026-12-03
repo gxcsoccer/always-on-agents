@@ -502,7 +502,7 @@ export interface ToolContext {
    * it was (not taken back, not edited). "later": that cannot be told just now. Not given where the run acts by what a
    * timer was given to do, or for nobody: such a run has no live words to go by.
    */
-  unsteered?(): Promise<boolean | "later" | "no basis">;
+  unsteered?(forWrite?: boolean): Promise<boolean | "later" | "no basis">;
   /**
    * Pins a repository's name to its number for this request (RFC #257 §2.2, §24): the first use pins it, atomically;
    * every later use, in this run or any run carrying the request on (a retry, after authorising, from a new run), must

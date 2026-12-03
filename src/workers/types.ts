@@ -57,7 +57,7 @@ export type Prepared =
    * Left out, it is bound for the one person who asked. Either way something may be named to
    * follow it (see `then`); what it says is read, then too, only while what it is bound to stands.
    */
-  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown }
+  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.

@@ -3242,8 +3242,10 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   if (repository === "not_connected" || (kept && kept.repo_id !== repository.id)) return { error: `that repository is not one this organisation has connected here (the GitHub App is not installed for it), so nothing is done there; ${none}` };
   if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; ${none}. Ask the person which repository they mean` };
   // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
-  if (context.unsteered) {
-    const own = await context.unsteered();
+  // (Not for one already at its end under this call: saying what became of it sends nothing.)
+  const ended = kept !== undefined && (kept.stage === "posted" || kept.stage === "failed" || (kept.log !== undefined && kept.log !== "planned"));
+  if (context.unsteered && !ended) {
+    const own = await context.unsteered(true);
     if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${none}. They can ask again` };
     if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${none}. They can ask again in a little while` };
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${none} in their name. If they still want it, they can ask again` };
@@ -3257,7 +3259,7 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
     const recheck = async (): Promise<"yes" | "no" | "later"> => {
       // (The identity rule again, at the last step before the change is sent: RFC #257 §4.2, §24.)
       if (context.unsteered) {
-        const own = await context.unsteered().catch(() => "later" as const);
+        const own = await context.unsteered(true).catch(() => "later" as const);
         if (own === "later") return "later";
         if (own !== true) return "no";
       }
@@ -3502,7 +3504,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
   if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; ${NOTHING_ASKED}. Ask the person which repository they mean` };
   // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
   if (context.unsteered) {
-    const own = await context.unsteered();
+    const own = await context.unsteered(true);
     if (own === "no basis") return { error: `this request was kept from before what it rests on was kept with it, so it is not gone on with in the person's name; ${NOTHING_ASKED}. They can ask again` };
     if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${NOTHING_ASKED}. They can ask again in a little while` };
     if (!own) return { error: `the message this request rests on was taken back or changed since; ${NOTHING_ASKED} in their name. If they still want it, they can ask again` };
@@ -3533,7 +3535,7 @@ async function reviewersAct(context: ToolContext, given: Record<string, unknown>
     if (context.writesStand && !context.writesStand(tuple)) return (why = "withdrawn"), "no";
     // (The identity rule again, at the last step before the request is sent: RFC #257 §4.2, §24.)
     if (context.unsteered) {
-      const own = await context.unsteered().catch(() => "later" as const);
+      const own = await context.unsteered(true).catch(() => "later" as const);
       if (own === "later") return "later";
       if (own !== true) return (why = "withdrawn"), "no";
     }

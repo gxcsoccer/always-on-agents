@@ -351,6 +351,17 @@ export class Tasks implements Wakes {
   }
 
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
+  /** Pins with the request every number a preparation found or would lend by; false where one now means another repository. */
+  #pinPrepared(callId: string, prepared: unknown): boolean {
+    const found: [string, number][] = [];
+    const pins = (prepared as { pins?: unknown } | null)?.pins;
+    if (pins && typeof pins === "object") for (const [repo, id] of Object.entries(pins as Record<string, unknown>)) if (typeof id === "number") found.push([repo, id]);
+    const record = (prepared as { record?: { repo?: unknown; repo_id?: unknown; others?: { repo?: unknown; repo_id?: unknown }[] } } | null)?.record;
+    if (record && typeof record.repo === "string" && typeof record.repo_id === "number") found.push([record.repo, record.repo_id]);
+    for (const each of record?.others ?? []) if (typeof each.repo === "string" && typeof each.repo_id === "number") found.push([each.repo, each.repo_id]);
+    return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
+  }
+
   #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
@@ -382,7 +393,7 @@ export class Tasks implements Wakes {
    * beside the brief (see Attached). They are looked at for something new only: work already
    * written is given what was kept with it then, however the call is made again.
    */
-  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[]; anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>, attach: string[] = []): Promise<unknown> {
+  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[]; anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean | "later" | "no" | "none">, attach: string[] = []): Promise<unknown> {
     const scope = this.#s.scope();
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
@@ -464,9 +475,16 @@ export class Tasks implements Wakes {
       // (Where that cannot be found out just now, and the worker for its part says to wait: it waits again, as it was.)
       const waitedFor = stillWaited ? await stillWaited().catch(() => "unknown" as const) : true;
       if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
-      if (waitedFor === "unknown" && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new NotKnownYet("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
+      // (The request's own basis, kept apart (RFC #257 §24.4): its hold not confirmed yet is not known yet; a message taken
+      // back or edited, and one from before bases were kept, are each said as what they are.)
+      if (waitedFor === "no") throw new Error("the message this was asked in was taken back or changed since; nothing was started. If the person still wants it, they can ask again");
+      if (waitedFor === "none") throw new Error("this request was kept from before what it rests on was kept with it, so it is not gone on with; nothing was started. The person can ask again");
+      if ((waitedFor === "unknown" || waitedFor === "later") && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new NotKnownYet("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
       if (waitedFor === false) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
       if (prepared instanceof Error) throw prepared;
+      // Every number the look found (and what it would lend, by number), pinned with the request in one place, before
+      // anything is written down or waited on (RFC #257 §24.4): one that now means another repository starts nothing.
+      if (!this.#pinPrepared(callId, prepared)) throw new Error("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
       const kind = (prepared as { kind?: unknown } | null)?.kind;
@@ -475,15 +493,10 @@ export class Tasks implements Wakes {
       if (kind === "waiting") {
         const waiting = (prepared as { waiting?: unknown }).waiting;
         if (!isWaiting({ waiting: { ...(waiting as object), request: {} } })) throw new Error(UNSAID);
-        // (What numbers the look found for the work's repositories, pinned with the request now: RFC #257 §24.4.)
-        const pins = (prepared as { pins?: unknown }).pins;
-        if (pins && typeof pins === "object") for (const [repo, id] of Object.entries(pins as Record<string, unknown>)) if (typeof id === "number") pinBasis(this.#s, callId, repo, id);
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
-      // (Numbers the look found for the work's repositories, pinned with the request: RFC #257 §24.4.)
-      const foundPins = (prepared as { pins?: unknown }).pins;
-      if (foundPins && typeof foundPins === "object") for (const [repo, id] of Object.entries(foundPins as Record<string, unknown>)) if (typeof id === "number" && pinBasis(this.#s, callId, repo, id) === "mismatch") throw new Error("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
+
       if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
       if ((prepared as { handed?: unknown }).handed !== undefined) handed = JSON.stringify((prepared as { handed: unknown }).handed);
 

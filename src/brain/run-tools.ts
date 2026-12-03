@@ -14,7 +14,7 @@ import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { readingIdentity } from "../connectors/github-read";
-import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, thenBasis } from "./basis";
+import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
@@ -643,10 +643,11 @@ export class RunTools {
     // its own messages the first time (those the call said it rests on, else those it was made in); every phase after
     // (carried on, what follows work) goes by that same basis by its id. "none": nothing was ever frozen for it (a
     // request from before this was kept): not done, told apart from one taken back.
-    const unsteeredFor = (acting: Acting, request: string, live: InboxRow[] | undefined, named: Set<number>) => async (): Promise<boolean | "later" | "no basis"> => {
+    const unsteeredFor = (acting: Acting, request: string, live: InboxRow[] | undefined, named: Set<number>) => async (forWrite?: boolean): Promise<boolean | "later" | "no basis"> => {
       if (acting.delegated) return false;
       if (live) freeze(this.#s, request, named.size > 0 ? live.filter((_each, at) => named.has(at)) : live);
-      const now = await basisHolds(this.#s, request, () => this.#b.settleHolders());
+      // (For a write in the person's name, a basis not held is asked of the registry too: a recall need not reach here.)
+      const now = await basisHolds(this.#s, request, () => this.#b.settleHolders(), forWrite ? (subjects) => registry(this.#b.env).recalledOf(subjects) : undefined);
       return now === "later" ? "later" : now === "none" ? "no basis" : now === "yes";
     };
     const writesContext = (acting: Acting) => {
@@ -816,7 +817,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, requestOf(key, after, this.#s), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, requestOf(key, after, this.#s), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;
@@ -1243,7 +1244,14 @@ export class RunTools {
         // Made again for a request that waited: for the person it was kept for, and only while what
         // it waited for still holds as it was waited for, asked again once the worker has looked.
         // (A hand-over carried on also goes by its acting basis at its last step: its own messages as frozen, and held.)
-        const stillWaited = carried ? () => this.#b.requests.mayNotDisclose(carried).then(async (why) => why === undefined && this.#b.requests.continuationOf(run.id)?.status === "resuming" && (await basisHolds(this.#s, carried.id, () => this.#b.settleHolders())) === "yes") : undefined;
+        const stillWaited = carried
+          ? async (): Promise<boolean | "later" | "no" | "none"> => {
+              const why = await this.#b.requests.mayNotDisclose(carried);
+              if (why !== undefined || this.#b.requests.continuationOf(run.id)?.status !== "resuming") return false;
+              const holds = await basisHolds(this.#s, carried.id, () => this.#b.settleHolders());
+              return holds === "yes" ? true : holds;
+            }
+          : undefined;
         let started: { task_id: string; status: string; note?: string; attached?: string[] } | { waiting: Omit<Waiting["waiting"], "request"> };
         try {
           started = (await (carried && acting && stillWaited
@@ -1288,14 +1296,6 @@ export class RunTools {
           const answer = this.#b.requests.wait(run, { connector: acting.connector, person: acting.person, origin: acting.origin, events: { said: this.#b.requests.basis(run.id).map((each) => each.id), recent: keptRecent(acting), anchors: anchorsOf() } }, key, HAND_OVER, { ...started.waiting, request: again });
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
           return answer;
-        }
-        // (What the work was lent, by repository number, pinned to the request: RFC #257 §2.2, so that what follows it goes by the same.)
-        const lentRecord = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", started.task_id)[0]?.record;
-        if (lentRecord) {
-          const lent = JSON.parse(lentRecord) as { repo?: unknown; repo_id?: unknown; others?: { repo: string; repo_id: number }[] };
-          const pin = (repo: string, id: number) => pinBasis(this.#s, key, repo, id);
-          if (typeof lent.repo === "string" && typeof lent.repo_id === "number") pin(lent.repo, lent.repo_id);
-          for (const each of lent.others ?? []) pin(each.repo, each.repo_id);
         }
         return { work_id: started.task_id, status: started.status, ...(started.note ? { note: started.note } : {}), ...(started.attached ? { attached: started.attached } : {}) };
       },
@@ -1394,11 +1394,6 @@ async function digestOf(value: unknown): Promise<string> {
 /** The earliest thing a person has said in a conversation that has not been taken up yet. */
 export function unheard(store: BrainStore, sessionKey: string, person: string): InboxRow | undefined {
   return store.rows<InboxRow>("SELECT * FROM inbox WHERE status = 'pending' AND kind = 'message' AND session_key = ? AND json_extract(principal, '$.kind') = 'human' AND json_extract(principal, '$.id') = ? ORDER BY id LIMIT 1", sessionKey, person)[0];
-}
-
-/** The id of a request's acting basis (basis.ts): the call that first acted (kept as its request when it waits); what follows work, the hand-over's. */
-function requestOf(key: string, after?: { request: string }, store?: BrainStore): string {
-  return after && store ? thenBasis(store, after.request) : key;
 }
 
 export function toolsIn(acting: Pick<Acting, "connector" | "shared" | "delegated"> & { said?: { data: Record<string, unknown> }[] }, toolsOf: (connector: string) => ConnectorTool[]): ConnectorTool[] {

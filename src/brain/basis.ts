@@ -34,7 +34,7 @@ function write(store: BrainStore, id: string, change: (now: Basis) => Basis): Ba
 
 /** Freezes the revisions of the request's own messages, the first time only (a second wait keeps the first snapshot). */
 export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
-  return write(store, id, (now) => {
+  return write(store, resolveBasis(store, id), (now) => {
     if (now.marks !== undefined) return now;
     const marks = own.map((each) => markNow(store, each));
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
@@ -45,18 +45,18 @@ export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
 
 /** The request waits (or follows work): its frozen messages are held with the registry from now on. */
 export function requireHeld(store: BrainStore, id: string): void {
-  const now = write(store, id, (basis) => ({ ...basis, held: true }));
+  const now = write(store, resolveBasis(store, id), (basis) => ({ ...basis, held: true }));
   toSync(store, (now.marks ?? []).map((each) => each.subject));
 }
 
 /** Says where a request's pins are kept (the run it began in), once: a call that acts later goes by the same. */
 export function pinsAt(store: BrainStore, id: string, ref: string): void {
-  write(store, id, (now) => (now.pinsRef !== undefined ? now : { ...now, pinsRef: ref }));
+  write(store, resolveBasis(store, id), (now) => (now.pinsRef !== undefined ? now : { ...now, pinsRef: ref }));
 }
 
 /** A request's pins, wherever they are kept. */
 export function pinsOf(store: BrainStore, id: string): Record<string, number> {
-  const basis = basisOf(store, id);
+  const basis = basisOf(store, resolveBasis(store, id));
   return basis.pinsRef ? basisOf(store, basis.pinsRef).pins : basis.pins;
 }
 
@@ -64,12 +64,28 @@ export function pinsOf(store: BrainStore, id: string): Record<string, number> {
 export function pinBasis(store: BrainStore, id: string, repo: string, repoId: number): "ok" | "mismatch" {
   const name = repo.toLowerCase();
   let result: "ok" | "mismatch" = "ok";
-  write(store, basisOf(store, id).pinsRef ?? id, (now) => {
+  const canonical = resolveBasis(store, id);
+  write(store, basisOf(store, canonical).pinsRef ?? canonical, (now) => {
     if (now.pins[name] === undefined) return { ...now, pins: { ...now.pins, [name]: repoId } };
     if (now.pins[name] !== repoId) result = "mismatch";
     return now;
   });
   return result;
+}
+
+/**
+ * The one id a request's basis is kept under, whatever id it is reached by (RFC #257 §24.4): what follows work, by the
+ * hand-over's (`then:<request>`); a request kept under another id than the one it began as, by the one it began as
+ * (`basis_of:<id>`). Every phase (wait, carrying on, sending, holding) goes through this: none makes a basis of its own.
+ */
+export function resolveBasis(store: BrainStore, id: string): string {
+  if (id.startsWith("then:")) return thenBasis(store, id.slice("then:".length));
+  return store.meta(`basis_of:${id}`) ?? id;
+}
+
+/** Says that a request kept under `id` goes by the basis `canonical` (once). */
+export function sameBasis(store: BrainStore, id: string, canonical: string): void {
+  if (id !== canonical) store.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `basis_of:${id}`, canonical);
 }
 
 /** Points what follows work at the hand-over call's basis (its request id is the run's). */
@@ -88,16 +104,50 @@ export function thenBasis(store: BrainStore, request: string): string {
  * yet); "no" (one was taken back or edited, or there was none to rest on); "none" (nothing was ever frozen for it: a
  * request from before this was kept, told apart from one taken back).
  */
-export async function basisHolds(store: BrainStore, id: string, settle: () => Promise<void>): Promise<"yes" | "later" | "no" | "none"> {
-  const basis = basisOf(store, id);
+export async function basisHolds(store: BrainStore, id: string, settle: () => Promise<void>, recalled?: (subjects: string[]) => Promise<string[] | "unreachable">): Promise<"yes" | "later" | "no" | "none"> {
+  const basis = basisOf(store, resolveBasis(store, id));
   if (basis.marks === undefined) return "none";
   if (basis.gone || basis.marks.length === 0) return "no";
   const stands = () => basis.marks!.every((mark) => standingOfMark(store, mark) === "stands");
   if (!stands()) return "no";
-  if (!basis.held) return "yes";
+  if (!basis.held) {
+    // (Not held, so word of a recall need not have reached here: for a write in the person's name, asked of the
+    // registry, which keeps every recall, in one look. Not to be had just now: later.)
+    if (!recalled) return "yes";
+    const gone = await recalled(basis.marks.map((mark) => mark.subject)).catch(() => "unreachable" as const);
+    if (gone === "unreachable") return "later";
+    return gone.length > 0 ? "no" : "yes";
+  }
   const confirmed = () => basis.marks!.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject));
   if (!confirmed()) await settle().catch(() => undefined);
   // (Word of one being taken back may have come by the very settling.)
   if (!stands()) return "no";
   return confirmed() ? "yes" : "later";
+}
+
+/**
+ * Lets go of the bases of requests that have ended (RFC #257 §24.4): neither a request still kept (waiting, being
+ * carried on or answered), nor what follows work still to be done, nor a run still going refers to them any more. Their
+ * messages are no longer held (settled with the registry in the same step), and their rows go, with their references.
+ */
+export function collectBases(store: BrainStore): number {
+  const live = new Set<string>();
+  for (const row of store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')")) live.add(resolveBasis(store, row.id));
+  for (const row of store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND t.status NOT IN ('failed', 'lost', 'cancelled') AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)")) live.add(thenBasis(store, row.request));
+  for (const row of store.rows<{ id: string }>("SELECT id FROM runs WHERE status = 'running'")) live.add(`run:${row.id}`);
+  let gone = 0;
+  store.transaction(() => {
+    for (const row of store.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key LIKE 'basis:%'")) {
+      const id = row.key.slice("basis:".length);
+      const basis = JSON.parse(row.value) as Basis;
+      // (A run's pins go with the run; a call's basis while anything refers to it, or its run is going.)
+      if (live.has(id) || (basis.pinsRef !== undefined && live.has(basis.pinsRef))) continue;
+      if ([...live].some((each) => basisOf(store, each).pinsRef === id)) continue;
+      if (basis.held) toSync(store, (basis.marks ?? []).map((mark) => mark.subject));
+      store.sql.exec("DELETE FROM meta WHERE key = ?", row.key);
+      store.sql.exec("DELETE FROM meta WHERE (key LIKE 'basis_of:%' OR key LIKE 'then_basis:%') AND value = ?", id);
+      gone++;
+    }
+  });
+  return gone;
 }

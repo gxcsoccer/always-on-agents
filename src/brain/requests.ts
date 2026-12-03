@@ -11,7 +11,7 @@ import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
-import { freeze, requireHeld } from "./basis";
+import { freeze, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -247,8 +247,11 @@ export class Requests implements Wakes {
     const own = (events.bound ?? []).filter((each) => events.said.includes(each) || events.recent.includes(each));
     const ids = own.length > 0 ? own : made ? made.map((each) => each.id) : events.said;
     const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
-    freeze(this.#s, id, rows);
-    requireHeld(this.#s, id);
+    // (By the one id its basis is kept under: one carried on, or what follows work, never makes a basis of its own.)
+    const canonical = resolveBasis(this.#s, id);
+    sameBasis(this.#s, id, canonical);
+    freeze(this.#s, canonical, rows);
+    requireHeld(this.#s, canonical);
   }
 
   /** One request by its id, whatever has become of it. */
