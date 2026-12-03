@@ -65,6 +65,14 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
   --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
 ```
 
+### 添加体验成员
+
+所有者或管理员打开 `/a/<租户 ID>/members`，点「邀请成员」，填写对方用于 Google 登录的 Gmail，默认角色为一般成员。保存后复制工作台链接发给对方，也可以直接分享首页。对方用受邀账号登录时，Worker 会核对 Google 验证过的邮箱，自动加入该 agent，并把成员身份绑定到 Google 账号 ID。待加入邀请七天有效，可以撤回，同一个邮箱可分别获邀加入多个 agent。邮箱按大小写不敏感的完整地址匹配，点号和加号别名分别处理。系统不自动发送邮件。
+
+成员管理页可以调整角色、撤回待加入邀请和移除已加入成员。管理员可管理一般成员、邀请管理员；只有所有者能降级或移除管理员。此页保留所有者。移除后，已打开的会话下次读取或发送即失去该 agent 的权限。每位成员的网页私聊分别保存。首次认领所有者仍需专属邀请链接。未获邀的 Google 账号登录时得到拒绝。当前只申请基础 Google 登录资料，邀请资格由工作台管理。[Google 受众规则](https://support.google.com/cloud/answer/15549945)
+
+运维可用管理凭证访问 `GET /v1/admin/tenants/:id/web-members` 查看已加入和待加入名单，或向同一路径 POST JSON。例如 `{"action":"invite","email":"tester@gmail.com","role":"member"}`。撤回、移除和调整角色分别使用 `cancel`、`remove`、`role`，并传入列表中该行的 `id`；调整角色还需 `role`（`member` 或 `admin`）。状态已变化时先重读名单。
+
 ## 管理接口
 
 每个请求都带 `authorization: Bearer $ADMIN_KEY`。管理密钥只有一个，下面的事它都能做，请按这个分量保管。

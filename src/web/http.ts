@@ -4,6 +4,8 @@ import { scopeName } from "../events";
 import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
 
+import { parseMemberChange } from "./members";
+
 const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const SESSION = "__Host-aoa-session";
 const LOGIN = "__Host-aoa-login";
@@ -69,10 +71,12 @@ async function login(request: Request, env: Env, credential: unknown) {
   }
   const session = await registry(env).openWebSession(identity);
   if (!session) return error("登录请求已失效，请重试。", 401);
+  if ("denied" in session)
+    return error("这个 Google 账号尚未获邀。请让工作台管理员添加你的 Gmail，或换用受邀账号。", 403);
   const response = json(
     { ok: true },
     200,
-    `${SESSION}=${session}; ${COOKIE}; Max-Age=${SESSION_SECONDS}`,
+    `${SESSION}=${session.token}; ${COOKIE}; Max-Age=${SESSION_SECONDS}`,
   );
   response.headers.append("Set-Cookie", `${LOGIN}=; ${COOKIE}; Max-Age=0`);
   return response;
@@ -112,7 +116,11 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
   if (route === "login" && post) return login(request, env, data.credential);
   const token = cookie(request, SESSION);
   const reg = registry(env);
-  const member = token ? await reg.webViewer(token) : null;
+  const member = token
+    ? route === "session" && !post
+      ? await reg.refreshWebSession(token)
+      : await reg.webViewer(token)
+    : null;
   if (!member) return error("请登录工作台。", 401);
   if (route === "session" && !post) return json({ email: member.email, agents: member.agents });
   if (route === "logout" && post) {
@@ -125,6 +133,12 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
       TOKEN.test(data.invite) &&
       (await reg.acceptWebOwner(token, data.invite));
     return agent ? json({ agent }) : error("邀请无效，或当前 Google 账号与邀请不符。", 403);
+  }
+  if (path.length === 3 && path[0] === "agents" && path[2] === "members") {
+    const change = post ? parseMemberChange(data) : undefined;
+    if (change === null) return error("请检查 Gmail 地址、角色和操作。", 400);
+    const result = await reg.webMembers(token, path[1], change);
+    return "error" in result ? error(result.error, result.status) : json(result.directory);
   }
   if (
     path.length !== 3 ||

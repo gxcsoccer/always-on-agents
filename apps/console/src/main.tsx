@@ -4,6 +4,7 @@ import { Dialog, DropdownMenu } from "radix-ui";
 import {
   ChevronDown,
   MessageSquare,
+  Users,
   PanelLeftClose,
   PanelLeftOpen,
   Menu,
@@ -14,10 +15,12 @@ import avatar from "../../../brand/avatars-blob/png/manbo.png";
 import "../../../brand/spec/moon.css";
 import "./style.css";
 import { Chat, type Message } from "./Chat";
+import { Members, roleName } from "./Members";
+import type { MemberRole } from "../../../src/web/member-types";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
-type Agent = { id: string; name: string; role: string };
+type Agent = { id: string; name: string; role: MemberRole };
 interface Viewer {
   email: string;
   agents: Agent[];
@@ -195,7 +198,10 @@ function App() {
     setViewer(undefined);
     void load();
   }, [load]);
-  const agent = viewer?.agents.find((a) => `/a/${a.id}` === path.replace(/\/$/, ""));
+  const route = /^\/a\/([a-z0-9-]+)(\/members)?\/?$/.exec(path);
+  const agent = viewer?.agents.find((a) => a.id === route?.[1]);
+  const membersPage = !!route?.[2];
+  const canManage = agent?.role === "owner" || agent?.role === "admin";
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
       const last = viewer.agents.find((a) => a.id === localStorage.getItem("aoa.last-agent"));
@@ -306,12 +312,22 @@ function App() {
       </div>
       {agent && (
         <button
-          className="nav selected"
+          className={"nav" + (!membersPage ? " selected" : "")}
           aria-label="对话"
           onClick={() => navigate("/a/" + agent.id)}
         >
           <MessageSquare size={16} />
           {!compact && "对话"}
+        </button>
+      )}
+      {agent && canManage && (
+        <button
+          className={"nav" + (membersPage ? " selected" : "")}
+          aria-label="成员"
+          onClick={() => navigate("/a/" + agent.id + "/members")}
+        >
+          <Users size={16} />
+          {!compact && "成员"}
         </button>
       )}
       <div className="side-bottom">
@@ -371,15 +387,34 @@ function App() {
           </p>
         )}
         {agent ? (
-          <Conversation key={agent.id} agent={agent} onExpired={refreshIdentity} />
+          membersPage ? (
+            canManage ? (
+              <Members
+                key={agent.id}
+                agent={agent.id}
+                role={agent.role}
+                onExpired={refreshIdentity}
+              />
+            ) : (
+              <section className="page">
+                <h1>成员管理</h1>
+                <p>只有所有者和管理员可以打开成员管理页。</p>
+                <button className="secondary" onClick={() => navigate("/a/" + agent.id)}>
+                  返回对话
+                </button>
+              </section>
+            )
+          ) : (
+            <Conversation key={agent.id} agent={agent} onExpired={refreshIdentity} />
+          )
         ) : (
           <section className="page">
             <h1>{path.startsWith("/a/") ? "无法打开此 agent" : "我的 agent"}</h1>
-            {!viewer.agents.length && <p>请从邀请链接进入你的 agent。</p>}
+            {!viewer.agents.length && <p>请让管理员添加你的 Gmail，或打开所有者邀请链接。</p>}
             {viewer.agents.map((a) => (
               <button className="agent-row" key={a.id} onClick={() => navigate("/a/" + a.id)}>
                 <img src={avatar} alt="" />
-                {a.name} <small>所有者</small>
+                {a.name} <small>{roleName[a.role]}</small>
               </button>
             ))}
           </section>

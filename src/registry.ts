@@ -5,7 +5,9 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner } from "./web/accounts";
+import type { MemberChange } from "./web/member-types";
+import { applyInvitations, manageMembers } from "./web/members";
+import { WEB_SCHEMA, SESSION_SECONDS, randomToken, digest, webViewer, claimOwner, pendingOwner } from "./web/accounts";
 import type { Env } from "./env";
 import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
@@ -147,6 +149,8 @@ export class Registry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(WEB_SCHEMA);
+    if (!ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('web_members') WHERE name='grant_id'").toArray().length)
+      ctx.storage.sql.exec("ALTER TABLE web_members ADD COLUMN grant_id TEXT");
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -439,7 +443,7 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** A verified assertion can create one session. Store only digests of the browser's secrets. */
-  async openWebSession(identity: { sub: string; email: string; nonce: string; expires: number }): Promise<string | null> {
+  async openWebSession(identity: { sub: string; email: string; nonce: string; expires: number }): Promise<{ token: string } | { denied: true } | null> {
     const token = randomToken();
     const hash = await digest(token);
     const sql = this.ctx.storage.sql;
@@ -449,14 +453,40 @@ export class Registry extends DurableObject<Env> {
       sql.exec("DELETE FROM web_sessions WHERE expires <= ?", now);
       if (identity.expires <= now || sql.exec("SELECT 1 FROM web_logins WHERE nonce = ?", identity.nonce).toArray().length) return null;
       sql.exec("INSERT INTO web_logins VALUES (?, ?)", identity.nonce, identity.expires);
+      applyInvitations(sql, identity.sub, identity.email, now);
+      const admitted = sql.exec("SELECT 1 FROM web_members WHERE sub=? LIMIT 1", identity.sub).toArray().length;
+      if (!admitted && !pendingOwner(sql, identity.email, now)) return { denied: true };
       sql.exec("INSERT INTO web_accounts (sub, person, email) VALUES (?, ?, ?) ON CONFLICT(sub) DO UPDATE SET email=excluded.email", identity.sub, 'web/' + crypto.randomUUID(), identity.email);
       sql.exec("INSERT INTO web_sessions VALUES (?, ?, ?)", hash, identity.sub, now + SESSION_SECONDS * 1000);
-      return token;
+      return { token };
     });
   }
 
   async webViewer(session: string) {
     return webViewer(this.ctx.storage.sql, await digest(session));
+  }
+
+  async refreshWebSession(session: string) {
+    const hash = await digest(session);
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const viewer = webViewer(sql, hash);
+      if (!viewer) return null;
+      const now = Date.now();
+      applyInvitations(sql, viewer.sub, viewer.email, now);
+      const updated = webViewer(sql, hash)!;
+      if (updated.agents.length || pendingOwner(sql, viewer.email, now)) return updated;
+      sql.exec("DELETE FROM web_sessions WHERE hash=?", hash);
+      return null;
+    });
+  }
+
+  async webMembers(session: string, tenant: string, change?: MemberChange) {
+    return manageMembers(this.ctx.storage, { kind: "session", hash: await digest(session) }, tenant, change);
+  }
+
+  async adminWebMembers(tenant: string, change?: MemberChange) {
+    return manageMembers(this.ctx.storage, { kind: "platform" }, tenant, change);
   }
 
   async acceptWebOwner(session: string, invite: string) {

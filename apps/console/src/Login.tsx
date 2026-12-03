@@ -86,7 +86,7 @@ export function Login({ signedIn }: { signedIn: () => Promise<void> }) {
       <section>
         <img className="brand-mark" src={mark} alt="aoa" />
         <h1>登录 aoa</h1>
-        <p>用收到邀请的 Google 账号进入工作台。</p>
+        <p>使用受邀的 Google 账号进入工作台。</p>
         <div className="google-button" ref={host} hidden={!!error || busy} />
         {busy && <p role="status">正在登录…</p>}
         {error && (

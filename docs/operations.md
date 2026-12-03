@@ -65,6 +65,14 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
   --data "$(jq -n --arg email "$OWNER_GMAIL" '{email: $email}')"
 ```
 
+### Invite a tester
+
+An owner or administrator can open `/a/<tenant ID>/members` and invite a Gmail address, with the ordinary member role selected by default. Share the workbench link or the homepage with the recipient. On Google sign-in, the Worker matches the verified email against pending invitations and binds membership to the Google subject ID. A pending invitation lasts seven days and can be withdrawn. The same address can join multiple agents. Matching ignores case and preserves dots and plus tags. The workbench does not send email.
+
+The members page supports role changes and removal. Administrators can manage ordinary members and invite administrators. Only the owner can demote or remove an administrator. The owner is protected. Removal takes effect on the next read or write, including in an already-open session. Each member has their own private web conversation. First-owner claims still require their dedicated link. Uninvited Google accounts are denied sign-in. With basic Sign in with Google, the workbench maintains the invitation list. [Google audience settings](https://support.google.com/cloud/answer/15549945)
+
+Operators can authenticate with the admin credential and use `GET /v1/admin/tenants/:id/web-members` to list active and pending entries, or POST JSON to the same endpoint. For example, `{"action":"invite","email":"tester@gmail.com","role":"member"}` adds a pending invitation. Use `cancel`, `remove`, or `role` with the current entry's `id` to withdraw, remove or change a role. Role changes also take `role` (`member` or `admin`). Reload the directory on a conflict.
+
 ## The admin API
 
 Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key and it can do everything below; treat it accordingly.
