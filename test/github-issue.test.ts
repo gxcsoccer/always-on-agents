@@ -10314,6 +10314,28 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(await undo(ann, result.undo.url, "later")).toMatchObject({ undone: true });
   });
 
+  it("settles a taking back whose answer was lost by this object's own wake-up alone, reading only", async () => {
+    const { ann, call } = await person();
+    const result = (await call("alarm-undo", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editAnswer = "lost";
+    // (GitHub lists the taking back's event only later.)
+    world.editHook = (method) => ((world.eventsLag = method === "DELETE"), undefined);
+    await undo(ann, result.undo.url);
+    world.editAnswer = undefined;
+    world.editHook = undefined;
+    const grant = await ann.grant();
+    const before = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => ({ alarm: await state.storage.getAlarm(), steps: [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps }));
+    expect(before.steps.p1.state).toBe("unknown");
+    expect(before.alarm).not.toBeNull();
+    // GitHub lists the event now; nothing is asked again; only the wake-up runs.
+    world.eventsLag = false;
+    const writes = world.editWrites.length;
+    await runDurableObjectAlarm(grant);
+    const after = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:undo:" })).values()][0].steps);
+    expect(after.p1).toMatchObject({ state: "done", event: expect.any(Number) });
+    expect(world.editWrites.length).toBe(writes);
+  });
+
   it("makes a comment by the same path as github_comment", async () => {
     const { call } = await person();
     const result = await call("comment-api", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/comments`, body: { body: "看过了" } });

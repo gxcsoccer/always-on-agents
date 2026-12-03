@@ -1609,6 +1609,12 @@ export class GithubGrant extends DurableObject<Env> {
       await this.ctx.storage.transaction(async (txn) => {
         const now = (await txn.get<Op>(key))!;
         await txn.put(key, { ...now, steps: { ...now.steps, [name]: next } } satisfies Op);
+        // (Sent, or perhaps sent: settled by this object's own wake-up, whatever becomes of the sending; set in the same step.)
+        if (next.state === "sending" || next.state === "unknown") {
+          const wake = Date.now() + LAND_MS;
+          const set = await txn.getAlarm();
+          if (set === null || set > wake) await txn.setAlarm(wake);
+        }
       });
     };
     for (const [name, own] of ours) {
@@ -1636,30 +1642,10 @@ export class GithubGrant extends DurableObject<Env> {
       // By the one test of an event being an op's own (linkEvent): in the time the write was in flight (no answer came:
       // as long as a write is waited on), leaving out the change's own event, and any another op has claimed.
       if (now.state === "unknown" || now.state === "sending") {
-        const key2 = normal(kind, name);
-        const reached = (edit.verb === "add") !== members.has(key2);
-        const link = linkEvent(kind, name, read, { event: eventOf(kind, edit.verb === "add" ? "remove" : "add"), account: of.account, client: this.env.GITHUB_CLIENT_ID || undefined, window: { from: now.sent_at ?? 0, to: (now.sent_at ?? 0) + WRITE_TIMEOUT_MS }, claimed: await this.#claimedEvents(key, name), own: new Set([own.event]) });
-        // Not to be told yet (the reading not whole): left not known, never sent again meanwhile.
-        if (link.as === "incomplete") continue;
-        if (link.as === "linked") {
-          await step(name, reached ? { state: "done", event: link.event.id } : { state: "kept", why: "changed_since", event: link.event.id });
-          continue;
-        }
-        // By someone else: not this one's, whatever it is now.
-        if (link.as === "other") {
-          await step(name, { state: "kept", why: reached ? "already_so" : "changed_since" });
-          continue;
-        }
-        // Something about the name then that cannot be told apart: whose doing it was is not known (never said to be someone else's).
-        if (link.as === "ambiguous" || link.as === "account_acted") {
-          await step(name, { state: "kept", why: reached ? "unattributed" : "changed_since" });
-          continue;
-        }
-        // No event seen in that time. GitHub's events can come a little after the change: until LAND_MS is past it is not
-        // settled (looked at again). Past it, so now with no evidence of whose doing is "not known"; not so, it never took.
-        if (Date.now() < (now.sent_at ?? 0) + LAND_MS) continue;
-        if (reached) {
-          await step(name, { state: "kept", why: "unattributed" });
+        const next = await this.#recoverStep(key, target, name, own, now, members, read, of.account);
+        if (next === "wait") continue;
+        if (next !== "never_took") {
+          await step(name, next);
           continue;
         }
         // It never took (a whole reading, past the time it could land, no event of it): its own event is still to be the last one.
@@ -1700,6 +1686,74 @@ export class GithubGrant extends DurableObject<Env> {
       else await step(name, sent && sent.status >= 500 ? { state: "retry", why: `github_${sent.status}` } : { state: "unknown", sent_at: sentAt });
     }
     return this.#disclosedUndo(target, await this.#undoSetAnswer(key));
+  }
+
+  /**
+   * What became of one name's taking back whose answer was lost, by the one test of an event being an op's own
+   * (linkEvent), in the time the write was in flight (as long as a write is waited on), leaving out the change's own
+   * event and any another op has claimed: its next state; "wait" (not to be told yet: the reading not whole, or no event
+   * yet within LAND_MS); or "never_took" (a whole reading past LAND_MS, no event of it, not so). Reads only.
+   */
+  async #recoverStep(undoKey: string, target: Op, name: string, own: { event: number; at: number }, now: UndoStep, members: Set<string>, read: Awaited<ReturnType<typeof editEventsSince>>, account: number): Promise<UndoStep | "wait" | "never_took"> {
+    const kind = target.kind as EditKind;
+    const verb = target.edit!.verb;
+    const reached = (verb === "add") !== members.has(normal(kind, name));
+    const link = linkEvent(kind, name, read, { event: eventOf(kind, verb === "add" ? "remove" : "add"), account, client: this.env.GITHUB_CLIENT_ID || undefined, window: { from: now.sent_at ?? 0, to: (now.sent_at ?? 0) + WRITE_TIMEOUT_MS }, claimed: await this.#claimedEvents(undoKey, name), own: new Set([own.event]) });
+    if (link.as === "incomplete") return "wait";
+    if (link.as === "linked") return reached ? { state: "done", event: link.event.id } : { state: "kept", why: "changed_since", event: link.event.id };
+    // By someone else: not this one's, whatever it is now.
+    if (link.as === "other") return { state: "kept", why: reached ? "already_so" : "changed_since" };
+    // Something then that cannot be told apart: whose doing it was is not known (never said to be someone else's).
+    if (link.as === "ambiguous" || link.as === "account_acted") return { state: "kept", why: reached ? "unattributed" : "changed_since" };
+    // No event seen in that time: GitHub's events can come a little after the change; until LAND_MS it is looked at again.
+    if (Date.now() < (now.sent_at ?? 0) + LAND_MS) return "wait";
+    return reached ? { state: "kept", why: "unattributed" } : "never_took";
+  }
+
+  /**
+   * Takings back with a name sent and not known, settled by this object's own wake-up, reading only, under the giving
+   * the change was made under (as the same account), of the repository by its number: done, kept, or to be tried again
+   * (never sent from here: only a call made with live authorisation sends). Says how long until the next look, where
+   * some are left.
+   */
+  async #settleDueUndos(): Promise<number | undefined> {
+    let left = false;
+    for (const [key, record] of (await this.#steps()).filter(([, each]) => each.kind === "set_undo" && Object.values(each.steps ?? {}).some((step) => step.state === "sending" || step.state === "unknown"))) {
+      const target = record.undoes ? await this.ctx.storage.get<Op>(record.undoes) : undefined;
+      if (!target?.edit || target.mark === undefined || target.account === undefined || target.number === undefined) continue;
+      if (await this.#held(issueLine(target))) {
+        left = true;
+        continue;
+      }
+      const settled = await this.#onLine(issueLine(target), false, async () => {
+        const acting = await this.#acting({ generation: target.generation, mark: target.mark!, account: target.account! });
+        if (typeof acting !== "object") return false;
+        const get = getWith(acting.token);
+        const kind = target.kind as EditKind;
+        const at = await get(`/repositories/${target.repo_id}/issues/${target.number}`);
+        const members = at !== "unreachable" && at.status === 200 ? membersOf(kind, at.body) : undefined;
+        if (!members) return false;
+        let open = false;
+        for (const [name, now] of Object.entries((await this.ctx.storage.get<Op>(key))?.steps ?? {})) {
+          if (now.state !== "sending" && now.state !== "unknown") continue;
+          const own = target.edit!.attributed?.[name];
+          if (own?.as !== "ours") continue;
+          const read = await editEventsSince(get, `/repositories/${target.repo_id}`, target.number!, own.at - SKEW_MS, kind);
+          const next = await this.#recoverStep(key, target, name, own, now, members, read, target.account!);
+          if (next === "wait") {
+            open = true;
+            continue;
+          }
+          await this.ctx.storage.transaction(async (txn) => {
+            const record = (await txn.get<Op>(key))!;
+            await txn.put(key, { ...record, steps: { ...record.steps, [name]: next === "never_took" ? { state: "retry", why: "never_took" } : next } } satisfies Op);
+          });
+        }
+        return !open;
+      });
+      if (!settled) left = true;
+    }
+    return left ? LAND_MS : undefined;
   }
 
   /**
@@ -2569,7 +2623,8 @@ export class GithubGrant extends DurableObject<Env> {
     const next = await this.#tell();
     const settling = await this.#settleDueReviewers().catch(() => LAND_MS);
     const sets = await this.#settleDueSets().catch(() => LAND_MS);
-    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets])];
+    const undos = await this.#settleDueUndos().catch(() => LAND_MS);
+    const waits = [...(left ? [15_000] : []), ...(next === undefined ? [] : [next]), ...(settling === undefined ? [] : [settling]), ...(sets === undefined ? [] : [sets]), ...(undos === undefined ? [] : [undos])];
     if (waits.length > 0) void this.ctx.storage.setAlarm(Date.now() + Math.min(...waits));
   }
 
