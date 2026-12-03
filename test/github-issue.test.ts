@@ -9560,6 +9560,15 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
       // (The one question lentToken asks, at every use of what was lent.)
       expect(await group.stub.delegationLive(task)).toBe(false);
+      // Nor is it gone on from: before anything of hers is asked for or looked at for the new work.
+      model.keep(0);
+      const mark = modelCalls.length;
+      const tasksBefore = (await rowsOf(group.stub, "SELECT id FROM tasks")).length;
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着", brief: "接着看。", continue_from: task, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")], [say("")]);
+      await group.says("接着看");
+      await rest(group.stub);
+      expect(JSON.stringify(modelCalls.slice(mark).map((each: any) => toolOutputs(each)))).toContain("the message the earlier work was asked in was taken back");
+      expect((await rowsOf(group.stub, "SELECT id FROM tasks")).length).toBe(tasksBefore);
       // What it comes to: not taken, nor said.
       const before = modelCalls.length;
       model.replies([call("work_status", { work_id: task })], [say("")], [say("")]);
@@ -9619,6 +9628,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       const marks = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `basis:${basis}`))[0].value).marks as { subject: string }[];
       const parent = marks.find((each) => each.subject.endsWith("om_parent_said"));
       expect(parent).toBeDefined();
+      // (The very revision its words were had at, kept with them, not whatever it is later.)
+      const quoted = (await rowsOf(group.stub, "SELECT data FROM inbox WHERE json_extract(data, '$.quoted_mark') IS NOT NULL ORDER BY id DESC LIMIT 1")).map((row: any) => JSON.parse(row.data).quoted_mark)[0];
+      expect(parent).toEqual(quoted);
       await group.stub.revise(parent!.subject, Number.MAX_SAFE_INTEGER, false, "");
       expect(await group.stub.delegationLive(task)).toBe(false);
     });
@@ -9733,7 +9745,7 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
   const requests = (args: Record<string, unknown>, id?: string) => call("github_request_reviewers", { repo: PRIVATE, number: 5, condition: "none", team_reviewers: [], ...args }, id);
   const undoes = (url = URL_) => call("github_undo", { url });
   /** What the judgement of writes made apart answers (§4.1): the tuples, as the person's own words bind them. */
-  const writesJudged = (...writes: Record<string, unknown>[]) => [say(JSON.stringify({ writes: writes.map((each) => ({ asked: "yes", confident: true, repo: PRIVATE, prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...each })) }))];
+  const writesJudged = (...writes: Record<string, unknown>[]) => [say(JSON.stringify({ writes: writes.map((each) => ({ asked: "yes", confident: true, repo: PRIVATE, prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", limit: { only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false }, ...each })) }))];
   const member = async (chat: string) => {
     const ann = someone();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
@@ -10070,6 +10082,16 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ exclude_prs: [5] }) }), ...done("不行"));
       await group.says(`给 ${PRIVATE} 的开放 PR 安排 reviewer，除了 #5`);
       expect(posts()).toHaveLength(0);
+      // A judgement whose limits are missing, or not as asked (a number no pull request has): no answer, never unlimited.
+      for (const bad of [{ limit: undefined }, { limit: limit({ only_prs: [0] }) }, { limit: { only_prs: [5] } }]) {
+        model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", ...bad }), ...done("不行"));
+        await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
+        expect(posts()).toHaveLength(0);
+      }
+      // (And with them as asked: done, on #5.)
+      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ only_prs: [5] }) }), ...done("好"));
+      await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
+      expect(posts()).toHaveLength(1);
     });
 
     it("accepted before she authorised, the proposal taken back while it waits: once she authorises, nothing is asked; carried on as bound, not judged again (§5.15)", async () => {
@@ -11870,6 +11892,37 @@ describe("one acting basis per request, every path through the same scenarios (R
     });
 
   }
+
+  it("what follows work goes by what a request kept from before went by, carried with it, up to the write", async () => {
+    for (const takenBack of [false, true]) {
+      const ann = someone();
+      const alone = await authorised(ann);
+      reported(PUBLIC, 7, "提醒的时区不对");
+      model.replies(...done("好"));
+      const earlier = await alone.says(`我们在看 ${PUBLIC}`);
+      model.replies([call("hand_over", { worker: "sandbox", title: "查一下", brief: "查有没有相关的 issue。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: ["github_comment"] })], [say("")]);
+      await alone.says(`帮我看看 https://github.com/${PUBLIC} 有没有时区相关的 issue，有的话追加你的评论`);
+      const work = toolOutputs()[0].work_id as string;
+      left.push({ stub: alone.stub, id: work });
+      // As what follows work kept it from before: an earlier message of hers it went by, as an anchor with its mark.
+      const inbox = (await rowsOf(alone.stub, "SELECT id, source, source_id FROM inbox WHERE source_id LIKE ?", `%${earlier.replace("om_", "")}`))[0];
+      const subject = `${inbox.source}:message:${inbox.source_id}`;
+      const known = (await rowsOf(alone.stub, "SELECT revision, holder FROM revisions WHERE subject = ?", subject))[0];
+      if (!known) await rowsOf(alone.stub, "INSERT OR IGNORE INTO revisions (subject, revision, deleted, holder) VALUES (?, 0, 0, 'as-heard')", subject);
+      const mark = known ? { subject, revision: known.revision, holder: known.holder } : { subject, revision: 0, holder: "as-heard" };
+      const row = (await rowsOf(alone.stub, "SELECT request, events FROM task_then LIMIT 1"))[0];
+      await rowsOf(alone.stub, "UPDATE task_then SET events = ? WHERE request = ?", JSON.stringify({ ...JSON.parse(row.events), anchors: [{ repo: PUBLIC, ref: inbox.id, marks: [mark] }] }), row.request);
+      const queue = JSON.parse((await rowsOf(alone.stub, "SELECT value FROM meta WHERE key = 'holders_sync'"))[0]?.value ?? "{}");
+      await rowsOf(alone.stub, "INSERT OR REPLACE INTO meta (key, value) VALUES ('holders_sync', ?)", JSON.stringify({ ...queue, [subject]: 9_700 }));
+      await wake(alone.stub);
+      if (takenBack) await alone.stub.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+      const before = world.commentWrites.length;
+      model.replies([comments(PUBLIC, 7, "跟进的评论")], ...done("好"));
+      await alone.stub.taskEvent(work, 1, "result", { text: "找到一条相关的：#7，还开着。" });
+      await rest(alone.stub);
+      expect(world.commentWrites.length - before).toBe(takenBack ? 0 : 1);
+    }
+  });
 
   describe("work handed over after authorising, with the organisation's installation", () => {
     useGithubInstallation("81");

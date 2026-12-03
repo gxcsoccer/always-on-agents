@@ -23,7 +23,7 @@ import { type InboundEvent, type Principal, isPrivateSession, type Target, type 
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { stillShowable } from "../connectors/github-read";
-import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold } from "./delegation";
 import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
@@ -812,6 +812,13 @@ export class BrainAgent extends DurableObject<Env> {
     // (Never frozen: a kept request or what follows work from before bases were kept is not gone on with; a call of a
     // run with none is one that never acted in a person's name through the identity rule, and is left as it was.)
     if (holds === "none" && (kept || call.startsWith("then:"))) return "withdrawn";
+    // (And what a request kept from before went by, carried with it: as kept with the request, or with what follows work.)
+    const carriedAnchors = call.startsWith("then:")
+      ? this.#store.rows<{ events: string }>("SELECT events FROM task_then WHERE request = ?", call.slice("then:".length)).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? [])
+      : this.#store.rows<{ events: string }>("SELECT events FROM continuations WHERE id = ?", call).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? []);
+    const anchorsNow = await keptAnchorsHold(this.#store, carriedAnchors, () => this.#holdersOwed());
+    if (anchorsNow === "no") return "withdrawn";
+    if (anchorsNow === "later") return "held";
     if (kept?.person && unheard(this.#store, kept.session_key, kept.person)) return "held";
     if (!call.startsWith("then:")) return "go";
     const request = call.slice("then:".length);

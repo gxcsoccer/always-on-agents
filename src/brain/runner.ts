@@ -17,7 +17,7 @@ import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./his
 import { placeOfTimer } from "./timers";
 import { reposIn } from "../connectors/repos-in";
 import { CANDIDATE_MS } from "./repo-intent";
-import { delegationOf, delegationStands, firingOf, firingStands, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
+import { AS_HEARD, delegationOf, delegationStands, firingOf, firingStands, type Mark, markNowOf, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -479,6 +479,8 @@ export class Runner {
         if (!found) return;
         for (const id of ids) {
           if (found.quoted) this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.quoted', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify(found.quoted), id);
+          // (The revision its words were had at, kept beside them for what the request rests on; never shown.)
+          if (found.quotedMark) this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.quoted_mark', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify(found.quotedMark), id);
           // Always written once the chain was followed, also when there is nothing above: so that it is not followed, or read the older way, again.
           this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.chain', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify([...found.chain, ...(found.partial ? [{ cut: true }] : [])]), id);
         }
@@ -498,11 +500,12 @@ export class Runner {
    * kept with the message that led to it. Ends where a message replies to nothing, where the
    * same message comes round again, or where time runs out (`partial`).
    */
-  async #walk(event: InboxRow, signal: AbortSignal, late: Promise<"late">): Promise<{ quoted?: Record<string, unknown>; chain: Level[]; partial: boolean }> {
+  async #walk(event: InboxRow, signal: AbortSignal, late: Promise<"late">): Promise<{ quoted?: Record<string, unknown>; quotedMark?: Mark; chain: Level[]; partial: boolean }> {
     const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
     const principal = JSON.parse(event.principal) as Principal;
     const chain: Level[] = [];
     let quoted: Record<string, unknown> | undefined;
+    let quotedMark: Mark | undefined;
     const seen = new Set<string>();
     let subject: string | undefined = data.replies_to as string;
     let partial = false;
@@ -544,12 +547,16 @@ export class Runner {
         const own = typeof found.text === "string" && (!others || level === 1);
         const kept = own ? { text: found.text, ...(Array.isArray(found.documents) && found.documents.length > 0 ? { documents: found.documents } : {}), ...(Array.isArray(found.pictures) && found.pictures.length > 0 ? { pictures: found.pictures } : {}), ...(typeof found.at === "number" ? { at: found.at } : {}) } : {};
         next = typeof found.replies_to === "string" ? found.replies_to : undefined;
+        // (The message replied to, with the revision known here as its words were had: what is read off them is paired
+        // with that revision, and the request rests on it (RFC #257 §24.4).)
+        const mark = level === 1 && own ? markNowOf(this.#s, { subject, revision: 0, holder: AS_HEARD }) : undefined;
         if (level === 1) quoted = { ...kept, ...(own && others ? { other: true } : {}), ...(own && next ? { replies_to: next } : {}) };
+        if (level === 1 && mark) quotedMark = mark;
         else chain.push({ subject, ...(own ? kept : { hidden: true }) });
       }
       subject = next;
     }
-    return { ...(quoted ? { quoted } : {}), chain, partial };
+    return { ...(quoted ? { quoted } : {}), ...(quotedMark ? { quotedMark } : {}), chain, partial };
   }
 
   /**
@@ -2066,7 +2073,13 @@ const SHOWN_AROUND = 600;
 const MAX_LINKS_TEXT = 1_000;
 
 function sizeOf(event: InboxRow): number {
-  return (event.text?.length ?? 0) + (event.data?.length ?? 0) + 300;
+  // (The revision kept beside what was quoted is never shown: not counted, so that a burst splits the same either way.)
+  let data = event.data?.length ?? 0;
+  if (event.data?.includes('"quoted_mark"')) {
+    const { quoted_mark: _mark, ...shown } = JSON.parse(event.data) as Record<string, unknown>;
+    data = JSON.stringify(shown).length;
+  }
+  return (event.text?.length ?? 0) + data + 300;
 }
 
 /**

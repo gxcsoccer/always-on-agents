@@ -38,11 +38,19 @@ export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
     if (now.marks !== undefined) return now;
     // (And the message each replies to directly, as it stands now: what was meant may be read off it (a repository
     // named there), so it is part of what the request rests on, its revision held as theirs are.)
-    const parents = [...new Set(own.flatMap((each) => {
-      const data = JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown };
-      return data.replied_directly === true && typeof data.replies_to === "string" ? [data.replies_to] : [];
-    }))];
-    const marks = [...own.map((each) => markNow(store, each)), ...parents.map((subject) => markNowOf(store, { subject, revision: 0, holder: AS_HEARD }))];
+    // (Paired with the words it was read by: the revision kept with them as they were had; one on record here, as it
+    // reached here; otherwise as it stands now.)
+    const parents = new Map<string, Mark | undefined>();
+    for (const each of own) {
+      const data = JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted_mark?: Mark };
+      if (data.replied_directly !== true || typeof data.replies_to !== "string" || parents.has(data.replies_to)) continue;
+      const subject = data.replies_to;
+      const kept = data.quoted_mark;
+      const prefix = `${each.source}:message:`;
+      const arrived = subject.startsWith(prefix) ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", each.source, subject.slice(prefix.length))[0] : undefined;
+      parents.set(subject, kept && kept.subject === subject ? (standingOfMark(store, kept) === "stands" ? kept : undefined) : arrived ? markNow(store, arrived) : markNowOf(store, { subject, revision: 0, holder: AS_HEARD }));
+    }
+    const marks = [...own.map((each) => markNow(store, each)), ...parents.values()];
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
     const kept = marks.filter((each): each is Mark => each !== undefined);
     return { ...now, marks: kept, ...(kept.length < marks.length || own.length === 0 ? { gone: true as const } : {}) };

@@ -18,7 +18,7 @@ import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
 import { answered, openHere, ask as askConfirm, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
-import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
+import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
 import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
@@ -493,6 +493,10 @@ export class RunTools {
     // work. Nothing new is decided so; what was is carried with the request (every wait, every hand-over) and gone by as
     // extra marks of its basis, revalidated at each use.
     const anchorsOf = (): Anchor[] => JSON.parse(this.#s.meta(`anchors:${run.id}`) ?? "[]") as Anchor[];
+    // The one person a run acts for, and on what: by its own messages, or, for a run a task's result started, by the
+    // request that said what was to follow it (see Runner.following). What either carries from before is copied and
+    // checked from this one place.
+    const effectiveActor = (): Acting | undefined => this.#b.actingFor(run.id) ?? this.#b.following(run.id)?.acting;
     const legacyOf = (acting?: Acting): Anchor[] => {
       const decided = anchorsOf();
       return [...decided, ...((acting?.anchors ?? []) as Anchor[]).filter((each) => !decided.some((one) => one.repo === each.repo))];
@@ -500,21 +504,14 @@ export class RunTools {
     // (Kept with this run too, durably, as it begins on them: what it says goes out only while they stand (the run's
     // guard, see Requests.guards), and they are held while it runs.)
     {
-      const carriedIn = (this.#b.actingFor(run.id)?.anchors ?? []) as Anchor[];
+      const carriedIn = (effectiveActor()?.anchors ?? []) as Anchor[];
       const decided = anchorsOf();
       const missing = carriedIn.filter((each) => !decided.some((one) => one.repo === each.repo));
       if (missing.length > 0) this.#s.setMeta(`anchors:${run.id}`, JSON.stringify([...decided, ...missing]));
     }
     // (Stands only while the message it rests on stands, as this conversation knows it; and only once the registry has it
     // that this conversation holds that message, so that word of it being taken back reaches here: settled first where it can be.)
-    const usable = async (anchor: Anchor): Promise<"yes" | "no" | "later"> => {
-      if (anchor.marks.some((mark) => standingOfMark(this.#s, mark) !== "stands")) return "no";
-      if (anchor.marks.some((mark) => syncing(this.#s, mark.subject) || !heldNow(this.#s, mark.subject))) await this.#b.settleHolders().catch(() => undefined);
-      // (Word of one being taken back may have come by the very settling.)
-      if (anchor.marks.some((mark) => standingOfMark(this.#s, mark) !== "stands")) return "no";
-      // (Not known just now whether the registry has it: not known, and not taken as anything else.)
-      return anchor.marks.every((mark) => !syncing(this.#s, mark.subject) && heldNow(this.#s, mark.subject)) ? "yes" : "later";
-    };
+    const usable = (anchor: Anchor): Promise<"yes" | "no" | "later"> => keptAnchorsHold(this.#s, [anchor], () => this.#b.settleHolders());
     // The writes a run may make in the person's name (RFC #243 §2 I1): the tuples their own words this time bind, judged
     // apart from anything read, once a run (`writes:<run>`). What they rest on (their own messages, each as it stands) is
     // held while it is judged and while the run goes by it, so that word of one being taken back reaches here.

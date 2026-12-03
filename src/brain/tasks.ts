@@ -11,7 +11,7 @@ import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
 import { standingOfMark } from "./revisions";
-import { anchorsStand, delegationOf, delegationStands, type Mark, usedWell } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
 import { basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
@@ -285,10 +285,14 @@ export class Tasks implements Wakes {
     const from = typeof call.args.continue_from === "string" ? call.args.continue_from : null;
     // (A look that may consult a person's own authorisation: only while the request stands as frozen, and what a
     // request kept from before went by still stands as taken (RFC #257 §24.4). Otherwise no look.)
-    // (Asked as things are recorded here, settling nothing: a look changes nothing, its own checks included.)
-    const standing = await basisHolds(this.#s, call.key, async () => undefined).catch(() => "later" as const);
-    if (standing !== "yes") return undefined;
-    if ((actor.anchors ?? []).some((each) => ((each as { marks?: Mark[] }).marks ?? []).some((mark) => standingOfMark(this.#s, mark) !== "stands"))) return undefined;
+    // (Asked as things are recorded here, settling nothing: a look changes nothing, its own checks included. Anything
+    // short of standing and confirmed held, of the request, of what it carries from before, and of the requests of the
+    // work it goes on from: no look now, and it is looked at again later.)
+    const nothing = async () => undefined;
+    if ((await basisHolds(this.#s, call.key, nothing).catch(() => "later" as const)) !== "yes") return undefined;
+    if ((await keptAnchorsHold(this.#s, (actor.anchors ?? []) as { marks?: Mark[] }[], nothing).catch(() => "later" as const)) !== "yes") return undefined;
+    const inherited = from !== null ? taskRequests(this.#s, from) : undefined;
+    if (inherited !== undefined && (await requestsHold(this.#s, inherited, nothing).catch(() => "later" as const)) !== "yes") return undefined;
     try {
       const mine = own(offered, call.args);
       offered.accepts?.(mine, this.#s.scope());
@@ -428,6 +432,19 @@ export class Tasks implements Wakes {
    * lent a person's own authorisation, every request it rests on, as it was frozen (RFC #257 §24.4). "later": not known
    * just now (nothing is lent meanwhile).
    */
+  /**
+   * That a worker is being asked to start a piece of work: kept before the asking goes out, whatever is attached, so that
+   * an answer lost on the way is never taken for "never asked" (it is found out about instead, with its place kept).
+   */
+  #startSent(taskId: string): void {
+    this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `start_sent:${taskId}`, String(Date.now()));
+  }
+
+  /** Whether a worker may have been asked to start it: by this record, or by what was attached being given. */
+  #asked(taskId: string): boolean {
+    return this.#s.meta(`start_sent:${taskId}`) !== undefined || this.#a.wasSent(taskId);
+  }
+
   /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
   async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
     if (taskRequests(this.#s, taskId) === undefined) return "yes";
@@ -525,6 +542,17 @@ export class Tasks implements Wakes {
       // (Going on from work that went by repositories taken as the person's (RFC #236): only while that stands; and what
       // is gone on with goes by it too, kept with the new work below.)
       if (from !== null && !anchorsStand(this.#s, `task_anchors:${from}`)) throw new Error("what the earlier work rested on was taken back or changed since; nothing was handed over. Ask them to say which repository again");
+      // (And the requests the earlier work was lent a person's own on, which what goes on from it inherits: before anything
+      // of the person's own is asked for or looked at for it (RFC #257 §24.4). Not known just now: not started now.)
+      const inherited = from !== null ? taskRequests(this.#s, from) : undefined;
+      if (inherited !== undefined) {
+        const now = await requestsHold(this.#s, inherited, () => this.#b.settleHolders()).catch(() => "later" as const);
+        if (now === "no") throw new Error("the message the earlier work was asked in was taken back or changed since; nothing was handed over. If the person still wants it, it is handed over anew");
+        if (now === "later") {
+          if (stillWaited) throw new NotKnownYet("whether what the earlier work rested on still stands could not be found out just now");
+          throw new Error("it could not be confirmed just now that what the earlier work rested on still stands; nothing was handed over. The person can ask again in a little while");
+        }
+      }
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
@@ -840,6 +868,7 @@ export class Tasks implements Wakes {
       if (live !== "yes") return (basisNow = live), undefined;
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
+      this.#startSent(String(task.id));
       return within(worker.start!(this.#b.env, { id: task.id, brief, title: String(task.title ?? ""), options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
     };
     const heard = () => this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0].status !== "dispatching" || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0;
@@ -854,7 +883,7 @@ export class Tasks implements Wakes {
     // making of the call or an earlier one): it is certain that nothing began. Ended as that, its
     // place given back. (Where the worker was asked once and not heard from, it may hold what was
     // attached and be at work: that is found out below, as for any start that was not answered.)
-    if (withheld && !started && !this.#a.wasSent(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
+    if (withheld && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
       const why = this.#materialGone(String(task.id));
       this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
       await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
@@ -862,7 +891,7 @@ export class Tasks implements Wakes {
     }
     // Not asked, because a request it rests on no longer stands or cannot be told to just now, and never asked before:
     // nothing began. Ended as that, its place given back.
-    if (basisNow && !started && !this.#a.wasSent(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
+    if (basisNow && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
       const why = basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
       this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
       await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
@@ -1145,7 +1174,7 @@ export class Tasks implements Wakes {
         later(QUEUED_AGAIN_MS);
         continue;
       }
-      const asked = this.#a.wasSent(row.task_id);
+      const asked = this.#asked(row.task_id);
       if (live === "no") {
         if (asked) {
           done();
@@ -1175,6 +1204,7 @@ export class Tasks implements Wakes {
       }
       let answer: Started | undefined;
       try {
+        this.#startSent(row.task_id);
         answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), title: String(task.title ?? ""), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
       } catch {
         answer = undefined;

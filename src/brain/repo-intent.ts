@@ -140,16 +140,18 @@ export async function judgeWrites(env: Env, words: string[], replied: string | u
       const via = each.via === "accepted_proposal" ? ("accepted_proposal" as const) : ("own" as const);
       const keep = each.keep === "all" ? ("all" as const) : Array.isArray(each.keep) ? (each.keep as any[]).map((k) => ({ item: Number(k?.item), users: ((k?.users ?? []) as unknown[]).map(lowerName), teams: ((k?.teams ?? []) as unknown[]).map(lowerName) })) : undefined;
       // (Explicit limits: a shape not as asked is no answer; "unclear" is kept, and asked about.)
+      // (Required: a judgement without them, or with one not as asked (a number that is no pull request's, say), is no
+      // answer, and nothing is taken as unlimited for want of it.)
       let limit: WriteJudgement["limit"];
       if (each.limit === "unclear") limit = "unclear";
       else if (each.limit && typeof each.limit === "object") {
-        const ints = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0) : undefined);
-        const names = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).map(lowerName) : undefined);
+        const ints = (v: unknown) => (Array.isArray(v) && (v as unknown[]).every((n) => Number.isSafeInteger(n) && (n as number) > 0) ? (v as number[]).map(Number) : undefined);
+        const names = (v: unknown) => (Array.isArray(v) && (v as unknown[]).every((n) => typeof n === "string" && n.trim() !== "") ? (v as unknown[]).map(lowerName) : undefined);
         const l = each.limit;
         const made = { only_prs: ints(l.only_prs), only_users: names(l.only_users), only_teams: names(l.only_teams), exclude_prs: ints(l.exclude_prs), exclude_users: names(l.exclude_users), exclude_teams: names(l.exclude_teams), none: l.none };
         if (Object.values(made).some((v) => v === undefined) || typeof made.none !== "boolean") return undefined;
         limit = made as Limit;
-      }
+      } else return undefined;
       out.push({ asked: each.asked, via, confident: each.confident, repo: each.repo.toLowerCase(), prs, condition: each.condition, people, per_pr_max: per, when: each.when, ...(keep !== undefined ? { keep } : {}), ...(limit !== undefined ? { limit } : {}) });
     }
     return out;
@@ -212,6 +214,10 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
   const tuples: Bound[] = [];
   for (const each of asked) {
     if (each.asked !== "yes" || !each.confident) return { why: "it is not plain that they ask for this to be done in their name; ask them to say so" };
+    // (Every judgement bound here is fresh: its explicit limits are part of it, or it is not taken.)
+    if (each.limit === undefined) return { why: "it could not be judged just now what they limited this to; nothing is written in their name. Ask them to say it again" };
+    if (each.limit === "unclear") return { why: "they set a limit on it that cannot be kept as said; ask them to say it plainly" };
+    if (each.limit.none) return { why: "they asked for none of it to be done; nothing is done in their name" };
     // (A reply to a proposal delivered and bound to the message replied to is an answer to that proposal, whatever the
     // judgement called it: bound to its exact items, narrowed only; never taken as a request of their own.)
     if (each.via === "accepted_proposal" || (more?.proposal !== undefined && more.proposal.length > 0)) {
@@ -241,6 +247,22 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
       if (keep.length === 0) return { why: "they kept nothing of the proposal: nothing is to be done" };
       // The one condition that can be kept, written in their reply: held to, item by item; a proposal not under it is redrawn.
       if (items.noReviewer && (each.condition !== "no_reviewer" || keep.some((k) => proposal[k.item - 1]?.condition !== "no_reviewer"))) return { why: "they accept it only for pull requests with no reviewer yet, and the proposal is not so: propose it again under that condition" };
+      // Their explicit limits, on the items as proposed, before anything is minted (RFC #257 §24.3 condition 4): only
+      // those pull requests and people, never those excluded; an item left with nobody is not kept.
+      const lim = each.limit;
+      const limited = keep
+        .filter((k) => {
+          const number = proposal[k.item - 1]?.number ?? -1;
+          return (lim.only_prs.length === 0 || lim.only_prs.includes(number)) && !lim.exclude_prs.includes(number);
+        })
+        .map((k) => ({
+          item: k.item,
+          users: k.users.filter((u) => (lim.only_users.length + lim.only_teams.length === 0 || lim.only_users.includes(u)) && !lim.exclude_users.includes(u)),
+          teams: k.teams.filter((t) => (lim.only_users.length + lim.only_teams.length === 0 || lim.only_teams.includes(t)) && !lim.exclude_teams.includes(t)),
+        }))
+        .filter((k) => k.users.length + k.teams.length > 0);
+      if (limited.length === 0) return { why: "nothing of the proposal is left within what they limited it to: nothing is to be done" };
+      keep.splice(0, keep.length, ...limited);
       for (const k of keep) {
         const item = proposal[k.item - 1];
         // Narrowed only: an item that is in the list, people of that very item, its condition as it was.
@@ -271,8 +293,6 @@ export function bindWrites(judged: WriteJudgement[] | undefined, own: string[], 
     // The explicit limits in their own words, held to whatever the rest of the judgement came to (RFC #257 §24.3
     // condition 4): within "only", never "not", nothing at all for "none". One that could not be put so: asked.
     const limit = each.limit;
-    if (limit === "unclear") return { why: "they set a limit on it that cannot be kept as said; ask them to say it plainly" };
-    if (limit?.none) return { why: "they asked for none of it to be done; nothing is done in their name" };
     let capped: number[] | "all_open" = prs;
     let whom = people;
     if (limit) {

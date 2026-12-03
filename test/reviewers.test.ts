@@ -139,8 +139,12 @@ describe("whose request a reviewer is (§2 I6)", () => {
   });
 });
 
+/** A judgement's explicit limits where the person set none. */
+const NO_LIMIT: Limit = { only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false };
+
 describe("the tuples a person's own words bind (§2 I1)", () => {
-  const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
+  const L = (more: Partial<Limit>): Limit => ({ only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false, ...more });
+  const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", limit: L({}), ...more });
 
   it("每天总结 A 和 B，只给 A 中没有 reviewer 的 PR 安排评审: a tuple for A alone, with its condition", () => {
     const own = ["每天总结 acme/a 和 acme/b，只给 acme/a 中没有 reviewer 的 PR 安排评审"];
@@ -202,7 +206,6 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
   });
 
   it("explicit limits the judgement found are held to, however wide the rest of it (RFC #257 §24.3 condition 4)", () => {
-    const L = (more: Partial<Limit>): Limit => ({ only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false, ...more });
     // 只给 #5, judged all open: #5 alone.
     const five = bindWrites([j({ prs: "all_open", limit: L({ only_prs: [5] }) })], ["给 acme/a 只给 #5 安排 reviewer"], reposIn) as any[];
     expect(five).toEqual([expect.objectContaining({ prs: [5] })]);
@@ -222,6 +225,20 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ prs: [6], limit: L({ only_prs: [5] }) })], ["只给 #5"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ limit: L({ none: true }) })], ["先别请了"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ limit: "unclear" })], ["除了周末提的那些"], reposIn)).toHaveProperty("why");
+    // A judgement with no limits at all is no answer: never taken as unlimited.
+    expect(bindWrites([j({ limit: undefined })], ["给 acme/a 只给 #5 安排 reviewer"], reposIn)).toHaveProperty("why");
+  });
+
+  it("explicit limits apply to a proposal accepted too, before anything is minted", () => {
+    const proposal: ProposalItem[] = [
+      { repo: "acme/a", repo_id: 7, number: 32, users: ["jia", "yi"], teams: [], condition: "none" },
+      { repo: "acme/a", repo_id: 7, number: 29, users: ["bing"], teams: [], condition: "none" },
+    ];
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ only_prs: [29] }) })], ["好，只要 29"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [29], people: { users: ["bing"], teams: [] }, exact: true })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ exclude_users: ["yi"] }) })], ["好，别请 yi"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] } }), expect.objectContaining({ prs: [29] })]);
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ none: true }) })], ["算了，都不要"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: "unclear" })], ["好，但周末的别动"], reposIn, "now", { proposal })).toHaveProperty("why");
+    expect(bindWrites([j({ via: "accepted_proposal", keep: "all", limit: L({ only_prs: [99] }) })], ["只要 99"], reposIn, "now", { proposal })).toHaveProperty("why");
   });
 
   it("a reply to a proposal delivered is bound to that proposal, whatever the judgement called it", () => {
@@ -318,13 +335,13 @@ describe("who has reviewed, read whole (§2 I7)", () => {
 
 describe("what is too loose to bind (§2 I1)", () => {
   it("an explicit empty set of people, or a bound of none, is turned down, never taken as anyone or as ten", () => {
-    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
+    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", limit: NO_LIMIT, ...more });
     expect(bindWrites([j({ people: { users: [], teams: [] } })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ per_pr_max: 0 })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
   });
 
   it("a team is kept whole (org/team) and must be of the repository's own organisation", () => {
-    const j: WriteJudgement = { asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: { users: [], teams: ["acme/platform"] }, per_pr_max: null, when: "now" };
+    const j: WriteJudgement = { asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: { users: [], teams: ["acme/platform"] }, per_pr_max: null, when: "now", limit: NO_LIMIT };
     const bound = bindWrites([j], ["给 acme/a 的 PR 请 @acme/platform review"], reposIn) as any;
     expect(bound[0].people.teams).toEqual(["acme/platform"]);
     expect(within(bound, { repo: "acme/a", number: 1, users: [], teams: ["acme/platform"], condition: "none" })).not.toHaveProperty("why");
@@ -377,7 +394,7 @@ describe("the outside review of #247: what is read, and what is bound", () => {
   });
 
   it("a team that is not org/slug, or a list of pull requests that is empty, binds nothing", () => {
-    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", ...more });
+    const j = (more: Partial<WriteJudgement>): WriteJudgement => ({ asked: "yes", confident: true, repo: "acme/a", prs: "all_open", condition: "none", people: null, per_pr_max: null, when: "now", limit: NO_LIMIT, ...more });
     expect(bindWrites([j({ prs: [] })], ["给 acme/a 的 PR 安排 reviewer"], reposIn)).toHaveProperty("why");
     for (const team of ["acme/", "acme/a/b"]) expect(bindWrites([j({ people: { users: [], teams: [team] } })], [`给 acme/a 的 PR 请 @${team} review`], reposIn)).toHaveProperty("why");
   });

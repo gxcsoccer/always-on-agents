@@ -189,6 +189,8 @@ export function collectAnchors(store: BrainStore): void {
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_anchors:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 14))")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
   // (The requests work lent a person's own authorisation rests on (RFC #257 §24.4): with the work, and while anything
   // still to go out names them.)
+  // (And the record that a start was asked for, with the work.)
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'start_sent:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 12))")) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
   const requests = new Set(requestGuardKeys(store));
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_requests:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 15))")) if (!requests.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
 }
@@ -205,6 +207,21 @@ function requestGuardKeys(store: BrainStore): string[] {
 export function requestsInUse(store: BrainStore): string[] {
   const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
   return [...new Set(keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]))];
+}
+
+/**
+ * Whether what a request kept from before went by (its anchors, RFC #236) may still be gone by: every message each
+ * rests on stands as taken ("no" otherwise), and the registry has it that this conversation holds them ("later" where
+ * that is not confirmed, after settling where it can). The one check of them at every boundary (RFC #257 §24.4).
+ */
+export async function keptAnchorsHold(store: BrainStore, anchors: { marks?: Mark[] }[], settle: () => Promise<void>): Promise<"yes" | "no" | "later"> {
+  const marks = anchors.flatMap((each) => each.marks ?? []);
+  if (marks.length === 0) return "yes";
+  const stand = () => marks.every((mark) => standingOfMark(store, mark) === "stands");
+  if (!stand()) return "no";
+  if (marks.some((mark) => syncing(store, mark.subject) || !heldNow(store, mark.subject))) await settle().catch(() => undefined);
+  if (!stand()) return "no";
+  return marks.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject)) ? "yes" : "later";
 }
 
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
