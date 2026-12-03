@@ -149,7 +149,7 @@ export function WorkspaceSidebar({
                 {works.slice(0, WORK_PAGE_SIZE).map((w) => (
                   <div key={w.id}>
                     <button
-                      title={w.title + " · " + w.state}
+                      title={w.state + " · " + w.title}
                       aria-label={w.title + "，" + w.state}
                       aria-current={workId === w.id ? "page" : undefined}
                       onClick={() => navigate(base + "/works/" + encodeURIComponent(w.id))}

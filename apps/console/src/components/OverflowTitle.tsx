@@ -52,7 +52,7 @@ export function OverflowTitle({ text }: { text: string }) {
     };
   }, [text]);
   return (
-    <span ref={ref} className="overflow-title" title={text}>
+    <span ref={ref} className="overflow-title">
       <span>{text}</span>
     </span>
   );

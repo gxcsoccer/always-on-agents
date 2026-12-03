@@ -17,6 +17,8 @@ import { WorkspaceSidebar, useSidebarMenuFocus } from "../components/WorkspaceSi
 import { WorkspaceToolbar } from "../components/WorkspaceToolbar";
 import type { Viewer } from "../workspace";
 
+const longWorkTitle = "检查公开仓库最新提交对命令行参数解析和回归测试覆盖率的影响";
+
 const demoViewer: Viewer = {
   email: "design.team@gmail.com",
   agents: [
@@ -156,8 +158,12 @@ function Examples() {
       </section>
       <section>
         <h2>侧栏长标题</h2>
-        <a className="preview-work" href="#trace-example">
-          <OverflowTitle text="检查公开仓库最新提交对命令行参数解析和回归测试覆盖率的影响" />
+        <a
+          className="preview-work"
+          href="#trace-example"
+          title={work.state + " · " + longWorkTitle}
+        >
+          <OverflowTitle text={longWorkTitle} />
           <WorkStatus work={work} />
         </a>
       </section>
