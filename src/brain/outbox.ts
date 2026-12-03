@@ -120,8 +120,12 @@ export interface OutboxHost {
   confirmGate(idem: string): Promise<"send" | "plain" | "void">;
   /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
   noticeRedacted(idem: string): void;
-  /** This notice was given up on, never delivered. */
-  noticeUndelivered(idem: string): void;
+  /**
+   * Every way a notice of a reminder's item can leave the queue without being delivered, through this one function: not
+   * sent ("void"), given up after failing ("dead"), or sent perhaps but never heard of ("unverified"). It can confirm
+   * nothing from then, whether it arrived stays as unknown where it is, and the reminder takes it up again or ends.
+   */
+  noticeEnded(idem: string, how: "void" | "dead" | "unverified"): void;
   /** One of those given up on: called in the step that gives it up (see Watch.failed). */
   watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
@@ -360,7 +364,7 @@ export class Outbox implements Wakes {
           const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
           if (how === "void") {
             this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', error = NULL WHERE id = ? AND status = 'pending'", row.id);
-            this.#b.noticeUndelivered(String(row.idem));
+            this.#b.noticeEnded(String(row.idem), "void");
             continue;
           }
           if (how === "plain") {
@@ -386,6 +390,7 @@ export class Outbox implements Wakes {
           if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session), undefined, { target: row.target });
           if (row.continuation) this.#b.requests.endRequest(row.continuation, how, how === "void" ? "it no longer stood when its answer was to be sent" : "its answer may have been delivered; that could not be verified");
           if (how === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
+          if (String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeEnded(String(row.idem), how);
           // A way in whose one attempt was begun and never heard of (the process stopped in between, say): where it was to be shown is told so.
           if (stale && gate !== "void" && row.interaction) this.#b.requests.shown(row, "unknown");
           continue;
@@ -526,7 +531,7 @@ export class Outbox implements Wakes {
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
         // (A reminder's notice given up on: never delivered, to be asked again.)
-        if (dead && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeUndelivered(String(row.idem));
+        if (dead && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeEnded(String(row.idem), gaveUp === "unverified" ? "unverified" : "dead");
       });
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");

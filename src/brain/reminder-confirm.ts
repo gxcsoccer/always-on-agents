@@ -115,10 +115,14 @@ export function redact(store: BrainStore, idem: string): void {
   if (pending && pending.state === "asked") put(store, { ...pending, state: "redacted" });
 }
 
-/** A notice the outbox gave up on: never delivered, so asked again at the next firing (one delivered keeps its state). */
-export function undeliverable(store: BrainStore, idem: string): void {
+/**
+ * A notice that left the queue without being delivered (see the outbox's noticeEnded): it confirms nothing from then
+ * (in one step); whether it may have arrived is kept as unknown; the reminder asks again, or ends (see stranded).
+ * One delivered keeps its state.
+ */
+export function undeliverable(store: BrainStore, idem: string, how: "void" | "dead" | "unverified" = "dead"): void {
   const pending = pendingOf(store, idem);
-  if (pending && (pending.state === "redacted" || (pending.state === "asked" && !pending.delivered))) put(store, { ...pending, state: "undelivered" });
+  if (pending && (pending.state === "redacted" || (pending.state === "asked" && !pending.delivered))) put(store, { ...pending, state: "undelivered", ...(how === "unverified" ? { perhaps_arrived: true } : {}) } as PendingConfirm);
 }
 
 /** The notice's outbox name. */
@@ -202,11 +206,13 @@ export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.no
 
 
 /** The notices open to a person's confirmation here, as the model is shown them to say which one a reply means. */
-export function openHere(store: BrainStore, person: string, session: string, place: string | null, now = Date.now()): { notice: string; repo: string; repo_id: number }[] {
+export function openHere(store: BrainStore, person: string, session: string, place: string | null, at: number | undefined, now = Date.now()): PendingConfirm[] {
+  // (The same ones a reply quoting none could mean (see answered): delivered before it was written; in the order they
+  // were delivered, the same moment ordered by when they were asked.)
   const here = placeOf(place);
   return pendings(store)
-    .filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS)
-    .map((each) => ({ notice: each.id, repo: each.item.repo, repo_id: each.item.repo_id }));
+    .filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && here !== undefined && placeOf(each.place) === here && each.delivered !== undefined && now < each.delivered.at + CONFIRM_FOR_MS && at !== undefined && at >= each.delivered.at)
+    .sort((a, b) => a.delivered!.at - b.delivered!.at || a.at - b.at || a.id.localeCompare(b.id));
 }
 
 /** Whether an item as it would be granted now is the one a notice showed: the same repository, the same identity. */
@@ -255,14 +261,15 @@ export function strandedWake(store: BrainStore, now = Date.now()): number | null
 
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
 export function calledOff(store: BrainStore, timer: string): void {
-  for (const each of pendings(store)) if (each.timer === timer && each.state === "asked") put(store, { ...each, state: "void" });
+  for (const each of pendings(store)) if (each.timer === timer && (each.state === "asked" || each.state === "redacted")) put(store, { ...each, state: "void" });
   store.sql.exec("DELETE FROM meta WHERE key >= ? AND key < ?", `${PAUSE}${timer}:`, `${PAUSE}${timer}:\uffff`);
   store.sql.exec("UPDATE inbox SET status = 'done' WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer);
 }
 
 /** Whether a reminder that is over still has an item waiting to be confirmed, or to be made up for: it may still be called off. */
 export function stillOwed(store: BrainStore, timer: string): boolean {
-  return pendings(store).some((each) => each.timer === timer && each.state === "asked") || store.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer).length > 0;
+  // (A paused item, asked about or still to be asked again, is something it still owes, as is a making up for.)
+  return store.rows("SELECT 1 FROM meta WHERE key >= ? AND key < ?", `${PAUSE}${timer}:`, `${PAUSE}${timer}:\uffff`).length > 0 || pendings(store).some((each) => each.timer === timer && (each.state === "asked" || each.state === "redacted")) || store.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer).length > 0;
 }
 
 /** The notice, in fixed words: the reminder, the repository by name and number, how it would be read, and why it stopped. */

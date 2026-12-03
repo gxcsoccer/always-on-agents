@@ -196,6 +196,10 @@ export class BrainAgent extends DurableObject<Env> {
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
       settleSending: (request) => this.settleSending(request),
+      noticeShowable: async (id) => {
+        const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
+        return pending ? this.#noticeShowable(pending) : false;
+      },
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
@@ -234,7 +238,7 @@ export class BrainAgent extends DurableObject<Env> {
       noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
       noticeRedacted: (idem) => confirmRedact(this.#store, idem),
-      noticeUndelivered: (idem) => confirmUndeliverable(this.#store, idem),
+      noticeEnded: (idem, how) => confirmUndeliverable(this.#store, idem, how),
       watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
@@ -853,18 +857,27 @@ export class BrainAgent extends DurableObject<Env> {
     if (pending.state !== "asked") return "void";
     // (Waited too long to be delivered: given up, and asked again at the next firing.)
     if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
-    const d = delegationOf(this.#store, pending.timer)!;
-    // (Its details go only where it was set: one kept with no place is never sent with details to wherever else.)
-    if (!d.place || !pending.place) return "plain";
-    // Who would see it: a person's own chat with the agent is theirs alone; a chat, of the organisation's own with them
-    // still in it, now. And what it shows: still to be shown there (the repository still read as it was shown).
-    const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
-    const shown = now === "yes" ? await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const) : "no";
+    const show = await this.#noticeShowable(pending);
     // (As it stands after those waits: called off, answered or given up meanwhile, it does not go.)
     const after = standing();
     if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
-    if (now === "yes" && shown === "yes" && after.state === "asked") return "send";
+    if (show && after.state === "asked") return "send";
     return "plain";
+  }
+
+  /**
+   * The one guard on showing a notice's details (the repository by name and number, the account), wherever they would be
+   * shown: in the notice itself, or to the model choosing between notices (RFC #257 §4.5, §24.5.4). Where it was set
+   * (with a place kept); who would see it (a person's own chat with the agent is theirs alone; a chat, of the
+   * organisation's own with them still in it, now); and what it shows (the item still read as it was shown). Anything not
+   * to be found out: not shown.
+   */
+  async #noticeShowable(pending: NonNullable<ReturnType<typeof confirmPending>>): Promise<boolean> {
+    const d = delegationOf(this.#store, pending.timer);
+    if (!d || !d.place || !pending.place) return false;
+    const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
+    if (now !== "yes") return false;
+    return (await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const)) === "yes";
   }
 
   /**

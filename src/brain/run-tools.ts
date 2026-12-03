@@ -54,6 +54,8 @@ export interface RunToolsHost {
   settleHolders(): Promise<void>;
   /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
   settleSending(request: string): Promise<"settled" | "unknown">;
+  /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's noticeShowable). */
+  noticeShowable(id: string): Promise<boolean>;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
   /** The one person this run acts for, decided from what is stored. */
@@ -339,7 +341,14 @@ export class RunTools {
     if (!own) return { ok: false, note: `${nothing}.` };
     const found = answered(this.#s, acting.person, run.session_id, place, { ...facts(own), ...(notice !== undefined ? { notice } : {}) });
     if (found === "none") return { ok: false, note: `There is no notice of a reminder here, waiting for this person to confirm, that this message answers (already answered, out of date, not theirs, or not yet delivered when they wrote); ${nothing}.` };
-    if (found === "which") return { ok: false, open_notices: openHere(this.#s, acting.person, run.session_id, place), note: `More than one notice of a reminder here waits for this person's confirmation. If their message makes plain which one they mean, call this again with that notice's id; if you are not sure, ask them which; ${nothing} so far.` };
+    if (found === "which") {
+      // (The ones this message could mean, in the order they were delivered; each shown only as far as the one guard on
+      // showing them allows: otherwise by its place in that order alone.)
+      const candidates = openHere(this.#s, acting.person, run.session_id, place, facts(own).at);
+      const open_notices: Record<string, unknown>[] = [];
+      for (const [at, each] of candidates.entries()) open_notices.push((await this.#b.noticeShowable(each.id).catch(() => false)) ? { notice: each.id, position: at + 1, repo: each.item.repo, repo_id: each.item.repo_id } : { notice: each.id, position: at + 1, details: "hidden" });
+      return { ok: false, open_notices, note: `More than one notice of a reminder here waits for this person's confirmation. If their message makes plain which one they mean (position is the order they were sent in), call this again with that notice's id; if you are not sure, ask them which; ${nothing} so far.` };
+    }
     const mark = markNow(this.#s, own);
     if (!mark) return { ok: false, note: `The message this would rest on was taken back or changed; ${nothing}.` };
     // Where several people talk: a chat of the organisation's own, with them still in it, now (as the notice was shown).

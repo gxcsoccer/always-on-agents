@@ -59,6 +59,7 @@ function bench(state: DurableObjectState) {
     outside,
     actingFor: () => settings.acting,
     settleSending: async () => "settled" as const,
+    noticeShowable: async () => false,
     workers: () => [
       { name: "probe", description: "", acts_as: "agent" as const, prepareStart: async () => ({ kind: "ordinary" as const }), start: async () => ({ state: "started" as const }) },
       { name: "plain", description: "", acts_as: "agent" as const, start: async () => ({ state: "started" as const }) },

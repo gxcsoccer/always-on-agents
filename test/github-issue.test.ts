@@ -8052,7 +8052,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(String(toolOutputs(modelCalls.at(-2))[0].note)).toContain("if you are not sure, ask them which");
       // The model is shown the open notices, and says which one her words mean (where no reply can point, in a topic):
       // its reading is taken; who, where, when and what is open are checked. A notice that is not one of hers here: nothing.
-      const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as { notice: string; repo: string }[];
+      const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as { notice: string; repo: string; position: number }[];
+      // (In the order they were delivered: the second is the second she saw.)
+      const order = pendings.filter((each: any) => each.delivered).sort((a: any, b: any) => a.delivered.at - b.delivered.at || a.at - b.at).map((each: any) => each.id);
+      expect(shown.map((each) => each.notice)).toEqual(order);
+      expect(shown.map((each) => each.position)).toEqual([1, 2]);
       expect(shown.map((each) => each.repo).sort()).toEqual([PRIVATE, VAULT].sort());
       model.replies([call("confirm_reminder", { notice: "not-a-notice" })], ...done("不对"));
       await group.says("第二个可以");
@@ -8334,6 +8338,72 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(group.heard().some((each) => /916/.test(each))).toBe(false);
       // (Nothing of it was run again.)
       expect((await rowsOf(group.stub, "SELECT COUNT(*) AS n FROM runs"))[0].n).toBe(runsBefore);
+    });
+
+    it("shows the model, choosing between notices, only what the one guard lets it show: one it can no longer read is there by its place alone", async () => {
+      const { ann, group } = await member("oc_rem_hidden");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([sets("看两个", 86_400, [PUBLIC, PRIVATE])], [say("")]);
+      await group.says(`每天帮我盯着 ${PUBLIC} 和 ${PRIVATE}`);
+      moved(PUBLIC, 917);
+      moved(PRIVATE, 918);
+      model.replies([reads({ repo: PUBLIC, what: "search", query: "x" }), reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("都没读"));
+      await fire(group.stub);
+      // (Her authorisation given up since: what she alone could read is no longer to be named.)
+      await (await ann.grant()).drop();
+      model.replies([call("confirm_reminder", {})], ...done("哪一个？"));
+      await group.says("好");
+      const shown = toolOutputs(modelCalls.at(-2))[0].open_notices as Record<string, unknown>[];
+      expect(shown).toHaveLength(2);
+      expect(shown.find((each) => each.repo === PUBLIC.toLowerCase())).toBeDefined();
+      expect(JSON.stringify(shown)).not.toContain(PRIVATE);
+      expect(JSON.stringify(shown)).not.toContain("918");
+      expect(shown.filter((each) => each.details === "hidden")).toHaveLength(1);
+    });
+
+    it("a notice sent perhaps but never heard of: it confirms nothing, whether it arrived stays unknown, and a reminder that fired once asks again", async () => {
+      const { group } = await member("oc_rem_unverified");
+      model.replies([sets("看一次", null, [PRIVATE])], [say("")]);
+      await group.says(`一分钟后看看 ${PRIVATE}`);
+      moved(PRIVATE, 919);
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      // (An attempt begun and never heard of, long past the time a repeat is dropped.)
+      await rowsOf(group.stub, "UPDATE outbox SET uncertain = 1, started = 1, first_attempt_at = 1, next_at = 0 WHERE idem LIKE 'reminder_confirm:%'");
+      world.messagesHeld = false;
+      await rest(group.stub);
+      const [ended] = await pendingsOf(group.stub);
+      expect(ended).toMatchObject({ state: "undelivered", perhaps_arrived: true });
+      // Asked again, apart, by itself.
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
+      await wake(group.stub);
+      await rest(group.stub);
+      expect((await pendingsOf(group.stub)).map((each: any) => each.state).sort()).toEqual(["asked", "undelivered"]);
+    });
+
+    it("a reminder that fired once, its item still to be asked again, may still be called off: nothing more goes out", async () => {
+      const { group } = await member("oc_rem_off_backoff");
+      model.replies([sets("看一次", null, [PRIVATE])], [say("")]);
+      await group.says(`一分钟后看看 ${PRIVATE}`);
+      moved(PRIVATE, 920);
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("没读"));
+      await fire(group.stub);
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await rest(group.stub);
+      expect((await pendingsOf(group.stub))[0].state).toBe("undelivered");
+      world.messagesHeld = false;
+      const id = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+      model.replies([call("cancel_timer", { id })], ...done("取消了"));
+      await group.says("那个提醒不要了");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ cancelled: true });
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.at', ?) WHERE key LIKE 'reminder_confirm:%'", Date.now() - 3 * 86_400_000);
+      await wake(group.stub);
+      await rest(group.stub);
+      expect(group.heard().some((each) => /920/.test(each))).toBe(false);
+      expect(await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'reminder_pause:%'")).toEqual([]);
     });
 
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {
