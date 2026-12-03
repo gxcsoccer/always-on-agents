@@ -1,0 +1,175 @@
+/**
+ * A reminder's item that no longer holds as it was bound, paused until whoever set it confirms it again (RFC #257
+ * §24.5.4): one fixed notice for each item, in the place the reminder was set, and a confirmation that is a natural
+ * reply of the setter's to that very notice, once it was delivered.
+ *
+ * What a reply agrees to: the one notice it is a direct reply to; or, a reply quoting none, the one notice there is for
+ * that person in that conversation and place, delivered before the reply was written (two or more: which one is asked).
+ * Confirmed in one step, with everything read again: the reminder not called off and the same one, the notice not used
+ * and not out of date, the confirming message the setter's own and standing; the item granted exactly as it was shown,
+ * its basis carrying the confirming message's revision. A reminder that fired once and is over is made up for that one
+ * item, once.
+ */
+import type { ReminderGrant } from "../connectors/types";
+import { type Mark, delegationOf } from "./delegation";
+import { standingOfMark } from "./revisions";
+import type { BrainStore } from "./store";
+
+/** How long a notice may be answered. */
+export const CONFIRM_FOR_MS = 7 * 24 * 60 * 60_000;
+const KEY = "reminder_confirm:";
+
+export type PendingConfirm = {
+  id: string;
+  timer: string;
+  /** The delegation it is of, by when it was made: one set again since is another. */
+  made: number;
+  setter: string;
+  session_id: string;
+  /** Where it was set and is said (the place, with its topic). */
+  place: string | null;
+  /** The item as it is to be granted, exactly as shown. */
+  item: ReminderGrant;
+  /** The firing it was paused in (for a reminder that is over: made up for once). */
+  firing: string;
+  at: number;
+  /** As delivered: the message's own name and when it was sent. Until then nothing confirms it. */
+  delivered?: { subject: string | null; at: number };
+  state: "asked" | "used" | "void";
+};
+
+export const pendingKey = (id: string) => `${KEY}${id}`;
+
+export function pendings(store: BrainStore): PendingConfirm[] {
+  return store.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", KEY, `${KEY}￿`).map((row) => JSON.parse(row.value) as PendingConfirm);
+}
+
+function put(store: BrainStore, pending: PendingConfirm): void {
+  store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", pendingKey(pending.id), JSON.stringify(pending));
+}
+
+/** The one still open for a reminder's item, if any. */
+export function openFor(store: BrainStore, timer: string, repo: string, now = Date.now()): PendingConfirm | undefined {
+  return pendings(store).find((each) => each.timer === timer && each.item.repo === repo && each.state === "asked" && now < each.at + CONFIRM_FOR_MS);
+}
+
+/** Notes a notice to be asked (its outbox row is written by the caller, under the returned name, in the same step). */
+export function ask(store: BrainStore, pending: Omit<PendingConfirm, "id" | "state" | "at">): PendingConfirm {
+  // (One shown before for the same item and not answered: no longer answerable; this one is the one.)
+  for (const each of pendings(store)) if (each.timer === pending.timer && each.item.repo === pending.item.repo && each.state === "asked") put(store, { ...each, state: "void" });
+  const made: PendingConfirm = { ...pending, id: crypto.randomUUID(), state: "asked", at: Date.now() };
+  put(store, made);
+  return made;
+}
+
+/** The notice's outbox name. */
+export const noticeIdem = (id: string) => `${KEY}${id}`;
+
+/** Called when the outbox sent a notice: from then, and only then, it may be answered. */
+export function delivered(store: BrainStore, idem: string, subject: string | undefined, at: number): void {
+  if (!idem.startsWith(KEY)) return;
+  const kept = store.meta(pendingKey(idem.slice(KEY.length)));
+  if (!kept) return;
+  const pending = JSON.parse(kept) as PendingConfirm;
+  if (!pending.delivered) put(store, { ...pending, delivered: { subject: subject ?? null, at } });
+}
+
+/**
+ * Which notice a reply of `person`'s answers: the one it replies to directly; or, quoting none, the only one there is
+ * for them in this conversation and place, delivered before the reply was written. "none", or "which" where more than
+ * one could be meant.
+ */
+export function answered(store: BrainStore, person: string, session: string, place: string | null, reply: { repliesTo?: string; at: number }): PendingConfirm | "none" | "which" {
+  const open = pendings(store).filter((each) => each.state === "asked" && each.setter === person && each.session_id === session && samePlace(each.place, place) && each.delivered !== undefined && reply.at >= each.delivered.at && reply.at < each.at + CONFIRM_FOR_MS);
+  if (reply.repliesTo) {
+    const direct = pendings(store).find((each) => each.delivered?.subject === reply.repliesTo);
+    if (direct) return open.find((each) => each.id === direct.id) ?? "none";
+  }
+  if (open.length === 0) return "none";
+  return open.length === 1 ? open[0]! : "which";
+}
+
+/**
+ * Grants the item a notice showed, in one step, with everything read again (see the file's comment). `mark`: the
+ * confirming message's revision. Answers why not, where it does not.
+ */
+export function confirm(store: BrainStore, id: string, mark: Mark, now = Date.now()): { ok: true; redo: boolean } | { ok: false; why: "used" | "over" | "late" | "withdrawn" | "changed" } {
+  return store.transaction(() => {
+    const kept = store.meta(pendingKey(id));
+    const pending = kept ? (JSON.parse(kept) as PendingConfirm) : undefined;
+    if (!pending || pending.state !== "asked") return { ok: false as const, why: "used" as const };
+    if (now >= pending.at + CONFIRM_FOR_MS) return { ok: false as const, why: "late" as const };
+    const timer = store.rows<{ status: string; data: string | null }>("SELECT status, data FROM timers WHERE id = ?", pending.timer)[0];
+    const d = delegationOf(store, pending.timer);
+    if (!timer || timer.status === "cancelled" || !d || d.created_at !== pending.made) return { ok: false as const, why: "over" as const };
+    if (standingOfMark(store, mark) !== "stands") return { ok: false as const, why: "withdrawn" as const };
+    const item: ReminderGrant = { ...pending.item, confirmed_by: mark };
+    const grants = [...(d.grants ?? []).filter((each) => each.repo !== item.repo), item];
+    store.sql.exec("UPDATE timers SET delegation = ? WHERE id = ?", JSON.stringify({ ...d, grants, ...(d.grants === undefined ? { legacy: true } : {}) }), pending.timer);
+    put(store, { ...pending, state: "used" });
+    // A reminder that fired once and is over: that one item made up for, once (by the firing's own name and the item's).
+    const redo = timer.status === "done";
+    if (redo) {
+      const firing = store.rows<{ session_key: string; text: string | null; data: string | null }>("SELECT session_key, text, data FROM inbox WHERE source = 'timer' AND source_id = ?", pending.firing)[0];
+      if (firing) {
+        const data = JSON.parse(firing.data ?? "{}") as Record<string, unknown>;
+        store.insertEvent({
+          source: "timer",
+          source_id: `${pending.firing}:redo:${item.repo}`,
+          kind: "timer",
+          session_key: firing.session_key,
+          principal: { kind: "timer", id: pending.timer, explicit: false },
+          text: `${firing.text ?? ""}\n  (made up for, once, for ${item.repo} alone, which could not be read when this reminder fired: only what concerns ${item.repo}; everything else of it was done then and is not to be done again)`,
+          data: { ...data, redo: item.repo },
+        });
+      }
+    }
+    return { ok: true as const, redo };
+  });
+}
+
+/**
+ * Whether two places are the same conversation and topic: the target a run answers at names the very message it
+ * answers too, which is not where it is (a reply in the same chat and topic is the same place).
+ */
+export function samePlace(a: string | null, b: string | null): boolean {
+  if (a === null || b === null) return true;
+  const where = (target: string) => {
+    try {
+      const parsed = JSON.parse(target) as { connector?: unknown; address?: Record<string, unknown> };
+      const { message_id: _message, ...address } = parsed.address ?? {};
+      return JSON.stringify([parsed.connector, Object.entries(address).sort(([x], [y]) => x.localeCompare(y))]);
+    } catch {
+      return target;
+    }
+  };
+  return where(a) === where(b);
+}
+
+/** Whether an item as it would be granted now is the one a notice showed: the same repository, the same identity. */
+export function sameItem(shown: ReminderGrant, now: ReminderGrant): boolean {
+  if (shown.repo !== now.repo || shown.repo_id !== now.repo_id || shown.basis.kind !== now.basis.kind) return false;
+  if (shown.basis.kind === "personal" && now.basis.kind === "personal") return shown.basis.account === now.basis.account;
+  if (shown.basis.kind === "chat-bound" && now.basis.kind === "chat-bound") return shown.basis.under === now.basis.under && shown.basis.installation === now.basis.installation;
+  return true;
+}
+
+/** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
+export function calledOff(store: BrainStore, timer: string): void {
+  for (const each of pendings(store)) if (each.timer === timer && each.state === "asked") put(store, { ...each, state: "void" });
+  store.sql.exec("UPDATE inbox SET status = 'done' WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer);
+}
+
+/** Whether a reminder that is over still has an item waiting to be confirmed, or to be made up for: it may still be called off. */
+export function stillOwed(store: BrainStore, timer: string): boolean {
+  return pendings(store).some((each) => each.timer === timer && each.state === "asked") || store.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer).length > 0;
+}
+
+/** The notice, in fixed words: the reminder, the repository by name and number, how it would be read, and why it stopped. */
+export function noticeText(zh: boolean, note: string, item: ReminderGrant, why: string): string {
+  const how = item.basis.kind === "anonymous" ? (zh ? "作为任何人读（公开仓库）" : "as anyone (a public repository)") : item.basis.kind === "chat-bound" ? (zh ? "用本群对它的绑定读" : "under this chat's link to it") : zh ? `用设置人自己的 GitHub 授权（账号 ${item.basis.account}）读` : `with the setter's own GitHub authorisation (account ${item.basis.account})`;
+  const short = note.split("\n")[0]!.slice(0, 80);
+  return zh
+    ? `定时提醒「${short}」这次没有读 ${item.repo}（编号 ${item.repo_id}）：设置时的读取方式现在不成立了（${why}）。如果还要它以后${how}，请设置人直接回复这条消息确认；7 天内有效。`
+    : `The reminder "${short}" did not read ${item.repo} (number ${item.repo_id}) this time: the way it was set to read it no longer holds (${why}). If it should from now on read it ${how}, whoever set it can reply to this message to confirm, within 7 days.`;
+}

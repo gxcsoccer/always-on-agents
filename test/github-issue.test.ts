@@ -7078,6 +7078,18 @@ describe("CI reads through github_read", () => {
     expect(refused.error).toContain("will not change");
   });
 
+  it("reads a reminder's item only with the account it was set with: another account's authorisation pauses it, and nothing is read (RFC #257 §24.5)", async () => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    const ctx = { ...context(ann), delegated: { names: [PRIVATE], grants: [{ repo: PRIVATE, repo_id: 102, basis: { kind: "personal", account: ann.account + 1000, generation: 1, mark: "set" }, setter: ann.openId, place: null, actions: ["read"] }], timer: "tmr_other", stands: () => true, used: vi.fn() } };
+    const { reads } = githubCI({});
+    const result = (await githubRead.run(ctx, args)) as any;
+    expect(result.paused).toMatchObject({ repo: PRIVATE, why: "another account" });
+    expect(reads.filter((each) => each.path !== `/repos/${PRIVATE}`)).toEqual([]);
+    expect(ctx.delegated.used).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, "/pulls/5", "/commits/" + sha + "/check-runs", "/actions/runs/7", "/actions/jobs/8", "recheck"])("checks the personal grant throughout CI reads, refusal at %s", async (refusedAt) => {
     const ann = someone();
     world.repos.get(PRIVATE)!.members = [ann.account];
@@ -7976,6 +7988,142 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     expect(await start("probe_again")).toMatchObject({ state: "started" });
     // A plain no, fresh: not started.
     expect(await start("probe_no")).toMatchObject({ state: "refused" });
+  });
+
+  describe("an item that no longer holds as it was bound: paused, and confirmed again by a reply to its notice (RFC #257 §24.5.4)", () => {
+    const pendingsOf = async (stub: any) => (await rowsOf(stub, "SELECT value FROM meta WHERE key LIKE 'reminder_confirm:%'")).map((row: any) => JSON.parse(row.value));
+    const idOf = (pending: any) => String(pending.delivered.subject).slice("feishu:message:".length);
+    const moved = (repo: string, id: number) => world.repos.set(repo, { ...world.repos.get(repo)!, id });
+
+    it("pauses it, asks its setter once, and reads it again only as the notice she replied to said; another's reply and a second reply count for nothing", async () => {
+      const { ann, group } = await member("oc_rem_pause");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      const set = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants;
+      expect(set).toEqual([expect.objectContaining({ repo: PRIVATE, repo_id: 102, basis: expect.objectContaining({ kind: "personal", account: ann.account }) })]);
+      // The name comes to mean another repository: not read, paused, and she is asked once.
+      moved(PRIVATE, 999);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("这次没读"));
+      await fire(group.stub);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+      let [pending] = await pendingsOf(group.stub);
+      expect(pending).toMatchObject({ state: "asked", item: { repo: PRIVATE, repo_id: 999, basis: { kind: "personal", account: ann.account } }, delivered: { subject: expect.stringMatching(/^feishu:message:om_sent_/) } });
+      const notices = () => group.heard().filter((each) => each.includes("编号 999"));
+      expect(notices()).toHaveLength(1);
+      // Firing again: still paused, not asked again.
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("还是没读"));
+      await fire(group.stub);
+      expect(notices()).toHaveLength(1);
+      // Someone else answers the notice: not theirs to confirm.
+      const bea = someone();
+      model.replies([call("confirm_reminder", {})], ...done("不行"));
+      await bea.at("oc_rem_pause").replies(idOf(pending), "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      // She replies to it: confirmed, exactly as shown.
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(pending), "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: PRIVATE });
+      [pending] = await pendingsOf(group.stub);
+      expect(pending.state).toBe("used");
+      const now = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers"))[0].delegation).grants;
+      expect(now).toEqual([expect.objectContaining({ repo: PRIVATE, repo_id: 999, confirmed_by: expect.objectContaining({ subject: expect.any(String) }) })]);
+      // Replied again: used already, nothing more.
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(pending), "好的");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      // Read now, as confirmed.
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("读了"));
+      await fire(group.stub);
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
+    });
+
+    it("two notices and a yes that quotes neither: which one is asked; a reply to one confirms that one alone", async () => {
+      const { group } = await member("oc_rem_two");
+      model.replies([sets("看两个仓库", 86_400, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 和 ${VAULT} 没有关闭的 issue`);
+      moved(PRIVATE, 901);
+      moved(VAULT, 902);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "x" }), reads({ repo: VAULT, what: "search", query: "x" })], ...done("都没读"));
+      await fire(group.stub);
+      const pendings = await pendingsOf(group.stub);
+      expect(pendings.map((each: any) => each.item.repo).sort()).toEqual([PRIVATE, VAULT].sort());
+      model.replies([call("confirm_reminder", {})], ...done("哪一个？"));
+      await group.says("好");
+      expect(String(toolOutputs(modelCalls.at(-2))[0].note)).toContain("reply directly to the one they mean");
+      const vault = pendings.find((each: any) => each.item.repo === VAULT);
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(vault), "这个可以");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: true, confirmed: VAULT });
+      const states = Object.fromEntries((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.state]));
+      expect(states).toEqual({ [PRIVATE]: "asked", [VAULT]: "used" });
+    });
+
+    it("a reminder that fired once and is over: the item it could not read is made up for once on confirming, and not at all once it is called off", async () => {
+      const { group } = await member("oc_rem_once");
+      model.replies([sets("看一次", null, [PRIVATE, VAULT])], [say("")]);
+      await group.says(`一分钟后看看 ${PRIVATE} 和 ${VAULT} 没有关闭的 issue`);
+      moved(VAULT, 903);
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" }), reads({ repo: VAULT, what: "search", query: "第八" })], ...done("看了一个"));
+      await fire(group.stub);
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
+      expect((await rowsOf(group.stub, "SELECT status FROM timers"))[0].status).toBe("done");
+      const [pending] = await pendingsOf(group.stub);
+      // Confirmed: made up for, VAULT alone, once.
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      const before = modelCalls.length;
+      model.replies([reads({ repo: VAULT, what: "search", query: "第八" }), reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("补看了"));
+      await group.replies(idOf(pending), "好");
+      await rest(group.stub);
+      const made = modelCalls.slice(before).map((each) => toolOutputs(each)).find((outputs) => outputs.length === 2);
+      expect(made?.[0]).toMatchObject({ total: expect.any(Number) });
+      expect(String(made?.[1].error)).toContain("only the repositories confirmed");
+      expect(await rowsOf(group.stub, "SELECT source_id FROM inbox WHERE source_id LIKE '%:redo:%'")).toHaveLength(1);
+      // Confirmed again: used, and no second making up.
+      model.replies([call("confirm_reminder", {})], ...done("好的"));
+      await group.replies(idOf(pending), "好的");
+      expect(await rowsOf(group.stub, "SELECT source_id FROM inbox WHERE source_id LIKE '%:redo:%'")).toHaveLength(1);
+    });
+
+    it("the same account authorising anew goes on reading (the user's decision); a public repository turned private is paused, never read another way", async () => {
+      const { ann, group } = await member("oc_rem_reauth");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([sets("看两个", 86_400, [PRIVATE, PUBLIC])], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 和 ${PUBLIC}`);
+      // She authorises again (a new giving of the same account: another generation and mark): read as before.
+      await runInDurableObject(await ann.grant(), async (_i: unknown, state: DurableObjectState) => {
+        const kept = await state.storage.get<any>("grant");
+        await state.storage.put("grant", { ...kept, generation: kept.generation + 1, grant: { ...kept.grant, mark: "given-anew" } });
+      });
+      model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("读了"));
+      await fire(group.stub);
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ total: expect.any(Number) });
+      expect(await pendingsOf(group.stub)).toEqual([]);
+      // The public one turned private: paused (not read with her authorisation instead).
+      world.repos.set(PUBLIC, { ...world.repos.get(PUBLIC)!, private: true, members: [ann.account] });
+      model.replies([reads({ repo: PUBLIC, what: "search", query: "公开" })], ...done("没读"));
+      await fire(group.stub);
+      expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+      expect((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.item.basis.kind])).toEqual([[PUBLIC.toLowerCase(), "personal"]]);
+    });
+
+    it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {
+      const { group } = await member("oc_rem_off");
+      model.replies([sets("看一次", null, [VAULT])], [say("")]);
+      await group.says(`一分钟后看看 ${VAULT} 没有关闭的 issue`);
+      moved(VAULT, 904);
+      model.replies([reads({ repo: VAULT, what: "search", query: "第八" })], ...done("没读"));
+      await fire(group.stub);
+      const id = (await rowsOf(group.stub, "SELECT id FROM timers"))[0].id;
+      model.replies([call("cancel_timer", { id })], ...done("取消了"));
+      await group.says("那个提醒不要了");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ cancelled: true });
+      const [pending] = await pendingsOf(group.stub);
+      expect(pending.state).toBe("void");
+      model.replies([call("confirm_reminder", {})], ...done("好"));
+      await group.replies(idOf(pending), "好");
+      expect(toolOutputs(modelCalls.at(-2))[0]).toMatchObject({ ok: false });
+      expect(await rowsOf(group.stub, "SELECT source_id FROM inbox WHERE source_id LIKE '%:redo:%'")).toHaveLength(0);
+    });
   });
 
   it("reads, in a timer's run, nothing outside what it was set to read: not even what anyone may read, or the chat is linked to; each one set to be read is read in the one way it was set with (RFC #257 §24.5, revising RFC #236 §5)", async () => {

@@ -35,6 +35,8 @@ export interface Delegation {
   writes?: (WriteTuple & { marks: Mark[] })[];
   /** What it may read, item by item, each bound to its own identity (RFC #257 §24.5). None: one set before these were kept. */
   grants?: ReminderGrant[];
+  /** Set before items were kept; some confirmed since (the rest of `repos` still to be). */
+  legacy?: true;
   created_at: number;
 }
 

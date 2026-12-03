@@ -23,6 +23,7 @@ import { type InboundEvent, type Principal, isPrivateSession, type Target, type 
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { collectAnchors, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { delivered as confirmDelivered } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -229,6 +230,7 @@ export class BrainAgent extends DurableObject<Env> {
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
+      noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
       watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {

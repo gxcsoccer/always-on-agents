@@ -108,6 +108,8 @@ export interface OutboxHost {
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
   /** One of those reached the chat: called in the step that keeps it sent (see Watch.sent). */
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
+  /** A notice of the system's was sent (see reminder-confirm.ts): as delivered, with its own name. */
+  noticeSent(idem: string, subject: string | undefined, at: number): void;
   /** One of those given up on: called in the step that gives it up (see Watch.failed). */
   watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
@@ -418,6 +420,8 @@ export class Outbox implements Wakes {
         const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
+        // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
+        if (sent && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
         // Archive the actual delivery and its audience together, before the outbox can be cleared.
         if (sent && this.#isConversationMessage(row)) {
           const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);

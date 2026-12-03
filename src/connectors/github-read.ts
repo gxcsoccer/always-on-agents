@@ -512,8 +512,11 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   const grants = context.delegated!.grants;
   if (grants === undefined) return paused("set before its items were kept");
   const item = grants.find((each) => each.repo === repo);
+  // (Named when it was set, before items were kept, and not confirmed yet: to be confirmed, as the rest were.)
+  if (!item && context.delegated!.legacy && context.delegated!.names.includes(repo)) return paused("set before its items were kept");
   // (Said once where it was set, by the system: see the timer's "outside" notice.)
   if (!item) return { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
+  if (item.withdrawn) return paused("its confirmation was taken back", item);
   if (reminderOver()) return refuse("delegation over");
   const pullFacts = asked.what === "ci" ? ciFacts : reviewerFacts;
   const identity = await readingIdentity(env, scope, repo);
