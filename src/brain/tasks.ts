@@ -367,7 +367,7 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean } } {
+  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -376,7 +376,9 @@ export class Tasks implements Wakes {
     // again; and it stands only while that plan does. One with a plan named and its record gone: not standing.)
     const basis = this.#s.meta(`task_basis:${taskId}`);
     const plan = basis ? firingBasisOf(this.#s, basis) : undefined;
-    const delegation = by ? { names: plan ? plan.items.map((each) => each.repo) : basis ? [] : d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
+    // (What it is to be run on: the plan's own items, not those kept with it for what may be said of it alone.)
+    const runs = plan?.items.filter((each) => !each.disclosure);
+    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
@@ -636,7 +638,10 @@ export class Tasks implements Wakes {
         // only as it is written. Its start, what is lent it, its result and what is said of it all go by this, by id.)
         const plan = reminderPlan;
         if (actor?.delegated && plan) {
-          this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `firing_basis:task:${id}`, JSON.stringify({ timer: actor.delegated.timer, made: actor.delegated.made, items: plan.map(firingItemOf) }));
+          // (And what the firing read before it handed this over, which what the work says may draw on: kept with it to be
+          // held to, for what is said of it alone; no access is given by it.)
+          const read = (firingBasisOf(this.#s, `firing:${run.id}`)?.items ?? []).filter((each) => !plan.some((item) => item.repo === each.repo)).map((each) => ({ ...each, disclosure: true as const }));
+          this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `firing_basis:task:${id}`, JSON.stringify({ timer: actor.delegated.timer, made: actor.delegated.made, items: [...plan.map(firingItemOf), ...read] }));
           this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `task_basis:${id}`, `task:${id}`);
         }
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.

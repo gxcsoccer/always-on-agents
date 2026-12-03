@@ -71,7 +71,7 @@ type Lent = { repo: string; repo_id: number; installation: string };
 export const lentRepos = (lend: PersonLend): Lent[] => [{ repo: lend.repo, repo_id: lend.repo_id, installation: lend.installation }, ...(lend.others ?? [])];
 
 const ORDINARY: Prepared = { kind: "ordinary" };
-const refused = (reason: string): Prepared => ({ kind: "refused", reason });
+const refused = (reason: string, repo?: string): Prepared => ({ kind: "refused", reason, ...(repo ? { repo: repo.toLowerCase() } : {}) });
 const nameOf = (repository: unknown) => (typeof repository === "string" ? repository.replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase() : "");
 const LATER = "it could not be found out from GitHub just now whether that repository can be read; nothing was started. The person can ask again in a little while";
 /**
@@ -191,9 +191,8 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   const prepared = await lendFor(env, about, numbers);
   // (A reminder's work refused for a definite difference of a repository, found on the way (another link, a name
   // meaning another repository): paused and asked about, as a read is. Not known just now: a skip, as ever.)
-  if (prepared.kind === "refused" && about.actor?.delegated && !prepared.paused && (prepared.reason === MOVED || prepared.reason === NO_LONGER)) {
-    const named = reposOf(about.options)[0]?.toLowerCase();
-    if (named) return { ...prepared, paused: { repo: named, why: prepared.reason === MOVED ? "name moved" : "chat link gone" } };
+  if (prepared.kind === "refused" && about.actor?.delegated && !prepared.paused && prepared.repo && (prepared.reason === MOVED || prepared.reason === NO_LONGER)) {
+    return { ...prepared, paused: { repo: prepared.repo, why: prepared.reason === MOVED ? "name moved" : "chat link gone" } };
   }
   if (prepared.kind === "refused" || about.look) return prepared;
   const before = earlierOf(about.earlier);
@@ -210,12 +209,25 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
     const pinned = about.actor?.pins?.[repo];
     if (pinned === undefined) continue;
     if (numbers[repo] === undefined) return refused(LATER);
-    if (numbers[repo] !== pinned) return refused(MOVED);
+    if (numbers[repo] !== pinned) return about.actor?.delegated ? { kind: "refused", reason: MOVED, repo, paused: { repo, why: "name moved" } } : refused(MOVED, repo);
   }
   // Handed over by what a timer was given to do (RFC #257 §24.5): every repository the work touches one of its items,
   // standing, by the same number, and lent or read in that item's own way and no other.
   if (about.actor?.delegated) {
-    const why = reminderLendRefusal(about.actor.delegated.grants, touched, prepared, numbers);
+    // (A repository carried on that only its link, or the setter's own, can tell the number of: found that way, by the
+    // identity its item was granted with; not found so, it is not known just now.)
+    for (const repo of touched) {
+      if (numbers[repo] !== undefined) continue;
+      const item = about.actor.delegated.grants?.find((each) => each.repo === repo);
+      if (item?.basis.kind === "chat-bound") {
+        const link = await linkedNow(env, scopeName(about.scope), repo).catch(() => "unknown" as const);
+        if (typeof link === "object" && link.under === item.basis.under && link.repo_id !== undefined) numbers[repo] = link.repo_id;
+      } else if (item?.basis.kind === "personal") {
+        const repository = await repositoryOf(env, about.scope.tenant, repo, "read").catch(() => "unknown" as const);
+        if (typeof repository === "object") numbers[repo] = repository.id;
+      }
+    }
+    const why = reminderLendRefusal(about.actor.delegated.grants, touched, prepared, numbers, onEarlier.map((each) => each.toLowerCase()));
     if (why) return typeof why === "string" ? refused(why) : { kind: "refused", reason: why.why, paused: why.paused };
     // The one plan: every repository it touches, named or carried on from earlier work, by its item as granted, each
     // proved above to be read in that item's own way by the same number. Kept with the work as it is written.
@@ -226,7 +238,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
 }
 
 /** Why work handed over by a reminder may not start as prepared (see lendForStart), or nothing where it may. */
-function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: string[], prepared: Prepared, numbers: Record<string, number>): string | { why: string; paused: { repo: string; why: string } } | undefined {
+function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: string[], prepared: Prepared, numbers: Record<string, number>, inherited: string[]): string | { why: string; paused: { repo: string; why: string } } | undefined {
   const nothing = "nothing was started";
   if (grants === undefined) return `this reminder was set before what it reads was kept repository by repository, so no work is started from it; whoever set it is asked to confirm it when it next reads; ${nothing}`;
   for (const repo of touched) {
@@ -236,23 +248,25 @@ function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: strin
     if (numbers[repo] === undefined) return LATER;
     if (numbers[repo] !== item.repo_id) return { why: MOVED, paused: { repo, why: "name moved" } };
   }
+  // Each repository as the work is to be run on it, against the one identity its item was granted with: the very
+  // source of the plan (anyone; the chat's link of that version; whoever set it, by the same account). One carried on
+  // from earlier work under no lend of this one's is run as that work left it, and the worker compares it there.
   const items = new Map(grants.map((each) => [each.repo, each]));
-  if (prepared.kind === "bound") {
-    const record = prepared.record as { kind?: string; repo?: string; under?: string; account?: number; repo_id?: number; others?: { repo: string }[] };
-    if (record.kind === "github-chat") {
-      const item = items.get(String(record.repo).toLowerCase());
-      if (item?.basis.kind !== "chat-bound" || item.basis.under !== record.under) return { why: `${String(record.repo)} would be read another way than this reminder was set to read it; ${nothing}`, paused: { repo: String(record.repo).toLowerCase(), why: "chat link changed" } };
-      return undefined;
-    }
-    for (const repo of [String(record.repo), ...(record.others ?? []).map((each) => each.repo)].map((each) => each.toLowerCase())) {
-      const item = items.get(repo);
-      if (item?.basis.kind !== "personal" || item.basis.account !== record.account) return { why: `${repo} would be read another way than this reminder was set to read it (not with the same account of whoever set it); ${nothing}`, paused: { repo, why: "another account" } };
-    }
-    return undefined;
+  const record = prepared.kind === "bound" ? (prepared.record as { kind?: string; repo?: string; under?: string; account?: number; others?: { repo: string }[] }) : undefined;
+  const lentPersonal = record && record.kind !== "github-chat" ? [String(record.repo), ...(record.others ?? []).map((each) => each.repo)].map((each) => each.toLowerCase()) : [];
+  const actual = (repo: string): { kind: "anonymous" | "chat-bound" | "personal"; under?: string; account?: number } | undefined => {
+    if (prepared.kind === "waiting") return undefined;
+    if (record?.kind === "github-chat") return repo === String(record.repo).toLowerCase() ? { kind: "chat-bound", under: record.under } : { kind: "anonymous" };
+    if (record) return lentPersonal.includes(repo) ? { kind: "personal", account: record.account } : { kind: "anonymous" };
+    return inherited.includes(repo) ? undefined : { kind: "anonymous" };
+  };
+  for (const repo of touched) {
+    const item = items.get(repo)!;
+    const now = actual(repo);
+    if (!now) continue;
+    const same = now.kind === item.basis.kind && (item.basis.kind !== "chat-bound" || now.under === item.basis.under) && (item.basis.kind !== "personal" || now.account === item.basis.account);
+    if (!same) return { why: `${repo} would be read another way than this reminder was set to read it; ${nothing}`, paused: { repo, why: "would be read another way" } };
   }
-  // (Read as anyone, or under the chat's link, with nobody's lent: only items bound so. One waiting for the setter's
-  // authorisation, or refused, says so itself.)
-  if (prepared.kind === "ordinary") for (const repo of touched) if (items.get(repo)?.basis.kind === "personal") return { why: `${repo} would be read another way than this reminder was set to read it; ${nothing}`, paused: { repo, why: "would be read another way" } };
   return undefined;
 }
 
@@ -276,9 +290,9 @@ async function lendFor(env: Env, about: Parameters<typeof lendForStart>[1], numb
     // (The request's pinned number for the name, also where the chat's link is what the work goes by: RFC #257 §24.4.)
     if (typeof stands === "object" && stands.repo_id !== undefined && numbers[repos[0]!.toLowerCase()] === undefined) numbers[repos[0]!.toLowerCase()] = stands.repo_id;
     const pinned = about.actor?.pins?.[repos[0]!.toLowerCase()];
-    if (typeof stands === "object" && pinned !== undefined && stands.repo_id !== undefined && stands.repo_id !== pinned) return refused(MOVED);
+    if (typeof stands === "object" && pinned !== undefined && stands.repo_id !== undefined && stands.repo_id !== pinned) return refused(MOVED, repos[0]);
     if (typeof stands === "object") return { kind: "bound", record: { v: 1, kind: "github-chat", scope: name, repo: repos[0], under: stands.under } satisfies ChatLend as unknown as Record<string, unknown>, shared: true };
-    if (stands === "no") return refused(NO_LONGER);
+    if (stands === "no") return refused(NO_LONGER, repos[0]);
     if (stands === "unknown") return { kind: "waiting", shared: true, waiting: { on: "link", subject: linkSubject(repos[0]), condition: `github|link|${repos[0]}`, generation: 0, until: Date.now() + 60 * 60_000 } };
     if (about.options.link_chat === true) return linkForStart(env, { ...about, repo: repos[0] });
   }
@@ -385,12 +399,13 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       // read it is not held up by that.)
       // (The name pinned to its number for this request, also as work is handed over: RFC #257 §2.2.)
       const pinned = about.actor?.pins?.[repo.toLowerCase()];
-      if (repository !== "not_connected" && pinned !== undefined && pinned !== repository.id) return "moved" as const;
+      if (repository !== "not_connected" && pinned !== undefined && pinned !== repository.id) return { moved: repo } as const;
       return repository !== "not_connected" && repository.installation ? { repo, id: repository.id, installation: repository.installation, unsure: open[at] === "unknown" } : open[at] === "unknown" ? ("unsure" as const) : ("unreadable" as const);
     }),
   );
   if (looked.includes("later")) return refused(LATER);
-  if (looked.includes("moved")) return refused(MOVED);
+  const movedOne = looked.find((each): each is { moved: string } => typeof each === "object" && each !== null && "moved" in each);
+  if (movedOne) return refused(MOVED, movedOne.moved);
   const unsure = looked.some((each) => each === "unsure" || (typeof each === "object" && each.unsure));
   // (Every one anyone may read after all: as ever.)
   if (looked.every((each) => each === "open")) return ORDINARY;
@@ -434,7 +449,7 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   let as: { account: number; generation: number; mark: string } | undefined;
   for (const [at, each] of looked.entries()) {
     if (each === "open") continue;
-    if (typeof each !== "object" || !authorised) return refused(unsure ? LATER : UNREADABLE);
+    if (typeof each !== "object" || "moved" in each || !authorised) return refused(unsure ? LATER : UNREADABLE);
     const sees = await grant.sees(each.repo, each.id).catch(() => "unreachable" as const);
     // (By what a timer was given to do: a lapse found only now, as GitHub refused the authorisation itself. See above.)
     if (sees === "unauthorised" && actor.delegated && (await grant.standing().catch(() => undefined))?.authorised === false) return { kind: "waiting", waiting: { on: "authorisation", subject: name, condition: `github|lapsed|${name}`, generation, until: Date.now() + 60_000 } };

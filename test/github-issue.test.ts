@@ -8538,6 +8538,28 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.stub.taskEvent(second, 99, "failed", { error: "the test is over" }).catch(() => undefined);
     });
 
+    it("work going on from earlier work under the chat's link, the link unchanged: started, the repository carried on under that very link", async () => {
+      const { group } = await member("oc_rem_link_continue");
+      await registry().linkChatRepo(TENANT, "oc_rem_link_continue", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      model.replies([sets("看", 86_400, [VAULT])], [say("")]);
+      await group.says(`每天帮我盯着 ${VAULT}`);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
+      await fire(group.stub);
+      const first = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id as string;
+      expect(first).toBeDefined();
+      model.replies([say("")]);
+      await group.stub.taskEvent(first, 1, "result", { text: "看完了" });
+      await rest(group.stub);
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看。", continue_from: first, then: null })], [say("")]);
+      await fire(group.stub);
+      const second = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      expect(second).not.toBe(first);
+      const plan = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `firing_basis:task:${second}`))[0].value);
+      expect(plan.items.map((each: any) => [each.repo, each.kind])).toEqual([[VAULT.toLowerCase(), "chat-bound"]]);
+      model.replies([say("")]);
+      await group.stub.taskEvent(second, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+    });
+
     it("one item refused for work does not hold back what the firing read by another", async () => {
       const { group } = await member("oc_rem_independent");
       reported(PUBLIC, 3, "公开的");

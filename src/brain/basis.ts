@@ -167,7 +167,7 @@ export function collectBases(store: BrainStore): number {
 // and every phase refers to that id: what the run says, the work it hands over (its start, what is lent it, its
 // result, what is said of it). One check, firingHolds, at each.
 
-export type FiringItem = { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string; account?: number; confirmed_by?: Mark };
+export type FiringItem = { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string; account?: number; confirmed_by?: Mark; /** Kept only because what the work says may draw on it (read by the firing): no access is given by it. */ disclosure?: true };
 export type FiringBasis = { timer: string; made: number; items: FiringItem[] };
 
 // (Kept apart from requests' bases, which are let go when their request ends: work handed over goes by it after.)

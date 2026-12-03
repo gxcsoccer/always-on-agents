@@ -176,6 +176,16 @@ export const sandboxWorker: Worker = {
       const kept = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map((each) => repositoryNamed(each)).filter(Boolean) : [];
       if (kept.some((each) => !names.includes(each))) return notStarted("what that earlier piece of work left holds repositories whoever set this reminder did not name in setting it, so it is not gone on from in their name; hand this over as something new on what they named");
       plan = { repos: Object.fromEntries(Object.entries(plan.repos).map(([repo, source]) => [repo, unpublished(source)])) };
+      // (And each repository of the plan as it is to be run, against the one identity its item was granted with
+      // (RFC #257 §24.5): as anyone, under the chat's link of that version, or as whoever set it. Otherwise nothing.)
+      const items = work.delegation.items;
+      if (items) {
+        for (const [repo, source] of Object.entries(plan.repos)) {
+          const item = items.find((each) => each.repo === repo);
+          const same = item !== undefined && (item.kind === "anonymous" ? source.by === "anyone" : item.kind === "personal" ? source.by === "person" : source.by === "tenant" && source.right === item.under);
+          if (!same) return notStarted(`${repo} would be read another way than this reminder was set to read it, so nothing was started`);
+        }
+      }
     }
     // What is to be read with nobody's credential lent with it, anew (not what earlier work left): only where anyone can read it now. Where that cannot
     // be found out just now, not known: started as before; where it cannot, nothing is started, and nothing more is said
