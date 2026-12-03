@@ -15,6 +15,7 @@ import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
 import { personalProof, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
+import { firingItemOf, noteFiringItem } from "./basis";
 import { answered, openHere, ask as askConfirm, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand } from "./delegation";
@@ -30,7 +31,7 @@ import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
 import type { Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
-import { NotKnownYet } from "./tasks";
+import { ItemPaused, NotKnownYet } from "./tasks";
 import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import type { Tasks } from "./tasks";
@@ -1068,6 +1069,9 @@ export class RunTools {
             // What was read, for a later follow-up; a refusal or an error is not something read.
             // Only what the tool itself identified: its canonical call and the thing as resolved.
             const read = identified as { request: Record<string, unknown>; identity: string; under: { condition: string; generation: number } } | undefined;
+            // (By what a timer was given to do: the item it read by, noted with the firing's acting basis, as granted.)
+            const byItem = acting.delegated && read ? acting.delegated.grants?.find((each) => `github:${each.repo_id}` === read.identity) : undefined;
+            if (byItem && typeof result === "object" && result !== null && !("error" in result)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated!.timer, acting.delegated!.made, firingItemOf(byItem));
             if (read && typeof result === "object" && result !== null && !("error" in result)) {
               this.#b.requests.noteSource(run.id, { connector: acting.connector, tool: name, args: JSON.stringify(read.request), identity: read.identity, ...read.under });
             }
@@ -1396,7 +1400,7 @@ export class RunTools {
               // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
               recent: [],
               ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
-              ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}) } } : {}),
+              ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), basis: `firing:${run.id}` } } : {}),
               // (The request's acting basis, by its id, and the repositories pinned in it: the work goes by the same.)
               basis: key,
               ...(carried ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})),
@@ -1418,9 +1422,16 @@ export class RunTools {
         // A reminder's firing that acts for nobody (kept with nothing it reads; RFC #257 §24.5): no work on any repository
         // is handed over from it, not even one anyone may read; said as one it could not read is.
         const firing = firingOf(this.#b.requests.basis(run.id));
-        if (firing && !acting && !delegationOf(this.#s, firing) && (reposOf(own).length > 0 || continueFrom !== null)) {
+        // (Not only one kept with nothing: any firing that does not act by a delegation that stands, as the run found it.)
+        if (firing && !acting?.delegated && (reposOf(own).length > 0 || continueFrom !== null)) {
           sayOnScope(this.#s, this.#b.outbox, run.session_id, firing, "timerNoScope");
           throw new Error("这次未能读取，工作没有开始。(This reminder was set without saying which repository it reads, so it reads none in anyone's name, and no work on one is handed over from it; to read one it has to be set again, writing it out. The system has said so where it was set: do not repeat it.)");
+        }
+        // (Work handed over by what a timer was given to do: the items it is on, noted with the firing's acting basis as
+        // granted now, before it is started; it goes by them at every step after.)
+        if (firing && acting?.delegated) for (const repo of reposOf(own)) {
+          const grant = acting.delegated.grants?.find((each) => each.repo === repo.toLowerCase());
+          if (grant) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated.timer, acting.delegated.made, firingItemOf(grant));
         }
         try {
           started = (await (carried && acting && stillWaited
@@ -1429,6 +1440,8 @@ export class RunTools {
               ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, undefined, undefined, attach)
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
+          // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
+          if (err instanceof ItemPaused && acting?.delegated) await this.#pauseItem(run, acting.delegated.timer, err.paused).catch(() => undefined);
           // (Not read, from a run a timer started that acts for nobody because the timer was set before timers kept who
           // set them: said so, so that it can be set again.)
           const old = firingOf(this.#b.requests.basis(run.id));

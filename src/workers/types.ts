@@ -35,7 +35,7 @@ export interface Actor {
   /** Repositories they did not write out, taken as theirs (RFC #236), each by the message it rests on: exactly as decided, never read again out of words. */
   anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
-  delegated?: { names: string[]; timer: string; made: number; /** Item by item, as handed to the run (RFC #257 §24.5); none: set before items were kept. */ grants?: ReminderGrant[] };
+  delegated?: { names: string[]; timer: string; made: number; /** Item by item, as handed to the run (RFC #257 §24.5); none: set before items were kept. */ grants?: ReminderGrant[]; /** The firing's acting basis, by its id: what the work goes by at every step. */ basis?: string };
   /** The request's repositories as pinned so far, by name to number (RFC #257 §2.2): work handed over goes by the same ones. */
   pins?: Record<string, number>;
   /** The id of the request's acting basis (RFC #257 §24.4): what the work's own steps refer to. */
@@ -51,7 +51,7 @@ export interface Actor {
  */
 export type Prepared =
   | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> }
-  | { kind: "refused"; reason: string }
+  | { kind: "refused"; reason: string; /** A reminder's item found not to hold as it was granted: to be paused, as a read pauses it (RFC #257 §24.5). */ paused?: { repo: string; why: string } }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
    * asked. Such work need not have one person who asked for it (a timer's run may hand it over).

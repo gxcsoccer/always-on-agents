@@ -159,3 +159,55 @@ export function collectBases(store: BrainStore): number {
   });
   return gone;
 }
+
+// ———— A reminder's firing: one acting basis too (RFC #257 §24.5, §24.4) ————
+//
+// What a timer's firing acts by: the reminder (by when it was set) and the items it has gone by so far, each as it was
+// granted (its number, its identity, the message that confirmed it). Kept under the firing's own id (`firing:<run>`),
+// and every phase refers to that id: what the run says, the work it hands over (its start, what is lent it, its
+// result, what is said of it). One check, firingHolds, at each.
+
+export type FiringItem = { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string; account?: number; confirmed_by?: Mark };
+export type FiringBasis = { timer: string; made: number; items: FiringItem[] };
+
+// (Kept apart from requests' bases, which are let go when their request ends: work handed over goes by it after.)
+const firingKey = (id: string) => `firing_basis:${id}`;
+
+/** A firing's basis by its id, if any. */
+export function firingBasisOf(store: BrainStore, id: string): FiringBasis | undefined {
+  const kept = store.meta(firingKey(id));
+  const parsed = kept ? (JSON.parse(kept) as Partial<FiringBasis>) : undefined;
+  return parsed && typeof parsed.timer === "string" ? (parsed as FiringBasis) : undefined;
+}
+
+/** Notes an item a firing went by (once; the first as it was granted then is what it is held to). */
+export function noteFiringItem(store: BrainStore, id: string, timer: string, made: number, item: FiringItem): void {
+  const now = firingBasisOf(store, id) ?? { timer, made, items: [] };
+  if (now.items.some((each) => each.repo === item.repo)) return;
+  store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", firingKey(id), JSON.stringify({ ...now, items: [...now.items, item] }));
+}
+
+/**
+ * Whether a firing's basis holds, as it stands here now: the reminder not called off, the same one, what it was set
+ * with standing; and every item it went by still granted, the same, by the same number and identity, its confirmation
+ * standing, not paused. `items`: the item state of the one table (see reminder-confirm.ts), asked of the caller.
+ */
+export function firingHolds(store: BrainStore, id: string, granted: (timer: string, repo: string) => boolean, current: (timer: string) => { created_at: number; grants?: { repo: string; repo_id: number; basis: { kind: string; under?: string; account?: number } }[] } | undefined, stands: (timer: string, made: number) => boolean): boolean {
+  const basis = firingBasisOf(store, id);
+  if (!basis) return false;
+  const d = current(basis.timer);
+  if (!d || d.created_at !== basis.made || !stands(basis.timer, basis.made)) return false;
+  return basis.items.every((item) => {
+    const now = d.grants?.find((each) => each.repo === item.repo);
+    if (!now || now.repo_id !== item.repo_id || now.basis.kind !== item.kind) return false;
+    if (item.kind === "chat-bound" && now.basis.under !== item.under) return false;
+    if (item.kind === "personal" && now.basis.account !== item.account) return false;
+    if (item.confirmed_by && standingOfMark(store, item.confirmed_by) !== "stands") return false;
+    return granted(basis.timer, item.repo);
+  });
+}
+
+/** An item as a firing goes by it, from the reminder's grant. */
+export function firingItemOf(grant: { repo: string; repo_id: number; basis: { kind: "anonymous" | "chat-bound" | "personal"; under?: string; account?: number }; confirmed_by?: Mark }): FiringItem {
+  return { repo: grant.repo, repo_id: grant.repo_id, kind: grant.basis.kind, ...(grant.basis.under !== undefined ? { under: grant.basis.under } : {}), ...(grant.basis.account !== undefined ? { account: grant.basis.account } : {}), ...(grant.confirmed_by ? { confirmed_by: grant.confirmed_by } : {}) };
+}

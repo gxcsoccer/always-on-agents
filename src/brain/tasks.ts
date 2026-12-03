@@ -7,6 +7,7 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { firingLive } from "./reminder-confirm";
 import { standingOfMark } from "./revisions";
 import { anchorsStand, delegationOf, delegationStands, usedWell } from "./delegation";
 import { freeze, pinBasis, referThen, requireHeld } from "./basis";
@@ -314,6 +315,8 @@ export class Tasks implements Wakes {
   async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    if (basis) delegated.push({ connector: "brain", condition: `basis|${basis}` });
     // (And what it goes by, by repositories taken as the person's (RFC #236): a guard the Brain answers itself too.)
     const anchored = this.#s.meta(`task_anchors:${taskId}`) !== undefined ? [{ connector: "brain", condition: `anchors|task_anchors:${taskId}` }] : [];
     const own = await this.#workerGuard(taskId);
@@ -367,7 +370,8 @@ export class Tasks implements Wakes {
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const d = by ? delegationOf(this.#s, by.timer_id) : undefined;
-    const delegation = by ? { names: d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" } : undefined;
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    const delegation = by ? { names: d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || firingLive(this.#s, basis)) } : undefined;
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
@@ -381,6 +385,9 @@ export class Tasks implements Wakes {
     if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
     // (And what it goes by, by repositories taken as the person's (RFC #236): every message that rests on, as taken.)
     if (!anchorsStand(this.#s, `task_anchors:${taskId}`)) return false;
+    // (And the firing's acting basis it goes by: every item still as granted.)
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    if (basis !== undefined && !firingLive(this.#s, basis)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
@@ -488,6 +495,7 @@ export class Tasks implements Wakes {
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
       const kind = (prepared as { kind?: unknown } | null)?.kind;
+      if (kind === "refused" && (prepared as { paused?: { repo: string; why: string } }).paused) throw new ItemPaused((prepared as { reason: string }).reason, (prepared as { paused: { repo: string; why: string } }).paused);
       if (kind === "refused") throw new Error(typeof (prepared as { reason?: unknown }).reason === "string" && (prepared as { reason: string }).reason !== "" ? (prepared as { reason: string }).reason : UNSAID);
       // Not yet: nothing is written or started, and whoever handed it over keeps it to make again.
       if (kind === "waiting") {
@@ -615,6 +623,8 @@ export class Tasks implements Wakes {
         // Handed over by what a timer was given to do: which delegation it goes by, asked of at every start of it and at
         // every use of what was lent it (see #lendOf, delegationLive).
         if (actor?.delegated) this.#s.sql.exec("INSERT OR IGNORE INTO task_delegation (task_id, timer_id, made) VALUES (?, ?, ?)", id, actor.delegated.timer, actor.delegated.made);
+        // (And the firing's acting basis it goes by, by its id (RFC #257 §24.5): its start, what is lent it, its result.)
+        if (actor?.delegated?.basis) this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `task_basis:${id}`, actor.delegated.basis);
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.
         // (Kept apart from who the task is credited to. Handed over in a run a person's words started, it is that
         // person's or nobody's. Handed over in a run that a timer's firing or a task's end started, nobody wrote and it is
@@ -2047,6 +2057,13 @@ const GUARDED: Partial<Record<WorkerEventKind, string>> = { result: "finished.",
 
 /** Nothing was started, for something that could not be found out just now and may be found out later: whoever keeps the hand-over as a request that waited keeps it waiting. */
 export class NotKnownYet extends Error {}
+
+/** Work a reminder hands over refused because one of its items does not hold as it was granted: paused, as a read pauses it. */
+export class ItemPaused extends Error {
+  constructor(message: string, readonly paused: { repo: string; why: string }) {
+    super(message);
+  }
+}
 
 /** What a held request would do, in words. Built from the worker's structured report. */
 function describeRequest(body: Record<string, unknown>): string {

@@ -12,7 +12,8 @@ import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
-import { itemState } from "./reminder-confirm";
+import { firingLive } from "./reminder-confirm";
+import { firingBasisOf } from "./basis";
 import { standingOfMark } from "./revisions";
 import { freeze, requireHeld, resolveBasis, sameBasis } from "./basis";
 
@@ -102,6 +103,8 @@ export function subjectsOfEvent(event: InboxRow): string[] {
 /** Besides the shared store, the few things of the Brain's own that this part calls. */
 export interface RequestsHost {
   env: Env;
+  /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
+  standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
   outside: Set<string>;
   wakeBy(at: number): Promise<void>;
@@ -1146,14 +1149,8 @@ export class Requests implements Wakes {
     // (One that started reading by none of it, only writing (RFC #243): by what it writes by.)
     const writing = this.#s.meta(`delegated_reads:${runId}`) === "0";
     const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `${writing ? "delegation_w" : "delegation"}|${timer}|${delegated.created_at}`, generation: 0 }] : [];
-    // (And each of a reminder's items it read by (RFC #257 §24.5): what it says goes out only while that item stands as granted.)
-    if (timer && delegated) {
-      for (const each of noted) {
-        const id = /^github:(\d+)$/.exec(each.identity ?? "")?.[1];
-        const item = id !== undefined ? delegated.grants?.find((grant) => grant.repo_id === Number(id)) : undefined;
-        if (item) by.push({ connector: BRAIN_GUARD, condition: `reminder_item|${timer}|${item.repo_id}|${item.repo}`, generation: 0 });
-      }
-    }
+    // (And the firing's own acting basis (RFC #257 §24.5): the items it went by, each still as granted.)
+    if (timer && delegated) by.push({ connector: BRAIN_GUARD, condition: `basis|firing:${runId}`, generation: 0 });
     // (A run that went by repositories taken as someone's (RFC #236): what it says goes out only while that stands.)
     if (this.#s.meta(`anchors:${runId}`) !== undefined) by.push({ connector: BRAIN_GUARD, condition: `anchors|anchors:${runId}`, generation: 0 });
     const guards: Guard[] = [...by, ...noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []))];
@@ -1178,11 +1175,18 @@ export class Requests implements Wakes {
           if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";
           continue;
         }
-        // (A reminder's item it read by: still granted, the same one, and what it rests on standing.)
-        const item = /^reminder_item\|([^|]+)\|(\d+)\|(.+)$/.exec(each.condition);
-        if (item) {
-          const now = delegationOf(this.#s, item[1])?.grants?.find((grant) => grant.repo === item[3]);
-          if (!now || now.repo_id !== Number(item[2]) || itemState(this.#s, item[1], item[3]) !== "granted" || (now.confirmed_by && standingOfMark(this.#s, now.confirmed_by) !== "stands")) return "what it read by, an item of a reminder, no longer stands as it was granted";
+        // (A reminder's firing's acting basis: every item it went by still as granted; and, where what it shows was read
+        // under the chat's link or with the setter's own, the setter still in the chat, the chat the organisation's own.)
+        const fired = /^basis\|(firing:.+)$/.exec(each.condition);
+        if (fired) {
+          if (!firingLive(this.#s, fired[1])) return "what it went by, an item of a reminder, no longer stands as it was granted";
+          const basis = firingBasisOf(this.#s, fired[1]);
+          const d = basis ? delegationOf(this.#s, basis.timer) : undefined;
+          if (basis && d && this.#s.scope().kind === "chat" && basis.items.some((item) => item.kind !== "anonymous")) {
+            const there = await this.#b.standsFor(d.connector, d.origin, d.person);
+            if (there === "unknown") throw new Error("whether whoever set the reminder is still in this chat could not be found out just now");
+            if (there !== "yes") return "whoever set the reminder is no longer in this chat, or it is no longer the organisation's own";
+          }
           continue;
         }
         const writes = /^delegation_w\|(.+)\|(\d+)$/.exec(each.condition);

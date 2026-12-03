@@ -246,6 +246,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#requests = new Requests(this.#store, {
+      standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       // Read each time, as everywhere else in this class: not the value at construction.
       get env() {
         return brain.env;

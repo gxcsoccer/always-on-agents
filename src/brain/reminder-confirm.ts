@@ -12,6 +12,7 @@
  */
 import type { ReminderGrant } from "../connectors/types";
 import { type Mark, delegationOf, delegationStands } from "./delegation";
+import { firingBasisOf, firingHolds } from "./basis";
 import { placeOf } from "./reminders";
 import { standingOfMark } from "./revisions";
 import type { BrainStore } from "./store";
@@ -263,6 +264,12 @@ export function stranded(store: BrainStore, now = Date.now()): { asks: PendingCo
 export function strandedWake(store: BrainStore, now = Date.now()): number | null {
   const { asks, ends } = stranded(store, now + STRANDED_EVERY_MS);
   return asks.length + ends.length > 0 ? now + STRANDED_EVERY_MS : null;
+}
+
+/** Whether a firing's basis holds now (see basis.ts firingHolds), by the one table of how an item stands. Absent: nothing gone by, so nothing to hold. */
+export function firingLive(store: BrainStore, id: string): boolean {
+  if (!firingBasisOf(store, id)) return true;
+  return firingHolds(store, id, (timer, repo) => itemState(store, timer, repo) === "granted", (timer) => delegationOf(store, timer), (timer, made) => delegationStands(store, timer, made) === "live");
 }
 
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
