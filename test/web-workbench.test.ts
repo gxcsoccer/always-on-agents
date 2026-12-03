@@ -255,6 +255,8 @@ it("serves the current shell on a bookmarked route even when the browser validat
     "/",
     "/a/web-claim",
     "/a/web-claim/members",
+    "/a/web-claim/works",
+    "/a/web-claim/works/fca7f579-f439-454d-bf70-9e6b300e1840",
     "/a/web-claim/settings/members",
     "/account/agents",
   ]) {
@@ -456,4 +458,164 @@ it("picks up later invitations on an existing Google session and confines revoca
         .one().n,
   );
   expect(joins).toBe(1);
+});
+
+it("reopens the requester's web work, forwards one note, and executes only the current card's decision", async () => {
+  installFakeModel();
+  const tenant = "web-work-pilot",
+    email = "work-pilot@gmail.com";
+  const grant = await invite(tenant, email);
+  const owner = await member("web-work-owner", email);
+  await request("web/invitations/accept", { invite: grant }, owner);
+  const root = "web/agents/" + tenant;
+  const message = crypto.randomUUID();
+  model.replies(
+    [
+      call("hand_over", {
+        worker: "sandbox",
+        title: "Check tests",
+        brief: "Inspect the public example",
+        repository: null,
+        continue_from: null,
+      }),
+    ],
+    [call("send_message", { text: "I started the inspection." })],
+    [say("")],
+  );
+  expect(
+    (
+      await request(
+        root + "/messages",
+        { id: message, text: "Please check the tests in the sandbox." },
+        owner,
+      )
+    ).status,
+  ).toBe(202);
+  const person = (await reg().webViewer(owner.split("=")[1]))!.person;
+  const brain = (env as unknown as Env).BRAIN.getByName(tenant + ":user:" + person);
+  await wake(brain);
+  const list = async (cookie = owner) =>
+    (await (await request(root + "/works", undefined, cookie)).json()) as {
+      works: { id: string; message: string; replies: string[] }[];
+    };
+  const works = (await list()).works;
+  expect(works).toHaveLength(1);
+  const work = works[0];
+  expect(work).toMatchObject({ message: "p:" + message, state: "进行中" });
+  expect(work.replies).toHaveLength(1);
+  const url = root + "/works/" + work.id;
+  await request(
+    root + "/members",
+    { action: "invite", email: "work-guest@gmail.com", role: "member" },
+    owner,
+  );
+  const guest = await member("web-work-guest", "work-guest@gmail.com");
+  expect((await list(guest)).works).toHaveLength(0);
+  expect((await request(url, undefined, guest)).status).toBe(404);
+  const note = { id: crypto.randomUUID(), text: "Also inspect the fixture." };
+  expect((await request(url + "/notes", note, guest)).status).toBe(404);
+  expect((await request(url + "/notes", note, owner)).status).toBe(200);
+  expect((await request(url + "/notes", note, owner)).status).toBe(200);
+  expect((await request(url + "/notes", { ...note, text: "Different note." }, owner)).status).toBe(
+    409,
+  );
+  const detail = async () =>
+    (await (await request(url, undefined, owner)).json()) as {
+      decision?: { id: string };
+      steps: { text: string }[];
+      state: string;
+    };
+  expect((await detail()).steps.filter((e) => e.text === note.text)).toHaveLength(1);
+  for (const [seq, command] of [
+    [1, "pwd"],
+    [2, "git status"],
+  ] as const) {
+    await brain.taskEvent(work.id, seq, "needs_input", {
+      id: "question-" + seq,
+      command,
+      source: "gate",
+    });
+    model.replies([say("")]);
+    await wake(brain);
+  }
+  const question = (await detail()).decision!.id;
+  expect(
+    (
+      await request(
+        url + "/decision",
+        { question: "ask:" + work.id + ":1", option: "allow" },
+        owner,
+      )
+    ).status,
+  ).toBe(409);
+  expect((await request(url + "/decision", { question, option: "deny" }, guest)).status).toBe(404);
+  // A task that depends on a repository grant can still be identified by the
+  // request, but its command and the option to approve must stay inside the grant.
+  const guard = "task_anchors:" + work.id;
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?,?)", guard, "[]");
+  });
+  expect((await detail()).decision).toBeUndefined();
+  expect((await request(url + "/decision", { question, option: "allow" }, owner)).status).toBe(409);
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
+  });
+  const delivered = (await (await request(url, undefined, owner)).json()) as { askMessage: string };
+  const choice = { question, option: "allow" };
+  expect((await request(url + "/decision", choice, owner)).status).toBe(202);
+  expect((await request(url + "/decision", choice, owner)).status).toBe(202);
+  expect((await request(url + "/decision", { ...choice, option: "deny" }, owner)).status).toBe(409);
+  model.replies(
+    [
+      call("answer_task", {
+        task_id: work.id,
+        decision: "allow",
+        reason: "The requester confirmed the displayed command.",
+      }),
+    ],
+    [say("")],
+  );
+  await wake(brain);
+  expect((await detail()).steps.map((e) => e.text)).toContain("已批准");
+  await brain.taskEvent(work.id, 3, "needs_input", {
+    id: "question-3",
+    command: "pwd",
+    source: "gate",
+  });
+  model.replies([say("")]);
+  await wake(brain);
+  const nextQuestion = (await detail()).decision!.id;
+  expect(
+    (await request(url + "/decision", { question: nextQuestion, option: "deny" }, owner)).status,
+  ).toBe(202);
+  model.replies(
+    [
+      call("answer_task", {
+        task_id: work.id,
+        decision: "deny",
+        reason: "The requester declined.",
+      }),
+    ],
+    [say("")],
+  );
+  await wake(brain);
+  expect((await detail()).steps.map((e) => e.text)).toContain("已拒绝");
+  expect(
+    (
+      await request(
+        root + "/messages",
+        {
+          id: crypto.randomUUID(),
+          text: "I have reviewed this decision.",
+          replyTo: "p:decision:" + nextQuestion,
+        },
+        owner,
+      )
+    ).status,
+  ).toBe(202);
+  await brain.taskEvent(work.id, 4, "result", { text: "Checked the public test fixture." });
+  const done = await detail();
+  expect((await list()).works[0].replies).toContain(delivered.askMessage);
+  expect(done.state).toBe("已完成");
+  expect(done.steps.at(-1)?.text).toBe("Checked the public test fixture.");
 });

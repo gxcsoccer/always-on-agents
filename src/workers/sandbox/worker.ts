@@ -1,4 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
+import { workSpan } from "../../work-trace";
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
 import { strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
@@ -197,7 +198,7 @@ export const sandboxWorker: Worker = {
     // (Its commits by the person who asked, as GitHub knows them, where their authorisation is lent to it.)
     const who = person ? await (async () => env.GITHUB_GRANTS.getByName(person.grant).status())().catch(() => undefined) : undefined;
     const author = who?.account !== undefined && who.login && who.account === person?.account ? { name: who.login, email: `${who.account}+${who.login}@users.noreply.github.com` } : undefined;
-    const started = await child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    const started = await workSpan("sandbox.start",{"aoa.work.id":work.id},()=>child.start({ id: work.id, prompt: work.brief, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) }));
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

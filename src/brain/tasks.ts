@@ -180,6 +180,10 @@ export class Tasks implements Wakes {
    * Whether everything attached to a task, and to the work it goes on from, still stands as it was
    * attached: asked by its worker before it brings back anything it kept of the task (see Work.material).
    */
+  materialAvailable(taskId: string): boolean {
+    return this.#a.mayStart(taskId);
+  }
+
   materialStands(taskId: string): "holds" | "gone" {
     return this.#a.stands(taskId) ? "holds" : "gone";
   }
@@ -1055,9 +1059,13 @@ export class Tasks implements Wakes {
    * made again is told what became of it the first time, whatever has become of the work since.
    */
   async tell(run: RunRow, sessionKey: string, callId: string, taskId: string, message: string): Promise<unknown> {
-    const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     const people = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
-    const asker = people.length === 1 ? people[0] : null;
+    return this.tellFor(people.length === 1 ? people[0] : null, sessionKey, callId, taskId, message);
+  }
+
+  /** Both a Brain run and the authenticated work page use the same worker receipt and ownership checks. */
+  async tellFor(asker: string | null, sessionKey: string, callId: string, taskId: string, message: string): Promise<unknown> {
+    const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (task && task.session_key === sessionKey && asker === null) throw new Error("something can be added to work under way only in answer to the one person whose work it is, and this step was not started by a message of theirs alone; nothing was added");
     if (!task || task.session_key !== sessionKey || task.requested_by !== asker) throw new Error(`there is no piece of work ${JSON.stringify(taskId)} of this person's here to add anything to; nothing was added`);
     // (What can be done instead depends on how it stands: only work that ended well can be gone on from.)

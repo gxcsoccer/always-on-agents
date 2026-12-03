@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { WorkSummary } from "./work";
 import { ArrowUp, CornerUpLeft, X } from "lucide-react";
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
@@ -90,6 +91,7 @@ export function Composer({
           ref={input}
           aria-label={"发给 " + name}
           placeholder={small ? "给这件工作补充一句…" : "交给它一件事，或者问它点什么…"}
+          maxLength={small ? 4000 : 16000}
           readOnly={busy}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
@@ -123,15 +125,25 @@ export function Chat({
   messages,
   send,
   older,
+  works,
+  openWork,
 }: {
   name: string;
   avatar: string;
   messages: Message[];
   older?: React.ReactNode;
+  works: WorkSummary[];
+  openWork: (id: string) => void;
   send: (text: string, id: string, replyTo?: string) => Promise<void>;
 }) {
   const [quote, setQuote] = useState<Message>();
   const [initial, prefill] = useState("");
+  const links = new Map<string, WorkSummary[]>();
+  for (const work of works) {
+    for (const message of new Set([work.message, work.askMessage, ...work.replies])) {
+      if (message) links.set(message, [...(links.get(message) ?? []), work]);
+    }
+  }
   const end = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
@@ -176,6 +188,11 @@ export function Chat({
                 {m.quote && <blockquote>{m.quote}</blockquote>}
                 <p>{m.text}</p>
                 <div className="message-tools">
+                  {links.get(m.id)?.map((w) => (
+                    <button key={w.id} onClick={() => openWork(w.id)} title={w.title}>
+                      {w.state} · 查看
+                    </button>
+                  ))}
                   <button aria-label="引用回复" onClick={() => setQuote(m)}>
                     <CornerUpLeft size={13} /> 回复
                   </button>

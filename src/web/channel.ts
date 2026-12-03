@@ -1,4 +1,5 @@
 import type { Connector } from "../connectors/types";
+import { workSpan } from "../work-trace";
 import { handleWeb } from "./http";
 
 export const webConnector: Connector = {
@@ -7,7 +8,10 @@ export const webConnector: Connector = {
   channel: {
     async deliver(_env, _scope, _target, message) {
       // The browser reads the sent row from its own Brain. Its immutable receipt also anchors quoted replies.
-      return { subject: `web:reply:${message.id}`, holder: message.idem };
+      return workSpan("outbox.web.deliver", { "aoa.outbox.id": message.id }, async () => ({
+        subject: `web:reply:${message.id}`,
+        holder: message.idem,
+      }));
     },
   },
 };

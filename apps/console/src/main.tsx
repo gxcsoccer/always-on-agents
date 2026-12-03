@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Settings,
   LayoutGrid,
+  ListTodo,
   ChevronDown,
   MessageSquare,
   Users,
@@ -23,6 +24,10 @@ import type { MemberRole } from "../../../src/web/member-types";
 import { Login } from "./Login";
 import { api, ApiError } from "./api";
 
+import { WorkList } from "./WorkPage";
+import { WorkView, useWorkFeed } from "./WorkFeed";
+import { workOrder, type WorkSummary } from "./work";
+
 type Agent = { id: string; name: string; role: MemberRole };
 interface Viewer {
   email: string;
@@ -35,7 +40,17 @@ interface Page {
 const cursor = (m: Message) => String(m.seq);
 const failure = (e: unknown) => (e instanceof Error ? e.message : "连接中断，请重试。");
 
-function Conversation({ agent, onExpired }: { agent: Agent; onExpired: () => void }) {
+function Conversation({
+  agent,
+  onExpired,
+  works,
+  openWork,
+}: {
+  agent: Agent;
+  onExpired: () => void;
+  works: WorkSummary[];
+  openWork: (id: string) => void;
+}) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [older, setOlder] = useState(false);
@@ -118,6 +133,8 @@ function Conversation({ agent, onExpired }: { agent: Agent; onExpired: () => voi
       )}
       {loaded ? (
         <Chat
+          works={works}
+          openWork={openWork}
           name={agent.name}
           avatar={avatar}
           messages={messages}
@@ -201,9 +218,19 @@ function App() {
     setViewer(undefined);
     void load();
   }, [load]);
-  const route = /^\/a\/([a-z0-9-]+)(\/(?:settings\/)?members)?\/?$/.exec(path);
+  const route =
+    /^\/a\/([a-z0-9-]+)(\/(?:settings\/)?members|\/works(?:\/([a-f0-9-]{36}))?)?\/?$/.exec(path);
   const agent = viewer?.agents.find((a) => a.id === route?.[1]);
-  const membersPage = !!route?.[2];
+  const membersPage = route?.[2]?.endsWith("/members") ?? false;
+  const worksPage = route?.[2]?.startsWith("/works") ?? false;
+  const workId = route?.[3];
+  const feed = useWorkFeed<{ works: WorkSummary[] }>(
+    agent && !membersPage ? "agents/" + agent.id + "/works" : null,
+    refreshIdentity,
+  );
+  const works = workOrder(feed.data?.works ?? []);
+  const openWork = (id: string) => navigate("/a/" + agent!.id + "/works/" + encodeURIComponent(id));
+  const allWorks = () => navigate("/a/" + agent!.id + "/works");
   const canManage = agent?.role === "owner" || agent?.role === "admin";
   useEffect(() => {
     if (viewer && !invite && path === "/" && viewer.agents.length) {
@@ -328,13 +355,43 @@ function App() {
       </div>
       {agent && (!membersPage || !canManage) && (
         <button
-          className={"nav" + (!membersPage ? " selected" : "")}
+          className={"nav" + (!membersPage && !worksPage ? " selected" : "")}
           aria-label="对话"
           onClick={() => navigate("/a/" + agent.id)}
         >
           <MessageSquare size={16} />
           {!compact && "对话"}
         </button>
+      )}
+      {agent && !membersPage && (
+        <>
+          {!compact && works.length > 0 && (
+            <div className="side-work">
+              {works.slice(0, 8).map((w, i) => (
+                <div key={w.id}>
+                  {(i === 0 || w.needsMe !== works[i - 1].needsMe) && (
+                    <small>{w.needsMe ? "需要你" : "最近工作"}</small>
+                  )}
+                  <button
+                    aria-current={workId === w.id ? "page" : undefined}
+                    onClick={() => openWork(w.id)}
+                  >
+                    <span>{w.title}</span>
+                    <small>{w.state}</small>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <button
+            className={"nav" + (worksPage && !workId ? " selected" : "")}
+            onClick={allWorks}
+            aria-label="全部工作"
+          >
+            <ListTodo size={16} />
+            {!compact && "全部工作"}
+          </button>
+        </>
       )}
       {agent && canManage && membersPage && (
         <>
@@ -443,8 +500,32 @@ function App() {
                 </button>
               </section>
             )
+          ) : worksPage ? (
+            workId ? (
+              <WorkView
+                key={agent.id + "/" + workId}
+                agent={agent.id}
+                id={workId}
+                all={allWorks}
+                chat={() => navigate("/a/" + agent.id)}
+                onExpired={refreshIdentity}
+              />
+            ) : feed.data ? (
+              <WorkList key={agent.id} rows={works} user="你" allowAll={false} open={openWork} />
+            ) : (
+              <div className="loading" role="status">
+                {feed.error || "正在读取工作…"}{" "}
+                {feed.error && <button onClick={feed.refresh}>重试</button>}
+              </div>
+            )
           ) : (
-            <Conversation key={agent.id} agent={agent} onExpired={refreshIdentity} />
+            <Conversation
+              key={agent.id}
+              agent={agent}
+              onExpired={refreshIdentity}
+              works={works}
+              openWork={openWork}
+            />
           )
         ) : (
           <section className="page">

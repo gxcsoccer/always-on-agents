@@ -73,6 +73,10 @@ The members page supports role changes and removal. Administrators can manage or
 
 Operators can authenticate with the admin credential and use `GET /v1/admin/tenants/:id/web-members` to list active and pending entries, or POST JSON to the same endpoint. For example, `{"action":"invite","email":"tester@gmail.com","role":"member"}` adds a pending invitation. Use `cancel`, `remove`, or `role` with the current entry's `id` to withdraw, remove or change a role. Role changes also take `role` (`member` or `admin`). Reload the directory on a conflict.
 
+### Follow work from the web
+
+Ask the agent to hand a task to the cloud sandbox, then open **查看** below the message. Reopen the same work later from the sidebar or **全部工作**. Add instructions at the bottom of the process pane while the sandbox is working. When a decision appears, review the operation, select A or B and press Enter to confirm, or use the buttons. The process records submission and the subsequent outcome separately. Each member can reopen only the work they requested in their own web conversation.
+
 ## The admin API
 
 Every request carries `authorization: Bearer $ADMIN_KEY`. There is one admin key and it can do everything below; treat it accordingly.

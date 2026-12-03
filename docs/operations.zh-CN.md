@@ -73,6 +73,10 @@ curl --fail-with-body -X POST "$PUBLIC_ORIGIN/v1/admin/tenants/$TENANT_ID/web-ow
 
 运维可用管理凭证访问 `GET /v1/admin/tenants/:id/web-members` 查看已加入和待加入名单，或向同一路径 POST JSON。例如 `{"action":"invite","email":"tester@gmail.com","role":"member"}`。撤回、移除和调整角色分别使用 `cancel`、`remove`、`role`，并传入列表中该行的 `id`；调整角色还需 `role`（`member` 或 `admin`）。状态已变化时先重读名单。
 
+### 查看网页交办的工作
+
+在对话中把任务交给云端沙盒，再点消息下方的「查看」。关窗后，可从侧栏或「全部工作」回到同一件工作。工作进行时，可在过程底部补充要求。沙盒需要确认时，先核对所显示的操作，按 A 或 B 选中，再按 Enter 确认，也可以用鼠标操作。「决定已提交」表示网页已接收选择，随后出现的「确认回执」给出处理结果。每位成员只能打开自己在网页交办的工作。
+
 ## 管理接口
 
 每个请求都带 `authorization: Bearer $ADMIN_KEY`。管理密钥只有一个，下面的事它都能做，请按这个分量保管。

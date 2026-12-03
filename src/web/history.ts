@@ -47,6 +47,19 @@ export function ensureWebTimeline(store: BrainStore) {
       );
     });
   }
+  store.sql.exec(
+    "CREATE TABLE IF NOT EXISTS web_work_notes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)",
+  );
+  store.sql
+    .exec(`CREATE TABLE IF NOT EXISTS web_spans (id TEXT PRIMARY KEY, ref TEXT NOT NULL, traceId TEXT NOT NULL, name TEXT NOT NULL, start INTEGER NOT NULL, duration INTEGER NOT NULL,state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS web_card_receipts (outbox_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS web_card_closed AFTER UPDATE OF closed ON outbox WHEN OLD.closed IS NULL AND NEW.closed IS NOT NULL AND json_extract(NEW.target,'$.connector')='web' BEGIN
+      INSERT OR IGNORE INTO web_card_receipts VALUES (NEW.id,CAST(unixepoch('subsec') * 1000 AS INTEGER));
+    END;
+    CREATE TRIGGER IF NOT EXISTS web_card_pruned AFTER DELETE ON outbox BEGIN DELETE FROM web_card_receipts WHERE outbox_id=OLD.id; END;
+    CREATE INDEX IF NOT EXISTS web_spans_ref ON web_spans(ref);
+    CREATE TRIGGER IF NOT EXISTS web_prune_work AFTER DELETE ON tasks BEGIN DELETE FROM web_work_notes WHERE task_id=OLD.id; DELETE FROM web_spans WHERE ref=OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS web_prune_spans AFTER DELETE ON inbox WHEN OLD.source='web' BEGIN DELETE FROM web_spans WHERE ref=OLD.source_id; END;`);
   ready.add(store);
 }
 

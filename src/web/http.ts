@@ -4,13 +4,14 @@ import { scopeName } from "../events";
 import { registry } from "../registry";
 import { digest, randomToken, SESSION_SECONDS } from "./accounts";
 
+import { workSpan } from "../work-trace";
 import { parseMemberChange } from "./members";
 
 const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const SESSION = "__Host-aoa-session";
 const LOGIN = "__Host-aoa-login";
 const TOKEN = /^[a-f0-9]{64}$/;
-const MESSAGE = /^(p:[a-f0-9-]{36}|a:\d{1,16})$/;
+const MESSAGE = /^(p:(?:decision:ask:)?[a-f0-9-]{36}(?::\d{1,16})?|a:\d{1,16})$/;
 const COOKIE = "Path=/; HttpOnly; Secure; SameSite=Lax";
 
 function json(data: unknown, status = 200, cookie?: string) {
@@ -140,16 +141,60 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
     const result = await reg.webMembers(token, path[1], change);
     return "error" in result ? error(result.error, result.status) : json(result.directory);
   }
-  if (
-    path.length !== 3 ||
-    path[0] !== "agents" ||
-    path[2] !== "messages" ||
-    !member.agents.some((a) => a.id === path[1])
-  )
+  if (path[0] !== "agents" || !member.agents.some((a) => a.id === path[1]))
     return error("找不到这个页面。", 404);
   const brain = env.BRAIN.getByName(
     scopeName({ tenant: path[1], kind: "user", id: member.person }),
   );
+  const uuid = /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+  if (path[2] === "works") {
+    if (path.length === 3 && !post) return json({ works: await brain.webWorks() });
+    const id = path[3];
+    if (!uuid.test(id)) return error("找不到这件工作。", 404);
+    if (path.length === 4 && !post) {
+      const work = await brain.webWork(id);
+      return work ? json(work) : error("找不到这件工作。", 404);
+    }
+    if (path.length === 5 && post && path[4] === "notes") {
+      if (
+        typeof data.id !== "string" ||
+        !uuid.test(data.id) ||
+        typeof data.text !== "string" ||
+        !data.text.trim() ||
+        data.text.length > 4000
+      )
+        return error("请填写 1 至 4000 字的补充。", 400);
+      const receipt = await brain.webWorkNote(id, data.id, data.text.trim());
+      if (receipt === "missing") return error("找不到这件工作。", 404);
+      if (receipt === "waiting") return error("沙盒正在启动，请稍后再补充。", 409);
+      if (receipt === "unconfirmed") return error("暂时无法确认沙盒是否接收了补充，请重试。", 503);
+      return receipt === "taken"
+        ? json({ taken: true })
+        : error(
+            receipt === "closed" ? "工作已结束，未接收补充。" : "补充标识与已有内容不同。",
+            409,
+          );
+    }
+    if (path.length === 5 && post && path[4] === "decision") {
+      if (
+        typeof data.question !== "string" ||
+        !data.question.startsWith("ask:" + id + ":") ||
+        !/^\d{1,16}$/.test(data.question.slice(("ask:" + id + ":").length)) ||
+        data.question.length > 90 ||
+        (data.option !== "allow" && data.option !== "deny")
+      )
+        return error("请从当前问题选择一个选项。", 400);
+      const receipt = await brain.webWorkDecision(id, data.question, data.option);
+      return receipt === "accepted"
+        ? json({ accepted: true }, 202)
+        : error(
+            receipt === "missing" ? "找不到这件工作。" : "这个问题已变化，请查看最新状态。",
+            receipt === "missing" ? 404 : 409,
+          );
+    }
+    return error("找不到这个页面。", 404);
+  }
+  if (path.length !== 3 || path[2] !== "messages") return error("找不到这个页面。", 404);
   if (post) {
     if (
       typeof data.text !== "string" ||
@@ -161,10 +206,10 @@ export async function handleWeb(request: Request, env: Env, path: string[]): Pro
         (typeof data.replyTo !== "string" || !MESSAGE.test(data.replyTo)))
     )
       return error("请检查消息和引用。", 400);
-    const result = await brain.webPost(
-      data.id,
-      data.text.trim(),
-      data.replyTo as string | undefined,
+    const messageId = data.id,
+      text = data.text.trim();
+    const result = await workSpan("web.message", { "aoa.message.id": messageId }, () =>
+      brain.webPost(messageId, text, data.replyTo as string | undefined),
     );
     return result === "accepted"
       ? json({ accepted: true }, 202)
