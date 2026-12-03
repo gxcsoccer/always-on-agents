@@ -7,6 +7,7 @@
  * for a repository they named themselves. What is read is said where it was asked, and only while
  * what it was read under stands (see `identified`, and readHolds in github-grant.ts).
  */
+import { githubFetch } from "./github-call";
 import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
 import { registry } from "../registry";
@@ -145,7 +146,7 @@ async function readWith(token: string | undefined, paths: string[]): Promise<{ s
   const answers: { status: number; body: unknown }[] = [];
   for (const path of paths) {
     try {
-      const answer = await fetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) });
+      const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain" });
       answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
     } catch {
       return "unreachable";

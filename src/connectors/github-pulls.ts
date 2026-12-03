@@ -11,6 +11,7 @@
  * apart by a moment, and someone who changes it just then can still be written over. That is accepted (see the design);
  * what is read back after is told where it is not what was written.
  */
+import { githubFetch } from "./github-call";
 
 const API = "https://api.github.com";
 
@@ -115,7 +116,7 @@ export function owned(pull: PullFacts, ours: Ours): Why | undefined {
 export type Wrote = { state: "accepted"; pull?: PullFacts } | { state: "refused"; why: Why; detail?: string } | { state: "unauthorised" } | { state: "no_access" } | { state: "failed" } | { state: "unknown" };
 
 const api = (held: Held, path: string, init: RequestInit = {}) =>
-  fetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
+  githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) }, { entry: "grant", credential: "personal" });
 
 /** How long any one request to GitHub is waited on. */
 export const WRITE_TIMEOUT_MS = 20_000;

@@ -9,6 +9,7 @@
  * `explicit`. Everything else — a push, a CI result, a PR being opened — merely happened, and must
  * never be treated as that person's instruction or consent.
  */
+import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
@@ -240,7 +241,7 @@ const SEARCH_PAGES = 10;
 async function earlierReview(headers: Headers, pull: string, marker: string, since: number, own: string | undefined): Promise<Receipt | undefined> {
   type Listed = { id: number; body?: string; state?: string; submitted_at?: string; user?: { login?: string } };
   const read = async (page: number) => {
-    const listed = await fetch(`${pull}/reviews?per_page=100&page=${page}`, { headers });
+    const listed = await githubFetch(`${pull}/reviews?per_page=100&page=${page}`, { headers }, { entry: "event" });
     if (!listed.ok) await refused(listed, "listing reviews");
     return { batch: (await listed.json()) as Listed[], link: listed.headers.get("link") ?? "" };
   };
@@ -279,7 +280,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
   // answer is not known and nothing is posted.
   for (let page = 1; ; page++) {
     if (page > SEARCH_PAGES) throw new Error("too many comments here to tell whether this one was already posted");
-    const recent = await fetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers });
+    const recent = await githubFetch(`${comments}?per_page=100&page=${page}&since=${encodeURIComponent(new Date(since).toISOString())}`, { headers }, { entry: "event" });
     if (!recent.ok) await refused(recent, "listing comments");
     const batch = (await recent.json()) as { id: number; body?: string; created_at?: string; user?: { login?: string } }[];
     const found = batch.find((comment) => isOurs(comment, marker, own));
@@ -301,7 +302,7 @@ async function postReview(headers: Headers, pull: string, head: string, review: 
   const wanted = new Set(review.comments.map((c) => c.path));
   const lines = new Map<string, Set<number>>();
   for (let page = 1; wanted.size > 0 && page <= 30; page++) {
-    const listed = await fetch(`${pull}/files?per_page=100&page=${page}`, { headers });
+    const listed = await githubFetch(`${pull}/files?per_page=100&page=${page}`, { headers }, { entry: "event" });
     if (!listed.ok) await refused(listed, "listing the changed files");
     const batch = (await listed.json()) as { filename?: string; patch?: string }[];
     for (const [path, set] of commentableLines(batch, wanted)) lines.set(path, set);
@@ -690,7 +691,7 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
   // is posted: the pull request may have moved between that attempt and this one.
   let head: string | undefined;
   if (message.review) {
-    const found = await fetch(pull, { headers });
+    const found = await githubFetch(pull, { headers }, { entry: "event" });
     if (found.ok) {
       head = ((await found.json()) as { head?: { sha?: string } }).head?.sha;
       if (!head) throw new Error("GitHub did not say which commit the pull request is at");
@@ -730,7 +731,7 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
   // comments on the lines they are about. A line number means nothing against another revision.
   if (message.review && head !== undefined && message.review.commit === head) return postReview(headers, pull, head, message.review, marker);
 
-  const response = await fetch(comments, { method: "POST", headers, body: JSON.stringify({ body: posted }) });
+  const response = await githubFetch(comments, { method: "POST", headers, body: JSON.stringify({ body: posted }) }, { entry: "event" });
   if (!response.ok) await refused(response, "posting the comment");
   const created = (await response.json()) as { id: number };
   return { subject: `github:comment:${created.id}`, holder: fingerprint(posted) };

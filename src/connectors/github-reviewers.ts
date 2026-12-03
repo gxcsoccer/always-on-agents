@@ -5,6 +5,7 @@
  * Nothing here decides who; the model does, from the facts. What is here only reads, sends one request, and tells
  * apart, reviewer by reviewer, one this request added from one that was there already, or that someone else added.
  */
+import { githubFetch } from "./github-call";
 const API = "https://api.github.com";
 
 /** One GET of GitHub's API with what reads it (none: as anyone); "unreachable" where it could not be asked. */
@@ -213,7 +214,7 @@ function decodeBase64(content: string): string {
 export function getWith(token: string | undefined): Get {
   return async (path) => {
     try {
-      const response = await fetch(`${API}${path}`, { redirect: "manual", headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(token ? { authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(20_000) });
+      const response = await githubFetch(`${API}${path}`, { redirect: "manual", headers: { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(token ? { authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant" });
       return { status: response.status, body: response.status === 204 ? null : await response.json().catch(() => null), link: response.headers.get("link") };
     } catch {
       return "unreachable";
@@ -228,7 +229,7 @@ export type Sent = { state: "accepted"; at: number; body: unknown } | { state: "
 export async function sendReviewers(token: string, repo: string, number: number, method: "POST" | "DELETE", targets: Targets): Promise<Sent> {
   let response: Response;
   try {
-    response = await fetch(`${API}/repos/${repo}/pulls/${number}/requested_reviewers`, { method, redirect: "manual", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", "content-type": "application/json" }, body: JSON.stringify({ reviewers: targets.users, team_reviewers: targets.teams }), signal: AbortSignal.timeout(20_000) });
+    response = await githubFetch(`${API}/repos/${repo}/pulls/${number}/requested_reviewers`, { method, redirect: "manual", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", "content-type": "application/json" }, body: JSON.stringify({ reviewers: targets.users, team_reviewers: targets.teams }), signal: AbortSignal.timeout(20_000) }, { entry: "grant", credential: "personal" });
   } catch {
     return { state: "unknown" };
   }
