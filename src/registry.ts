@@ -2037,6 +2037,13 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO message_recalled (subject, at) VALUES (?, ?)", subject, Date.now());
   }
 
+  /** Of these messages (by name), those taken back where they were written, as kept here: the one look a write in someone's name asks (RFC #257 §24.4). */
+  async recalledOf(subjects: string[]): Promise<string[]> {
+    const names = [...new Set(subjects)].slice(0, 100);
+    if (names.length === 0) return [];
+    return this.ctx.storage.sql.exec<{ subject: string }>(`SELECT subject FROM message_recalled WHERE subject IN (${names.map(() => "?").join(",")})`, ...names).toArray().map((row) => row.subject);
+  }
+
   /** The conversations that hold something made from a message, by its name. */
   async holdersOf(subject: string): Promise<string[]> {
     return this.ctx.storage.sql.exec<{ scope: string }>("SELECT scope FROM message_holders WHERE subject = ? AND present = 1", subject).toArray().map((each) => each.scope);

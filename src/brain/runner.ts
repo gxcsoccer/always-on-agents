@@ -17,7 +17,7 @@ import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./his
 import { placeOfTimer } from "./timers";
 import { reposIn } from "../connectors/repos-in";
 import { CANDIDATE_MS } from "./repo-intent";
-import { delegationOf, delegationStands, firingOf, firingStands, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
+import { AS_HEARD, delegationOf, delegationStands, firingOf, firingStands, type Mark, markNowOf, marksOf, readsGiven, syncing, tellOnce, usedWell, writesStand } from "./delegation";
 import type { Acting } from "./requests";
 import { type Item, ModelError, type ModelRequest, type ModelResponse, type ToolDefinition } from "../model/openai";
 import type { registry } from "../registry";
@@ -28,6 +28,8 @@ import { type Reminders, placeOf } from "./reminders";
 import { buildInstructions } from "./prompt";
 import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
+import { standingOfMark } from "./revisions";
+import { itemState } from "./reminder-confirm";
 import type { BrainStore, InboxRow, Row, RunRow } from "./store";
 import { workIs } from "./work";
 import { LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
@@ -477,6 +479,8 @@ export class Runner {
         if (!found) return;
         for (const id of ids) {
           if (found.quoted) this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.quoted', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify(found.quoted), id);
+          // (The revision its words were had at, kept beside them for what the request rests on; never shown.)
+          if (found.quotedMark) this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.quoted_mark', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify(found.quotedMark), id);
           // Always written once the chain was followed, also when there is nothing above: so that it is not followed, or read the older way, again.
           this.#s.sql.exec("UPDATE inbox SET data = json_set(data, '$.chain', json(?)) WHERE id = ? AND status = 'pending'", JSON.stringify([...found.chain, ...(found.partial ? [{ cut: true }] : [])]), id);
         }
@@ -496,11 +500,12 @@ export class Runner {
    * kept with the message that led to it. Ends where a message replies to nothing, where the
    * same message comes round again, or where time runs out (`partial`).
    */
-  async #walk(event: InboxRow, signal: AbortSignal, late: Promise<"late">): Promise<{ quoted?: Record<string, unknown>; chain: Level[]; partial: boolean }> {
+  async #walk(event: InboxRow, signal: AbortSignal, late: Promise<"late">): Promise<{ quoted?: Record<string, unknown>; quotedMark?: Mark; chain: Level[]; partial: boolean }> {
     const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
     const principal = JSON.parse(event.principal) as Principal;
     const chain: Level[] = [];
     let quoted: Record<string, unknown> | undefined;
+    let quotedMark: Mark | undefined;
     const seen = new Set<string>();
     let subject: string | undefined = data.replies_to as string;
     let partial = false;
@@ -542,12 +547,16 @@ export class Runner {
         const own = typeof found.text === "string" && (!others || level === 1);
         const kept = own ? { text: found.text, ...(Array.isArray(found.documents) && found.documents.length > 0 ? { documents: found.documents } : {}), ...(Array.isArray(found.pictures) && found.pictures.length > 0 ? { pictures: found.pictures } : {}), ...(typeof found.at === "number" ? { at: found.at } : {}) } : {};
         next = typeof found.replies_to === "string" ? found.replies_to : undefined;
+        // (The message replied to, with the revision known here as its words were had: what is read off them is paired
+        // with that revision, and the request rests on it (RFC #257 §24.4).)
+        const mark = level === 1 && own ? markNowOf(this.#s, { subject, revision: 0, holder: AS_HEARD }) : undefined;
         if (level === 1) quoted = { ...kept, ...(own && others ? { other: true } : {}), ...(own && next ? { replies_to: next } : {}) };
+        if (level === 1 && mark) quotedMark = mark;
         else chain.push({ subject, ...(own ? kept : { hidden: true }) });
       }
       subject = next;
     }
-    return { ...(quoted ? { quoted } : {}), chain, partial };
+    return { ...(quoted ? { quoted } : {}), ...(quotedMark ? { quotedMark } : {}), chain, partial };
   }
 
   /**
@@ -1191,7 +1200,16 @@ export class Runner {
       if (!reads && acts.length === 0) return undefined;
       // (One given only writes reads still what needs nobody's word to read here (anyone may, or this chat is linked to it),
       // to find what to write on: never in anyone's name, the names it reads by being none.)
-      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos : [], tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 ? { acts } : {}) } };
+      // A firing that makes up for one item of a reminder that is over (see reminder-confirm.ts): that item alone, read only.
+      const redo = (JSON.parse(this.#b.requests.basis(runId)[0]?.data ?? "{}") as { redo?: unknown }).redo;
+      const only = typeof redo === "string" ? (each: string) => each === redo : () => true;
+      // (Each item as it stands: one made by a confirmation taken back or changed since is handed on as such.)
+      // (And each by the one table of how an item stands: one kept paused is handed on as paused, whatever it would read as now.)
+      const grants = d.grants
+        ?.filter((each) => only(each.repo))
+        .map((each) => (each.confirmed_by && standingOfMark(this.#s, each.confirmed_by) !== "stands" ? { ...each, withdrawn: true as const } : each))
+        .map((each) => (itemState(this.#s, timer, each.repo) === "granted" ? each : { ...each, paused: true as const }));
+      return { connector: d.connector, person: d.person, origin: d.origin, ...(this.#s.scope().kind === "chat" ? { shared: true as const } : {}), said: [], recent: [], recentIds: [], delegated: { timer, made: d.created_at, names: reads ? d.repos.filter(only) : [], ...(grants ? { grants: reads ? grants : [] } : {}), ...(d.legacy ? { legacy: true as const } : {}), tools: reads || acts.length > 0 ? d.tools : [], ...(acts.length > 0 && typeof redo !== "string" ? { acts } : {}) } };
     }
     const resumed = this.#b.requests.resumed(runId) ? (JSON.parse(this.#b.requests.resumed(runId)!.events) as { recent: number[]; anchors?: Acting["anchors"] }) : undefined;
     return this.actingOn(this.#b.requests.basis(runId), resumed?.recent, resumed?.anchors);
@@ -2055,7 +2073,13 @@ const SHOWN_AROUND = 600;
 const MAX_LINKS_TEXT = 1_000;
 
 function sizeOf(event: InboxRow): number {
-  return (event.text?.length ?? 0) + (event.data?.length ?? 0) + 300;
+  // (The revision kept beside what was quoted is never shown: not counted, so that a burst splits the same either way.)
+  let data = event.data?.length ?? 0;
+  if (event.data?.includes('"quoted_mark"')) {
+    const { quoted_mark: _mark, ...shown } = JSON.parse(event.data) as Record<string, unknown>;
+    data = JSON.stringify(shown).length;
+  }
+  return (event.text?.length ?? 0) + data + 300;
 }
 
 /**

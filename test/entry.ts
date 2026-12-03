@@ -43,7 +43,7 @@ export class FakeTask extends DurableObject {
   async status() {
     return this.ctx.storage.kv.get("started") === true ? { phase: "running" } : { error: "no such task" };
   }
-  /** As the real task: what it left for a later one to go on from, once it was started with a repository or without. */
+  /** As the real task: what it left for a later one to go on from, once it was started with a repository or without (its plan, and the right it came under, as the real one says them). */
   async snapshot() {
     const first = ((this.ctx.storage.kv.get("calls") as { method: string; args: any }[] | undefined) ?? []).find((each) => each.method === "start")?.args;
     if (!first) return null;
@@ -53,7 +53,7 @@ export class FakeTask extends DurableObject {
     // (Not one bound to a chat's link: that is nothing of a person's, and what it left can be gone on from.)
     if (first.lend !== undefined && first.lend?.kind !== "github-chat") return { lent: true, repositories: [first.repository, ...(first.repositories ?? [])].filter(Boolean), ...(first.plan ? { plan: first.plan } : {}) };
     // (As the real task: what it left says whether it may hold messages of the conversation, attached to it or to what it went on from.)
-    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), until: Date.now() + 3_600_000, ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
+    return { record: { id: "kept", dir: "/workspace/job" }, cwd: first.repository ? "/workspace/job/repo" : "/workspace/job/scratch", ...(first.repository ? { repository: first.repository } : {}), ...(first.repositories?.length ? { others: first.repositories } : {}), ...(first.plan ? { plan: first.plan } : {}), until: Date.now() + 3_600_000, ...(first.lend?.kind === "github-chat" && typeof first.lend.under === "string" ? { under: first.lend.under } : {}), ...(first.material !== undefined || first.seed?.material ? { material: true } : {}) };
   }
   /** As the real task: under what its files came to hold something not everyone may read. Nothing, here, unless a test says. */
   async cameUnder(): Promise<{ repo: string; under: string } | undefined> {

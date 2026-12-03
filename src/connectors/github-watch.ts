@@ -1024,7 +1024,7 @@ export const githubWatchRepo: ConnectorTool = {
   shared: true,
   parameters: {
     action: { type: "string", enum: ["watch", "unwatch"] },
-    repository: { type: "string", description: "owner/name, as the person wrote it" },
+    repository: { type: "string", description: "owner/name of the repository the person means (from what they wrote, a message they replied to, or what you found)" },
     kinds: { type: ["array", "null"], items: { type: "string", enum: ["issue", "pr"] }, description: "Which to be told of: issue, pr; null for both" },
     updates: { type: ["array", "null"], items: { type: "string", enum: ["comment", "state", "review"] }, description: "Which kinds of update to be told of: comment, state, review; [] for none; null to keep what is set (all three for a new watch)" },
   },
@@ -1033,7 +1033,9 @@ export const githubWatchRepo: ConnectorTool = {
     const name = watchedName(args.repository);
     const app = await registry(env).feishuApp(origin.app_id ?? "");
     if (scope.kind !== "chat" || !app || app.tenant !== scope.tenant || !origin.app_id) return { error: "this is for a group chat; nothing was set" };
-    if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !context.said.some((each) => reposIn(each.text).includes(name))) return { error: "the person has to name the repository themselves, as owner/name, in the message that asks for this; nothing was set" };
+    // (Which repository is meant is the model's to resolve (RFC #257 §24.2 item 2): only its form is looked at here; whether
+    // this chat may see it, and the rest, below.)
+    if (!/^[\w.-]+\/[\w.-]+$/.test(name)) return { error: "name the repository as owner/name; nothing was set" };
     // Whether this chat may see it now comes first, for watching and stopping alike, and is the same answer every way it
     // is not shown: what is said after it (stopped or not, what reaches here, the places left) is only of one it may see.
     const dest: Dest = { connector: "feishu", app_id: app.app_id, chat: scope.id };
@@ -1047,6 +1049,8 @@ export const githubWatchRepo: ConnectorTool = {
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
     if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason, before?.seen ?? []);
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };
+    // (The name pinned to its number for this request: RFC #257 §2.2.)
+    if (context.pin?.(name, found.id) === "mismatch") return { error: "that name now means a different repository than it did earlier in this request; nothing was set. Ask which repository is meant" };
     const id = found.id;
     if (args.action === "unwatch") {
       // By GitHub's number for what the name means now, and by nothing else (the chat may have watched it under the name it

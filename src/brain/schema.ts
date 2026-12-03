@@ -548,6 +548,10 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE IF NOT EXISTS proposals (id TEXT NOT NULL, seq INTEGER NOT NULL, run_id TEXT NOT NULL, session_id TEXT NOT NULL, repo TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, users TEXT NOT NULL, teams TEXT NOT NULL, condition TEXT NOT NULL, outbox_id INTEGER, said_subject TEXT, person TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (id, seq));
    CREATE INDEX IF NOT EXISTS proposals_said ON proposals(said_subject);
    CREATE INDEX IF NOT EXISTS proposals_outbox ON proposals(outbox_id);`,
+  // What a reminder's run wrote to send before its items were kept with what it read (RFC #257 §24.5), held only to the
+  // reminder as a whole: never sent. One whose sending was begun keeps that it may have arrived (unverified); its words
+  // are not kept. (Every attempt is also held to the same rule as it is made: see Requests.over.)
+  `UPDATE outbox SET status = CASE WHEN started = 1 AND uncertain = 1 THEN 'unverified' ELSE 'void' END, text = '', review = NULL, error = NULL WHERE status IN ('pending', 'draft') AND guard LIKE '%"delegation|%' AND guard NOT LIKE '%"basis|%';`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

@@ -284,7 +284,21 @@ export function isWaiting(result: unknown): result is Waiting {
  * (those named, or every open one), under which condition, for whom (named people and teams, or `null`: not named, the
  * model chooses), and at most how many at a time on one pull request.
  */
-export type WriteTuple = { action: "request_reviewers"; repo: string; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
+/**
+ * What a timer may read one repository with, bound when it was set (or confirmed) (RFC #257 §24.5): the repository by
+ * name and number, and the one identity it is read with, never another.
+ * - anonymous: a public repository, read as anyone;
+ * - chat-bound: under the chat's link to it, of that version and installation;
+ * - personal: with the setter's own authorisation, as it was proved able to read it (account, generation, mark: the
+ *   account is what is compared, by the user's decision; the rest is kept for the record).
+ */
+export type GrantBasis =
+  | { kind: "anonymous" }
+  | { kind: "chat-bound"; under: string; installation: string }
+  | { kind: "personal"; account: number; generation: number; mark: string };
+export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string }; /** That confirmation taken back or changed since (set as it is handed to a run). */ withdrawn?: true; /** Paused, until confirmed again (set as it is handed to a run). */ paused?: true };
+
+export type WriteTuple = { action: "request_reviewers"; repo: string; /** For a reminder's: the setter's own authorisation it is done with, as proved when it was set (RFC #257 §24.5); the account is what is compared. */ basis?: Extract<GrantBasis, { kind: "personal" }>; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** What the person excluded in so many words (RFC #257 §24.3 condition 4): never done on these pull requests, nor asked of these people. */ exclude?: { prs: number[]; users: string[]; teams: string[] }; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };
 
 export interface ConnectorTool {
   name: string;
@@ -414,6 +428,10 @@ export interface ToolContext {
    */
   delegated?: {
     names: string[];
+    /** What it may read, item by item, each with its own identity (RFC #257 §24.5); none: one set before these were kept. */
+    grants?: ReminderGrant[];
+    /** Set before items were kept, and some confirmed since: its other named repositories are still to be confirmed. */
+    legacy?: true;
     timer: string;
     /** Whether what it reads in the person's name by still stands (its reading's basis; or, reading by none, its writing's). */
     stands: () => boolean;
@@ -434,7 +452,12 @@ export interface ToolContext {
    * conditions differ or it would ask more than may be asked at once. The proposal's id, to be given to send_message.
    * Only in a run the person's own request started, never in one carried on or after work.
    */
-  propose?: (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }) => { id: string; items: number; replaced?: { users: string[]; teams: string[]; condition: string } } | { error: string };
+  /**
+   * Whether a proposal may be made on this repository at all, asked before anything of it is looked up (a reminder's run
+   * proposes only on an item it was granted, still standing): why not, or nothing.
+   */
+  proposeScope?: (repo: string) => string | undefined;
+  propose?: (item: { repo: string; repo_id: number; number: number; users: string[]; teams: string[]; condition: "none" | "no_reviewer" }) => Promise<{ id: string; items: number; replaced?: { users: string[]; teams: string[]; condition: string } } | { error: string }>;
   /** The one request, or firing, this call is part of: what is asked once per pull request goes by it. */
   batch?: string;
   /** Where what a write comes to is said, frozen as it is asked (a reminder's own place, or the run's): for a late word of it. */
@@ -490,12 +513,18 @@ export interface ToolContext {
    */
   relied?(from: "said" | "recent", index: number): void;
   /**
-   * Whether the person may be taken to mean a repository they did not write out in what they said this time (RFC #236):
-   * one they wrote out here themselves lately, which a judgement made apart, from their own words this time alone, is
-   * sure they mean to read. What that rests on where so (kept by the Brain with the request); "later" where that cannot be confirmed just now; nothing where not: then the person is to write it out. Not given where the run acts by what a
-   * timer was given to do (that names its repositories itself).
+   * The identity rule (RFC #257 §4.2, §24): whether the requester's identity may be used now. Every message this request
+   * rests on is the requester's own (a run is one person's messages: see the Runner's batching) and each still stands as
+   * it was (not taken back, not edited). "later": that cannot be told just now. Not given where the run acts by what a
+   * timer was given to do, or for nobody: such a run has no live words to go by.
    */
-  history?(repo: string): Promise<{ repo: string; ref: number } | "later" | undefined>;
+  unsteered?(forWrite?: boolean): Promise<boolean | "later" | "no basis">;
+  /**
+   * Pins a repository's name to its number for this request (RFC #257 §2.2, §24): the first use pins it, atomically;
+   * every later use, in this run or any run carrying the request on (a retry, after authorising, from a new run), must
+   * find the same number. "mismatch": the name means another repository now than it did earlier in this request.
+   */
+  pin?(repo: string, id: number): "ok" | "mismatch";
   /**
    * Whether a request of this conversation's Brain waits, now, on one of this connector's ways in
    * (a `Waiting.interaction` it returned before), or is being carried on from it. For a tool that
@@ -654,6 +683,14 @@ export interface Channel {
    * not apply. `signal` fires when the answer is no longer waited for.
    */
   quoted?(env: Env, scope: Scope, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
+  /**
+   * How a message stands on the platform now, asked afresh (RFC #257 §24.4): before a request that waited is let do
+   * anything in a person's name, so that an edit the platform does not report as an event still stops it. `event` is a
+   * message of the same conversation, saying through what to ask. "gone": taken back; `edited`: changed since it was
+   * written, with the platform's revision; "unknown": could not be asked just now. A connector without this goes by
+   * the recalls and edits it reports.
+   */
+  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown">;
   /**
    * Fetches pictures people sent, by the names this connector itself put in a message's
    * `data.pictures` (or a quoted message's `pictures`). `event` is the message the run acts on:

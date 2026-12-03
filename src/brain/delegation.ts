@@ -11,7 +11,7 @@ import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
-import type { WriteTuple } from "../connectors/types";
+import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
 export type Mark = { subject: string; revision: number; holder: string };
@@ -33,6 +33,10 @@ export interface Delegation {
    * it rests on. Stands apart from the reading: either may lapse alone.
    */
   writes?: (WriteTuple & { marks: Mark[] })[];
+  /** What it may read, item by item, each bound to its own identity (RFC #257 §24.5). None: one set before these were kept. */
+  grants?: ReminderGrant[];
+  /** Set before items were kept; some confirmed since (the rest of `repos` still to be). */
+  legacy?: true;
   created_at: number;
 }
 
@@ -72,7 +76,7 @@ export function delegationStands(store: BrainStore, timer: string, made?: number
 /** Whether a timer was given anything to read at all (RFC #243): one given only writes is not one that reads, whatever stands. */
 export function readsGiven(d: Delegation): boolean {
   // (By the repositories given to read alone: a tool to read with, and nothing to read, reads nothing.)
-  return d.repos.length > 0;
+  return d.repos.length > 0 || (d.grants ?? []).length > 0;
 }
 
 /** Whether the timer itself stands, apart from what it reads or writes (RFC #243): it is the one set then, and not called off. */
@@ -92,7 +96,8 @@ export function writesStand(store: BrainStore, timer: string, made?: number): Wr
 
 /** Every message a delegation rests on: what it reads by, and what each of its writes does (held alike, gone alike). */
 export function marksOf(d: Delegation): Mark[] {
-  return [...d.made_from, ...(d.writes ?? []).flatMap((each) => each.marks)];
+  // (And the message each confirmed item rests on: held like the rest, so that word of it taken back reaches the item.)
+  return [...d.made_from, ...(d.writes ?? []).flatMap((each) => each.marks), ...(d.grants ?? []).flatMap((each) => (each.confirmed_by ? [each.confirmed_by] : []))];
 }
 
 /** What a message's revision is taken as where its connector gives none with it: as it was heard, until it says otherwise. */
@@ -149,6 +154,15 @@ export function anchoring(store: BrainStore, subjects: string[]): Set<string> {
 const FOLLOWS_HELD_MS = 2 * 60 * 60_000;
 
 /**
+ * The requests that what follows work is still to be done for (RFC #257 §24.4): the one rule both holding and letting
+ * go go by. Not called off; the work still under way, or succeeded within the time what follows it may still be taken
+ * up and not done yet. (A request still waiting is kept apart, by its continuation.)
+ */
+export function followsLive(store: BrainStore): string[] {
+  return store.rows<{ request: string }>("SELECT n.request FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.withdrawn = 0 AND (t.status NOT IN ('succeeded', 'failed', 'lost', 'cancelled') OR (t.status = 'succeeded' AND t.updated_at >= ? AND NOT EXISTS (SELECT 1 FROM request_acts a WHERE a.request = n.request AND a.result IS NOT NULL)))", Date.now() - FOLLOWS_HELD_MS).map((row) => row.request);
+}
+
+/**
  * Whether what something goes by, by repositories taken as someone's (RFC #236), still stands: every message each of
  * those rests on, as it was taken. Kept under `key` (`anchors:<run>`, `task_anchors:<task>`); nothing kept: nothing to
  * go by, and so it stands. The one test for every use of an anchor (see docs/design/repo-resolved-by-model.zh-CN.md).
@@ -173,6 +187,48 @@ export function collectAnchors(store: BrainStore): void {
   );
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'anchors:%' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = substr(m.key, 9) AND r.status = 'running')")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
   for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_anchors:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 14))")) if (!named.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  // (The requests work lent a person's own authorisation rests on (RFC #257 §24.4): with the work, and while anything
+  // still to go out names them.)
+  // (And the record that a start was asked for, with the work.)
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'start_sent:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 12))")) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  const requests = new Set(requestGuardKeys(store));
+  for (const { key } of store.rows<{ key: string }>("SELECT m.key FROM meta m WHERE m.key LIKE 'task_requests:%' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = substr(m.key, 15))")) if (!requests.has(key)) store.sql.exec("DELETE FROM meta WHERE key = ?", key);
+}
+
+/** The keys (`task_requests:<task>`) named by a guard of something still to go out. */
+function requestGuardKeys(store: BrainStore): string[] {
+  return store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%request|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^request\|(task_requests:.+)$/.exec(each.condition ?? "")?.[1] ?? []));
+}
+
+/**
+ * The ids of the requests whose acting bases what is still under way rests on, by work lent a person's own authorisation
+ * (RFC #257 §24.4): work that is kept, and what is still to go out on such work. Held while so; let go after.
+ */
+export function requestsInUse(store: BrainStore): string[] {
+  const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
+  return [...new Set(keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]))];
+}
+
+/**
+ * Whether what a request kept from before went by (its anchors, RFC #236) may still be gone by: every message each
+ * rests on stands as taken ("no" otherwise), and the registry has it that this conversation holds them ("later" where
+ * that is not confirmed, after settling where it can). The one check of them at every boundary (RFC #257 §24.4).
+ */
+/** keptAnchorsHold as it stands here now, with nothing waited on (for the last step after every wait). */
+export function keptAnchorsNow(store: BrainStore, anchors: { marks?: Mark[] }[]): "yes" | "no" | "later" {
+  const marks = anchors.flatMap((each) => each.marks ?? []);
+  if (!marks.every((mark) => standingOfMark(store, mark) === "stands")) return "no";
+  return marks.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject)) ? "yes" : "later";
+}
+
+export async function keptAnchorsHold(store: BrainStore, anchors: { marks?: Mark[] }[], settle: () => Promise<void>): Promise<"yes" | "no" | "later"> {
+  const marks = anchors.flatMap((each) => each.marks ?? []);
+  if (marks.length === 0) return "yes";
+  const stand = () => marks.every((mark) => standingOfMark(store, mark) === "stands");
+  if (!stand()) return "no";
+  if (marks.some((mark) => syncing(store, mark.subject) || !heldNow(store, mark.subject))) await settle().catch(() => undefined);
+  if (!stand()) return "no";
+  return marks.every((mark) => !syncing(store, mark.subject) && heldNow(store, mark.subject)) ? "yes" : "later";
 }
 
 /** Whether the registry has it, as last written down, that this conversation holds a message (see syncHolders). */
@@ -188,6 +244,18 @@ export function anchorsInUse(store: BrainStore): string[] {
   const of = (json: string | null) => ((JSON.parse(json ?? "{}") as { anchors?: { marks?: Mark[] }[] }).anchors ?? []).flatMap((each) => (each.marks ?? []).map((mark) => mark.subject));
   const running = store.rows<{ value: string }>("SELECT m.value FROM meta m JOIN runs r ON m.key = 'anchors:' || r.id WHERE m.key LIKE 'anchors:%' AND r.status = 'running'").flatMap((row) => of(JSON.stringify({ anchors: JSON.parse(row.value) })));
   // (A request that waits holds what it went by: its anchors, and what a write it is to make was bound to.)
+  // (And the messages of every request's acting basis that has had to wait, while its request lasts: RFC #257 §24.4,
+  // see basis.ts. Reached by the one id each is kept under: what follows work by the hand-over's, any other by its own.)
+  const canonical = (id: string) => (id.startsWith("then:") ? (store.meta(`then_basis:${id.slice("then:".length)}`) ?? id) : (store.meta(`basis_of:${id}`) ?? id));
+  const basisMarks = (id: string) => {
+    const kept = JSON.parse(store.meta(`basis:${canonical(id)}`) ?? "null") as { held?: boolean; marks?: Mark[] } | null;
+    return kept?.held ? (kept.marks ?? []).map((mark) => mark.subject) : [];
+  };
+  const waitingOwn = [
+    ...store.rows<{ id: string }>("SELECT id FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").map((row) => row.id),
+    ...followsLive(store).map((request) => `then:${request}`),
+    ...requestsInUse(store),
+  ].flatMap(basisMarks);
   const waiting = store.rows<{ events: string }>("SELECT events FROM continuations WHERE status IN ('waiting', 'resuming', 'answering')").flatMap((row) => [...of(row.events), ...((JSON.parse(row.events) as { writes?: { marks?: Mark[] } }).writes?.marks ?? []).map((mark) => mark.subject)]);
   // (What is to follow work: while the work is under way; and, once it succeeded, until what follows it is done or its
   // time to be taken up is over, whichever is first. Called off: not.)
@@ -206,7 +274,7 @@ export function anchorsInUse(store: BrainStore): string[] {
       return key ? of(JSON.stringify({ anchors: JSON.parse(store.meta(key) ?? "[]") })) : [];
     }),
   );
-  return [...new Set([...running, ...waiting, ...following, ...handed, ...trying, ...writing, ...going])];
+  return [...new Set([...running, ...waiting, ...waitingOwn, ...following, ...handed, ...trying, ...writing, ...going])];
 }
 
 /** Keeps what is known of each mark's message, for one it is not known of yet: as heard. Within the caller's step. */

@@ -79,10 +79,14 @@ const NOTICES = {
   timerNoScope: { en: "This reminder was set without saying which repository it reads, so it read none. To have it read one, whoever set it can set it again, writing the repository out.", zh: "这个提醒设置时没有说明要读哪个仓库，到点没有读。要读的话，请设置这个提醒的人重设一次，并写出仓库名。" },
   timerWrites: { en: "Reminder set: when it fires, it asks for reviews {scope} in {repos} with the GitHub authorisation of whoever set it.", zh: "提醒已设：到点用设置人的 GitHub 授权在 {repos} 上{scope}请求 review。" },
   reviewersSettled: { en: "The request for reviews of {url} went through after all: asked {who}. To take it back, say \"撤销 {url}\".", zh: "刚才 {url} 的 review 请求最终已生效：已请求 {who}。要撤回，说“撤销 {url}”。" },
+  timerWritesUnbound: { en: "This reminder did not ask for reviews this time: it was set before reminders kept which account of whoever set it it asks as; whoever set it can set it again.", zh: "这次提醒没有请求 review：它设置得较早，没有记下用设置人的哪个账号去请求；请设置人重新设置一次。" },
   timerWritesAgain: { en: "This reminder did not ask for reviews this time: it was set before reminders kept which repository it is to ask in; whoever set it can set it again.", zh: "这次提醒没有请求 review：它设置得较早，没有记下是哪个仓库；请设置人重新设置一次。" },
   repoReplaced: { en: "This reminder did not ask for reviews this time: the repository going by that name is no longer the one it was set for.", zh: "这次提醒没有请求 review：这个名字对应的仓库已经不是设置提醒时的那一个。" },
   timerNoAccess: { en: "This reminder did not ask for reviews this time: whoever set it may no longer ask for reviews in that repository.", zh: "这次提醒没有请求 review：设置人已经不能在那个仓库请求 review。" },
   timerReviewers: { en: "Asked {who} to review {url} with the GitHub authorisation of whoever set this reminder. To take it back, whoever set it can say \"撤销 {url}\".", zh: "已用设置人的 GitHub 授权在 {url} 请求 {who} review。要撤回，请设置人说“撤销 {url}”。" },
+  reminderNotRun: { en: "A reminder set here could not finish: part of it was waiting for whoever set it to confirm, and that could not reach them. It has ended; they can set it again if it is still wanted.", zh: "这里设置的一个定时提醒没能完成：其中一部分在等设置人确认，但确认通知一直没能送到。这个提醒已结束；如果还需要，设置人可以重新设置。" },
+  reminderNotVerified: { en: "A reminder set here could not finish: part of it was waiting for whoever set it to confirm, and it could not be verified that the request reached them. It has ended; they can set it again if it is still wanted.", zh: "这里设置的一个定时提醒没能完成：其中一部分在等设置人确认，但无法确认请求是否送到了设置人。这个提醒已结束；如果还需要，设置人可以重新设置。" },
+  reminderNeedsSetter: { en: "A reminder set here needs whoever set it to look at it again; the details are not shown here now. They can set it again where it can be shown.", zh: "这里设置的一个定时提醒需要设置人重新处理；现在不适合在这里显示细节。设置人可以在合适的地方重新设置它。" },
   timerOutOfScope: { en: "This reminder reads only the repositories confirmed when it was set, and what it was to read this time is not one of them.", zh: "这个提醒只读设置时确认过的仓库，这次要读的不在其中。" },
 } as const;
 /** How often a way in is tried before it is given up. */
@@ -108,6 +112,22 @@ export interface OutboxHost {
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
   /** One of those reached the chat: called in the step that keeps it sent (see Watch.sent). */
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
+  /** A notice of the system's was sent (see reminder-confirm.ts): as delivered, with its own name. */
+  noticeSent(idem: string, subject: string | undefined, at: number): void;
+  /**
+   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): "send" where it may be
+   * shown as written (still open, the setter still there, the chat the organisation's own); "plain" where only the
+   * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
+   */
+  confirmGate(idem: string): Promise<"send" | "plain" | "void">;
+  /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
+  noticeRedacted(idem: string): void;
+  /**
+   * Every way a notice of a reminder's item can leave the queue without being delivered, through this one function: not
+   * sent ("void"), given up after failing ("dead"), or sent perhaps but never heard of ("unverified"). It can confirm
+   * nothing from then, whether it arrived stays as unknown where it is, and the reminder takes it up again or ends.
+   */
+  noticeEnded(idem: string, how: "void" | "dead" | "unverified"): void;
   /** One of those given up on: called in the step that gives it up (see Watch.failed). */
   watchFailed(row: Row, how: "gone" | "dead" | "unverified"): void;
 }
@@ -340,6 +360,28 @@ export class Outbox implements Wakes {
         }
         // An earlier attempt whose outcome was never heard, in a system that would no longer
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
+        // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
+        // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
+        if (String(row.idem).startsWith("reminder_confirm:")) {
+          const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
+          if (how === "void") {
+            // (An attempt begun and never heard of keeps that, whatever ended it: whether it arrived is not known. Decided
+            // once, for the outbox's own record and the notice's alike.)
+            const ended = row.started && row.uncertain ? "unverified" : "void";
+            this.#s.sql.exec("UPDATE outbox SET status = ?, text = '', error = NULL WHERE id = ? AND status = 'pending'", ended, row.id);
+            if (ended === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
+            this.#b.noticeEnded(String(row.idem), ended);
+            continue;
+          }
+          if (how === "plain") {
+            // (Kept as such before anything is sent, whichever way this was decided: what goes now confirms nothing.)
+            this.#b.noticeRedacted(String(row.idem));
+            // (Its name kept where an attempt was begun already: a repeat of it is still dropped as one.)
+            const text = this.notice("reminderNeedsSetter", String(row.session_id));
+            this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+            row.text = text;
+          }
+        }
         const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
         const stale = Boolean(row.uncertain) && window !== undefined && row.first_attempt_at != null && Date.now() - row.first_attempt_at >= window;
         if (gate === "void" || unasked || stale) {
@@ -354,6 +396,7 @@ export class Outbox implements Wakes {
           if (how === "void" && !calledOff && !row.interaction && session && (row.guard || row.continuation)) this.notify(`withheld:${row.run_id ?? row.idem}`, session, null, this.notice(unasked ? "unchecked" : "notSent", session), undefined, { target: row.target });
           if (row.continuation) this.#b.requests.endRequest(row.continuation, how, how === "void" ? "it no longer stood when its answer was to be sent" : "its answer may have been delivered; that could not be verified");
           if (how === "unverified") this.#s.log("message_unverified", { outbox_id: row.id });
+          if (String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeEnded(String(row.idem), how);
           // A way in whose one attempt was begun and never heard of (the process stopped in between, say): where it was to be shown is told so.
           if (stale && gate !== "void" && row.interaction) this.#b.requests.shown(row, "unknown");
           continue;
@@ -418,6 +461,8 @@ export class Outbox implements Wakes {
         const sent = this.#s.rows<{ private: number; guard: string | null; reads: string | null }>("UPDATE outbox SET status = 'sent', sent_at = ?, error = NULL, receipt = ? WHERE id = ? AND status = ? RETURNING private, guard, reads", sentAt, receipt ? JSON.stringify(receipt) : null, row.id, status)[0];
         // (The system's words of a watched repository: what they told is kept with the very step that keeps them sent.)
         if (sent && isWatchWords(row.idem)) this.#b.watchSent(row, receipt ?? undefined);
+        // (A notice waiting to be answered: answerable from now, by the message as it was delivered.)
+        if (sent && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeSent(String(row.idem), receipt?.subject, sentAt);
         // Archive the actual delivery and its audience together, before the outbox can be cleared.
         if (sent && this.#isConversationMessage(row)) {
           const known = row.id > Number(this.#s.meta("legacy_delivery_through") ?? 0);
@@ -491,6 +536,8 @@ export class Outbox implements Wakes {
         this.#s.sql.exec("UPDATE outbox SET status = ?, attempts = ?, next_at = ?, error = ?, uncertain = ? WHERE id = ?", dead ? gaveUp : status, attempts, nextAt, why, uncertain ? 1 : 0, row.id);
         // (The system's words of a watched repository given up on: what they were to tell is settled in this same step.)
         if (dead && isWatchWords(row.idem)) this.#b.watchFailed(row, gone ? "gone" : gaveUp);
+        // (A reminder's notice given up on: never delivered, to be asked again.)
+        if (dead && String(row.idem).startsWith("reminder_confirm:")) this.#b.noticeEnded(String(row.idem), gaveUp === "unverified" ? "unverified" : "dead");
       });
       if (dead) this.#s.log("message_undeliverable", { outbox_id: row.id, error: isPrivate ? DELIVERY_WITHHELD : String(err).slice(0, 300) });
       if (dead && row.continuation) this.#b.requests.endRequest(row.continuation, gaveUp === "dead" ? "failed" : "unverified", "its answer could not be delivered");

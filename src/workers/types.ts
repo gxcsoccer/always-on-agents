@@ -1,3 +1,4 @@
+import type { ReminderGrant } from "../connectors/types";
 /**
  * A worker: somewhere the agent can hand a piece of work to, that takes a while and gives a
  * result back. Every worker is listed in the deployment's configuration (`src/agent.config.ts`);
@@ -34,7 +35,11 @@ export interface Actor {
   /** Repositories they did not write out, taken as theirs (RFC #236), each by the message it rests on: exactly as decided, never read again out of words. */
   anchors?: { repo: string; ref: number; marks?: { subject: string; revision: number; holder: string }[] }[];
   /** Set where they ask by what a timer was given to do in their name (RFC #228): the only things named by them, and which delegation. */
-  delegated?: { names: string[]; timer: string; made: number };
+  delegated?: { names: string[]; timer: string; made: number; /** Item by item, as handed to the run (RFC #257 §24.5); none: set before items were kept. */ grants?: ReminderGrant[]; /** The firing's acting basis, by its id: what the work goes by at every step. */ basis?: string };
+  /** The request's repositories as pinned so far, by name to number (RFC #257 §2.2): work handed over goes by the same ones. */
+  pins?: Record<string, number>;
+  /** The id of the request's acting basis (RFC #257 §24.4): what the work's own steps refer to. */
+  basis?: string;
 }
 
 /**
@@ -45,15 +50,15 @@ export interface Actor {
  * checks as it reads it: the Brain only keeps it.
  */
 export type Prepared =
-  | { kind: "ordinary"; note?: string; handed?: unknown }
-  | { kind: "refused"; reason: string }
+  | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number>; /** Work a reminder hands over: its one plan, each repository (named or carried on) by its item as granted (RFC #257 §24.5). */ reminderPlan?: ReminderGrant[] }
+  | { kind: "refused"; reason: string; /** A reminder's item found not to hold as it was granted: to be paused, as a read pauses it (RFC #257 §24.5). */ paused?: { repo: string; why: string }; /** The repository the refusal is of, as the comparison that found it says (where one is). */ repo?: string }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
    * asked. Such work need not have one person who asked for it (a timer's run may hand it over).
    * Left out, it is bound for the one person who asked. Either way something may be named to
    * follow it (see `then`); what it says is read, then too, only while what it is bound to stands.
    */
-  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown }
+  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> ; reminderPlan?: ReminderGrant[] }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.
@@ -61,7 +66,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true; /** Numbers the look found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> ; reminderPlan?: ReminderGrant[] };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
@@ -99,7 +104,7 @@ export interface Work {
    * Handed over by what a timer was given to do in someone's name (RFC #228): the only repositories it may be on, read
    * and never written; and whether that delegation still stands as of this start.
    */
-  delegation?: { names: string[]; live: boolean };
+  delegation?: { names: string[]; live: boolean; /** Its one plan (RFC #257 §24.5): each repository by the identity it is to be read with, checked against the plan as it is to be run. */ items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] };
   /**
    * How far the tenant lets this piece of work go: how long it may run and how often it may ask
    * the model. Fixed as the work is handed over; a worker that has such bounds of its own goes

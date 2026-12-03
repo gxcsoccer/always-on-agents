@@ -26,6 +26,8 @@ export interface ToolHost {
   setTimer(callId: string, delaySeconds: number, note: string, repeatEverySeconds: number | null, stopAfterReminding?: boolean, reads?: string[], acts?: { action: "request_reviewers"; repo: string }[]): unknown;
   listTimers(): unknown;
   cancelTimer(id: string): unknown;
+  /** The setter's reply agreeing to a reminder's notice (RFC #257 §24.5.4): the system settles which notice, and grants exactly what it showed. */
+  confirmReminder(notice?: string): Promise<unknown>;
   /** Hands a piece of work to one of the workers this run has. */
   /** (`attach`: messages of this conversation, by their refs, whose words the worker is to be given beside the brief.) */
   handOver(callId: string, worker: string, title: string, brief: string, options: Record<string, unknown>, continueFrom: string | null, replaces: string | null, then?: string[], attach?: string[]): Promise<unknown>;
@@ -182,6 +184,11 @@ export const TOOLS: ToolDefinition[] = [
   tool("list_timers", "List your active timers.", {}),
   tool("cancel_timer", "Cancel a timer.", { id: string }),
   tool(
+    "confirm_reminder",
+    "Confirm, for whoever set a reminder, that a repository it stopped reading may be read again exactly as the system's notice here said. Use it only when that person, in their own message, agrees to that notice (a natural yes such as 好 or ok, or a reply to the notice saying so); never on your own, and not for anyone else's words. A reply to a notice is bound to it by the system. Where several are open and their message does not reply to one, this answers with the open notices: say which one their message means by its notice id (as you understand their words: the first one, a repository, a project's name); if you are not sure which, ask them instead.",
+    { notice: { type: ["string", "null"], description: "The id of the notice their message means, from the list this tool gave; null if their message replies to a notice, or the first time." } },
+  ),
+  tool(
     "answer_task",
     "Answer a task that is waiting for approval. Only pass on a decision a person just gave you in this conversation; you may not approve on your own.",
     { task_id: string, decision: { type: "string", enum: ["allow", "deny"] }, reason: string },
@@ -318,6 +325,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       return host.listTimers();
     case "cancel_timer":
       return host.cancelTimer(text(a.id, "id", 200));
+    case "confirm_reminder":
+      return host.confirmReminder(typeof a.notice === "string" && a.notice.trim() !== "" ? a.notice.trim() : undefined);
     case "hand_over": {
       const { worker, title, brief, continue_from, replaces, then, attach, ...options } = a;
       if (then != null && (!Array.isArray(then) || then.some((each) => typeof each !== "string") || then.length > 10)) throw new Error("then is a list of tool names, or null");

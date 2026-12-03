@@ -97,7 +97,8 @@ describe("inbox and runs", () => {
     expect(state.inbox.done).toBe(1);
   });
 
-  it("always starts the model's view of a long conversation at a user turn", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("always starts the model's view of a long conversation at a user turn", { timeout: 20_000 }, async () => {
     const { stub } = brain();
     // 45 short runs leave 90 items, more than the window holds.
     for (let i = 0; i < 45; i++) {

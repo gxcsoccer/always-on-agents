@@ -155,7 +155,7 @@ export const feishuConnector: Connector = {
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
   // Feishu drops a repeat of the same message within an hour.
-  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, kindOf: kindOfFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
+  channel: { shows: showsFeishu, deliver: deliverFeishu, amend: amendFeishu, closeInvitation: closeInvitationFeishu, received: receivedFeishu, unreceived: unreceivedFeishu, quoted: quotedFeishu, currentRevision: currentRevisionFeishu, pictures: picturesFeishu, direct: directFeishu, aside: asideFeishu, under: underFeishu, settled: settledFeishu, kindOf: kindOfFeishu, dedupeMs: (target) => (target.address.visible_to ? 0 : 60 * 60_000) },
   tools: [readDocument],
   holds: (env, scope, condition, generation) => authorisationHolds(env, scope, condition, generation),
 };
@@ -567,6 +567,43 @@ function named(text: string, mentions: any[], own: (string | null)[], showed?: (
 export function directFeishu(origin: Record<string, string>, person: string): Target | undefined {
   const ok = (each: unknown): each is string => typeof each === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(each);
   return ok(origin.app_id) && ok(person) ? { connector: "feishu", address: { app_id: origin.app_id, open_id: person } } : undefined;
+}
+
+/**
+ * How a message stands on Feishu now, asked as the app it came through (RFC #257 §24.4): taken back ("gone"), or
+ * edited since it was written (Feishu says `updated`, with its update_time as the revision). Feishu sends no event for
+ * an edit, so this is how one made while a request waited is found.
+ */
+export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown"> {
+  const origin = event.data?.origin as { app_id?: unknown } | undefined;
+  const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(subject)?.[1];
+  if (!messageId || typeof origin?.app_id !== "string") return "unknown";
+  const app = await registry(env).feishuApp(origin.app_id);
+  if (!app || app.tenant !== scope.tenant) return "unknown";
+  const ask = async (bearer: string) => {
+    const response = await fetch(`${API}/im/v1/messages/${messageId}`, { headers: { authorization: `Bearer ${bearer}` }, signal: AbortSignal.timeout(3_000) });
+    return { ok: response.ok, result: (await response.json().catch(() => ({}))) as { code?: number; data?: { items?: any[] } } };
+  };
+  let bearer = await tenantAccessToken(env, app.app_id);
+  let got = await ask(bearer);
+  if (got.result.code === 99991663) {
+    await forgetTenantAccessToken(env, app.app_id, bearer);
+    bearer = await tenantAccessToken(env, app.app_id);
+    got = await ask(bearer);
+  }
+  // (Taken back, as Feishu answers for a message withdrawn or deleted.)
+  if (got.result.code === 230011) return "gone";
+  if (!got.ok || got.result.code !== 0) return "unknown";
+  const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
+  if (!found) return "unknown";
+  if (found.deleted === true) return "gone";
+  // (Only as Feishu says it: no word of whether it was edited, nor its times, is no answer, not "unedited".)
+  const updated = Number(found.update_time);
+  const created = Number(found.create_time);
+  const stated = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value)) || (typeof value === "number" && Number.isFinite(value));
+  if (typeof found.updated !== "boolean" && !(stated(found.update_time) && stated(found.create_time))) return "unknown";
+  const edited = found.updated === true || (Number.isFinite(updated) && Number.isFinite(created) && updated > created);
+  return { edited, revision: Number.isFinite(updated) ? updated : 0 };
 }
 
 /** How much of a quoted message is kept. */

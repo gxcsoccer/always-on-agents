@@ -7,8 +7,12 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { firingLive } from "./reminder-confirm";
+import { firingBasisOf, firingItemOf } from "./basis";
+import type { ReminderGrant } from "../connectors/types";
 import { standingOfMark } from "./revisions";
-import { anchorsStand, delegationOf, delegationStands, usedWell } from "./delegation";
+import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
+import { basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -77,8 +81,14 @@ const ANSWER_LOST_NOTE = "an answer about this work was written and could not be
 export const UNCONFIRMED_NOTE = "It is not known yet whether this began: the worker did not answer when it was started. It is being checked, and you will be told how it ends. Do not hand the same work over again; if the person asks, tell them it may or may not have started.";
 
 /** What tasks need from the Brain they are part of, and from the systems outside it. */
+const WITHDRAWN_BEFORE_START = "the message this work was asked in was taken back or changed since, so it was not started";
+
 export interface TasksHost {
   readonly env: Env;
+  /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
+  settleHolders(): Promise<void>;
+  /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
+  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
   /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
   aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -92,6 +102,8 @@ export interface TasksHost {
   firstWorker(): Worker | undefined;
   /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
   lapsed(sessionKey: string, timer: string): void;
+  /** That work a timer handed over before what it reads was kept item by item no longer stands: said once where it was set (in fixed words: set it again). */
+  unbound(sessionKey: string, timer: string): void;
   /** Where the tenant's places for tasks and its usage are kept. */
   registry(): Pick<ReturnType<typeof registry>, "acquireTaskSlot" | "releaseTaskSlot" | "recordUsage">;
   /** The people whose word counts in this run. */
@@ -273,6 +285,16 @@ export class Tasks implements Wakes {
     const offered = this.#b.workerNamed(String(call.args.worker ?? ""));
     if (!offered?.start || !offered.prepareStart) return undefined;
     const from = typeof call.args.continue_from === "string" ? call.args.continue_from : null;
+    // (A look that may consult a person's own authorisation: only while the request stands as frozen, and what a
+    // request kept from before went by still stands as taken (RFC #257 §24.4). Otherwise no look.)
+    // (Asked as things are recorded here, settling nothing: a look changes nothing, its own checks included. Anything
+    // short of standing and confirmed held, of the request, of what it carries from before, and of the requests of the
+    // work it goes on from: no look now, and it is looked at again later.)
+    const nothing = async () => undefined;
+    if ((await basisHolds(this.#s, call.key, nothing).catch(() => "later" as const)) !== "yes") return undefined;
+    if ((await keptAnchorsHold(this.#s, (actor.anchors ?? []) as { marks?: Mark[] }[], nothing).catch(() => "later" as const)) !== "yes") return undefined;
+    const inherited = from !== null ? taskRequests(this.#s, from) : undefined;
+    if (inherited !== undefined && (await requestsHold(this.#s, inherited, nothing).catch(() => "later" as const)) !== "yes") return undefined;
     try {
       const mine = own(offered, call.args);
       offered.accepts?.(mine, this.#s.scope());
@@ -310,11 +332,34 @@ export class Tasks implements Wakes {
    * over by what a timer was given to do in someone's name, that delegation (a guard the Brain answers itself: see
    * Requests.over). Held to all of them, as the words are read and each time they go out.
    */
+  /**
+   * Work on a repository a timer handed over before its plan was kept with it (RFC #257 §24.5): no item, source or
+   * number to hold it to, so it does not stand, anywhere (its start, what is lent it, its result, what is said of it).
+   * Said once where the timer was set. Work a timer handed over on no repository is not this.
+   */
+  #unbound(taskId: string): boolean {
+    if (this.#s.meta(`task_basis:${taskId}`) !== undefined) return false;
+    const by = this.#s.rows<{ timer_id: string }>("SELECT timer_id FROM task_delegation WHERE task_id = ?", taskId)[0];
+    if (!by || this.#s.rows("SELECT 1 FROM task_on WHERE task_id = ?", taskId).length === 0) return false;
+    const key = this.#s.rows<{ session_key: string }>("SELECT session_key FROM tasks WHERE id = ?", taskId)[0]?.session_key;
+    if (key) this.#b.unbound(key, by.timer_id);
+    return true;
+  }
+
   async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    if (basis) delegated.push({ connector: "brain", condition: `basis|${basis}` });
+    // (Repository work from before plans were kept: held to a plan that is not there, so nothing of it goes out.)
+    else if (this.#unbound(taskId)) delegated.push({ connector: "brain", condition: `basis|task:${taskId}` });
+    // (Work on no repository from before plans were kept: nothing of a repository to hold it to; it goes by the
+    // reminder as a whole, as it always did, and is said so in what it is held to.)
+    else if (by) delegated.push({ connector: "brain", condition: `basis|free:${taskId}` });
     // (And what it goes by, by repositories taken as the person's (RFC #236): a guard the Brain answers itself too.)
     const anchored = this.#s.meta(`task_anchors:${taskId}`) !== undefined ? [{ connector: "brain", condition: `anchors|task_anchors:${taskId}` }] : [];
+    // (And, lent a person's own authorisation, the requests it rests on, by their ids (RFC #257 §24.4).)
+    if (taskRequests(this.#s, taskId) !== undefined) anchored.push({ connector: "brain", condition: `request|task_requests:${taskId}` });
     const own = await this.#workerGuard(taskId);
     return [...(own ? [own] : []), ...delegated, ...anchored];
   }
@@ -333,8 +378,10 @@ export class Tasks implements Wakes {
 
   /** Whether what a piece of work was allowed under stands now, as its worker says. Throws where that cannot be found out, or the worker is not known. */
   async stands(taskId: string): Promise<"holds" | "gone"> {
-    // (And the delegation it was handed over by, where it was.)
-    if (!this.delegationLive(taskId)) return "gone";
+    // (And the delegation it was handed over by, where it was; and the requests it was lent a person's own on.)
+    const live = await this.liveNow(taskId);
+    if (live === "later") throw new Error("whether the request this work was lent on still stands could not be found out just now");
+    if (live === "no") return "gone";
     const worker = this.#b.workerOf(String(this.#s.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id = ?", taskId)[0]?.worker ?? ""));
     return worker.holds ? worker.holds(this.#b.env, this.#lendOf(taskId).lend, { id: taskId }) : "holds";
   }
@@ -350,12 +397,30 @@ export class Tasks implements Wakes {
   }
 
   /** What a task's worker bound it to before it was written, as kept with it: handed back each time the task is started. */
-  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean } } {
+  /** Pins with the request every number a preparation found or would lend by; false where one now means another repository. */
+  #pinPrepared(callId: string, prepared: unknown): boolean {
+    const found: [string, number][] = [];
+    const pins = (prepared as { pins?: unknown } | null)?.pins;
+    if (pins && typeof pins === "object") for (const [repo, id] of Object.entries(pins as Record<string, unknown>)) if (typeof id === "number") found.push([repo, id]);
+    const record = (prepared as { record?: { repo?: unknown; repo_id?: unknown; others?: { repo?: unknown; repo_id?: unknown }[] } } | null)?.record;
+    if (record && typeof record.repo === "string" && typeof record.repo_id === "number") found.push([record.repo, record.repo_id]);
+    for (const each of record?.others ?? []) if (typeof each.repo === "string" && typeof each.repo_id === "number") found.push([each.repo, each.repo_id]);
+    return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
+  }
+
+  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const d = by ? delegationOf(this.#s, by.timer_id) : undefined;
-    const delegation = by ? { names: d?.repos ?? [], live: delegationStands(this.#s, by.timer_id, by.made) === "live" } : undefined;
+    // (Its names: the repositories of its own plan, where it has one, never the reminder's list or a union worked out
+    // again; and it stands only while that plan does. One with a plan named and its record gone: not standing.)
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    const plan = basis ? firingBasisOf(this.#s, basis) : undefined;
+    // (What it is to be run on: the plan's own items, not those kept with it for what may be said of it alone.)
+    const runs = plan?.items.filter((each) => !each.disclosure);
+    const unbound = this.#unbound(taskId);
+    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
@@ -364,11 +429,61 @@ export class Tasks implements Wakes {
    * Asked by what was lent under a delegation it names (`expected`): only that very one, and nothing where the work goes
    * by none, or by another.
    */
+  /**
+   * Whether work may go on being lent what it was lent, now: the delegation it was handed over by (delegationLive), and,
+   * lent a person's own authorisation, every request it rests on, as it was frozen (RFC #257 §24.4). "later": not known
+   * just now (nothing is lent meanwhile).
+   */
+  /**
+   * That a worker is being asked to start a piece of work: kept before the asking goes out, whatever is attached, so that
+   * an answer lost on the way is never taken for "never asked" (it is found out about instead, with its place kept).
+   */
+  #startSent(taskId: string): void {
+    this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `start_sent:${taskId}`, String(Date.now()));
+  }
+
+  /** Whether a worker may have been asked to start it: by this record, or by what was attached being given. */
+  #asked(taskId: string): boolean {
+    return this.#s.meta(`start_sent:${taskId}`) !== undefined || this.#a.wasSent(taskId);
+  }
+
+  /**
+   * The one check of the requests work lent a person's own rests on (RFC #257 §24.4): liveNow, and then each request's
+   * messages as they stand on their platform now. At a start, as its result comes in and before it goes out, asked
+   * afresh; where what was lent is used, a short-lived answer will do (`cacheMs`). "later": withhold.
+   */
+  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<"yes" | "no" | "later"> {
+    const live = await this.liveNow(taskId, options.expected);
+    if (live !== "yes") return live;
+    const requests = taskRequests(this.#s, taskId);
+    if (requests === undefined) return "yes";
+    const platform = await this.#b.platformStands(requests, options.cacheMs).catch(() => "later" as const);
+    if (platform !== "yes") return platform;
+    // (An edit found just now is recorded: read again as it stands.)
+    return this.liveNow(taskId, options.expected);
+  }
+
+  /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
+  async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
+    if (taskRequests(this.#s, taskId) === undefined) return "yes";
+    return this.requestsHoldNow(taskId).catch(() => "later" as const);
+  }
+
+  async liveNow(taskId: string, expected?: { timer: string; made: number }): Promise<"yes" | "no" | "later"> {
+    if (!this.delegationLive(taskId, expected)) return "no";
+    const requests = taskRequests(this.#s, taskId);
+    return requests === undefined ? "yes" : requestsHold(this.#s, requests, () => this.#b.settleHolders());
+  }
+
   delegationLive(taskId: string, expected?: { timer: string; made: number }): boolean {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     if (expected && (!by || by.timer_id !== expected.timer || by.made !== expected.made)) return false;
     // (And what it goes by, by repositories taken as the person's (RFC #236): every message that rests on, as taken.)
     if (!anchorsStand(this.#s, `task_anchors:${taskId}`)) return false;
+    // (And the firing's acting basis it goes by: every item still as granted.)
+    const basis = this.#s.meta(`task_basis:${taskId}`);
+    if (basis !== undefined && (!firingBasisOf(this.#s, basis) || !firingLive(this.#s, basis))) return false;
+    if (basis === undefined && this.#unbound(taskId)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
@@ -381,7 +496,7 @@ export class Tasks implements Wakes {
    * beside the brief (see Attached). They are looked at for something new only: work already
    * written is given what was kept with it then, however the call is made again.
    */
-  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[]; anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean>, attach: string[] = []): Promise<unknown> {
+  async dispatch(run: RunRow, sessionKey: string, callId: string, name: string | null, title: string, brief: string, options: Record<string, unknown>, from: string | null = null, then?: { tools: string[]; events: { said: number[]; recent: number[]; anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[] } }, actor?: Actor, asker?: string, stillWaited?: () => Promise<boolean | "later" | "no" | "none">, attach: string[] = []): Promise<unknown> {
     const scope = this.#s.scope();
     // Whose call this is: the people whose word counts in the run it is made in; or, where the run
     // is one that makes a kept hand-over again for a person (see Prepared's "waiting"), that person,
@@ -427,6 +542,8 @@ export class Tasks implements Wakes {
     // everything that is looked at here afterwards (what it goes on from, who waits, how many
     // run) is looked at once it is back, with nothing awaited before the task is written.
     let bound: { record: string; by: string | null; shared: boolean; options: Record<string, unknown> } | undefined;
+    // (Work a reminder hands over: its one plan, as the look found it; written with it, if it is written.)
+    let reminderPlan: ReminderGrant[] | undefined;
     /** What the worker said of it for the model, as it looked at it: told with how it stands. */
     let said: string | undefined;
     /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
@@ -443,6 +560,17 @@ export class Tasks implements Wakes {
       // (Going on from work that went by repositories taken as the person's (RFC #236): only while that stands; and what
       // is gone on with goes by it too, kept with the new work below.)
       if (from !== null && !anchorsStand(this.#s, `task_anchors:${from}`)) throw new Error("what the earlier work rested on was taken back or changed since; nothing was handed over. Ask them to say which repository again");
+      // (And the requests the earlier work was lent a person's own on, which what goes on from it inherits: before anything
+      // of the person's own is asked for or looked at for it (RFC #257 §24.4). Not known just now: not started now.)
+      const inherited = from !== null ? taskRequests(this.#s, from) : undefined;
+      if (inherited !== undefined) {
+        const now = await requestsHold(this.#s, inherited, () => this.#b.settleHolders()).catch(() => "later" as const);
+        if (now === "no") throw new Error("the message the earlier work was asked in was taken back or changed since; nothing was handed over. If the person still wants it, it is handed over anew");
+        if (now === "later") {
+          if (stillWaited) throw new NotKnownYet("whether what the earlier work rested on still stands could not be found out just now");
+          throw new Error("it could not be confirmed just now that what the earlier work rested on still stands; nothing was handed over. The person can ask again in a little while");
+        }
+      }
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
@@ -463,12 +591,21 @@ export class Tasks implements Wakes {
       // (Where that cannot be found out just now, and the worker for its part says to wait: it waits again, as it was.)
       const waitedFor = stillWaited ? await stillWaited().catch(() => "unknown" as const) : true;
       if (stillWaited && this.#s.rows("SELECT 1 FROM tasks WHERE op_id = ?", callId).length > 0) return this.dispatch(run, sessionKey, callId, name, title, brief, options, from, then, actor, asker, stillWaited);
-      if (waitedFor === "unknown" && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new NotKnownYet("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
+      // (The request's own basis, kept apart (RFC #257 §24.4): its hold not confirmed yet is not known yet; a message taken
+      // back or edited, and one from before bases were kept, are each said as what they are.)
+      if (waitedFor === "no") throw new Error("the message this was asked in was taken back or changed since; nothing was started. If the person still wants it, they can ask again");
+      if (waitedFor === "none") throw new Error("this request was kept from before what it rests on was kept with it, so it is not gone on with; nothing was started. The person can ask again");
+      if ((waitedFor === "unknown" || waitedFor === "later") && !(prepared instanceof Error) && (prepared as { kind?: unknown } | null)?.kind !== "waiting") throw new NotKnownYet("whether what this was waiting for still holds could not be found out just now; nothing was started. It can be handed over again in a little while");
       if (waitedFor === false) throw new Error("what this was waiting for no longer holds as it was waited for; nothing was started. If the person still wants it, it is handed over anew");
       if (prepared instanceof Error) throw prepared;
+      // Every number the look found (and what it would lend, by number), pinned with the request in one place, before
+      // anything is written down or waited on (RFC #257 §24.4): one that now means another repository starts nothing.
+      if (!this.#pinPrepared(callId, prepared)) throw new Error("a repository name in this request now means a different repository than it did earlier in it, so no work was handed over. Ask the person which repository they mean");
       // Anything but one of the three answers is no answer: never taken for work as ever.
       const UNSAID = "the worker could not say what this work is allowed; nothing was started";
       const kind = (prepared as { kind?: unknown } | null)?.kind;
+      reminderPlan = (prepared as { reminderPlan?: ReminderGrant[] } | null)?.reminderPlan;
+      if (kind === "refused" && (prepared as { paused?: { repo: string; why: string } }).paused) throw new ItemPaused((prepared as { reason: string }).reason, (prepared as { paused: { repo: string; why: string } }).paused);
       if (kind === "refused") throw new Error(typeof (prepared as { reason?: unknown }).reason === "string" && (prepared as { reason: string }).reason !== "" ? (prepared as { reason: string }).reason : UNSAID);
       // Not yet: nothing is written or started, and whoever handed it over keeps it to make again.
       if (kind === "waiting") {
@@ -477,6 +614,7 @@ export class Tasks implements Wakes {
         return { waiting };
       }
       if (kind !== "ordinary" && kind !== "bound") throw new Error(UNSAID);
+
       if (typeof (prepared as { note?: unknown }).note === "string") said = (prepared as { note: string }).note;
       if ((prepared as { handed?: unknown }).handed !== undefined) handed = JSON.stringify((prepared as { handed: unknown }).handed);
 
@@ -595,6 +733,17 @@ export class Tasks implements Wakes {
         // Handed over by what a timer was given to do: which delegation it goes by, asked of at every start of it and at
         // every use of what was lent it (see #lendOf, delegationLive).
         if (actor?.delegated) this.#s.sql.exec("INSERT OR IGNORE INTO task_delegation (task_id, timer_id, made) VALUES (?, ?, ?)", id, actor.delegated.timer, actor.delegated.made);
+        // (And what it goes by, by what a timer was given to do (RFC #257 §24.5): its own acting basis, its one plan,
+        // each repository it is on, named or carried on, by its item as granted; written with it, in this same step,
+        // only as it is written. Its start, what is lent it, its result and what is said of it all go by this, by id.)
+        const plan = reminderPlan;
+        if (actor?.delegated && plan) {
+          // (And what the firing read before it handed this over, which what the work says may draw on: kept with it to be
+          // held to, for what is said of it alone; no access is given by it.)
+          const read = (firingBasisOf(this.#s, `firing:${run.id}`)?.items ?? []).filter((each) => !plan.some((item) => item.repo === each.repo)).map((each) => ({ ...each, disclosure: true as const }));
+          this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `firing_basis:task:${id}`, JSON.stringify({ timer: actor.delegated.timer, made: actor.delegated.made, items: [...plan.map(firingItemOf), ...read] }));
+          this.#s.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", `task_basis:${id}`, `task:${id}`);
+        }
         // Who asked for it, whom they named in asking, and where: they may be reminded there when it has ended.
         // (Kept apart from who the task is credited to. Handed over in a run a person's words started, it is that
         // person's or nobody's. Handed over in a run that a timer's firing or a task's end started, nobody wrote and it is
@@ -616,10 +765,28 @@ export class Tasks implements Wakes {
           // and what the work it goes on from went by. Only for what is lent the person's own: work under a chat's link,
           // or as anyone, goes by none of it.)
           const own = (JSON.parse(bound.record) as { kind?: unknown }).kind === "github-person";
+          // (Lent the person's own: the request it was handed over in, by its id, frozen and held from now on, and those of
+          // the work it goes on from. Every use of what was lent, what it comes to and what is said of it go by them.)
+          const request = (actor as { basis?: unknown; delegated?: unknown } | undefined)?.basis;
+          if (own && typeof request === "string" && !(actor as { delegated?: unknown }).delegated) {
+            const id0 = resolveBasis(this.#s, request);
+            // (Held from now on; one held already, as a request that waited is, is not settled again.)
+            if (!basisOf(this.#s, id0).held) requireHeld(this.#s, id0);
+            this.#s.setMeta(`task_requests:${id}`, JSON.stringify([...new Set([id0, ...(from !== null ? (taskRequests(this.#s, from) ?? []) : [])])]));
+          }
           const anchors = [...((actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? []), ...(from !== null ? (JSON.parse(this.#s.meta(`task_anchors:${from}`) ?? "[]") as unknown[]) : [])];
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
+        // (What follows the work goes by the hand-over call's acting basis (RFC #257 §24.4): frozen if it was not, and
+        // held while the work runs and what follows it waits.)
+        if (then && then.tools.length > 0 && requestedBy !== null) {
+          const ids = (then.events as { said?: number[] }).said ?? [];
+          const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
+          freeze(this.#s, callId, rows);
+          requireHeld(this.#s, callId);
+          referThen(this.#s, run.id, callId);
+        }
       });
       // (One that waits is watched from when it is let through to be started, not while it waits.)
       if (!waits) this.#watch(id, sessionKey, title, now, this.#limits().task_minutes * 60_000);
@@ -712,15 +879,20 @@ export class Tasks implements Wakes {
     // What is attached is read from the record as the worker is asked, each time it is asked: also for a
     // start made again, however long after the first. Where it no longer stands the worker is not asked.
     let withheld = false;
-    const start = (): Promise<Started | undefined> => {
+    let basisNow: "no" | "later" | undefined;
+    const start = async (): Promise<Started | undefined> => {
+      // (Lent a person's own authorisation: the requests it rests on, as frozen, before each asking (RFC #257 §24.4).)
+      const live = await this.#liveForStart(String(task.id));
+      if (live !== "yes") return (basisNow = live), undefined;
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
+      this.#startSent(String(task.id));
       return within(worker.start!(this.#b.env, { id: task.id, brief, title: String(task.title ?? ""), options, brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(String(task.id)), accept_by: Number(task.created_at) + ACCEPT_WITHIN_MS, bounds, ...(follows !== null ? { continue_from: follows } : {}), ...given }), Math.max(1, until - Date.now())).catch(() => undefined);
     };
     const heard = () => this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0].status !== "dispatching" || this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length > 0;
     let started: Started | undefined = await start();
     // Asked once more only if nothing was heard meanwhile, and there is time left to wait.
-    if (!started && !withheld && !heard() && Date.now() < until) started = await start();
+    if (!started && !withheld && !basisNow && !heard() && Date.now() < until) started = await start();
     // Read again after the wait: the worker may have reported meanwhile, and what it reported is
     // what happened, whatever became of the answer to the call.
     const now = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", task.id)[0];
@@ -729,8 +901,16 @@ export class Tasks implements Wakes {
     // making of the call or an earlier one): it is certain that nothing began. Ended as that, its
     // place given back. (Where the worker was asked once and not heard from, it may hold what was
     // attached and be at work: that is found out below, as for any start that was not answered.)
-    if (withheld && !started && !this.#a.wasSent(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
+    if (withheld && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
       const why = this.#materialGone(String(task.id));
+      this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
+      await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
+      throw new Error(why);
+    }
+    // Not asked, because a request it rests on no longer stands or cannot be told to just now, and never asked before:
+    // nothing began. Ended as that, its place given back.
+    if (basisNow && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
+      const why = basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
       this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
       await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
       throw new Error(why);
@@ -958,6 +1138,23 @@ export class Tasks implements Wakes {
           later(QUEUED_AGAIN_MS);
           continue;
         }
+        // (Lent a person's own authorisation: only while every request it rests on stands as frozen (RFC #257 §24.4).
+        // Not known just now: back to waiting, its place given back, and looked at again; taken back: ended, never asked.)
+        const live = await this.#liveForStart(row.task_id);
+        if (live === "later") {
+          owe(row.task_id);
+          this.#s.sql.exec("UPDATE tasks SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);
+          later(QUEUED_AGAIN_MS);
+          await giveBack(row.task_id);
+          continue;
+        }
+        if (live === "no") {
+          owe(row.task_id);
+          done();
+          await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+          await giveBack(row.task_id);
+          continue;
+        }
         // Let through: from this moment, once, runs the time by which its worker may take it, and its watchdog;
         // and what waits behind it now has an end to its waiting, and looks at it.
         this.#s.transaction(() => {
@@ -988,7 +1185,27 @@ export class Tasks implements Wakes {
       // No longer standing, the worker is not asked. Never asked with it before: it is certain that nothing
       // began, and it ends as that, its place given back. Asked before, by a pass that was not answered: it
       // may have been taken then, and is found out about as any start that was not answered.
-      const asked = this.#a.wasSent(row.task_id);
+      // (Asked again for one let through before: the requests it rests on, first, before anything is read or noted as given.
+      // Not known just now: looked at again later, as it is. Taken back: as for what is attached no longer standing.)
+      const live = await this.#liveForStart(row.task_id);
+      if (live === "later") {
+        later(QUEUED_AGAIN_MS);
+        continue;
+      }
+      const asked = this.#asked(row.task_id);
+      if (live === "no") {
+        if (asked) {
+          done();
+          this.#unconfirmed(row.task_id);
+          await this.#b.wakeBy(Date.now() + CONFIRM_FIRST_MS);
+          continue;
+        }
+        owe(row.task_id);
+        done();
+        await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+        await giveBack(row.task_id);
+        continue;
+      }
       const given = this.#material(row.task_id);
       if (!given) {
         if (asked) {
@@ -1005,6 +1222,7 @@ export class Tasks implements Wakes {
       }
       let answer: Started | undefined;
       try {
+        this.#startSent(row.task_id);
         answer = await within(worker.start(this.#b.env, { id: row.task_id, brief: String(task.brief), title: String(task.title ?? ""), options: own(worker, JSON.parse(row.options) as Record<string, unknown>), brain: this.#s.scopeName(), ...(typeof task.requested_by === "string" ? { by: task.requested_by } : {}), ...this.#lendOf(row.task_id), accept_by: started + ACCEPT_WITHIN_MS, bounds: this.#boundsOf(task), ...(from ? { continue_from: from } : {}), ...given }), Math.min(left(), CONFIRM_CALL_MS));
       } catch {
         answer = undefined;
@@ -1448,11 +1666,19 @@ export class Tasks implements Wakes {
    * work: only the person who asked for it can, as with anything said to it. Returns the request
    * it was of, for whatever of that request still waits to be called off too.
    */
-  withdrawThen(run: RunRow, sessionKey: string, taskId: string): { request: string; already: boolean } | undefined {
+  /**
+   * Whether this run may take back what was to follow a piece of work: only its asker, alone deciding (throws why not).
+   * Asked before anything about it is looked into or settled (RFC #257 §4.3): settling a send changes it for good.
+   */
+  mayWithdrawThen(run: RunRow, sessionKey: string, taskId: string): void {
     const task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task || task.session_key !== sessionKey) throw new Error(`there is no piece of work ${taskId} here`);
     const askers = [...new Set(this.#b.deciders(run.id).map((p) => p.id))];
     if (askers.length !== 1 || task.requested_by !== askers[0]) throw new Error("only the person who asked for this piece of work can take back what was to follow it");
+  }
+
+  withdrawThen(run: RunRow, sessionKey: string, taskId: string): { request: string; already: boolean } | undefined {
+    this.mayWithdrawThen(run, sessionKey, taskId);
     const row = this.#s.rows<{ request: string }>("SELECT request FROM task_then WHERE task_id = ?", taskId)[0];
     if (!row) return undefined;
     // Every task of that request: what was to follow was asked for once, by the one request.
@@ -1587,7 +1813,10 @@ export class Tasks implements Wakes {
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
         // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
-        if ((bound !== undefined && !worker) || !this.delegationLive(taskId) || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+        // (As its result comes in: the requests it rests on, asked of their platform afresh too.)
+        const live = await this.requestsHoldNow(taskId);
+        if (live === "later") throw new Error("whether the request this work was lent on still stands could not be found out just now; the report is to come again");
+        if ((bound !== undefined && !worker) || live === "no" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
@@ -2010,6 +2239,13 @@ const GUARDED: Partial<Record<WorkerEventKind, string>> = { result: "finished.",
 
 /** Nothing was started, for something that could not be found out just now and may be found out later: whoever keeps the hand-over as a request that waited keeps it waiting. */
 export class NotKnownYet extends Error {}
+
+/** Work a reminder hands over refused because one of its items does not hold as it was granted: paused, as a read pauses it. */
+export class ItemPaused extends Error {
+  constructor(message: string, readonly paused: { repo: string; why: string }) {
+    super(message);
+  }
+}
 
 /** What a held request would do, in words. Built from the worker's structured report. */
 function describeRequest(body: Record<string, unknown>): string {

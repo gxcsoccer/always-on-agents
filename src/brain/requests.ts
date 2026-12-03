@@ -4,6 +4,7 @@
  * from outside the Brain.
  */
 import { type ApprovalQuestion, type CodeReview, type Holds, type Outcome, type Receipt, type Waiting, holds, markOf } from "../connectors";
+import type { ReminderGrant } from "../connectors/types";
 import type { Env } from "../env";
 import { type Target, isPrivateSession } from "../events";
 import type { Item } from "../model/openai";
@@ -11,6 +12,10 @@ import type { Said } from "./runner";
 import type { NoticeKey } from "./outbox";
 import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
+import { firingLive } from "./reminder-confirm";
+import { firingBasisOf } from "./basis";
+import { standingOfMark } from "./revisions";
+import { freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -98,6 +103,12 @@ export function subjectsOfEvent(event: InboxRow): string[] {
 /** Besides the shared store, the few things of the Brain's own that this part calls. */
 export interface RequestsHost {
   env: Env;
+  /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
+  settleHolders(): Promise<void>;
+  /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
+  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
+  /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
+  standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
   outside: Set<string>;
   wakeBy(at: number): Promise<void>;
@@ -146,7 +157,7 @@ export type Acting = {
   /** For a request carried on, or what follows a task: the repositories it was found to rest on, as found then (RFC #236). */
   anchors?: { repo: string; ref: number; marks: { subject: string; revision: number; holder: string }[] }[];
   /** Set where the run acts by what a timer was given to do in the person's name (RFC #228, see delegation.ts). */
-  delegated?: { timer: string; made: number; names: string[]; tools: string[]; /** The writes it may still make (RFC #243), by action. */ acts?: string[] };
+  delegated?: { timer: string; made: number; names: string[]; /** Item by item (RFC #257 §24.5); none: set before these were kept. */ grants?: ReminderGrant[]; legacy?: true; tools: string[]; /** The writes it may still make (RFC #243), by action. */ acts?: string[] };
 };
 
 /** The name a hand-over that waits is kept under: the tool that is called again to make it (see Prepared's "waiting"). */
@@ -165,6 +176,8 @@ export function handedOverTo(record: { tool: string; args: string }): string | u
 
 /** Notes of ways in that may be before nobody (see `Requests.#mayBeUnshown`): kept under this, each with when it is next looked at. */
 const UNSHOWN = "unshown:";
+/** What follows work, put off until a time, by name (see Requests.againAt). */
+const AGAIN = "again_at:";
 const UNSHOWN_AGAIN_MS = 30_000;
 const UNSHOWN_FOR_MS = 60 * 60_000;
 const unshownAt = (value: string): { next: number; until: number } => {
@@ -202,6 +215,8 @@ export class Requests implements Wakes {
       const ahead = looks.filter((at) => at > now);
       candidates.push(ahead.length === looks.length ? Math.min(...ahead) : Math.min(now + 60_000, ...ahead));
     }
+    // And what follows work put off until a time (see `againAt`).
+    for (const kept of this.#s.rows<{ value: string }>("SELECT value FROM meta WHERE key >= ? AND key < ?", AGAIN, `${AGAIN}\uffff`)) candidates.push(Math.max(now, (JSON.parse(kept.value) as { at: number }).at));
     // And soon, where going to someone directly is still to be written down (see `deadlines`).
     if (this.#unredirected(now).length > 0) candidates.push(now + 2_000);
     // And where whoever made a way in is still to be told that it is before nobody.
@@ -235,6 +250,22 @@ export class Requests implements Wakes {
     const ids = (JSON.parse(record.events) as { said: number[] }).said;
     const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
     return rows.length === ids.length && rows.every((each) => each.text !== null) ? rows : [];
+  }
+
+  /**
+   * A request that waits goes by its acting basis (RFC #257 §24.4, basis.ts), kept under its own id (the call that
+   * first acted): frozen now if it was not yet (its own messages: those the call said it rests on, else those it was
+   * made in; a second wait keeps the first), and held with the registry from now on.
+   */
+  #keepRequest(_run: RunRow, events: { said: number[]; recent: number[]; bound?: number[] }, id: string, made?: InboxRow[]): void {
+    const own = (events.bound ?? []).filter((each) => events.said.includes(each) || events.recent.includes(each));
+    const ids = own.length > 0 ? own : made ? made.map((each) => each.id) : events.said;
+    const rows = ids.length > 0 ? this.#s.rows<InboxRow>(`SELECT * FROM inbox WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`, ...ids) : [];
+    // (By the one id its basis is kept under: one carried on, or what follows work, never makes a basis of its own.)
+    const canonical = resolveBasis(this.#s, id);
+    sameBasis(this.#s, id, canonical);
+    freeze(this.#s, canonical, rows);
+    requireHeld(this.#s, canonical);
   }
 
   /** One request by its id, whatever has become of it. */
@@ -373,6 +404,7 @@ export class Requests implements Wakes {
       // The condition may already hold (the person used an earlier invitation a moment ago): ask.
       this.hint(now, `asked:${waiting.interaction}`);
     });
+    this.#keepRequest(run, acting.events, id, made);
     return { waiting: true, request: id, note: shows ? WAITING_NOTE : UNDER_WAY_NOTE };
   }
 
@@ -613,14 +645,24 @@ export class Requests implements Wakes {
    * on and how long, all stay; nothing is said to anyone. It is said to be ready at once, and is
    * taken up when its turn comes, after their words.
    */
-  putOff(id: string, by: string): void {
+  putOff(id: string, by: string, at?: number): void {
     const record = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND status = 'resuming'", id)[0];
     if (!record) return;
     // (Which run was carrying it on stays written on it, as when it is told to wait again: that
     // run is still this request's and nothing else until it ends, and can say and do nothing
     // more. The next to take it up writes itself there.)
-    this.#s.sql.exec("UPDATE continuations SET status = 'waiting', claimed_at = NULL, check_at = NULL WHERE id = ?", id);
-    this.hint(record, `put_off:${by}`);
+    // Put off until a given time (RFC #257 §4.3: what it rests on could not be confirmed just now): looked at again then,
+    // by its next check, not at once.
+    this.#s.sql.exec("UPDATE continuations SET status = 'waiting', claimed_at = NULL, check_at = ? WHERE id = ?", at ?? null, id);
+    if (at === undefined) this.hint(record, `put_off:${by}`);
+  }
+
+  /**
+   * What follows work, put off until `at` (RFC #257 §4.3): its task's result brought again then, not before. Kept once
+   * by its name; brought by the wake-up that comes for it.
+   */
+  againAt(name: string, event: Parameters<BrainStore["insertEvent"]>[0], at: number): void {
+    this.#s.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `${AGAIN}${name}`, JSON.stringify({ at, event }));
   }
 
   /** A reason to ask a waiting request's condition again. Never more than that. */
@@ -648,6 +690,15 @@ export class Requests implements Wakes {
    * deadline never stand in for each other, whichever comes first.
    */
   deadlines(now: number): void {
+    // What follows work, put off until now: brought again.
+    for (const kept of this.#s.rows<{ key: string; value: string }>("SELECT key, value FROM meta WHERE key >= ? AND key < ?", AGAIN, `${AGAIN}\uffff`)) {
+      const { at, event } = JSON.parse(kept.value) as { at: number; event: Parameters<BrainStore["insertEvent"]>[0] };
+      if (at > now) continue;
+      this.#s.transaction(() => {
+        this.#s.insertEvent(event);
+        this.#s.sql.exec("DELETE FROM meta WHERE key = ?", kept.key);
+      });
+    }
     // A way in certainly not shown where the person asked, whose going to them directly instead
     // was not written down when that was found out: done now, for requests still waiting in time.
     for (const waiting of this.#unredirected(now)) this.#redirect(waiting);
@@ -1102,6 +1153,8 @@ export class Requests implements Wakes {
     // (One that started reading by none of it, only writing (RFC #243): by what it writes by.)
     const writing = this.#s.meta(`delegated_reads:${runId}`) === "0";
     const by: Guard[] = timer && delegated ? [{ connector: BRAIN_GUARD, condition: `${writing ? "delegation_w" : "delegation"}|${timer}|${delegated.created_at}`, generation: 0 }] : [];
+    // (And the firing's own acting basis (RFC #257 §24.5): the items it went by, each still as granted.)
+    if (timer && delegated) by.push({ connector: BRAIN_GUARD, condition: `basis|firing:${runId}`, generation: 0 });
     // (A run that went by repositories taken as someone's (RFC #236): what it says goes out only while that stands.)
     if (this.#s.meta(`anchors:${runId}`) !== undefined) by.push({ connector: BRAIN_GUARD, condition: `anchors|anchors:${runId}`, generation: 0 });
     const guards: Guard[] = [...by, ...noted.flatMap((each) => (each.condition !== undefined && each.generation !== undefined ? [{ connector: each.connector, condition: each.condition, generation: each.generation, ...(each.until !== undefined ? { retired: true as const } : {}) }] : []))];
@@ -1117,13 +1170,54 @@ export class Requests implements Wakes {
   /** Why what was read under these may go no further, if so: asked of each condition's owner, now. Throws if one cannot be asked. */
   async over(guards: Guard[]): Promise<string | undefined> {
     if (guards.some((each) => each.retired)) return "it rested on an answer kept for follow-ups, which are retired";
+    // (Held to a reminder as a whole, with nothing of the items it went by: written before those were kept (RFC #257
+    // §24.5). Goes no further, at any attempt.)
+    if (guards.some((each) => each.connector === BRAIN_GUARD && each.condition.startsWith("delegation|")) && !guards.some((each) => each.connector === BRAIN_GUARD && each.condition.startsWith("basis|"))) return "it was held only to a reminder as a whole, before what that reminder reads was kept item by item";
     for (const each of guards) {
       // (The Brain's own: what a timer was given to do in someone's name, asked here, of what is kept.)
       if (each.connector === BRAIN_GUARD) {
         // (What was gone by, by repositories taken as someone's (RFC #236): every message it rests on, as taken.)
+        // (Work lent a person's own authorisation: every request it rests on, as frozen (RFC #257 §24.4). None kept any
+        // more under the key it names: not taken as standing.)
+        const lentOn = /^request\|(task_requests:.+)$/.exec(each.condition);
+        if (lentOn) {
+          const raw = this.#s.meta(lentOn[1]);
+          if (raw === undefined) return "what it was lent on, a person's request, is no longer kept";
+          const ids = JSON.parse(raw) as string[];
+          const held = await requestsHold(this.#s, ids, () => this.#b.settleHolders());
+          // (And as they stand on their platform now, asked afresh before what it came to goes out.)
+          const now = held === "yes" ? await this.#b.platformStands(ids) : held;
+          if (now === "later") throw new Error("whether the request it was lent on still stands could not be found out just now");
+          if (now === "no") return "the request it was lent on was taken back or changed";
+          // (An edit found just now is recorded: read again as it stands, with nothing waited on after.)
+          if ((await requestsHold(this.#s, ids, async () => undefined)) !== "yes") return "the request it was lent on was taken back or changed";
+          continue;
+        }
         const kept = /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition);
         if (kept) {
           if (!anchorsStand(this.#s, kept[1], "gone")) return "what it went by, a repository taken as someone's, no longer stands";
+          continue;
+        }
+        // (A reminder's firing's acting basis: every item it went by still as granted; and, where what it shows was read
+        // under the chat's link or with the setter's own, the setter still in the chat, the chat the organisation's own.)
+        // (Work a reminder handed over on no repository, from before plans were kept: still on none.)
+        const free = /^basis\|free:(.+)$/.exec(each.condition);
+        if (free) {
+          if (this.#s.rows("SELECT 1 FROM task_on WHERE task_id = ?", free[1]).length > 0) return "what it went by was work on a repository, with nothing it is to be held to kept";
+          continue;
+        }
+        const fired = /^basis\|((?:firing|task):.+)$/.exec(each.condition);
+        if (fired) {
+          // (A task's own plan, named and gone: not standing. A firing's with nothing gone by yet: nothing to hold.)
+          if (fired[1].startsWith("task:") && !firingBasisOf(this.#s, fired[1])) return "what it went by, the work's own plan, is no longer kept";
+          if (!firingLive(this.#s, fired[1])) return "what it went by, an item of a reminder, no longer stands as it was granted";
+          const basis = firingBasisOf(this.#s, fired[1]);
+          const d = basis ? delegationOf(this.#s, basis.timer) : undefined;
+          if (basis && d && this.#s.scope().kind === "chat" && basis.items.some((item) => item.kind !== "anonymous")) {
+            const there = await this.#b.standsFor(d.connector, d.origin, d.person);
+            if (there === "unknown") throw new Error("whether whoever set the reminder is still in this chat could not be found out just now");
+            if (there !== "yes") return "whoever set the reminder is no longer in this chat, or it is no longer the organisation's own";
+          }
           continue;
         }
         const writes = /^delegation_w\|(.+)\|(\d+)$/.exec(each.condition);

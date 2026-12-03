@@ -17,12 +17,14 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { collectAnchors, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { stillShowable } from "../connectors/github-read";
+import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
+import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -31,7 +33,7 @@ import { BrainStore, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
 import { Reminders } from "./reminders";
-import { Revisions } from "./revisions";
+import { Revisions, standingOfMark } from "./revisions";
 import { quotes } from "./approval";
 import { Tasks } from "./tasks";
 import { Marks } from "./marks";
@@ -41,6 +43,7 @@ import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
+import { basisHolds, basisHoldsNow, basisOf, collectBases, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -57,6 +60,10 @@ const RETAIN_AUDIT_MS = 365 * 86_400_000;
 const RETAIN_ITEMS_PER_SESSION = 200;
 
 
+
+
+/** What follows work let go to be sent under an executor's attempt, not confirmed claimed yet: by its request (see BrainAgent.settleSending). */
+const SEND_ATTEMPT = "send_attempt:";
 
 
 export class BrainAgent extends DurableObject<Env> {
@@ -114,11 +121,17 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
       aside,
       direct,
       lapsed: (sessionKey, timer) => {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
+      unbound: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayOnScope(this.#store, this.#outbox, session, timer, "timerNoScope");
       },
       workerNamed,
       workers,
@@ -188,6 +201,12 @@ export class BrainAgent extends DurableObject<Env> {
       },
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
+      settleSending: (request) => this.settleSending(request),
+      noticeShowable: async (id) => {
+        const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
+        return pending ? this.#noticeShowable(pending) : false;
+      },
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
       mayUse: (runId, name) => this.#runner.mayUse(runId, name),
@@ -223,6 +242,10 @@ export class BrainAgent extends DurableObject<Env> {
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
+      noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
+      confirmGate: (idem) => this.#confirmGate(idem),
+      noticeRedacted: (idem) => confirmRedact(this.#store, idem),
+      noticeEnded: (idem, how) => confirmUndeliverable(this.#store, idem, how),
       watchFailed: (row, how) => this.#watch.failed(row, how),
       // Built after this part: read when it is used.
       get requests() {
@@ -230,6 +253,9 @@ export class BrainAgent extends DurableObject<Env> {
       },
     });
     this.#requests = new Requests(this.#store, {
+      settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids) => this.#platformStands(ids),
+      standsFor: async (connector, origin, person) => (connector === "feishu" && origin.app_id && origin.tenant_key ? standsInChat(this.env, origin.app_id, this.#store.scope().id, person, origin.tenant_key) : "unknown"),
       // Read each time, as everywhere else in this class: not the value at construction.
       get env() {
         return brain.env;
@@ -253,7 +279,7 @@ export class BrainAgent extends DurableObject<Env> {
         if (record.tool !== HAND_OVER) return undefined;
         const session = this.#store.rows<{ session_key: string }>("SELECT session_key FROM sessions WHERE id = ?", record.session_id)[0];
         if (!session) return undefined;
-        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] };
+        const actor = { person: acting.person, connector: acting.connector, origin: acting.origin, ...(acting.shared ? { shared: true as const } : {}), said: acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])), recent: [], pointed: this.#tools.pointedOf(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: acting.anchors ?? [] , basis: record.id, ...(Object.keys(pinsOf(this.#store, record.id)).length ? { pins: pinsOf(this.#store, record.id) } : {}) };
         const prepared = await this.#tasks.prepareAgain(session.session_key, { key: record.id, args: JSON.parse(record.args) as Record<string, unknown> }, actor);
         if (prepared === undefined || prepared instanceof Error) return undefined;
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
@@ -559,6 +585,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#runner.owed(Date.now());
       this.#timers.fire(Date.now());
       this.#requests.deadlines(Date.now());
+      this.#reminderStrands(Date.now());
       this.#housekeeping(Date.now());
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
@@ -611,6 +638,9 @@ export class BrainAgent extends DurableObject<Env> {
     }
     // What is still owed for a run that was ended without its record being read is seen to again before long.
     if (this.#runner.owes()) candidates.push(now + 30_000);
+    // (A reminder that fired once, with an item whose notice never got there: looked at again in a while.)
+    const strands = strandedWake(this.#store, now);
+    if (strands !== null) candidates.push(strands);
     // Housekeeping is work too: a scope that has gone quiet still has old records to remove.
     const housekeeping = Number(this.#store.meta("housekeeping_at") ?? 0);
     if (housekeeping > 0 && this.#store.rows("SELECT 1 FROM inbox LIMIT 1").length > 0) candidates.push(housekeeping);
@@ -763,6 +793,49 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Called by a connector when something changed for one of its subjects: see Requests.conditionReported. */
   /**
+   * Whether the messages a request that waited rests on stand on their platform now, asked of each one's connector
+   * (RFC #257 §24.4): an edit the platform sends no event for, or a recall not heard of, is found here and recorded, so
+   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot say is
+   * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
+   */
+  // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
+  readonly #platformSeen = new Map<string, number>();
+
+  async #platformStands(ids: string[], cacheMs = 0): Promise<"yes" | "no" | "later"> {
+    const subjects = new Set<string>();
+    for (const id of ids) {
+      const basis = basisOf(this.#store, resolveBasis(this.#store, id));
+      if (!basis.held) continue;
+      for (const mark of basis.marks ?? []) subjects.add(mark.subject);
+    }
+    let later = false;
+    for (const subject of subjects) {
+      const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
+      if (!named) continue;
+      if (cacheMs > 0 && Date.now() - (this.#platformSeen.get(subject) ?? 0) < cacheMs) continue;
+      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.
+      // None to ask through: the connector is asked with nothing, and one that can say answers that it cannot now.)
+      const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row?.data ?? "{}") as Record<string, unknown> }, subject);
+      if (now === "unsupported") continue;
+      if (now === "unknown") {
+        later = true;
+        continue;
+      }
+      if (now === "gone") {
+        this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        return "no";
+      }
+      if (now.edited) {
+        this.#revisions.revise(subject, Math.max(1, now.revision), false, `edited:${now.revision}`);
+        return "no";
+      }
+      this.#platformSeen.set(subject, Date.now());
+    }
+    return later ? "later" : "yes";
+  }
+
+  /**
    * Asked by whatever is about to do something in a person's name for a call made here, at the
    * last moment before it does. "withdrawn": what was to follow a task has been taken back, or the
    * request it waited as has ended; it is not to be done. "held": the person has said something
@@ -772,18 +845,167 @@ export class BrainAgent extends DurableObject<Env> {
    * so that the sending and the taking back are decided by one record, here. A call nothing is
    * kept of was made in the run of the person's own message, and goes.
    */
-  async aboutToSend(call: string): Promise<"go" | "held" | "withdrawn"> {
+  async aboutToSend(call: string, attempt?: { attempt: string; grant: string }): Promise<"go" | "held" | "withdrawn"> {
+    // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
+    // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
+    // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)
+    // (Every wait first: settling with the registry, asking it of recalls, settling what a request kept from before went
+    // by. Then, with nothing waited on between, everything read as it stands now and gone by in one step: an edit or a
+    // recall that came during a wait is seen.)
+    const basisId = resolveBasis(this.#store, call);
+    const anchorsOf = () =>
+      call.startsWith("then:")
+        ? this.#store.rows<{ events: string }>("SELECT events FROM task_then WHERE request = ?", call.slice("then:".length)).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? [])
+        : this.#store.rows<{ events: string }>("SELECT events FROM continuations WHERE id = ?", call).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? []);
+    const asked = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+    await keptAnchorsHold(this.#store, anchorsOf(), () => this.#holdersOwed());
+    // (A request that waited: its messages as they stand on their platform now; an edit found there is recorded, and
+    // read below with everything else. Not to be asked just now: put off.)
+    const platform = await this.#platformStands([basisId]);
+    if (platform === "later") return "held";
+    // — From here on nothing is waited on. —
+    const now = basisHoldsNow(this.#store, basisId);
+    const holds = asked === "no" || now === "no" ? "no" : asked === "none" || now === "none" ? "none" : asked === "later" || now === "later" ? "later" : "yes";
     const kept = this.#store.rows<{ person: string | null; status: string; session_key: string }>("SELECT c.person, c.status, s.session_key FROM continuations c JOIN sessions s ON s.id = c.session_id WHERE c.id = ?", call)[0];
     if (kept && kept.status !== "resuming") return "withdrawn";
+    if (holds === "no") return "withdrawn";
+    if (holds === "later") return "held";
+    // (Never frozen: a kept request or what follows work from before bases were kept is not gone on with; a call of a
+    // run with none is one that never acted in a person's name through the identity rule, and is left as it was.)
+    if (holds === "none" && (kept || call.startsWith("then:"))) return "withdrawn";
+    // (And what a request kept from before went by, carried with it: as kept with the request, or with what follows work.)
+    const anchorsNow = keptAnchorsNow(this.#store, anchorsOf());
+    if (anchorsNow === "no") return "withdrawn";
+    if (anchorsNow === "later") return "held";
     if (kept?.person && unheard(this.#store, kept.session_key, kept.person)) return "held";
     if (!call.startsWith("then:")) return "go";
     const request = call.slice("then:".length);
     const of = this.#store.rows<{ session_key: string; requested_by: string | null; withdrawn: number }>("SELECT t.session_key, t.requested_by, n.withdrawn FROM task_then n JOIN tasks t ON t.id = n.task_id WHERE n.request = ?", request);
     if (of.length === 0 || of.some((each) => each.withdrawn !== 0)) return "withdrawn";
     if (of.some((each) => each.requested_by !== null && unheard(this.#store, each.session_key, each.requested_by))) return "held";
-    // (No waiting between the looking and this: one step.)
-    this.#store.sql.exec("UPDATE request_acts SET sending = 1 WHERE request = ?", request);
+    // (No waiting between the looking and this: one step.) Under an executor's attempt, provisionally: until the executor
+    // says that attempt was claimed, whoever reads this asks it (see settleSending); it alone knows.
+    this.#store.transaction(() => {
+      this.#store.sql.exec("UPDATE request_acts SET sending = 1 WHERE request = ?", request);
+      if (attempt) this.#store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `${SEND_ATTEMPT}${request}`, JSON.stringify(attempt));
+    });
     return "go";
+  }
+
+  /** See reminder-confirm.ts stranded: asked again, or ended and said so, without details. */
+  #reminderStrands(now: number): void {
+    const { asks, ends } = strandedOf(this.#store, now);
+    for (const last of asks) {
+      const note = this.#store.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", last.timer)[0]?.note ?? "";
+      this.#store.transaction(() => {
+        const again = askConfirm(this.#store, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing });
+        const why = (last as { perhaps_arrived?: boolean }).perhaps_arrived ? "it could not be verified that its earlier notice got there" : "its earlier notice did not get there";
+        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, why), undefined, last.place ? { target: last.place } : undefined);
+      });
+    }
+    for (const end of ends) {
+      this.#store.transaction(() => {
+        if (this.#store.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", end.timer)[0]?.status !== "done") return;
+        this.#store.sql.exec("UPDATE timers SET status = 'cancelled' WHERE id = ?", end.timer);
+        confirmCalledOff(this.#store, end.timer);
+        this.#outbox.notify(`reminder_not_run:${end.timer}`, end.session_id, null, this.#outbox.notice(end.unverified ? "reminderNotVerified" : "reminderNotRun", end.session_id), undefined, end.place ? { target: end.place } : undefined);
+      });
+    }
+  }
+
+  /** See OutboxHost.confirmGate. */
+  async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
+    // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
+    const standing = (): ReturnType<typeof confirmPending> | undefined => {
+      const pending = confirmPending(this.#store, idem);
+      if (!pending) return undefined;
+      const d = delegationOf(this.#store, pending.timer);
+      if (!d || d.created_at !== pending.made || delegationStands(this.#store, pending.timer, pending.made) !== "live") return undefined;
+      return pending;
+    };
+    const pending = standing();
+    if (!pending) return "void";
+    // (Only the line without details, still to be delivered: tried again as that, and nothing more.)
+    if (pending.state === "redacted") return "plain";
+    if (pending.state !== "asked") return "void";
+    // (Waited too long to be delivered: given up, and asked again at the next firing.)
+    if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
+    const show = await this.#noticeShowable(pending);
+    // (As it stands after those waits: called off, answered or given up meanwhile, it does not go.)
+    const after = standing();
+    if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
+    if (show && after.state === "asked") return "send";
+    return "plain";
+  }
+
+  /**
+   * The one guard on showing a notice's details (the repository by name and number, the account), wherever they would be
+   * shown: in the notice itself, or to the model choosing between notices (RFC #257 §4.5, §24.5.4). Where it was set
+   * (with a place kept); who would see it (a person's own chat with the agent is theirs alone; a chat, of the
+   * organisation's own with them still in it, now); and what it shows (the item still read as it was shown). Anything not
+   * to be found out: not shown.
+   */
+  async #noticeShowable(pending: NonNullable<ReturnType<typeof confirmPending>>): Promise<boolean> {
+    const d = delegationOf(this.#store, pending.timer);
+    if (!d || !d.place || !pending.place) return false;
+    const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
+    if (now !== "yes") return false;
+    return (await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const)) === "yes";
+  }
+
+  /**
+   * The executor said "go" was not followed by a send (RFC #257 §4.3): its claim was declined (ended, taken back or
+   * claimed meanwhile, or its giving changed). What follows work is given back as not being sent, so that it stands as
+   * the executor's record does: still to be taken back, or ended by what that call comes to.
+   */
+  sendDeclined(call: string, attempt: string): void {
+    if (!call.startsWith("then:")) return;
+    const request = call.slice("then:".length);
+    // (Only the attempt it was given for: a later one's go is its own.)
+    if (this.#provisional(request)?.attempt !== attempt) return;
+    this.#store.transaction(() => {
+      this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
+      this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+    });
+  }
+
+  /** The executor claimed the attempt this "go" was given for: its being sent is final now (never given back). */
+  sendClaimed(call: string, attempt: string): void {
+    if (!call.startsWith("then:")) return;
+    const request = call.slice("then:".length);
+    if (this.#provisional(request)?.attempt === attempt) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+  }
+
+  #provisional(request: string): { attempt: string; grant: string } | undefined {
+    const kept = this.#store.meta(`${SEND_ATTEMPT}${request}`);
+    return kept ? (JSON.parse(kept) as { attempt: string; grant: string }) : undefined;
+  }
+
+  /**
+   * Where what follows work was let go to be sent only provisionally (its executor's word of the claim not come back):
+   * the executor is asked about that attempt, and that is final either way. Claimed there: sent, or may have been; it
+   * stays let go. Not: given up there for good (it can never be claimed after), and here it is not being sent. "unknown":
+   * the executor could not be asked just now; nothing is changed.
+   */
+  async settleSending(request: string): Promise<"settled" | "unknown"> {
+    // Decided only by a final answer about the attempt that is current: one replaced while it was asked about (a new
+    // "go" given meanwhile) is asked about again, a few times; still changing, not known just now.
+    for (let tries = 0; tries < 3; tries++) {
+      const kept = this.#provisional(request);
+      if (!kept) return "settled";
+      const answer = await this.env.GITHUB_GRANTS.getByName(kept.grant).attempt(kept.attempt).catch(() => "unknown" as const);
+      if (answer === "unknown") return "unknown";
+      const now = this.#provisional(request);
+      // (Settled meanwhile by the executor's own word: as it stands.)
+      if (!now) return "settled";
+      if (now.attempt !== kept.attempt) continue;
+      this.#store.transaction(() => {
+        if (answer === "given_up") this.#store.sql.exec("UPDATE request_acts SET sending = 0 WHERE request = ? AND result IS NULL", request);
+        this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${SEND_ATTEMPT}${request}`);
+      });
+      return "settled";
+    }
+    return "unknown";
   }
 
   /**
@@ -831,12 +1053,21 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Where this conversation stands on the messages its timers were made from, told to the registry until it has it (see syncHolders). */
   async #holdersOwed(): Promise<void> {
+    // (Bases of requests that have ended let go first, in one step with their holds: what is settled next lets them go.)
+    try {
+      collectBases(this.#store);
+    } catch {
+      // (Let go of next time.)
+    }
     await syncHolders(this.#store, this.#store.scopeName(), registry(this.env), (subject) => this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "")).catch(() => undefined);
   }
 
   /** Whether the delegation a piece of work was handed over by still stands (RFC #228; see Tasks.delegationLive). */
-  async delegationLive(taskId: string, expected?: { timer: string; made: number }): Promise<boolean> {
-    return this.#tasks.delegationLive(taskId, expected);
+  async delegationLive(taskId: string, expected?: { timer: string; made: number }, write = false): Promise<boolean> {
+    // (Where what was lent is used: the requests it rests on, as they stand on their platform too; a short-lived answer
+    // will do here, and anything not known withholds it.)
+    // (A token to write is lent only on a fresh asking: no answer kept from before goes for it.)
+    return (await this.#tasks.requestsHoldNow(taskId, { expected, cacheMs: write ? 0 : 45_000 }).catch(() => "later" as const)) === "yes";
   }
 
   /** What is to be said here of this chat's watches' state, by the system, as it may be said when it is sent (see Watch.state). */

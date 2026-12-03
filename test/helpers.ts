@@ -54,8 +54,6 @@ export const call = (name: string, args: Record<string, unknown>, id = `call_${+
   status: "completed",
 });
 export const say = (text: string): Output => ({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
-/** What the judgement made apart answers (RFC #236): whether the person means to read, which of their candidates, how sure. */
-export const judges = (read: "read" | "no" | "unsure", candidate: string | null, confident = true): Output[] => [say(JSON.stringify({ read, candidate, confident }))];
 
 let eventCounter = 0;
 export function message(text: string, overrides: Partial<InboundEvent> & { user?: string } = {}): InboundEvent {

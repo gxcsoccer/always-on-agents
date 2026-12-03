@@ -1056,7 +1056,8 @@ describe("an update in a private repository counts only from when the chat's lin
     return { chat, made, between, T };
   }
 
-  it("in judging: one from before T is not even judged; one from after T is", async () => {
+  // (Slow by nature: many model turns and stubbed services in one test. On CI's shared runners it took 2.7–7s against the 5s default, while every file ran ~1.4x slower than on main's run; this test gets room, the default stays.)
+  it("in judging: one from before T is not even judged; one from after T is", { timeout: 20_000 }, async () => {
     const { chat, made, between } = await linkedAnew();
     await signed("issue_comment", comment(made, between));
     await settle(chat);

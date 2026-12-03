@@ -339,6 +339,26 @@ describe("tasks, by themselves", () => {
       });
     });
 
+    it("keeps a start whose answer was lost as not confirmed, with its place, where what it rests on cannot be gone by for the asking again (RFC #257 §24.4)", async () => {
+      await within(async ({ tasks, store, kept, slots, worker }) => {
+        let calls = 0;
+        worker.start = async (args: { id: string }) => {
+          // (Asked once, its answer lost; meanwhile the request it was lent on no longer stands.)
+          if (++calls === 1) {
+            store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `task_requests:${args.id}`, JSON.stringify(["gone-request"]));
+            throw new Error("connection reset");
+          }
+          return { phase: "running" };
+        };
+        const said = (await tasks.dispatch(RUN, SESSION_KEY, "call_1", "sandbox", "t", "b", { repository: null })) as { task_id: string; status: string };
+        expect(said.status).toBe("unconfirmed");
+        expect(kept(said.task_id).status).toBe("unconfirmed");
+        // Not asked again, and its place kept: whether it began is found out, not guessed.
+        expect(calls).toBe(1);
+        expect(slots.released).toEqual([]);
+      });
+    });
+
     it("keeps a task whose start was not answered as not confirmed, with its place, and says the same to the call made again", async () => {
       await within(async ({ tasks, store, kept, slots, worker, woken }) => {
         worker.start = lost;

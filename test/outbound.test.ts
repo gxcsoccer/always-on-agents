@@ -621,7 +621,7 @@ describe("GitHub's API over the proxy", () => {
     expect(await both.text()).toContain("search issues and pull requests separately");
     expect(forwarded.length).toBe(before);
     expect(await recorded("noteGithubRead")).toEqual([expect.objectContaining({ status: 400, rejected: true })]);
-    // Coarse: one plain kind and nothing that could mean another (Codex's examples, and a quoted value).
+    // Coarse: one plain kind and nothing that could mean another (the review's examples, and a quoted value).
     for (const q of ['dup type:"Issue report" repo:acme/demo', "dup is:issue OR is:pull-request repo:acme/demo", "dup is:issue NOT bug repo:acme/demo", "dup -is:pr repo:acme/demo", "dup is:issue type:pr repo:acme/demo"]) {
       const refused = await send(`https://api.github.com/search/issues?${new URLSearchParams({ q })}`);
       expect([q, refused.status]).toEqual([q, 400]);
