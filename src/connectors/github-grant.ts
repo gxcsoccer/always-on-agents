@@ -327,6 +327,19 @@ export type Edit = { verb: "add" | "remove"; items: string[]; before?: string[];
 /** One name of a taking back: not sent yet; claimed and being sent; done (and seen so); left, with why; to be tried again; sent and not known. */
 export type UndoStep = { state: "planned" | "sending" | "done" | "kept" | "retry" | "unknown"; why?: string; sent_at?: number; /** The event GitHub records it by, where it was linked to it: claimed by it, never by another op. */ event?: number };
 
+/** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
+export type ReadAnswer = { status: number; body: unknown; limited?: true };
+
+/** Whether GitHub is holding a request off, by its own headers: a 429, or a 403 that says so (nothing left, or when to come back). The one classifier of both read paths. */
+export function heldOff(response: Response): boolean {
+  return response.status === 429 || (response.status === 403 && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+}
+
+/** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
+export async function readAnswer(response: Response): Promise<ReadAnswer> {
+  return { status: response.status, body: await response.json().catch(() => null), ...(heldOff(response) ? { limited: true as const } : {}) };
+}
+
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
 async function limited(response: Response): Promise<number | undefined> {
   if (response.status !== 403 && response.status !== 429) return undefined;
@@ -1642,12 +1655,13 @@ export class GithubGrant extends DurableObject<Env> {
           await step(name, { state: "kept", why: reached ? "unattributed" : "changed_since" });
           continue;
         }
-        // Nothing then: so now is someone's later doing; not so, and past the time it could land, it never took.
+        // No event seen in that time. GitHub's events can come a little after the change: until LAND_MS is past it is not
+        // settled (looked at again). Past it, so now with no evidence of whose doing is "not known"; not so, it never took.
+        if (Date.now() < (now.sent_at ?? 0) + LAND_MS) continue;
         if (reached) {
-          await step(name, { state: "kept", why: "already_so" });
+          await step(name, { state: "kept", why: "unattributed" });
           continue;
         }
-        if (Date.now() < (now.sent_at ?? 0) + LAND_MS) continue;
         // It never took (a whole reading, past the time it could land, no event of it): its own event is still to be the last one.
       }
       const may = revertibleOne(kind, edit.verb, name, own, read, members);
@@ -2402,12 +2416,12 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked): Promise<{ answers: { status: number; body: unknown }[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async read(repo: string, repoId: number, asked: ReadAsked): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const sees = await this.sees(repo, repoId);
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
-    const answers: { status: number; body: unknown }[] = [];
+    const answers: ReadAnswer[] = [];
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;
       try {
@@ -2416,7 +2430,7 @@ export class GithubGrant extends DurableObject<Env> {
         return "unreachable";
       }
       if (answer.status === 401) return await this.#refused(held.version), "unauthorised";
-      answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
+      answers.push(await readAnswer(answer));
     }
     // Read under the giving it was asked under: one taken away or replaced meanwhile, and nothing of it is given back.
     const stored = await this.#load();
@@ -2611,13 +2625,17 @@ export type SetOutcome = "done" | "done_unattributed" | "partial" | "unchanged" 
 const outcomeOf = (op: Op): SetOutcome => {
   if (op.log === "planned") return "abandoned";
   if (op.log === "refused" || op.log === "presumed_unwritten") return "not_done";
-  if (op.edit?.nothing) return "unchanged";
+  // Nothing sent: already so, or none of it could be (an account that cannot be assigned there): not the same.
+  if (op.edit?.nothing === "already") return "unchanged";
+  if (op.edit?.nothing === "none_left") return "not_done";
   if (op.log === "maybe_sent" || op.log === "unconfirmed") return "not_known";
   const states = Object.values(op.edit?.attributed ?? {});
   if (states.length === 0) return "not_known";
   const done = states.filter((each) => each.as === "ours" || each.as === "account_acted" || each.as === "so_now");
   if (done.length === 0) return states.every((each) => each.as === "not_there") ? "not_done" : "not_known";
-  if (done.length < states.length) return "partial";
+  // (What was asked and left out as impossible, not as already so, makes it partial too.)
+  const impossible = (op.edit?.skipped ?? []).some((each) => each.why !== "already");
+  if (done.length < states.length || impossible) return "partial";
   return done.every((each) => each.as === "ours") ? "done" : "done_unattributed";
 };
 

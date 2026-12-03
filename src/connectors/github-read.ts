@@ -19,7 +19,7 @@ import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { searchOf } from "./github-search";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
-import { type GithubGrant, grantName, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
+import { type GithubGrant, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
 
 const API = "https://api.github.com";
@@ -164,9 +164,8 @@ async function readWith(token: string | undefined, paths: string[], audit?: Pick
   for (const path of paths) {
     try {
       const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain", ...(audit?.credential ? { credential: audit.credential } : {}), ...(audit?.context ? { context: audit.context } : {}) });
-      // (Whether GitHub is holding it off, by its own headers: a 403 or 429 that says so is a limit, not a refusal.)
-      const limited = answer.status === 429 || ((answer.status === 403 || answer.status === 429) && (answer.headers.get("x-ratelimit-remaining") === "0" || answer.headers.has("retry-after")));
-      answers.push({ status: answer.status, body: await answer.json().catch(() => null), ...(limited ? { limited: true } : {}) });
+      // (Whether GitHub is holding it off, by its own headers: the one classifier both read paths share.)
+      answers.push(await readAnswer(answer));
     } catch {
       return "unreachable";
     }

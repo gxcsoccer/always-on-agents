@@ -84,6 +84,10 @@ const world = {
   interleave: undefined as undefined | { by: number; event: string; item: string },
   /** Called before each change of labels or assignees is applied: may answer it instead (a 503, say), or change things first. */
   editHook: undefined as undefined | ((method: string, path: string) => Response | undefined),
+  /** Answers a GET of api.github.com before anything else, where a test says. */
+  readHook: undefined as undefined | ((path: string) => Response | undefined),
+  /** Issue events not listed yet (GitHub's lag), where a test says. */
+  eventsLag: false,
   /** Issues nobody may comment on. */
   locked: new Set<string>(),
   /** How GitHub answers when asked about an issue, where not as usual: by status. */
@@ -210,6 +214,8 @@ function installWorld() {
   world.issueEvents.clear();
   world.interleave = undefined;
   world.editHook = undefined;
+  world.readHook = undefined;
+  world.eventsLag = false;
   world.locked.clear();
   world.looked.clear();
   world.dropAnswers = 0;
@@ -274,6 +280,8 @@ function installWorld() {
     if (url.host === "model.test") return modelFetch(input, init);
     // A repository asked for by its number, as GitHub answers it: the one of that number, whatever it is called.
     const byNumber = url.host === "api.github.com" ? /^\/repositories\/(\d+)(\/.*)?$/.exec(url.pathname) : null;
+    const hooked = url.host === "api.github.com" && (init?.method ?? "GET") === "GET" ? world.readHook?.(url.pathname) : undefined;
+    if (hooked) return hooked;
     if (byNumber) {
       const named = [...world.repos.values()].find((each) => each.id === Number(byNumber[1]));
       if (!named) return Response.json({ message: "Not Found" }, { status: 404 });
@@ -466,7 +474,7 @@ function installWorld() {
     }
     // Labels and assignees of one issue.
     const issueEventsOf = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(url.pathname);
-    if (issueEventsOf && !world.rpulls.has(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`)) return Response.json(world.issueEvents.get(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`) ?? []);
+    if (issueEventsOf && !world.rpulls.has(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`)) return Response.json(world.eventsLag ? [] : (world.issueEvents.get(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`) ?? []));
     const edits = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/(labels|assignees)(?:\/([^/]+))?$/.exec(url.pathname);
     if (edits && init?.method && init.method !== "GET") {
       const key = `${edits[1].toLowerCase()}#${edits[2]}`;
@@ -6595,6 +6603,18 @@ describe("CI reads through github_read", () => {
     expect(await githubRead.run({ ...ctx, callId: "ci-reconnect" }, args)).toMatchObject({ waiting: { on: "authorisation" } });
   });
 
+  it("says a read with the person's own authorisation that GitHub holds off is for later, by the same classifier as the others", async () => {
+    const ann = someone();
+    world.repos.get(PRIVATE)!.members = [ann.account];
+    await authorised(ann);
+    world.readHook = (path) => (path === `/repos/${PRIVATE}/dependabot/alerts` ? new Response("", { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "0" } }) : path === `/repos/${PRIVATE}/secret-scanning/alerts` ? Response.json({ message: "Resource not accessible" }, { status: 403 }) : undefined);
+    const held = (await githubApi.run(context(ann) as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/dependabot/alerts` })) as any;
+    expect(held.error).toContain("little while");
+    expect(held.error).not.toContain("will not change");
+    const refused = (await githubApi.run({ ...context(ann), callId: "refused" } as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/secret-scanning/alerts` })) as any;
+    expect(refused.error).toContain("will not change");
+  });
+
   it.each([undefined, "/pulls/5", "/commits/" + sha + "/check-runs", "/actions/runs/7", "/actions/jobs/8", "recheck"])("checks the personal grant throughout CI reads, refusal at %s", async (refusedAt) => {
     const ann = someone();
     world.repos.get(PRIVATE)!.members = [ann.account];
@@ -10191,7 +10211,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     });
     const again = (await undo(ann, result.undo.url, "again")) as any;
     expect(again.undone).toBeUndefined();
-    expect(JSON.stringify(again)).toContain("not by this");
+    expect(JSON.stringify(again)).toContain("whose doing that was is not known");
   });
 
   it("names a label once, as GitHub matches it, whatever spellings were given", async () => {
@@ -10263,6 +10283,35 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const again = (await undo(ann, result.undo.url, "again")) as any;
     expect(again).toMatchObject({ undone: true });
     expect(JSON.stringify(again)).not.toContain("someone else");
+  });
+
+  it("keeps in a receipt what was asked and could not be done: one assignee who cannot be assigned there", async () => {
+    const { ann, call } = await person();
+    world.assignable.add(`${PUBLIC}:bob`);
+    const first = (await call("two-assign", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["bob", "dave"] } })) as any;
+    expect(first).toMatchObject({ added: ["bob"], note: expect.stringContaining("dave (cannot be assigned there)") });
+    const none = (await call("none-assign", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["erin"] } })) as any;
+    expect(none.note).toContain("cannot be assigned");
+    for (const each of ["two-assign", "none-assign"]) await evictNow(ann, each);
+    reported(PUBLIC, 8, "x");
+    await call("make-room-2", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/8/labels`, body: { labels: ["q"] } });
+    await call("make-room-3", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/8/labels`, body: { labels: ["r"] } });
+    expect(((await call("two-assign", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["bob", "dave"] } })) as any).note).toContain("in part");
+    expect(((await call("none-assign", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["erin"] } })) as any).note).toContain("was not made");
+  });
+
+  it("a taking back whose answer was lost before GitHub listed its event is looked at again, not settled as someone else's", async () => {
+    const { ann, call } = await person();
+    const result = (await call("lag", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editAnswer = "lost";
+    await undo(ann, result.undo.url);
+    world.editAnswer = undefined;
+    world.eventsLag = true;
+    const early = (await undo(ann, result.undo.url, "early")) as any;
+    expect(JSON.stringify(early)).not.toContain("someone else");
+    expect(early.undone).toBeUndefined();
+    world.eventsLag = false;
+    expect(await undo(ann, result.undo.url, "later")).toMatchObject({ undone: true });
   });
 
   it("makes a comment by the same path as github_comment", async () => {
