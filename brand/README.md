@@ -9,9 +9,9 @@
 | `spec/` | 构形、安全距离、误用、功能图标规范、配色 CSS |
 | `applications/` | 下载页、首次启动、飞书卡片、社交分享样稿 |
 | `directions/` | 探索时的三个方向（双竖 a、地平灯、接班），留作记录 |
-| `avatars-blob/` | Agent 的内置头像：六个颗粒渐变 Blob 角色（折一、半拍、空格、慢波、浮浮、偏偏）。`png/` 是透明底 512 × 512，产品里无边框用；`channel/` 是不透明底 512 × 512，上传给飞书、GitHub 等渠道；`avatars.json` 是产品用的清单（只有身份、外观和图片路径），`character-notes.json` 是创作时的人设草稿，只作档案、产品不读，`generation.txt` 是生成提示词。头像不带性格（hosted-agents D35）；新 agent 默认慢波。由 Codex 制作（2026-12-01） |
+| `avatars-blob/` | Agent 的内置头像：六个颗粒渐变 Blob 角色（折一、半拍、空格、慢波、浮浮、偏偏）。`png/` 是透明底 512 × 512，产品里无边框用；`channel/` 是不透明底 512 × 512，上传给飞书、GitHub 等渠道；`avatars.json` 是产品用的清单（只有身份、外观和图片路径），`character-notes.json` 是创作时的人设草稿，只作档案、产品不读，`generation.txt` 是生成提示词。头像不带性格（hosted-agents D35）；新 agent 默认慢波。2026-12-01 制作 |
 
-由 Codex 设计（2026-11-30），用户选定「接班」。
+（2026-11-30 设计），用户选定「接班」。
 
 **注意：**
 - 正式对外使用前要做商标近似检索，目前还没做。

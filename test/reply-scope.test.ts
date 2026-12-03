@@ -148,7 +148,7 @@ describe("the connector's word that a message mentioned the agent, with the send
   });
 });
 
-describe("after Codex's review of #199", () => {
+describe("after the review of #199", () => {
   /** The isolated call, as the model answers it, with something done just before it answers. */
   function meanwhile(during: () => Promise<unknown>) {
     const real = globalThis.fetch;
@@ -208,7 +208,7 @@ describe("after Codex's review of #199", () => {
   });
 });
 
-describe("after Codex's review of #199, in the connector", () => {
+describe("after the review of #199, in the connector", () => {
   const APP: FeishuApp = { app_id: "cli_marks2", tenant: "acme", app_secret: "s", encrypt_key: "k", verification_token: "v", bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "webhook", oauth_v2: 0, oauth_offline: 0 };
   const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot", tenant_key: "t" };
   const carol = { key: "@_user_2", id: { open_id: "ou_carol" }, name: "Carol", mentioned_type: "user", tenant_key: "t" };
@@ -230,7 +230,7 @@ describe("after Codex's review of #199, in the connector", () => {
   });
 });
 
-describe("after Codex's second review of #199: the decision on record is what every answer comes from", () => {
+describe("after the second review of #199: the decision on record is what every answer comes from", () => {
   const audits = (stub: any) => rows(stub, "SELECT action FROM audit WHERE action = 'reply_scope.changed'");
   const receipts = async (stub: any) => (await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'reply-scope:%'")).map((each: any) => String(each.text));
 
@@ -279,7 +279,7 @@ describe("after Codex's second review of #199: the decision on record is what ev
   });
 });
 
-describe("after Codex's third review of #199", () => {
+describe("after the third review of #199", () => {
   const audits = (stub: any) => rows(stub, "SELECT action FROM audit WHERE action = 'reply_scope.changed'");
   const receipts = async (stub: any) => (await rows(stub, "SELECT text FROM outbox WHERE idem LIKE 'reply-scope:%'")).map((each: any) => String(each.text));
 
