@@ -53,6 +53,8 @@ export interface RunToolsHost {
   readonly env: Env;
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
   settleHolders(): Promise<void>;
+  /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
+  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
   /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
   settleSending(request: string): Promise<"settled" | "unknown">;
   /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's noticeShowable). */
@@ -726,6 +728,12 @@ export class RunTools {
       // (For a write in the person's name, a basis not held is asked of the registry too: a recall need not reach here.)
       const now = await basisHolds(this.#s, request, () => this.#b.settleHolders(), forWrite ? (subjects) => registry(this.#b.env).recalledOf(subjects) : undefined);
       if (now !== "yes") return now === "later" ? "later" : now === "none" ? "no basis" : false;
+      // (One that waited, carried on or followed: its messages as they stand on their platform now, before anything is
+      // done in the person's name.)
+      if (!live) {
+        const platform = await this.#b.platformStands([request]);
+        if (platform !== "yes") return platform === "later" ? "later" : false;
+      }
       // (And what it went by from before, kept with it: each anchor's messages as taken, the registry having them held.)
       let later = false;
       for (const anchor of legacyOf(acting)) {

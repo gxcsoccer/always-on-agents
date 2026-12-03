@@ -262,6 +262,13 @@ export async function quoted(env: Env, name: string, scope: Scope, event: { prin
   return ask(env, scope, event).catch(() => ({}));
 }
 
+/** How a message stands on its platform now (see Channel.currentRevision). "unsupported" where the connector cannot say. Never throws. */
+export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown" | "unsupported"> {
+  const ask = byName.get(name)?.channel?.currentRevision;
+  if (!ask) return "unsupported";
+  return ask(env, scope, event, subject).catch(() => "unknown" as const);
+}
+
 /** The pictures named, fetched through the connector they came by: null for each that cannot be had. Never throws. */
 export async function pictures(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, refs: PictureRef[]): Promise<(Picture | null)[]> {
   const fetchThem = byName.get(name)?.channel?.pictures;

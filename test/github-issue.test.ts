@@ -43,6 +43,8 @@ const world = {
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
   messages: new Map<string, { chat: string; by: string; text: string }>(),
+  /** Messages edited in place on the chat service since they were written (no event says so), by id: when. */
+  editedAt: new Map<string, number>(),
   /** Every search query asked of GitHub. */
   searches: [] as string[],
   /** How GitHub answers a search of one kind (issue, pull, or none where it names both), where a test says. */
@@ -192,6 +194,7 @@ const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 function installWorld() {
   world.files.clear();
   world.messages.clear();
+  world.editedAt.clear();
   world.searchLeaks = false;
   world.deleted.clear();
   world.hidden.clear();
@@ -301,6 +304,9 @@ function installWorld() {
       const asked = (init?.method ?? "GET") === "GET" ? /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
       if (asked) {
         const kept = world.messages.get(asked[1]);
+        // (A message that did reach the agent: as the chat service says of it now, edited in place or not.)
+        if (!kept && world.editedAt.has(asked[1])) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: String(world.editedAt.get(asked[1])), updated: true }] } });
+        if (!kept && asked[1].startsWith("om_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: "1000", updated: false }] } });
         if (!kept) return Response.json({ code: 230011, msg: "not found" });
         return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG } }] } });
       }
@@ -12021,6 +12027,24 @@ describe("one acting basis per request, every path through the same scenarios (R
     });
 
   }
+
+  it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {
+    for (const edited of [false, true]) {
+      const ann = someone();
+      const alone = ann.at();
+      const title = edited ? "改过的请求" : "没改的请求";
+      model.replies([opens(PUBLIC, title)], [say("")]);
+      const message = await alone.says(`在 ${PUBLIC} 提个 issue：${title}`);
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      // "先别建", typed over the message in place: Feishu sends nothing for it; only asking it says so.
+      if (edited) world.editedAt.set(message, Date.now());
+      model.replies(...done("好"));
+      await consent(linkOn(alone.cards().at(-1)), ann.account);
+      await alone.settle();
+      expect(world.writes.filter((each: any) => each.body?.title === title)).toHaveLength(edited ? 0 : 1);
+      if (edited) expect(outputs() + JSON.stringify(alone.heard())).toMatch(/taken back or changed/);
+    }
+  });
 
   it("what follows work goes by what a request kept from before went by, carried with it, up to the write", async () => {
     for (const takenBack of [false, true]) {

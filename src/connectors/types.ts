@@ -684,6 +684,14 @@ export interface Channel {
    */
   quoted?(env: Env, scope: Scope, event: { principal: Principal; data?: Record<string, unknown>; signal?: AbortSignal }): Promise<Quoted | undefined>;
   /**
+   * How a message stands on the platform now, asked afresh (RFC #257 §24.4): before a request that waited is let do
+   * anything in a person's name, so that an edit the platform does not report as an event still stops it. `event` is a
+   * message of the same conversation, saying through what to ask. "gone": taken back; `edited`: changed since it was
+   * written, with the platform's revision; "unknown": could not be asked just now. A connector without this goes by
+   * the recalls and edits it reports.
+   */
+  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown">;
+  /**
    * Fetches pictures people sent, by the names this connector itself put in a message's
    * `data.pictures` (or a quoted message's `pictures`). `event` is the message the run acts on:
    * it says through what the pictures are asked for. Each comes back in its place, or null

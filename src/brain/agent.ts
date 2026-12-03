@@ -17,7 +17,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, unshown, amend, aside, closeInvitation, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -43,7 +43,7 @@ import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
-import { basisHolds, basisHoldsNow, collectBases, pinsOf, resolveBasis } from "./basis";
+import { basisHolds, basisHoldsNow, basisOf, collectBases, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -122,6 +122,7 @@ export class BrainAgent extends DurableObject<Env> {
         return brain.env;
       },
       settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids) => this.#platformStands(ids),
       aside,
       direct,
       lapsed: (sessionKey, timer) => {
@@ -200,6 +201,7 @@ export class BrainAgent extends DurableObject<Env> {
       },
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
+      platformStands: (ids) => this.#platformStands(ids),
       settleSending: (request) => this.settleSending(request),
       noticeShowable: async (id) => {
         const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
@@ -790,6 +792,44 @@ export class BrainAgent extends DurableObject<Env> {
 
   /** Called by a connector when something changed for one of its subjects: see Requests.conditionReported. */
   /**
+   * Whether the messages a request that waited rests on stand on their platform now, asked of each one's connector
+   * (RFC #257 §24.4): an edit the platform sends no event for, or a recall not heard of, is found here and recorded, so
+   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot say is
+   * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
+   */
+  async #platformStands(ids: string[]): Promise<"yes" | "no" | "later"> {
+    const subjects = new Set<string>();
+    for (const id of ids) {
+      const basis = basisOf(this.#store, resolveBasis(this.#store, id));
+      if (!basis.held) continue;
+      for (const mark of basis.marks ?? []) subjects.add(mark.subject);
+    }
+    let later = false;
+    for (const subject of subjects) {
+      const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
+      if (!named) continue;
+      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.)
+      const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
+      if (!row) continue;
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row.data ?? "{}") as Record<string, unknown> }, subject);
+      if (now === "unsupported") continue;
+      if (now === "unknown") {
+        later = true;
+        continue;
+      }
+      if (now === "gone") {
+        this.#revisions.revise(subject, Number.MAX_SAFE_INTEGER, true, "");
+        return "no";
+      }
+      if (now.edited) {
+        this.#revisions.revise(subject, Math.max(1, now.revision), false, `edited:${now.revision}`);
+        return "no";
+      }
+    }
+    return later ? "later" : "yes";
+  }
+
+  /**
    * Asked by whatever is about to do something in a person's name for a call made here, at the
    * last moment before it does. "withdrawn": what was to follow a task has been taken back, or the
    * request it waited as has ended; it is not to be done. "held": the person has said something
@@ -813,6 +853,10 @@ export class BrainAgent extends DurableObject<Env> {
         : this.#store.rows<{ events: string }>("SELECT events FROM continuations WHERE id = ?", call).flatMap((row) => (JSON.parse(row.events) as { anchors?: { marks?: Mark[] }[] }).anchors ?? []);
     const asked = await basisHolds(this.#store, basisId, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
     await keptAnchorsHold(this.#store, anchorsOf(), () => this.#holdersOwed());
+    // (A request that waited: its messages as they stand on their platform now; an edit found there is recorded, and
+    // read below with everything else. Not to be asked just now: put off.)
+    const platform = await this.#platformStands([basisId]);
+    if (platform === "later") return "held";
     // — From here on nothing is waited on. —
     const now = basisHoldsNow(this.#store, basisId);
     const holds = asked === "no" || now === "no" ? "no" : asked === "none" || now === "none" ? "none" : asked === "later" || now === "later" ? "later" : "yes";

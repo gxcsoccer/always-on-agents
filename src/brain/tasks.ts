@@ -87,6 +87,8 @@ export interface TasksHost {
   readonly env: Env;
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
+  /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
+  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
   /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
   aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -447,8 +449,12 @@ export class Tasks implements Wakes {
 
   /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
   async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
-    if (taskRequests(this.#s, taskId) === undefined) return "yes";
-    return this.liveNow(taskId).catch(() => "later" as const);
+    const requests = taskRequests(this.#s, taskId);
+    if (requests === undefined) return "yes";
+    const live = await this.liveNow(taskId).catch(() => "later" as const);
+    if (live !== "yes") return live;
+    // (And, at a start, the requests' messages as they stand on their platform now.)
+    return this.#b.platformStands(requests).catch(() => "later" as const);
   }
 
   async liveNow(taskId: string, expected?: { timer: string; made: number }): Promise<"yes" | "no" | "later"> {
