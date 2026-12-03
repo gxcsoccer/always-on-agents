@@ -504,7 +504,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
 
 /** How to search where a search has to name its kind: each kind on its own, every page of each. */
 export const SEARCH_BY_KIND =
-  "with the person's own authorisation a search has to name exactly one kind, plainly: is:issue or is:pr (or type:issue / type:pr, as gh adds), with no other is: or type:, no OR, NOT or -is:; search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ...), each read to its last page. This one was not sent, and it is not counted as a search";
+  "with the person's own authorisation a search has to name exactly one kind, plainly: is:issue or is:pr (or type:issue / type:pr, as gh adds), with no other kind and no other type: value (states such as is:open, is:closed, is:merged, is:unmerged, is:draft, state: and reason: may be added), no OR or NOT, and nothing negated (-is:, -type:, -state:, -reason:); search issues and pull requests separately (gh search issues --repo <owner>/<name> ..., then gh search prs --repo <owner>/<name> ...), each read to its last page. This one was not sent, and it is not counted as a search";
 
 /**
  * Whether a search may be sent with a person's own authorisation: a coarse rule, not a reading of search syntax, judged
