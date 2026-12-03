@@ -189,6 +189,12 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   // (RFC #257 §24.4): the Brain pins them with the request, in one place, before the work is written down.
   const numbers: Record<string, number> = {};
   const prepared = await lendFor(env, about, numbers);
+  // (A reminder's work refused for a definite difference of a repository, found on the way (another link, a name
+  // meaning another repository): paused and asked about, as a read is. Not known just now: a skip, as ever.)
+  if (prepared.kind === "refused" && about.actor?.delegated && !prepared.paused && (prepared.reason === MOVED || prepared.reason === NO_LONGER)) {
+    const named = reposOf(about.options)[0]?.toLowerCase();
+    if (named) return { ...prepared, paused: { repo: named, why: prepared.reason === MOVED ? "name moved" : "chat link gone" } };
+  }
   if (prepared.kind === "refused" || about.look) return prepared;
   const before = earlierOf(about.earlier);
   const onEarlier = typeof before === "object" ? before.on.map((each) => each.repo) : [];
@@ -211,6 +217,10 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   if (about.actor?.delegated) {
     const why = reminderLendRefusal(about.actor.delegated.grants, touched, prepared, numbers);
     if (why) return typeof why === "string" ? refused(why) : { kind: "refused", reason: why.why, paused: why.paused };
+    // The one plan: every repository it touches, named or carried on from earlier work, by its item as granted, each
+    // proved above to be read in that item's own way by the same number. Kept with the work as it is written.
+    const plan = touched.map((repo) => about.actor!.delegated!.grants!.find((each) => each.repo === repo)!);
+    if (prepared.kind === "ordinary" || prepared.kind === "bound" || prepared.kind === "waiting") return { ...prepared, ...(Object.keys(numbers).length > 0 ? { pins: { ...(prepared as { pins?: Record<string, number> }).pins, ...numbers } } : {}), reminderPlan: plan } as Prepared;
   }
   return Object.keys(numbers).length > 0 && (prepared.kind === "ordinary" || prepared.kind === "bound" || prepared.kind === "waiting") ? { ...prepared, pins: { ...(prepared as { pins?: Record<string, number> }).pins, ...numbers } } : prepared;
 }

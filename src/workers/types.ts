@@ -50,7 +50,7 @@ export interface Actor {
  * checks as it reads it: the Brain only keeps it.
  */
 export type Prepared =
-  | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> }
+  | { kind: "ordinary"; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number>; /** Work a reminder hands over: its one plan, each repository (named or carried on) by its item as granted (RFC #257 §24.5). */ reminderPlan?: ReminderGrant[] }
   | { kind: "refused"; reason: string; /** A reminder's item found not to hold as it was granted: to be paused, as a read pauses it (RFC #257 §24.5). */ paused?: { repo: string; why: string } }
   /**
    * `shared`: what the work is bound to is the conversation's, not something lent to the one who
@@ -58,7 +58,7 @@ export type Prepared =
    * Left out, it is bound for the one person who asked. Either way something may be named to
    * follow it (see `then`); what it says is read, then too, only while what it is bound to stands.
    */
-  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> }
+  | { kind: "bound"; record: Record<string, unknown>; shared?: true; note?: string; handed?: unknown; /** Numbers found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> ; reminderPlan?: ReminderGrant[] }
   /**
    * Not yet: something has to happen first that is not the worker's to do (the person has to
    * authorise something, say), described as a connector's tool describes what it waits for.
@@ -66,7 +66,7 @@ export type Prepared =
    * the way in before the person, and makes this same hand-over again once what is waited for
    * holds: the work is then looked at anew, from the start.
    */
-  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true; /** Numbers the look found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> };
+  | { kind: "waiting"; waiting: Omit<Waiting["waiting"], "request">; shared?: true; /** Numbers the look found for its repositories, to be pinned with the request (RFC #257 §24.4). */ pins?: Record<string, number> ; reminderPlan?: ReminderGrant[] };
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {

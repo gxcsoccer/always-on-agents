@@ -1177,8 +1177,10 @@ export class Requests implements Wakes {
         }
         // (A reminder's firing's acting basis: every item it went by still as granted; and, where what it shows was read
         // under the chat's link or with the setter's own, the setter still in the chat, the chat the organisation's own.)
-        const fired = /^basis\|(firing:.+)$/.exec(each.condition);
+        const fired = /^basis\|((?:firing|task):.+)$/.exec(each.condition);
         if (fired) {
+          // (A task's own plan, named and gone: not standing. A firing's with nothing gone by yet: nothing to hold.)
+          if (fired[1].startsWith("task:") && !firingBasisOf(this.#s, fired[1])) return "what it went by, the work's own plan, is no longer kept";
           if (!firingLive(this.#s, fired[1])) return "what it went by, an item of a reminder, no longer stands as it was granted";
           const basis = firingBasisOf(this.#s, fired[1]);
           const d = basis ? delegationOf(this.#s, basis.timer) : undefined;

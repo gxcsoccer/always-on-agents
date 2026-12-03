@@ -8453,7 +8453,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id as string;
       expect(task).toBeDefined();
-      expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_basis:${task}`))[0]?.value).toMatch(/^firing:/);
+      expect((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_basis:${task}`))[0]?.value).toBe(`task:${task}`);
       expect(await group.stub.delegationLive(task)).toBe(true);
       await rowsOf(group.stub, "INSERT INTO meta (key, value) VALUES (?, '{}')", `reminder_pause:${timer}:${PRIVATE}`);
       expect(await group.stub.delegationLive(task)).toBe(false);
@@ -8513,6 +8513,45 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await rowsOf(group.stub, "SELECT id FROM tasks")).toEqual([]);
       const [pending] = await pendingsOf(group.stub);
       expect(pending).toMatchObject({ state: "asked", item: { repo: PRIVATE, repo_id: 921 } });
+    });
+
+    it("work going on from earlier work a reminder handed over: started, by the one plan (what it is on, named or carried on), read as anyone where so bound", async () => {
+      const { group } = await member("oc_rem_continue");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([sets("看", 86_400, [PUBLIC])], [say("")]);
+      await group.says(`每天帮我盯着 ${PUBLIC}`);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+      await fire(group.stub);
+      const first = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      model.replies([say("")]);
+      await group.stub.taskEvent(first, 1, "result", { text: "看完了" });
+      await rest(group.stub);
+      // The next firing goes on from it, naming nothing new: carried on, by the same item.
+      model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看。", continue_from: first, then: null })], [say("")]);
+      await fire(group.stub);
+      const second = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      expect(second).not.toBe(first);
+      const plan = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `firing_basis:task:${second}`))[0].value);
+      expect(plan.items.map((each: any) => [each.repo, each.kind])).toEqual([[PUBLIC.toLowerCase(), "anonymous"]]);
+      expect(await group.stub.delegationLive(second)).toBe(true);
+      model.replies([say("")]);
+      await group.stub.taskEvent(second, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+    });
+
+    it("one item refused for work does not hold back what the firing read by another", async () => {
+      const { group } = await member("oc_rem_independent");
+      reported(PUBLIC, 3, "公开的");
+      model.replies([sets("看两个", 86_400, [PRIVATE, PUBLIC])], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 和 ${PUBLIC}`);
+      moved(PRIVATE, 922);
+      model.replies(
+        [call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null }), reads({ repo: PUBLIC, what: "search", query: "公开" })],
+        [call("send_message", { text: "公开那个：第三个" })],
+        [say("")],
+      );
+      await fire(group.stub);
+      expect(await rowsOf(group.stub, "SELECT id FROM tasks")).toEqual([]);
+      expect(group.heard().join("\n")).toContain("公开那个：第三个");
     });
 
     it("a reminder that is over, called off while an item waits to be confirmed: confirming then does nothing", async () => {

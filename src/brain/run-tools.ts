@@ -1400,7 +1400,7 @@ export class RunTools {
               // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
               recent: [],
               ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
-              ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), basis: `firing:${run.id}` } } : {}),
+              ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}) } } : {}),
               // (The request's acting basis, by its id, and the repositories pinned in it: the work goes by the same.)
               basis: key,
               ...(carried ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})),
@@ -1426,12 +1426,6 @@ export class RunTools {
         if (firing && !acting?.delegated && (reposOf(own).length > 0 || continueFrom !== null)) {
           sayOnScope(this.#s, this.#b.outbox, run.session_id, firing, "timerNoScope");
           throw new Error("这次未能读取，工作没有开始。(This reminder was set without saying which repository it reads, so it reads none in anyone's name, and no work on one is handed over from it; to read one it has to be set again, writing it out. The system has said so where it was set: do not repeat it.)");
-        }
-        // (Work handed over by what a timer was given to do: the items it is on, noted with the firing's acting basis as
-        // granted now, before it is started; it goes by them at every step after.)
-        if (firing && acting?.delegated) for (const repo of reposOf(own)) {
-          const grant = acting.delegated.grants?.find((each) => each.repo === repo.toLowerCase());
-          if (grant) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated.timer, acting.delegated.made, firingItemOf(grant));
         }
         try {
           started = (await (carried && acting && stillWaited
