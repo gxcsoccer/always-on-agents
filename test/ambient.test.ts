@@ -208,7 +208,7 @@ describe("after review of #172, in the chat's Brain", () => {
   });
 });
 
-describe("after Codex's fifth review of #172, in the chat's Brain", () => {
+describe("after the fifth review of #172, in the chat's Brain", () => {
   it("takes how long to keep what is heard only from word at least as new as what it has, within one generation (1)", async () => {
     const { stub, gen } = await listening();
     expect(await stub.ambient({ on: true, gen, retention_ms: 3_600_000, conf: 3 }, [])).toBe("same");

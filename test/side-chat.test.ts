@@ -278,7 +278,7 @@ describe("after review of #172", () => {
   });
 });
 
-describe("after Codex's review of #172", () => {
+describe("after the review of #172", () => {
   it("reads back to someone only what was written after they came in, by when it was written, however late it arrived (1)", () =>
     within((side) => {
       side.set(ON(1), [], NOW - 5 * HOUR);
@@ -363,7 +363,7 @@ describe("after the outside review of #172", () => {
   });
 });
 
-describe("after Codex's fourth review of #172", () => {
+describe("after the fourth review of #172", () => {
   it("moves when someone came in and when they left only forwards, each on its own, whatever order word of them comes in (2)", () =>
     within((side, store) => {
       const T = NOW - 10 * HOUR;
