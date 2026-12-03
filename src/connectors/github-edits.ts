@@ -84,36 +84,51 @@ export async function editEventsSince(get: Get, at: string, number: number, sinc
   return { events: events.sort((a, b) => a.at - b.at || a.id - b.id), complete };
 }
 
+/** What one name's events in a window come to, for one change or taking back (see linkEvent). */
+export type Link = { as: "linked"; event: EditEvent } | { as: "account_acted" } | { as: "other" } | { as: "ambiguous" } | { as: "none" } | { as: "incomplete" };
+
 /**
- * Whose doing each name a change made is (see the top of this file). `present`: the names GitHub's answer to the write
- * showed (a name the answer shows not done was not done); `claimed`: events other changes of this person's have
- * claimed already.
+ * The one test of whether an event is this change's (or this taking back's) own, used everywhere: forward changes,
+ * takings back, and finding out what became of either when GitHub's answer was lost. Among the events about the name
+ * inside the window, leaving out the ones this very op is already known by (`own`: a taking back's own change, say)
+ * and the ones other ops have claimed as theirs (`claimed`: known, and not this op's):
+ * - linked: exactly one is left, of the kind wanted, by the executing account, through this service's app (by client
+ *   id);
+ * - account_acted: exactly one is left, of that kind, by the account, but not through this service as GitHub says;
+ * - other: what is left is all by other accounts that GitHub names;
+ * - ambiguous: anything else (several, one by no one said);
+ * - none: nothing is left; incomplete: the reading does not reach back that far.
+ */
+export function linkEvent(kind: EditKind, name: string, read: Read | "unreachable", want: { event: string; account: number; client?: string; window: { from: number; to: number }; claimed: Set<number>; own?: Set<number> }): Link {
+  if (read === "unreachable" || !read.complete) return { as: "incomplete" };
+  const key = normal(kind, name);
+  const left = read.events.filter((each) => each.item === key && each.at >= want.window.from - STAMP_MS && each.at <= want.window.to + STAMP_MS && !want.own?.has(each.id) && !want.claimed.has(each.id));
+  if (left.length === 0) return { as: "none" };
+  if (left.length === 1) {
+    const one = left[0]!;
+    if (one.by === want.account && one.event === want.event) return want.client !== undefined && one.via === want.client ? { as: "linked", event: one } : { as: "account_acted" };
+  }
+  if (left.every((each) => each.by !== want.account && each.by !== -1)) return { as: "other" };
+  return { as: "ambiguous" };
+}
+
+/**
+ * Whose doing each name a change made is (see the top of this file and linkEvent). `present`: the names GitHub's answer
+ * to the write showed (a name the answer shows not done was not done); `claimed`: events other ops have claimed.
  */
 export function attributeMembers(kind: EditKind, verb: "add" | "remove", targets: string[], present: Set<string> | undefined, read: Read | "unreachable", account: number, window: { from: number; to: number }, claimed: Set<number>, client?: string): Record<string, MemberState> {
   const out: Record<string, MemberState> = {};
-  const wanted = verb === "add" ? KINDS[kind].add : KINDS[kind].remove;
   for (const target of targets) {
-    const key = normal(kind, target);
     if (!present) {
       out[target] = { as: "unknown" };
       continue;
     }
-    if ((verb === "add") !== present.has(key)) {
+    if ((verb === "add") !== present.has(normal(kind, target))) {
       out[target] = { as: "not_there" };
       continue;
     }
-    if (read === "unreachable" || !read.complete) {
-      out[target] = { as: "so_now" };
-      continue;
-    }
-    const about = read.events.filter((each) => each.item === key && each.at >= window.from - STAMP_MS && each.at <= window.to + STAMP_MS);
-    const mine = about.filter((each) => each.by === account && each.event === wanted && !claimed.has(each.id));
-    if (mine.length !== 1 || about.length !== 1) {
-      out[target] = { as: "so_now" };
-      continue;
-    }
-    // (Made through this service's own app, as GitHub says: linked to this change. Otherwise only that the account acted then.)
-    out[target] = client !== undefined && mine[0]!.via === client ? { as: "ours", event: mine[0]!.id, at: mine[0]!.at } : { as: "account_acted" };
+    const link = linkEvent(kind, target, read, { event: eventOf(kind, verb), account, client, window, claimed });
+    out[target] = link.as === "linked" ? { as: "ours", event: link.event.id, at: link.event.at } : link.as === "account_acted" ? { as: "account_acted" } : { as: "so_now" };
   }
   return out;
 }

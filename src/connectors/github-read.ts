@@ -68,7 +68,7 @@ function whyRefused(body: unknown): string {
 }
 
 /** What GitHub answered, as given back to the model: the parts that say what is there, and plainly where something of it could not be had. */
-function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
+function shaped(repo: string, asked: ReadAsked, answers: { status: number; body: unknown; limited?: true }[], by: "anonymous" | "installation" | "person"): Record<string, unknown> {
   const [first, second] = answers;
   // (As GitHub answered it, within the answer's bounds: what it is, the model reads; how it is read is decided above.)
   if (asked.what === "api") {
@@ -76,7 +76,7 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
     // (A redirect, such as the one a job's log answers with to its download, is not followed: what it points to is not read here.)
     if (first.status >= 300 && first.status < 400) return { error: "GitHub answered with a redirect (a log or archive download, say), which is not followed here; nothing was read. A failed job's failing steps can be read with github_read what \"ci\"" };
     // (Turned away for good, as GitHub says why: said, not "try again". Slowed down or failing: later.)
-    if (first.status === 401 || first.status === 403 || first.status === 422) {
+    if (!first.limited && (first.status === 401 || first.status === 403 || first.status === 422)) {
       const said = String((first.body as { message?: unknown } | null)?.message ?? "").slice(0, 200);
       if (!(first.status === 403 && /rate limit|abuse/i.test(said))) return { error: `GitHub refused that read (${first.status}${said ? `: ${said}` : ""}); nothing was read. Asking again the same way will not change it` };
     }
@@ -159,12 +159,14 @@ function bounded(answer: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Reads with a token GitHub is asked with as it is, or with none. */
-async function readWith(token: string | undefined, paths: string[], audit?: Pick<CallMeta, "credential" | "context">): Promise<{ status: number; body: unknown }[] | "unreachable"> {
-  const answers: { status: number; body: unknown }[] = [];
+async function readWith(token: string | undefined, paths: string[], audit?: Pick<CallMeta, "credential" | "context">): Promise<{ status: number; body: unknown; limited?: true }[] | "unreachable"> {
+  const answers: { status: number; body: unknown; limited?: true }[] = [];
   for (const path of paths) {
     try {
       const answer = await githubFetch(`${API}${path}`, { redirect: "manual", headers: token ? headersFor(token) : { accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" }, signal: AbortSignal.timeout(20_000) }, { entry: "brain", ...(audit?.credential ? { credential: audit.credential } : {}), ...(audit?.context ? { context: audit.context } : {}) });
-      answers.push({ status: answer.status, body: await answer.json().catch(() => null) });
+      // (Whether GitHub is holding it off, by its own headers: a 403 or 429 that says so is a limit, not a refusal.)
+      const limited = answer.status === 429 || ((answer.status === 403 || answer.status === 429) && (answer.headers.get("x-ratelimit-remaining") === "0" || answer.headers.has("retry-after")));
+      answers.push({ status: answer.status, body: await answer.json().catch(() => null), ...(limited ? { limited: true } : {}) });
     } catch {
       return "unreachable";
     }

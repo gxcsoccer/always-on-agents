@@ -9745,6 +9745,7 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
         const url = new URL(input instanceof Request ? input.url : input.toString());
         if (url.host !== "api.github.com") return existing(input, init);
         if (url.pathname === `/repos/${PRIVATE}/actions/jobs/8/logs`) return new Response(null, { status: 302, headers: { location: "https://results.example/log.txt" } });
+        if (url.pathname === `/repos/${PRIVATE}/dependabot/alerts`) return new Response("", { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "0" } });
         if (url.pathname === `/repos/${PRIVATE}/secret-scanning/alerts`) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
         if (url.pathname === `/repos/${PRIVATE}/readme`) return new Response("plain text", { status: 200, headers: { "content-type": "text/plain" } });
         if (url.pathname === `/repos/${PRIVATE}/labels`) {
@@ -9768,6 +9769,10 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/readme` })).toMatchObject({ error: expect.stringContaining("not JSON") });
       // Turned away for good: said why, not "try again".
       expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/secret-scanning/alerts` })).toMatchObject({ error: expect.stringContaining("will not change") });
+      // Held off by GitHub's own headers (an empty 403 with Retry-After, nothing left): later, not refused.
+      const limited = (await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/dependabot/alerts` })) as any;
+      expect(limited.error).not.toContain("will not change");
+      expect(limited.error).toContain("little while");
     });
   });
 
@@ -10204,6 +10209,60 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(answer).toMatchObject({ state: "kept", op: { log: "refused" } });
     expect((answer as any).op.sent_at).toBeUndefined();
     expect(world.editWrites).toHaveLength(0);
+  });
+
+  const evictNow = async (ann: ReturnType<typeof someone>, call: string) => {
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      const op = await state.storage.get<any>(`op:${call}`);
+      await state.storage.put(`op:${call}`, { ...op, created_at: 1, deadline: 2 });
+    });
+    await runInDurableObject(grant, oldOps(29));
+  };
+
+  it("keeps in a receipt the same distinctions the full answer made: nobody assigned, already so", async () => {
+    const { ann, call } = await person();
+    world.assignable.add(`${PUBLIC}:carol`);
+    world.unassignable.add("carol");
+    const first = (await call("nobody", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["carol"] } })) as any;
+    expect(first).toMatchObject({ done: false, not_done: ["carol"] });
+    await evictNow(ann, "nobody");
+    reported(PUBLIC, 8, "x");
+    await call("make-room", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/8/labels`, body: { labels: ["q"] } });
+    const again = (await call("nobody", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["carol"] } })) as any;
+    expect(again).toMatchObject({ done: false, note: expect.stringContaining("was not made") });
+    expect(JSON.stringify(again)).not.toContain("carol");
+  });
+
+  it("a taking back that never reached GitHub does not claim an event another request of the person's claimed", async () => {
+    const { ann, call } = await person();
+    const result = (await call("claimed-add", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editHook = () => {
+      throw new Error("network");
+    };
+    await undo(ann, result.undo.url);
+    world.editHook = undefined;
+    // The person then takes it off through another request, which links GitHub's event to itself.
+    expect(await call("claimed-remove", { method: "DELETE", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels/p1`, body: null })).toMatchObject({ removed: ["p1"] });
+    const grant = await ann.grant();
+    await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => {
+      for (const [k, op] of await state.storage.list<any>({ prefix: "op:undo:" })) await state.storage.put(k, { ...op, steps: Object.fromEntries(Object.entries(op.steps).map(([n, st]: [string, any]) => [n, { ...st, sent_at: st.sent_at }])) });
+    });
+    const again = (await undo(ann, result.undo.url, "again")) as any;
+    expect(again.undone).toBeUndefined();
+  });
+
+  it("a taking back made at once, whose answer was lost, is told by its own event, not taken for someone else's", async () => {
+    const { ann, call } = await person();
+    const key = `${PUBLIC}#5`;
+    const result = (await call("quick-add", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    world.editAnswer = "lost";
+    await undo(ann, result.undo.url);
+    world.editAnswer = undefined;
+    expect(world.labels.get(key)).toEqual([]);
+    const again = (await undo(ann, result.undo.url, "again")) as any;
+    expect(again).toMatchObject({ undone: true });
+    expect(JSON.stringify(again)).not.toContain("someone else");
   });
 
   it("makes a comment by the same path as github_comment", async () => {
