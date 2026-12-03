@@ -175,6 +175,10 @@ describe("the one credential table (§3.1)", () => {
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: true })).toEqual({ use: "installation" });
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: false })).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(write("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ unknown: expect.any(String) });
+    // A high-impact write there too (§6(b)): never without the asker's write access.
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: false })).toMatchObject({ refuse: expect.any(String) });
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ unknown: expect.any(String) });
+    expect(credentialFor(merge("a/b"), { kind: "repo_conversation", repo: "a/b" }, { writer: true })).toEqual({ use: "installation" });
     expect(credentialFor(write("a/c"), { kind: "repo_conversation", repo: "a/b" }, {})).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "private" })).toMatchObject({ refuse: expect.any(String) });
     expect(credentialFor(read("a/b"), { kind: "external_group" }, { visibility: "public" })).toEqual({ use: "anonymous" });
