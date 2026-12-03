@@ -510,8 +510,9 @@ export const SEARCH_BY_KIND =
  * Whether a search may be sent with a person's own authorisation: a coarse rule, not a reading of search syntax, judged
  * on terms outside quotes only.
  * Exactly one term that is a kind, standing alone and exactly one of is:issue, is:pr, is:pull-request, type:issue,
- * type:pr (the last two are what gh search issues and gh search prs add); and no other is: or type: term, no OR, no NOT,
- * no negated is: or type:. Anything else is turned away here (GitHub answers a GitHub App user token's search that does
+ * type:pr (the last two are what gh search issues and gh search prs add); and no other is: or type: term but a state
+ * (is:open, is:closed, is:merged, is:unmerged, is:draft; state: and reason: are allowed too), no OR, no NOT, no negated
+ * is:, type:, state: or reason:. Anything else is turned away here (GitHub answers a GitHub App user token's search that does
  * not name one kind plainly with 422).
  */
 export function oneKind(query: string): boolean {
@@ -519,7 +520,9 @@ export function oneKind(query: string): boolean {
   const terms = query.match(/(?:[^\s()"]+|"(?:\\.|[^"\\])*")+/g) ?? [];
   const kinds = terms.filter((term) => /^(?:is:(?:issue|pr|pull-request)|type:(?:issue|pr))$/i.test(term));
   if (kinds.length !== 1) return false;
-  return !terms.some((term) => !kinds.includes(term) && (/^-?(?:is|type):/i.test(term) || /^(?:OR|NOT)$/.test(term)));
+  // (States are not kinds: is:open, is:closed, is:merged, is:unmerged, is:draft, and state: or reason:, as gh --state adds.)
+  const state = (term: string) => /^is:(?:open|closed|merged|unmerged|draft)$/i.test(term);
+  return !terms.some((term) => !kinds.includes(term) && !state(term) && (/^-?(?:is|type):/i.test(term) || /^-(?:is|type|state|reason):/i.test(term) || /^(?:OR|NOT)$/.test(term)));
 }
 
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */

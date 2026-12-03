@@ -640,6 +640,19 @@ describe("GitHub's API over the proxy", () => {
     expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"uses is:pr filter" repo:acme/demo' })}`)).status).toBe(400);
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
     expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup label:"frontend OR backend" repo:acme/demo type:issue' })}`)).status).toBe(200);
+    // gh 2.23.0 with --state: a state is not a kind. Its real URLs (GH_DEBUG=api of the 2.23.0 release), issues and pull requests, open and closed.
+    for (const query of ["dup+repo%3Aacme%2Fdemo+state%3Aopen+type%3Aissue", "dup+repo%3Aacme%2Fdemo+state%3Aclosed+type%3Aissue", "dup+repo%3Aacme%2Fdemo+state%3Aopen+type%3Apr", "dup+repo%3Aacme%2Fdemo+state%3Aclosed+type%3Apr"]) {
+      answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+      expect([query, (await send(`https://api.github.com/search/issues?page=1&per_page=30&q=${query}`)).status]).toEqual([query, 200]);
+    }
+    for (const q of ["dup is:open is:issue repo:acme/demo", "dup is:merged is:pr repo:acme/demo", "dup state:open reason:completed is:issue repo:acme/demo"]) {
+      answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
+      expect([q, (await send(`https://api.github.com/search/issues?${new URLSearchParams({ q })}`)).status]).toEqual([q, 200]);
+    }
+    // Still not: a state without a kind, or a negated state.
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:open repo:acme/demo" })}`)).status).toBe(400);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue -is:open repo:acme/demo" })}`)).status).toBe(400);
+    expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: "dup is:issue -state:open repo:acme/demo" })}`)).status).toBe(400);
     // A quoted value that reads like a kind is a value, not a second kind: one kind, sent.
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));
     expect((await send(`https://api.github.com/search/issues?${new URLSearchParams({ q: 'dup is:issue label:"is:pr" repo:acme/demo' })}`)).status).toBe(200);
