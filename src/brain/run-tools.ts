@@ -638,6 +638,26 @@ export class RunTools {
 
     // What a call that writes (RFC #243) goes by: the tuples it may make, the one batch it is in, and whether what they rest
     // on still stands. By what a timer was given to do, its own; otherwise what the person's own words this time bind.
+    // The identity rule (RFC #257 §4.2, §24): the messages this request rests on, each still standing as heard (the
+    // same test as an anchor's: settled with the registry first where it has to be). Only for a live request.
+    const unsteeredFor = (acting: Acting, events: InboxRow[]) => async (): Promise<boolean | "later"> => {
+      if (acting.delegated || events.length === 0) return false;
+      // (Its own messages, heard here as they came: taken back or edited, this conversation hears of it as a message's revision.)
+      return events.every((each) => markNow(this.#s, each) !== undefined);
+    };
+    // A request's repositories, pinned by name to their numbers on first use, for as long as the request lasts: kept
+    // under the first message it rests on, which a request carried on (after authorising, from a new run) still rests on.
+    const pinFor = (events: InboxRow[], runId: string) => (repo: string, id: number): "ok" | "mismatch" => {
+      const key = events[0] ? `pins:${events[0].id}` : `pins:run:${runId}`;
+      const name = repo.toLowerCase();
+      // (Read and written in one synchronous step: two calls at once come to the one pin.)
+      const pins = JSON.parse(this.#s.meta(key) ?? "{}") as Record<string, number>;
+      if (pins[name] === undefined) {
+        this.#s.setMeta(key, JSON.stringify({ ...pins, [name]: id }));
+        return "ok";
+      }
+      return pins[name] === id ? "ok" : "mismatch";
+    };
     const writesContext = (acting: Acting) => {
       const firing = this.#b.requests.basis(run.id)[0];
       if (acting.delegated) {
@@ -805,7 +825,7 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, stands: () => (acting.delegated!.names.length > 0 ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && ((acting.delegated!.names.length > 0 && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(acting.delegated ? {} : { history: (repo: string) => historyFor(acting, repo).then((found) => (found === "later" ? ("later" as const) : found ? { repo: found.repo, ref: found.ref } : undefined)) }), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, after ? after.made : this.#b.requests.basis(run.id)) }), pin: pinFor(after ? after.made : this.#b.requests.basis(run.id), run.id), ...writesContext(acting), ...(acting.delegated || carried || after ? {} : { propose: (item: Parameters<typeof proposeItem>[0]) => proposeItem(item, key) }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;

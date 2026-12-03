@@ -497,6 +497,19 @@ export interface ToolContext {
    */
   history?(repo: string): Promise<{ repo: string; ref: number } | "later" | undefined>;
   /**
+   * The identity rule (RFC #257 §4.2, §24): whether the requester's identity may be used now. Every message this request
+   * rests on is the requester's own (a run is one person's messages: see the Runner's batching) and each still stands as
+   * it was (not taken back, not edited). "later": that cannot be told just now. Not given where the run acts by what a
+   * timer was given to do, or for nobody: such a run has no live words to go by.
+   */
+  unsteered?(): Promise<boolean | "later">;
+  /**
+   * Pins a repository's name to its number for this request (RFC #257 §2.2, §24): the first use pins it, atomically;
+   * every later use, in this run or any run carrying the request on (a retry, after authorising, from a new run), must
+   * find the same number. "mismatch": the name means another repository now than it did earlier in this request.
+   */
+  pin?(repo: string, id: number): "ok" | "mismatch";
+  /**
    * Whether a request of this conversation's Brain waits, now, on one of this connector's ways in
    * (a `Waiting.interaction` it returned before), or is being carried on from it. For a tool that
    * keeps something of its own about a way in: what it keeps is before the person only while this

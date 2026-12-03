@@ -2508,6 +2508,13 @@ async function attempt(kind: Kind, context: ToolContext, args: Record<string, un
   const repository = await repositoryOf(env, scope.tenant, repo);
   if (repository === "unknown") return { error: `it could not be confirmed with GitHub that this repository is one this organisation has connected; ${none}. The person can ask again later` };
   if (repository === "not_connected" || (kept && kept.repo_id !== repository.id)) return { error: `that repository is not one this organisation has connected here (the GitHub App is not installed for it), so nothing is done there; ${none}` };
+  if (context.pin?.(repo, repository.id) === "mismatch") return { error: `that name now means a different repository than it did earlier in this request; ${none}. Ask the person which repository they mean` };
+  // The identity rule (§4.2): in the person's name only while every message this rests on is theirs and still stands.
+  if (context.unsteered) {
+    const own = await context.unsteered();
+    if (own === "later") return { error: `it could not be confirmed just now that the person's request still stands as they wrote it; ${none}. They can ask again in a little while` };
+    if (!own) return { error: `the message this request rests on was taken back or changed since; ${none} in their name. If they still want it, they can ask again` };
+  }
 
   // Done in their name once they have asked for it: the model's judgement of what they asked is trusted, and nothing
   // is put before them on a card first (the user's decision, RFC #170). What it is checked against is checked when it is sent.

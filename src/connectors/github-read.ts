@@ -27,6 +27,10 @@ const LATER = "GitHub could not be asked just now; nothing was read. The person 
 const UNREADABLE = "that repository cannot be read from here: it is not public, and it cannot be read here with anything the person has (or they did not name it themselves). Nothing was read";
 /** How much of a body, a comment or a file is given back, and of the whole answer. */
 const MAX_TEXT = 20_000;
+/** Said where a repository's name means another repository now than it did earlier in the same request (RFC #257 §2.2). */
+export const NOW_ANOTHER = "that name now means a different repository than it did earlier in this request, so nothing was done with it. Ask the person which repository they mean";
+/** Said where the message a request rests on was taken back or changed (RFC #257 §4.2, §4.3). */
+export const STEERED = "the message this request rests on was taken back or changed since, so nothing was done in the person's name. If they still want it, they can ask again";
 const MAX_ANSWER = 60_000;
 const MAX_ENTRIES = 300;
 
@@ -39,7 +43,7 @@ const ok = (status: number) => status >= 200 && status < 300;
 const ENDED = Symbol("ended");
 /** Every way a read is said to have ended, whole (the steps and reasons below, and a status number GitHub answered with). */
 const OUTCOMES = new RegExp(
-  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
+  `^(?:read|error|exception|file content unavailable|waiting: authorisation|unreadable: (?:chat link elsewhere|place|not set up|chat app|not named|not the organisation's|no_access|unauthorised|name moved|withdrawn)|later: (?:repository|public probe|public read|chat link|installation token|installation read|chat|authorisation|identity|invitation|grant later|grant unreachable|answer \\d{3} (?:anonymous|installation|person)(?: (?:cannot be searched|type required|other))?))$`,
 );
 /**
  * Not known just now. Which step it was is logged for whoever operates this (no words of what was asked or read), so
@@ -250,6 +254,9 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const identity = await readingIdentity(env, scope, repo);
   if (identity.kind === "undetermined") return later(identity.step);
+  // (The name pinned to its number for this request: the same name meaning another repository than earlier in it is not gone on with.)
+  const pinned = typeof identity.repository === "object" ? context.pin?.(repo, identity.repository.id) : undefined;
+  if (pinned === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
   if (identity.kind === "public") {
     if (reminderOver()) return refuse("delegation over");
     if (asked.what === "reviewers" || asked.what === "ci") {
@@ -335,6 +342,12 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     if (now === "gone") return { error: "the person is no longer in this chat, so nothing is read here with their own authorisation; nothing was read" };
   }
   const who = { tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person };
+  // The identity rule (§4.2): with the person's own authorisation only while every message this rests on is theirs and still stands.
+  if (context.unsteered) {
+    const own = await context.unsteered();
+    if (own === "later") return later("identity");
+    if (!own) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
+  }
   const name = await grantName(who);
   const grant = env.GITHUB_GRANTS.getByName(name);
   // Whether they have authorised is asked of every such name alike, before anything of which repository it is: so
