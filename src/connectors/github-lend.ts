@@ -377,10 +377,11 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
   // the chat is surely not set up for it. One it is set up for is read under that set-up alone, and work lends one
   // identity, so work on it with others is not started here (to be handed over apart); one whose set-up no longer
   // stands is said so; one that cannot be told just now is not started either. Never another identity in its place.)
-  if (group && repos.length > 1 && !actor.delegated) {
+  // (Going on from earlier work, one repository too: that is not looked at by the chat's set-up before this.)
+  if (group && (repos.length > 1 || namedOnlyWhereLent) && !actor.delegated) {
     for (const repo of repos) {
       const stands = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-      if (typeof stands === "object") return refused(UNDER_LINK, repo);
+      if (typeof stands === "object") return refused(repos.length > 1 ? UNDER_LINK : CONTINUE_UNDER_LINK, repo);
       if (stands === "no") return refused(NO_LONGER, repo);
       if (stands === "unknown") return refused(LATER);
     }
@@ -409,6 +410,10 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
       internal = false;
     }
     if (!internal) return refused(NOT_HERE_PERSON);
+    // And they still in it, as the chat service says now: before their authorisation is asked for or looked at.
+    const there = await personInChat(env, app.app_id, scope.id, actor.person).catch(() => "unknown" as const);
+    if (there === "unknown") return refused(LATER);
+    if (!there) return refused(NOT_IN_CHAT);
   }
   // Each one a stranger could not read: whether it is one of this tenant's, by the tenant's own credential (one that only
   // reads): that the person can reach a repository does not make it this tenant's.
@@ -509,6 +514,9 @@ async function personForStart(env: Env, about: { scope: Scope; sessionKey: strin
 
 const UNDER_LINK =
   "this chat is set up for one of those repositories, and work on it here is done under that set-up alone, not with anyone's own GitHub authorisation alongside others; nothing was started. Hand over the work on that repository by itself, and the others apart from it";
+const CONTINUE_UNDER_LINK =
+  "this chat is set up for that repository, and work on it here is done under that set-up alone, not with anyone's own GitHub authorisation as the earlier piece was; nothing was started. Hand it over as new work (not going on from the earlier piece), and it is done under the set-up";
+const NOT_IN_CHAT = "the person who asked is no longer in this chat, so nothing is done here with their own GitHub authorisation; nothing was started";
 const NOT_HERE_PERSON =
   "that repository cannot be read from here: it is not one anyone may read, and a person's own GitHub authorisation is lent to work only in their own chat with the agent or in a group chat of the organisation's own, with nobody from outside in it, and this chat is not known to be one just now (if it is, asking again in a little while may do); nothing was started";
 

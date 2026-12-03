@@ -497,10 +497,14 @@ export class RunTools {
       const decided = anchorsOf();
       return [...decided, ...((acting?.anchors ?? []) as Anchor[]).filter((each) => !decided.some((one) => one.repo === each.repo))];
     };
-    const keepAnchor = (anchor: Anchor) => {
-      const all = anchorsOf();
-      if (!all.some((each) => each.repo === anchor.repo)) this.#s.setMeta(`anchors:${run.id}`, JSON.stringify([...all, anchor]));
-    };
+    // (Kept with this run too, durably, as it begins on them: what it says goes out only while they stand (the run's
+    // guard, see Requests.guards), and they are held while it runs.)
+    {
+      const carriedIn = (this.#b.actingFor(run.id)?.anchors ?? []) as Anchor[];
+      const decided = anchorsOf();
+      const missing = carriedIn.filter((each) => !decided.some((one) => one.repo === each.repo));
+      if (missing.length > 0) this.#s.setMeta(`anchors:${run.id}`, JSON.stringify([...decided, ...missing]));
+    }
     // (Stands only while the message it rests on stands, as this conversation knows it; and only once the registry has it
     // that this conversation holds that message, so that word of it being taken back reaches here: settled first where it can be.)
     const usable = async (anchor: Anchor): Promise<"yes" | "no" | "later"> => {

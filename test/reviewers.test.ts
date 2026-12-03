@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { bindWrites, itemsOf, type ProposalItem, type WriteJudgement, within } from "../src/brain/repo-intent";
+import { bindWrites, itemsOf, type Limit, type ProposalItem, type WriteJudgement, within } from "../src/brain/repo-intent";
 import { reposIn } from "../src/connectors/repos-in";
 import { attribute, codeowners, eventsSince, getWith, matcher, presentOf, type ReviewEvent, reviewerFacts, standingOf, takeBack } from "../src/connectors/github-reviewers";
 
@@ -199,6 +199,36 @@ describe("the tuples a person's own words bind (§2 I1)", () => {
     expect(bindWrites([j({ people: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ per_pr_max: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
     expect(bindWrites([j({ condition: "unclear" })], ["acme/a"], reposIn)).toHaveProperty("why");
+  });
+
+  it("explicit limits the judgement found are held to, however wide the rest of it (RFC #257 §24.3 condition 4)", () => {
+    const L = (more: Partial<Limit>): Limit => ({ only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false, ...more });
+    // 只给 #5, judged all open: #5 alone.
+    const five = bindWrites([j({ prs: "all_open", limit: L({ only_prs: [5] }) })], ["给 acme/a 只给 #5 安排 reviewer"], reposIn) as any[];
+    expect(five).toEqual([expect.objectContaining({ prs: [5] })]);
+    expect(within(five, { repo: "acme/a", number: 6, users: ["bob"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(five, { repo: "acme/a", number: 5, users: ["bob"], teams: [], condition: "none" })).not.toHaveProperty("why");
+    // 除了 #5, judged all open: never #5.
+    const notFive = bindWrites([j({ prs: "all_open", limit: L({ exclude_prs: [5] }) })], ["给 acme/a 的开放 PR 安排 reviewer，除了 #5"], reposIn) as any[];
+    expect(within(notFive, { repo: "acme/a", number: 5, users: ["bob"], teams: [], condition: "none" })).toHaveProperty("why");
+    expect(within(notFive, { repo: "acme/a", number: 6, users: ["bob"], teams: [], condition: "none" })).not.toHaveProperty("why");
+    // 只请 @bob, judged anyone; 别请 @alice, judged with her: bob alone, never alice.
+    const bob = bindWrites([j({ limit: L({ only_users: ["bob"] }) })], ["给 acme/a 的 PR 只请 @bob"], reposIn) as any[];
+    expect(bob).toEqual([expect.objectContaining({ people: { users: ["bob"], teams: [] } })]);
+    const notAlice = bindWrites([j({ people: { users: ["alice", "carol"], teams: [] }, limit: L({ exclude_users: ["alice"] }) })], ["别请 @alice"], reposIn) as any[];
+    expect(notAlice).toEqual([expect.objectContaining({ people: { users: ["carol"], teams: [] } })]);
+    expect(within(bindWrites([j({ limit: L({ exclude_users: ["alice"] }) })], ["别请 @alice"], reposIn) as any[], { repo: "acme/a", number: 5, users: ["alice"], teams: [], condition: "none" })).toHaveProperty("why");
+    // Nothing left within them, none at all, or a limit that could not be put so: not done, or asked.
+    expect(bindWrites([j({ prs: [6], limit: L({ only_prs: [5] }) })], ["只给 #5"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ limit: L({ none: true }) })], ["先别请了"], reposIn)).toHaveProperty("why");
+    expect(bindWrites([j({ limit: "unclear" })], ["除了周末提的那些"], reposIn)).toHaveProperty("why");
+  });
+
+  it("a reply to a proposal delivered is bound to that proposal, whatever the judgement called it", () => {
+    const proposal: ProposalItem[] = [{ repo: "acme/a", repo_id: 7, number: 32, users: ["jia"], teams: [], condition: "none" }];
+    expect(bindWrites([j({ via: "own", keep: "all" })], ["好"], reposIn, "now", { proposal })).toEqual([expect.objectContaining({ prs: [32], people: { users: ["jia"], teams: [] }, exact: true })]);
+    // Taken as a request of their own, wider than the proposal: never that; what of the proposal they accept is asked.
+    expect(bindWrites([j({ via: "own", prs: "all_open" })], ["都安排一下"], reposIn, "now", { proposal })).toHaveProperty("why");
   });
 
   it("a proposal accepted: exactly its items, narrowed only; never another's person, never more (design §2 R3)", () => {

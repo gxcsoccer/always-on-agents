@@ -5641,6 +5641,22 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       expect((await lendForStart(env as any, inGroup(ann, [PRIVATE], "oc_lend_outside_public"))).kind).toBe("refused");
     });
 
+    it("asks for, and looks at, nobody's authorisation in a group they have left; and goes on from earlier work under the chat's set-up never as theirs", async () => {
+      const ann = someone();
+      // Not authorised, and gone from the chat: refused, before anything of her authorisation is asked for.
+      world.gone.add(`${CHAT}:${ann.openId}`);
+      const left = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE]), call: "call_left" });
+      world.gone.delete(`${CHAT}:${ann.openId}`);
+      expect(left).toMatchObject({ kind: "refused", reason: expect.stringContaining("no longer in this chat") });
+      // Going on from earlier work, on one repository the chat is set up for now: not as hers.
+      await authorised(ann);
+      await registry().linkChatRepo(TENANT, "oc_lend_then_linked", PRIVATE);
+      const earlier = `task-${Math.random().toString(36).slice(2)}`;
+      await (env as any).TASKS.getByName(earlier).start({ id: earlier, repository: `https://github.com/${PRIVATE}`, lend: { v: 1, kind: "github-person" } });
+      const going = await lendForStart(env as any, { ...inGroup(ann, [PRIVATE], "oc_lend_then_linked"), continueFrom: earlier, earlier: { handed: { on: [{ repo: PRIVATE, ref: 3 }] }, lend: await lent(ann) } });
+      expect(going).toMatchObject({ kind: "refused", repo: PRIVATE, reason: expect.stringContaining("set up for that repository") });
+    });
+
     it("starts nothing on several repositories in a chat set up for one of them: that one goes by the set-up alone (RFC #257 §24.3, condition 1)", async () => {
       const ann = someone();
       await authorised(ann);
@@ -9553,6 +9569,60 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(group.heard().join("\n")).not.toContain("一切正常");
     });
 
+    it("keeps work that waits its turn while whether its request stands cannot be told, and starts it once, once it can", async () => {
+      const { group } = await member("oc_res_queue");
+      {
+        // One under way already: what goes on from it waits its turn.
+        model.replies([call("hand_over", { worker: "sandbox", title: "先", brief: "先看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], [say("")]);
+        await group.says(`看下 ${PUBLIC}`);
+        const realRegistry = (env as any).REGISTRY.getByName.bind((env as any).REGISTRY);
+        let down = true;
+        const spy = vi.spyOn((env as any).REGISTRY, "getByName").mockImplementation((name: unknown) => {
+          const stub = realRegistry(name);
+          return new Proxy(stub, { get: (target, key) => (key === "syncHolders" && down ? async () => { throw new Error("not reached"); } : (target as any)[key]) });
+        });
+        try {
+          const first = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id;
+          model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: first, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+          await group.says("接着把今天的 issue 都看一下");
+          const task = (await rowsOf(group.stub, "SELECT id, status, result FROM tasks ORDER BY created_at DESC LIMIT 1"))[0];
+          expect(task.status).toBe("queued");
+          const starts = async () => ((await (env as any).TASKS.getByName(task.id).calls()) as { method: string }[]).filter((each) => each.method === "start").length;
+          // Its turn comes, and whether the request stands cannot be told (it is not known that it is held): it waits on.
+          await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded', updated_at = ? WHERE id = ?", Date.now(), first);
+          await rowsOf(group.stub, "UPDATE task_queued SET next_at = 0");
+          await wake(group.stub);
+          expect(await rowsOf(group.stub, "SELECT task_id FROM task_queued")).toEqual([{ task_id: task.id }]);
+          expect(await starts()).toBe(0);
+          // Known again: started, once.
+          down = false;
+          for (let i = 0; i < 3; i++) {
+            await rowsOf(group.stub, "UPDATE task_queued SET next_at = 0");
+            await wake(group.stub);
+          }
+          expect(await starts()).toBe(1);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    });
+
+    it("holds the message she replied to as part of the request: changed after the work was handed over, nothing more is lent", async () => {
+      const { ann } = await member("oc_res_parent");
+      world.messages.set("om_parent_said", { chat: "oc_res_parent", by: "ou_colleague", text: `${VAULT} 最近 issue 很多` });
+      const group = ann.at("oc_res_parent");
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
+      await group.replies("om_parent_said", "帮我看看这个仓库");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      expect(await group.stub.delegationLive(task)).toBe(true);
+      const basis = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_requests:${task}`))[0].value)[0];
+      const marks = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `basis:${basis}`))[0].value).marks as { subject: string }[];
+      const parent = marks.find((each) => each.subject.endsWith("om_parent_said"));
+      expect(parent).toBeDefined();
+      await group.stub.revise(parent!.subject, Number.MAX_SAFE_INTEGER, false, "");
+      expect(await group.stub.delegationLive(task)).toBe(false);
+    });
+
     it("goes by what a request kept from before went by, carried with it: taken back while it waits, nothing is read on it", async () => {
       for (const takenBack of [false, true]) {
         const ann = someone();
@@ -9585,6 +9655,16 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         await alone.settle();
         if (takenBack) expect(JSON.stringify(toolOutputs()[0])).not.toContain("第七个");
         else expect(toolOutputs()[0]).toMatchObject({ number: 7, title: "第七个" });
+        // What the run carried on says, as it goes by them: kept with the run, so that taken back after the read and
+        // before it is sent, it is not sent.
+        if (!takenBack) {
+          // (The run that carried it on: it keeps them, under its own id.)
+          const run = (await rowsOf(alone.stub, "SELECT key FROM meta WHERE key LIKE 'anchors:%'"))[0].key.slice("anchors:".length);
+          await rowsOf(alone.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target) SELECT 'held-by-legacy', ?, '读到了', 'pending', ?, 0, ?, target FROM outbox ORDER BY created_at DESC LIMIT 1", run, Date.now(), JSON.stringify([{ connector: "brain", condition: `anchors|anchors:${run}`, generation: 0 }]));
+          await alone.stub.revise(mark.subject, Number.MAX_SAFE_INTEGER, true, "");
+          await wake(alone.stub);
+          expect((await rowsOf(alone.stub, "SELECT status FROM outbox WHERE idem = 'held-by-legacy'"))[0].status).not.toBe("sent");
+        }
       }
     });
 
@@ -9981,12 +10061,13 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
       expect(posts()).toHaveLength(0);
     });
 
-    it("只给 #5 holds as the judgement reads it; 除了 #5 is never an allowance (§5.13, §5.17; RFC #257 §12-5)", async () => {
+    it("只给 #5 holds against a judgement that says all of them; 除了 #5 is never an allowance (§5.13, §5.17; RFC #257 §24.3 condition 4)", async () => {
       const { group } = await member("oc_col_rote");
-      model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: [5] }), ...done("不行"));
+      const limit = (more: Record<string, unknown>) => ({ only_prs: [], only_users: [], only_teams: [], exclude_prs: [], exclude_users: [], exclude_teams: [], none: false, ...more });
+      model.replies([requests({ number: 6, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ only_prs: [5] }) }), ...done("不行"));
       await group.says(`给 ${PRIVATE} 只给 #5 安排 reviewer`);
       expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not one they asked for this on");
-      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", condition: "other" }), ...done("不行"));
+      model.replies([requests({ number: 5, reviewers: ["bob"] })], writesJudged({ prs: "all_open", limit: limit({ exclude_prs: [5] }) }), ...done("不行"));
       await group.says(`给 ${PRIVATE} 的开放 PR 安排 reviewer，除了 #5`);
       expect(posts()).toHaveLength(0);
     });

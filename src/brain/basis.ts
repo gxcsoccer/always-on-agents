@@ -12,7 +12,7 @@
  * The request's id: the call that first acted (a call that waits keeps that id as its request); what follows work
  * refers to the hand-over call's id (`then_basis:<request>`). Every last boundary asks `basisHolds`.
  */
-import { type Mark, followsLive, heldNow, markNow, requestsInUse, syncing, toSync } from "./delegation";
+import { AS_HEARD, type Mark, followsLive, heldNow, markNow, markNowOf, requestsInUse, syncing, toSync } from "./delegation";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
 
@@ -36,10 +36,16 @@ function write(store: BrainStore, id: string, change: (now: Basis) => Basis): Ba
 export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
   return write(store, resolveBasis(store, id), (now) => {
     if (now.marks !== undefined) return now;
-    const marks = own.map((each) => markNow(store, each));
+    // (And the message each replies to directly, as it stands now: what was meant may be read off it (a repository
+    // named there), so it is part of what the request rests on, its revision held as theirs are.)
+    const parents = [...new Set(own.flatMap((each) => {
+      const data = JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown };
+      return data.replied_directly === true && typeof data.replies_to === "string" ? [data.replies_to] : [];
+    }))];
+    const marks = [...own.map((each) => markNow(store, each)), ...parents.map((subject) => markNowOf(store, { subject, revision: 0, holder: AS_HEARD }))];
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
     const kept = marks.filter((each): each is Mark => each !== undefined);
-    return { ...now, marks: kept, ...(kept.length < own.length || own.length === 0 ? { gone: true as const } : {}) };
+    return { ...now, marks: kept, ...(kept.length < marks.length || own.length === 0 ? { gone: true as const } : {}) };
   });
 }
 
@@ -145,6 +151,8 @@ export async function requestsHold(store: BrainStore, ids: string[], settle: () 
     if (now === "no" || now === "none") return "no";
     if (now === "later") later = true;
   }
+  // (Each as it stands after the last wait above: one taken back while a later one was being waited on is caught.)
+  if (ids.some((id) => !standsNow(store, id))) return "no";
   return later ? "later" : "yes";
 }
 
