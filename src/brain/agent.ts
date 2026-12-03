@@ -23,7 +23,7 @@ import { type InboundEvent, type Principal, isPrivateSession, type Target, type 
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { stillShowable } from "../connectors/github-read";
-import { collectAnchors, delegationOf, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
+import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell } from "./delegation";
 import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
@@ -126,6 +126,10 @@ export class BrainAgent extends DurableObject<Env> {
       lapsed: (sessionKey, timer) => {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayLapsed(this.#store, this.#outbox, session, timer);
+      },
+      unbound: (sessionKey, timer) => {
+        const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
+        if (session) sayOnScope(this.#store, this.#outbox, session, timer, "timerNoScope");
       },
       workerNamed,
       workers,

@@ -7969,10 +7969,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     // A delegation that no longer stands: nothing started.
     expect(await sandboxWorker.start!(env as any, { id: "plan_gone", brief: "看看", options: { repository: `https://github.com/${PRIVATE}` }, brain: scope, lend: linked, delegation: { names: [PRIVATE], live: false } } as never)).toMatchObject({ state: "refused", error: expect.stringContaining("called off") });
     // (Example 2: it is to go on from work that left both a repository it names and one it does not: not brought in.)
-    await (env as any).TASKS.getByName("plan_left").start({ id: "plan_left", prompt: "x", brain: scope, repository: `https://github.com/${VAULT}`, repositories: [`https://github.com/${PRIVATE}`], lend: linked });
-    expect(await sandboxWorker.start!(env as any, { id: "plan_next", brief: "接着", options: {}, brain: scope, continue_from: "plan_left", delegation: { names: [PRIVATE], live: true } } as never)).toMatchObject({ state: "refused", error: expect.stringMatching(/did not name|cannot be gone on from here/) });
-    // (What it left came under a link no longer standing here (as the real task says it, with its plan and right): refused
-    // at that, before what it was not named for is looked at; either way, nothing of it is brought in.)
+    // (Under a link that stands here, the very one it left its work under: what it was not named for is what refuses it.)
+    await registry().linkChatRepo(TENANT, "oc_timer_plan", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+    const standing = { ...linked, repo: VAULT, under: `link:${(await registry().chatRepos(TENANT, "oc_timer_plan")).find((each: any) => each.repo === VAULT)!.version}` };
+    await (env as any).TASKS.getByName("plan_left").start({ id: "plan_left", prompt: "x", brain: scope, repository: `https://github.com/${VAULT}`, repositories: [`https://github.com/${PRIVATE}`], lend: standing });
+    expect(await sandboxWorker.start!(env as any, { id: "plan_next", brief: "接着", options: {}, brain: scope, continue_from: "plan_left", delegation: { names: [PRIVATE], live: true } } as never)).toMatchObject({ state: "refused", error: expect.stringContaining("did not name") });
     expect(await startOf("plan_next")).toBeUndefined();
   });
 
@@ -8593,6 +8594,34 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       expect((await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id).toBe(first);
       expect((await pendingsOf(group.stub)).map((each: any) => [each.item.repo, each.state])).toEqual([[VAULT.toLowerCase(), "asked"]]);
+    });
+
+    it("repository work a reminder handed over before plans were kept with it does not stand anywhere, and is said once; work on no repository goes on", async () => {
+      const { group } = await member("oc_rem_unbound");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      await fire(group.stub);
+      const old = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      // As kept before plans were: the delegation, and no plan.
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key IN (?, ?)", `task_basis:${old}`, `firing_basis:task:${old}`);
+      expect(await group.stub.delegationLive(old)).toBe(false);
+      // What it found is held to a plan that is not there: not to be read or said here.
+      model.replies([call("work_status", { work_id: old })], ...done("没有结果可说"));
+      await group.stub.taskEvent(old, 1, "result", { text: "旧的工作说的" });
+      await rest(group.stub);
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).not.toContain("旧的工作说的");
+      expect(JSON.stringify(toolOutputs(modelCalls.at(-2)))).toContain("no longer stands");
+      expect(group.heard().filter((each) => each.includes("没有说明要读哪个仓库") || each.includes("without saying which repository it reads"))).toHaveLength(1);
+      // Work on no repository, from before plans were kept too: goes on.
+      model.replies([call("hand_over", { worker: "sandbox", title: "想想", brief: "想想。", continue_from: null, then: null })], [say("")]);
+      await fire(group.stub);
+      const plain = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
+      expect(plain).not.toBe(old);
+      await rowsOf(group.stub, "DELETE FROM meta WHERE key IN (?, ?)", `task_basis:${plain}`, `firing_basis:task:${plain}`);
+      expect(await group.stub.delegationLive(plain)).toBe(true);
+      model.replies([say("")], [say("")]);
+      await group.stub.taskEvent(plain, 99, "failed", { error: "the test is over" }).catch(() => undefined);
     });
 
     it("one item refused for work does not hold back what the firing read by another", async () => {

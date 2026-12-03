@@ -96,6 +96,8 @@ export interface TasksHost {
   firstWorker(): Worker | undefined;
   /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
   lapsed(sessionKey: string, timer: string): void;
+  /** That work a timer handed over before what it reads was kept item by item no longer stands: said once where it was set (in fixed words: set it again). */
+  unbound(sessionKey: string, timer: string): void;
   /** Where the tenant's places for tasks and its usage are kept. */
   registry(): Pick<ReturnType<typeof registry>, "acquireTaskSlot" | "releaseTaskSlot" | "recordUsage">;
   /** The people whose word counts in this run. */
@@ -314,11 +316,27 @@ export class Tasks implements Wakes {
    * over by what a timer was given to do in someone's name, that delegation (a guard the Brain answers itself: see
    * Requests.over). Held to all of them, as the words are read and each time they go out.
    */
+  /**
+   * Work on a repository a timer handed over before its plan was kept with it (RFC #257 §24.5): no item, source or
+   * number to hold it to, so it does not stand, anywhere (its start, what is lent it, its result, what is said of it).
+   * Said once where the timer was set. Work a timer handed over on no repository is not this.
+   */
+  #unbound(taskId: string): boolean {
+    if (this.#s.meta(`task_basis:${taskId}`) !== undefined) return false;
+    const by = this.#s.rows<{ timer_id: string }>("SELECT timer_id FROM task_delegation WHERE task_id = ?", taskId)[0];
+    if (!by || this.#s.rows("SELECT 1 FROM task_on WHERE task_id = ?", taskId).length === 0) return false;
+    const key = this.#s.rows<{ session_key: string }>("SELECT session_key FROM tasks WHERE id = ?", taskId)[0]?.session_key;
+    if (key) this.#b.unbound(key, by.timer_id);
+    return true;
+  }
+
   async guardsOf(taskId: string): Promise<{ connector: string; condition: string }[]> {
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
     const delegated = by ? [{ connector: "brain", condition: `delegation|${by.timer_id}|${by.made}` }] : [];
     const basis = this.#s.meta(`task_basis:${taskId}`);
     if (basis) delegated.push({ connector: "brain", condition: `basis|${basis}` });
+    // (Repository work from before plans were kept: held to a plan that is not there, so nothing of it goes out.)
+    else if (this.#unbound(taskId)) delegated.push({ connector: "brain", condition: `basis|task:${taskId}` });
     // (And what it goes by, by repositories taken as the person's (RFC #236): a guard the Brain answers itself too.)
     const anchored = this.#s.meta(`task_anchors:${taskId}`) !== undefined ? [{ connector: "brain", condition: `anchors|task_anchors:${taskId}` }] : [];
     const own = await this.#workerGuard(taskId);
@@ -378,7 +396,8 @@ export class Tasks implements Wakes {
     const plan = basis ? firingBasisOf(this.#s, basis) : undefined;
     // (What it is to be run on: the plan's own items, not those kept with it for what may be said of it alone.)
     const runs = plan?.items.filter((each) => !each.disclosure);
-    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
+    const unbound = this.#unbound(taskId);
+    const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
@@ -395,6 +414,7 @@ export class Tasks implements Wakes {
     // (And the firing's acting basis it goes by: every item still as granted.)
     const basis = this.#s.meta(`task_basis:${taskId}`);
     if (basis !== undefined && (!firingBasisOf(this.#s, basis) || !firingLive(this.#s, basis))) return false;
+    if (basis === undefined && this.#unbound(taskId)) return false;
     return !by || delegationStands(this.#s, by.timer_id, by.made) === "live";
   }
 
