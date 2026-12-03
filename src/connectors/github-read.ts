@@ -18,6 +18,7 @@ import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { searchOf } from "./github-search";
 import { classifyRest, type Place } from "./github-policy";
+import { labelPath } from "./github-edits";
 import { type GithubGrant, grantName, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
 import type { ConnectorTool, ToolContext } from "./types";
 
@@ -201,6 +202,9 @@ export function apiAsked(repoGiven: string, pathGiven: unknown): ReadAsked | str
   const found = classifyRest("GET", path);
   if (!found.ok || found.op.tier !== "read") return "that is not a read the policy knows; nothing was read";
   if (found.op.repo !== repo) return "the path has to be of the repository named; nothing was read";
+  // A comparison can name its other side in another repository of the same fork network (owner:branch, or
+  // owner:repo:branch): that would be a read of that one. Only one of this repository's own refs on both sides.
+  if (/^\/repos\/[^/]+\/[^/]+\/compare\//i.test(path) && /:|%3a/i.test(path.split("?")[0]!)) return "a comparison is read only between refs of the repository named (no owner: on either side); nothing was read";
   return { what: "api", path };
 }
 
@@ -214,8 +218,10 @@ export function canonicalPath(given: unknown): string | undefined {
   if (typeof given !== "string") return undefined;
   const path = given.trim();
   if (!path.startsWith("/") || path.startsWith("//") || path.length > 2_000) return undefined;
-  if (/[\s#\\]|[\u0000-\u001f\u007f]/.test(path) || /%(?:2e|2f|5c|00)/i.test(path)) return undefined;
+  if (/[\s#\\]|[\u0000-\u001f\u007f]/.test(path)) return undefined;
   const [pathname] = path.split("?");
+  // (Encoded slashes, dots and backslashes are refused in the path's segments only: a query's values may carry them, as a ref like feature/ui does.)
+  if (/%(?:2e|2f|5c|00)/i.test(pathname!) || /%00/.test(path)) return undefined;
   if (pathname!.split("/").slice(1).some((part) => part === "" || part === "." || part === "..")) return undefined;
   let url: URL;
   try {
@@ -541,7 +547,10 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
     }
     if (!label || /[\u0000-\u001f\u007f]/.test(label)) return { error: "the label's name in the path is not readable; nothing was sent" };
   }
-  const path = labelled ? (canonicalPath(labelled[1]) ? `${labelled[1]}/${encodeURIComponent(label!)}` : "") : (canonicalPath(pathGiven) ?? "");
+  // (The one URL of one label, built where every send path builds it: a name that would not stay one label is refused.)
+  const parts = labelled?.[1]!.split("/");
+  const one = labelled && canonicalPath(labelled[1]) ? labelPath(`${parts![2]}/${parts![3]}`, Number(parts![5]), label!) : undefined;
+  const path = labelled ? (one ?? "") : (canonicalPath(pathGiven) ?? "");
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name; nothing was sent" };
   if (!path || path.includes("?")) return { error: "give the API path of the write, beginning with /repos/owner/name/, with no query string; nothing was sent" };
   const body = bodyGiven && typeof bodyGiven === "object" && !Array.isArray(bodyGiven) ? (bodyGiven as Record<string, unknown>) : bodyGiven === null || bodyGiven === undefined ? {} : undefined;

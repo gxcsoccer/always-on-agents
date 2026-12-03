@@ -1,20 +1,35 @@
 /**
- * Who changed an issue's labels or assignees, by GitHub's own events (RFC #257 §5, the "标签、指派人" row): a change is
- * this request's own only where GitHub's events show the executing account making exactly it, in the window it was
- * sent in, and nobody else touching the same name then. Anything less (an event with no actor, a reading that does not
- * reach back far enough, someone else at the same time) is not claimed.
+ * Changes of an issue's labels or assignees as set membership (RFC #257 §5, the "标签、指派人" row), on the pattern of
+ * the request for reviews (#247): what a change asked, frozen under the issue's lock against what was there just before;
+ * one write; what GitHub's answer shows done; and, name by name, whose doing it was by GitHub's own events. A name is
+ * this change's own only where exactly one event of its kind by the executing account falls inside the very window the
+ * request was in flight (to the second, as GitHub stamps them), nobody else touched that name then, and no other change
+ * of this person's has claimed that event. Anything less is only so now.
+ *
+ * The residual window, said in the contract and the receipt: the same account acting by hand on the same name inside
+ * that same second cannot be told apart from this request.
  */
-import { type Get, SKEW_MS, lower } from "./github-reviewers";
+import { type Get } from "./github-reviewers";
 
 export type EditKind = "labels" | "assignees";
 export type EditEvent = { id: number; event: string; by: number; at: number; item: string };
 export type Read = { events: EditEvent[]; complete: boolean };
+export type MemberState = { as: "ours"; event: number; at: number } | { as: "so_now" } | { as: "not_there" } | { as: "unknown" };
 
 const ok = (status: number) => status >= 200 && status < 300;
 const KINDS: Record<EditKind, { add: string; remove: string; field: "label" | "assignee"; name: "name" | "login" }> = {
   labels: { add: "labeled", remove: "unlabeled", field: "label", name: "name" },
   assignees: { add: "assigned", remove: "unassigned", field: "assignee", name: "login" },
 };
+
+/** A name as GitHub matches it: a label by its name in any case (an "@" is part of it); an account by its login, with no "@". */
+export function normal(kind: EditKind, name: unknown): string {
+  const text = String(name ?? "").trim().toLowerCase();
+  return kind === "assignees" ? text.replace(/^@/, "") : text;
+}
+
+/** How far around the request's own flight an event may be stamped and still be in it: GitHub stamps events to the second. */
+export const STAMP_MS = 1_000;
 
 /** The events of one kind on an issue from `since` on: complete only where the pages read reach back that far. */
 export async function editEventsSince(get: Get, repo: string, number: number, since: number, kind: EditKind): Promise<Read | "unreachable"> {
@@ -48,7 +63,7 @@ export async function editEventsSince(get: Get, repo: string, number: number, si
       continue;
     }
     if (at < since) continue;
-    const item = lower(each?.[field]?.[name]);
+    const item = normal(kind, each?.[field]?.[name]);
     if (!item) {
       complete = false;
       continue;
@@ -60,45 +75,64 @@ export async function editEventsSince(get: Get, repo: string, number: number, si
 }
 
 /**
- * Which of the names a change made are its own: exactly one event of the change's own kind by `account` in the window,
- * and no event about that name by anyone else (or by no one said) in it. Each other name is only so now.
+ * Whose doing each name a change made is (see the top of this file). `present`: the names GitHub's answer to the write
+ * showed (a name the answer shows not done was not done); `claimed`: events other changes of this person's have
+ * claimed already.
  */
-export function attributeEdit(kind: EditKind, verb: "add" | "remove", names: string[], read: Read, account: number, window: { from: number; to: number }): Record<string, { event: number; at: number }> {
-  const ours: Record<string, { event: number; at: number }> = {};
-  if (!read.complete) return ours;
+export function attributeMembers(kind: EditKind, verb: "add" | "remove", targets: string[], present: Set<string> | undefined, read: Read | "unreachable", account: number, window: { from: number; to: number }, claimed: Set<number>): Record<string, MemberState> {
+  const out: Record<string, MemberState> = {};
   const wanted = verb === "add" ? KINDS[kind].add : KINDS[kind].remove;
-  for (const name of names) {
-    const about = read.events.filter((each) => each.item === name.toLowerCase() && each.at >= window.from - SKEW_MS && each.at <= window.to + SKEW_MS);
-    const mine = about.filter((each) => each.by === account && each.event === wanted);
-    const others = about.filter((each) => each.by !== account);
-    if (mine.length === 1 && others.length === 0 && about.length === 1) ours[name] = { event: mine[0]!.id, at: mine[0]!.at };
+  for (const target of targets) {
+    const key = normal(kind, target);
+    if (!present) {
+      out[target] = { as: "unknown" };
+      continue;
+    }
+    if ((verb === "add") !== present.has(key)) {
+      out[target] = { as: "not_there" };
+      continue;
+    }
+    if (read === "unreachable" || !read.complete) {
+      out[target] = { as: "so_now" };
+      continue;
+    }
+    const about = read.events.filter((each) => each.item === key && each.at >= window.from - STAMP_MS && each.at <= window.to + STAMP_MS);
+    const mine = about.filter((each) => each.by === account && each.event === wanted && !claimed.has(each.id));
+    out[target] = mine.length === 1 && about.length === 1 ? { as: "ours", event: mine[0]!.id, at: mine[0]!.at } : { as: "so_now" };
   }
-  return ours;
+  return out;
+}
+
+/** Whether one of a change's own names may be put back now: its last event is still the change's own, and it is still as the change left it. */
+export function revertibleOne(kind: EditKind, verb: "add" | "remove", name: string, own: { event: number; at: number }, read: Read, now: Set<string>): true | "incomplete" | "changed_since" {
+  if (!read.complete || !read.events.some((each) => each.id === own.event)) return "incomplete";
+  const key = normal(kind, name);
+  const about = read.events.filter((each) => each.item === key);
+  if (about.at(-1)?.id !== own.event) return "changed_since";
+  if ((verb === "add") !== now.has(key)) return "changed_since";
+  return true;
+}
+
+/** The members of one kind an issue or a write's answer gives, as GitHub matches them; undefined where not given whole. */
+export function membersOf(kind: EditKind, it: unknown): Set<string> | undefined {
+  const list = kind === "labels" && Array.isArray(it) ? it : (it as Record<string, unknown> | null)?.[kind];
+  if (!Array.isArray(list)) return undefined;
+  const names = list.map((each) => (kind === "labels" ? (each as { name?: unknown })?.name : (each as { login?: unknown })?.login));
+  return names.every((each) => typeof each === "string" && each !== "") ? new Set(names.map((each) => normal(kind, each))) : undefined;
 }
 
 /**
- * Which of a change's own names may be put back now: the last event about each is still the change's own (nothing has
- * happened to it since, by anyone), and it is still as the change left it. Each other one with why not.
+ * The one URL of one label of an issue (every send path builds it here): undefined for a name that would not stay one
+ * path segment once a URL is made of it ("." or "..", say).
  */
-export function revertible(verb: "add" | "remove", ours: Record<string, { event: number; at: number }>, read: Read, now: Set<string>): { revert: string[]; kept: { target: string; why: string }[] } {
-  const revert: string[] = [];
-  const kept: { target: string; why: string }[] = [];
-  for (const [name, own] of Object.entries(ours)) {
-    const key = name.toLowerCase();
-    if (!read.complete) {
-      kept.push({ target: name, why: "incomplete" });
-      continue;
-    }
-    const later = read.events.filter((each) => each.item === key && (each.at > own.at || (each.at === own.at && each.id !== own.event)) && each.id !== own.event);
-    if (later.length > 0 || !read.events.some((each) => each.id === own.event)) {
-      kept.push({ target: name, why: "changed_since" });
-      continue;
-    }
-    if ((verb === "add") !== now.has(key)) {
-      kept.push({ target: name, why: "changed_since" });
-      continue;
-    }
-    revert.push(name);
+export function labelPath(repo: string, number: number, name: string): string | undefined {
+  if (!name || name === "." || name === ".." || /[\u0000-\u001f\u007f]/.test(name)) return undefined;
+  const path = `/repos/${repo}/issues/${number}/labels/${encodeURIComponent(name)}`;
+  let url: URL;
+  try {
+    url = new URL(path, "https://api.github.com");
+  } catch {
+    return undefined;
   }
-  return { revert, kept };
+  return url.pathname === path ? path : undefined;
 }
