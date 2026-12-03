@@ -12,7 +12,7 @@ import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from ".
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
-import { githubComment, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
+import { githubComment, githubUndo, grantHolds, grantName, grantStillIs, grantWrites, hex, readCondition } from "../src/connectors/github-grant";
 import { lendForStart, lendHolds, lentHolds, lentRepos, lentToken, linkHolds, type PersonLend } from "../src/connectors/github-lend";
 import { apiAsked, githubApi, githubRead, routeWrite } from "../src/connectors/github-read";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
@@ -78,6 +78,10 @@ const world = {
   editAnswer: undefined as undefined | "forbidden" | "lost",
   /** Logins GitHub will not assign (silently left out, as GitHub does). */
   unassignable: new Set<string>(),
+  /** Label and assignee events of issues, by "owner/name#n", as GitHub lists them. */
+  issueEvents: new Map<string, any[]>(),
+  /** Someone else's change of the same name made just as one is sent, where a test says (by account). */
+  interleave: undefined as undefined | { by: number; event: string; item: string },
   /** Issues nobody may comment on. */
   locked: new Set<string>(),
   /** How GitHub answers when asked about an issue, where not as usual: by status. */
@@ -201,6 +205,8 @@ function installWorld() {
   world.editWrites.length = 0;
   world.editAnswer = undefined;
   world.unassignable.clear();
+  world.issueEvents.clear();
+  world.interleave = undefined;
   world.locked.clear();
   world.looked.clear();
   world.dropAnswers = 0;
@@ -449,9 +455,17 @@ function installWorld() {
       return Response.json({ ...found, user: { id: found.user.id } });
     }
     // Labels and assignees of one issue.
+    const issueEventsOf = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/events$/.exec(url.pathname);
+    if (issueEventsOf && !world.rpulls.has(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`)) return Response.json(world.issueEvents.get(`${issueEventsOf[1].toLowerCase()}#${issueEventsOf[2]}`) ?? []);
     const edits = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/(labels|assignees)(?:\/([^/]+))?$/.exec(url.pathname);
     if (edits && init?.method && init.method !== "GET") {
       const key = `${edits[1].toLowerCase()}#${edits[2]}`;
+      const log = (event: string, item: string, by: number) => {
+        const list = world.issueEvents.get(key) ?? [];
+        list.push({ id: nextEvent++, event, actor: { id: by }, ...(event.endsWith("labeled") ? { label: { name: item } } : { assignee: { login: item } }), created_at: new Date().toISOString() });
+        world.issueEvents.set(key, list);
+      };
+      if (world.interleave) (log(world.interleave.event, world.interleave.item, world.interleave.by), (world.interleave = undefined));
       if (!world.issues.some((each) => `${each.repo}#${each.number}` === key)) return Response.json({ message: "Not Found" }, { status: 404 });
       const body = init.body ? JSON.parse(String(init.body)) : undefined;
       world.editWrites.push({ method: init.method, path: url.pathname, ...(body ? { body } : {}) });
@@ -460,6 +474,8 @@ function installWorld() {
       if (edits[3] === "labels") {
         const now = world.labels.get(key) ?? [];
         const next = init.method === "POST" ? [...now, ...body.labels.filter((each: string) => !lower(now).includes(each.toLowerCase()))] : now.filter((each) => each.toLowerCase() !== decodeURIComponent(edits[4] ?? "").toLowerCase());
+        for (const each of next) if (!lower(now).includes(each.toLowerCase())) log("labeled", each, user!.account);
+        for (const each of now) if (!lower(next).includes(each.toLowerCase())) log("unlabeled", each, user!.account);
         world.labels.set(key, next);
         if (world.editAnswer === "lost") return Promise.reject(new Error("network"));
         return Response.json(next.map((name) => ({ name })));
@@ -467,6 +483,8 @@ function installWorld() {
       const now = world.assignees.get(key) ?? [];
       const asked = (body.assignees as string[]).filter((each) => !world.unassignable.has(each.toLowerCase()));
       const next = init.method === "POST" ? [...now, ...asked.filter((each) => !lower(now).includes(each.toLowerCase()))] : now.filter((each) => !lower(body.assignees).includes(each.toLowerCase()));
+      for (const each of next) if (!lower(now).includes(each.toLowerCase())) log("assigned", each, user!.account);
+      for (const each of now) if (!lower(next).includes(each.toLowerCase())) log("unassigned", each, user!.account);
       world.assignees.set(key, next);
       if (world.editAnswer === "lost") return Promise.reject(new Error("network"));
       return Response.json({ number: Number(edits[2]), assignees: next.map((login) => ({ login })) }, { status: init.method === "POST" ? 201 : 200 });
@@ -9675,6 +9693,10 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
     expect(apiAsked(PRIVATE, `repos/${PRIVATE}/issues`)).toEqual(expect.stringContaining("API path"));
     expect(apiAsked(PRIVATE, `/repos/${PRIVATE}/issues #x`)).toEqual(expect.stringContaining("API path"));
     expect(apiAsked(PRIVATE, undefined)).toEqual(expect.stringContaining("API path"));
+    // One canonical path, the one checked and sent: nothing a URL parser would read otherwise.
+    for (const path of [`/repos/${PRIVATE}/issues/%2e%2e/%2e%2e/other/x`, `/repos/acme%2fother/core/issues`, `//api.github.com/repos/${PRIVATE}/issues`, `/repos/${PRIVATE}//issues`, `/repos/${PRIVATE}/issues\u0000`, `/repos/${PRIVATE}/issues\\x`]) {
+      expect(apiAsked(PRIVATE, path)).toEqual(expect.stringContaining("API path"));
+    }
   });
 
   it("sends nothing for a write the policy does not let through", async () => {
@@ -9701,6 +9723,8 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(input instanceof Request ? input.url : input.toString());
         if (url.host !== "api.github.com") return existing(input, init);
+        if (url.pathname === `/repos/${PRIVATE}/actions/jobs/8/logs`) return new Response(null, { status: 302, headers: { location: "https://results.example/log.txt" } });
+        if (url.pathname === `/repos/${PRIVATE}/readme`) return new Response("plain text", { status: 200, headers: { "content-type": "text/plain" } });
         if (url.pathname === `/repos/${PRIVATE}/labels`) {
           reads.push({ path: url.pathname + url.search, token: new Headers(init?.headers).get("authorization") });
           return Response.json([{ name: "bug" }]);
@@ -9717,6 +9741,9 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       expect(reads).toEqual([{ path: `/repos/${PRIVATE}/labels?per_page=5`, token: expect.stringMatching(/\S/) }]);
       expect(ctx.identified).toHaveBeenCalledWith(expect.objectContaining({ repo: PRIVATE, what: "api" }), "github:102", expect.anything());
       expect(ctx.outcome).toHaveBeenCalledWith("read");
+      // A redirect (a job's log download) is not followed; an answer that is not JSON is not passed on.
+      expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/actions/jobs/8/logs` })).toMatchObject({ error: expect.stringContaining("redirect") });
+      expect(await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/readme` })).toMatchObject({ error: expect.stringContaining("not JSON") });
     });
   });
 
@@ -9742,31 +9769,75 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(routeWrite("POST", PUBLIC, "/repos/acme/elsewhere/issues/5/comments", { body: "x" })).toMatchObject({ error: expect.stringContaining("repository named") });
     expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/comments`, ["x"])).toMatchObject({ error: expect.stringContaining("JSON object") });
     expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/pulls`, { title: "x", head: "h", base: "main" })).toMatchObject({ error: expect.stringContaining("does not let") });
+    // The number is the route's, right after the repository: never a part of the repository's own name.
+    expect(routeWrite("POST", "issues/42", "/repos/issues/42/issues/5/labels", { labels: ["x"] })).toMatchObject({ kind: "labels", args: { number: 5 } });
+    // A label's name may carry an encoded slash; nothing else in the path may.
+    expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/5/labels/area%2Fci`, null)).toMatchObject({ kind: "labels", args: { items: ["area/ci"] } });
+    for (const path of [`/repos/${PUBLIC}/issues/%35/comments`.replace("%35", "5%2F..%2F6"), `/repos/acme%2Fother/x/issues/5/comments`, `//repos/${PUBLIC}/issues/5/comments`, `/repos/${PUBLIC}//issues/5/comments`, `/repos/${PUBLIC}/issues/5/./comments`, `/repos/${PUBLIC}/issues/5/comments\\x`]) {
+      expect(routeWrite("POST", PUBLIC, path, { body: "x" })).toMatchObject({ error: expect.stringContaining("nothing was sent") });
+    }
   });
 
   async function person() {
     const ann = someone();
     await authorised(ann);
     reported(PUBLIC, 5, "重连后消息重复");
-    const call = (callId: string, args: Record<string, unknown>) =>
-      githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: `${PUBLIC}#5`, data: {} }], recent: [], callId, outcome: vi.fn() } as any, args);
+    const call = (callId: string, args: Record<string, unknown>, run?: string) =>
+      githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: `${PUBLIC}#5`, data: {} }], recent: [], callId, sessionKey: "s1", ...(run ? { run } : {}), outcome: vi.fn() } as any, args);
     return { ann, call };
   }
 
-  it("adds labels as the person, sends only what would change, and says how to take it back", async () => {
-    const { call } = await person();
+  const undo = (ann: ReturnType<typeof someone>, url: string, callId = `undo-${url}`) =>
+    githubUndo.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId, sessionKey: "s1" } as any, { url });
+
+  it("adds labels as the person, sends only what would change, claims only what GitHub's events show, and takes back from its own record", async () => {
+    const { ann, call } = await person();
     world.labels.set(`${PUBLIC}#5`, ["bug"]);
     const result = (await call("labels-1", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug", "p1"] } })) as any;
     expect(world.editWrites).toEqual([{ method: "POST", path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } }]);
-    expect(result).toMatchObject({ done: true, added: ["p1"], number: 5, undo: [{ method: "DELETE", path: `/repos/${PUBLIC}/issues/5/labels/p1` }] });
+    expect(result).toMatchObject({ done: true, added: ["p1"], number: 5, undo: { tool: "github_undo", url: expect.stringMatching(/\/issues\/5#change-[0-9a-f]{12}$/) } });
     expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["bug", "p1"]);
     // The same call again (a request carried on): never sent again.
     await call("labels-1", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["Bug", "p1"] } });
     expect(world.editWrites).toHaveLength(1);
-    // Taken back by its inverse, through the same tool and executor.
-    const undone = (await call("labels-undo", { method: "DELETE", repo: PUBLIC, path: result.undo[0].path, body: null })) as any;
-    expect(undone).toMatchObject({ done: true, removed: ["p1"] });
+    // Taken back from its own record: only what it added, still as it left it.
+    expect(await undo(ann, result.undo.url)).toMatchObject({ undone: true });
     expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["bug"]);
+    expect(await undo(ann, result.undo.url, "again")).toMatchObject({ undone: true, already: true });
+    expect(world.editWrites).toHaveLength(2);
+  });
+
+  it("does not claim, nor offer to take back, a name someone else changed in the same window", async () => {
+    const { call } = await person();
+    world.interleave = { by: 31337, event: "labeled", item: "p1" };
+    const result = (await call("labels-race", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1", "p2"] } })) as any;
+    expect(result).toMatchObject({ done: true, added: ["p2"] });
+    expect(result.note).toContain("p1");
+    expect(result.added).not.toContain("p1");
+  });
+
+  it("does not take back what was changed again since: someone removed and re-added it", async () => {
+    const { ann, call } = await person();
+    const result = (await call("labels-later", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
+    const key = `${PUBLIC}#5`;
+    const events = world.issueEvents.get(key)!;
+    events.push({ id: 900001, event: "unlabeled", actor: { id: 31337 }, label: { name: "p1" }, created_at: new Date(Date.now() + 1000).toISOString() });
+    events.push({ id: 900002, event: "labeled", actor: { id: 31337 }, label: { name: "p1" }, created_at: new Date(Date.now() + 2000).toISOString() });
+    const before = world.editWrites.length;
+    expect(await undo(ann, result.undo.url)).toMatchObject({ error: expect.stringContaining("changed again since") });
+    expect(world.editWrites.length).toBe(before);
+    expect(world.labels.get(key)).toEqual(["p1"]);
+  });
+
+  it("tells the same request again by what was asked, never by what it came to: a retry does not undo someone's removal", async () => {
+    const { call } = await person();
+    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } };
+    await call("labels-first", asked, "run-1");
+    // Someone takes it off; the same request comes again under a new call in the same run.
+    world.labels.set(`${PUBLIC}#5`, []);
+    await call("labels-retry", asked, "run-1");
+    expect(world.editWrites).toHaveLength(1);
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual([]);
   });
 
   it("sends nothing where it is already so", async () => {
@@ -9781,7 +9852,7 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const { call } = await person();
     world.unassignable.add("carol");
     const result = await call("assign-some", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/assignees`, body: { assignees: ["bob", "carol"] } });
-    expect(result).toMatchObject({ done: true, added: ["bob"], undo: [{ method: "DELETE", body: { assignees: ["bob"] } }] });
+    expect(result).toMatchObject({ done: true, added: ["bob"], undo: { tool: "github_undo" } });
     expect((result as any).note).toContain("carol");
     // None taken: nothing was written.
     world.unassignable.add("dave");
@@ -9798,12 +9869,52 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     const { call } = await person();
     world.editAnswer = "lost";
     const result = (await call("labels-lost", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } })) as any;
-    expect(result).toMatchObject({ done: true, added: ["p1"] });
+    expect(result).toMatchObject({ done: true, so_now: ["p1"] });
+    expect(result.added).toBeUndefined();
     expect(result.undo).toBeUndefined();
     expect(result.note).toContain("could not be confirmed");
+    expect(result.note).not.toContain("as the person");
     world.editAnswer = undefined;
     await call("labels-lost", { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } });
     expect(world.editWrites).toHaveLength(1);
+  });
+
+  it("a write that waits for the person's first authorisation is carried on as that write, once: never as a read, never twice", async () => {
+    const ann = someone();
+    reported(PUBLIC, 5, "重连后消息重复");
+    const alone = ann.at();
+    const asked = { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } };
+    model.replies([call("github_api", asked)], [say("")]);
+    await alone.says(`给 ${PUBLIC}#5 加个 p1 标签`);
+    expect(world.editWrites).toHaveLength(0);
+    // They authorise; the very write is carried on.
+    model.replies(...done("加好了"));
+    expect((await consent(linkOn(alone.cards().at(-1)), ann.account)).status).toBe(200);
+    await alone.settle();
+    expect(world.editWrites).toEqual([{ method: "POST", path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } }]);
+    expect(world.labels.get(`${PUBLIC}#5`)).toEqual(["p1"]);
+    // Its record says what it was: a change of labels, done.
+    const grant = await ann.grant();
+    const ops = await runInDurableObject(grant, async (_i: unknown, state: DurableObjectState) => [...(await state.storage.list<any>({ prefix: "op:" })).entries()].filter(([, op]) => op.kind === "labels"));
+    expect(ops).toHaveLength(1);
+    const [key, op] = ops[0]!;
+    expect(op).toMatchObject({ stage: "posted", edit: { verb: "add", items: ["p1"], attributed: true } });
+    // Made again under that same call (a replay): never sent again.
+    await githubApi.run({ env: env as any, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId, origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [], recent: [], callId: key.slice("op:".length), outcome: vi.fn() } as any, asked);
+    expect(world.editWrites).toHaveLength(1);
+  });
+
+  it("is a reminder's to read with, never to write with", async () => {
+    const sent = vi.fn();
+    vi.stubGlobal("fetch", sent);
+    try {
+      const result = await githubApi.run({ delegated: { names: [PUBLIC], stands: () => true, live: () => true }, outcome: vi.fn() } as any, { method: "POST", repo: PUBLIC, path: `/repos/${PUBLIC}/issues/5/labels`, body: { labels: ["p1"] } });
+      expect(result).toMatchObject({ error: expect.stringContaining("only reads") });
+      expect(sent).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(githubApi.delegable?.names([`看看 ${PUBLIC} 的 CI`])).toEqual([PUBLIC]);
   });
 
   it("makes a comment by the same path as github_comment", async () => {

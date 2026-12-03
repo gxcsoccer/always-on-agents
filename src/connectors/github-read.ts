@@ -72,7 +72,11 @@ function shaped(repo: string, asked: ReadAsked, answers: { status: number; body:
   // (As GitHub answered it, within the answer's bounds: what it is, the model reads; how it is read is decided above.)
   if (asked.what === "api") {
     if (first.status === 404 || first.status === 410) return { error: "GitHub has nothing at that path, or it is not visible with what reads it here" };
+    // (A redirect, such as the one a job's log answers with to its download, is not followed: what it points to is not read here.)
+    if (first.status >= 300 && first.status < 400) return { error: "GitHub answered with a redirect (a log or archive download, say), which is not followed here; nothing was read. A failed job's failing steps can be read with github_read what \"ci\"" };
     if (!ok(first.status)) return later(`answer ${first.status} ${by}`);
+    // (Only JSON is read: an answer that is not is not passed on as anything.)
+    if (first.body === null && first.status !== 204) return { error: "GitHub's answer at that path is not JSON, which is not read here; nothing was read" };
     return { by, status: first.status, body: first.body };
   }
   // A search asked as two is not found only where neither was; one half not answered is not known.
@@ -192,12 +196,36 @@ function askedOf(args: Record<string, unknown>): ReadAsked | string {
  */
 export function apiAsked(repoGiven: string, pathGiven: unknown): ReadAsked | string {
   const repo = repoGiven.trim().toLowerCase();
-  const path = typeof pathGiven === "string" ? pathGiven.trim() : "";
-  if (!path.startsWith("/") || path.length > 2_000 || /[\s#]/.test(path) || path.split("?")[0]!.split("/").some((part) => part === ".." || part === ".")) return "give the API path, beginning with /repos/owner/name/";
+  const path = canonicalPath(pathGiven);
+  if (!path) return "give the API path plainly, beginning with /repos/owner/name/ (no encoded slashes or dots, no empty or dot parts); nothing was read";
   const found = classifyRest("GET", path);
   if (!found.ok || found.op.tier !== "read") return "that is not a read the policy knows; nothing was read";
   if (found.op.repo !== repo) return "the path has to be of the repository named; nothing was read";
   return { what: "api", path };
+}
+
+/**
+ * One API path, the very one that is authorised and then sent (RFC #257 §8.1): it is what `new URL` makes of it on
+ * api.github.com, and only where that is exactly what was given, so no normalisation between the check and the send
+ * can point it elsewhere. Undefined for anything ambiguous: another origin, encoded slashes, dots or backslashes, empty
+ * or dot parts, a fragment, whitespace or control characters.
+ */
+export function canonicalPath(given: unknown): string | undefined {
+  if (typeof given !== "string") return undefined;
+  const path = given.trim();
+  if (!path.startsWith("/") || path.startsWith("//") || path.length > 2_000) return undefined;
+  if (/[\s#\\]|[\u0000-\u001f\u007f]/.test(path) || /%(?:2e|2f|5c|00)/i.test(path)) return undefined;
+  const [pathname] = path.split("?");
+  if (pathname!.split("/").slice(1).some((part) => part === "" || part === "." || part === "..")) return undefined;
+  let url: URL;
+  try {
+    url = new URL(path, "https://api.github.com");
+  } catch {
+    return undefined;
+  }
+  if (url.origin !== "https://api.github.com") return undefined;
+  const canonical = url.pathname + url.search;
+  return canonical === path ? canonical : undefined;
 }
 
 /**
@@ -444,12 +472,15 @@ export const githubApi: ConnectorTool = {
   name: "github_api",
   outcomes: OUTCOMES,
   description:
-    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there (check runs and job logs, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
+    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there as JSON (check runs, workflow runs and jobs with their steps, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
   effect: "act",
-  // (Writes only as the person who asked, with their own authorisation, checked again as it is used.)
+  // (Writes only as the person who asked, with their own authorisation, checked again as it is used. Which it is, a read
+  // or a write, is told apart per call by its method: a read goes by github_read's rules, a write by the executor's.)
   asAsker: true,
   optional: true,
   shared: true,
+  // (May be given to a reminder, to read with in its setter's name, for the repositories they named: GET only, see run.)
+  delegable: { names: (texts) => [...new Set(texts.flatMap((each) => reposIn(each)))] },
   parameters: {
     method: { type: "string", enum: ["GET", "POST", "PATCH", "PUT", "DELETE"] },
     repo: { type: "string" },
@@ -465,12 +496,20 @@ export const githubApi: ConnectorTool = {
       context.outcome?.(ended);
       return result;
     }
+    // (A reminder may be given this tool to read with, within what its setter named: never to write.)
+    if (context.delegated) {
+      context.outcome?.("error");
+      return { error: "a reminder only reads with this tool; nothing was sent" };
+    }
     const routed = routeWrite(method, String(args.repo ?? ""), args.path, args.body);
     if ("error" in routed) {
       context.outcome?.("error");
       return { error: routed.error };
     }
     const result = await writeThrough(routed.kind, context, routed.args);
+    // Waiting for the person to authorise: carried on, once they have, as this very call (the same call, so the same
+    // record of the executor), with what it was asked as: the method, the path and the body, never a read in its place.
+    if (isWaitingFor(result)) (result as { waiting: { request?: unknown } }).waiting.request = { method, repo: args.repo ?? null, path: args.path ?? null, body: args.body ?? null };
     context.outcome?.(typeof result === "object" && result !== null && "error" in result ? "error" : isWaitingFor(result) ? "waiting: authorisation" : "done");
     return result;
   },
@@ -491,9 +530,20 @@ const ELSEWHERE: Record<string, string> = {
  */
 export function routeWrite(method: string, repoGiven: string, pathGiven: unknown, bodyGiven: unknown): Routed {
   const repo = repoGiven.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
-  const path = typeof pathGiven === "string" ? pathGiven.trim() : "";
+  // (A label's name is the one part that may carry an encoded slash: it is taken apart, decoded once, and the rest checked plainly.)
+  const labelled = typeof pathGiven === "string" ? /^(\/repos\/[^/]+\/[^/]+\/issues\/\d+\/labels)\/([^/?#\s]+)$/.exec(pathGiven.trim()) : null;
+  let label: string | undefined;
+  if (labelled) {
+    try {
+      label = decodeURIComponent(labelled[2]!);
+    } catch {
+      return { error: "the label's name in the path is not readable; nothing was sent" };
+    }
+    if (!label || /[\u0000-\u001f\u007f]/.test(label)) return { error: "the label's name in the path is not readable; nothing was sent" };
+  }
+  const path = labelled ? (canonicalPath(labelled[1]) ? `${labelled[1]}/${encodeURIComponent(label!)}` : "") : (canonicalPath(pathGiven) ?? "");
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return { error: "name the repository as owner/name; nothing was sent" };
-  if (!path.startsWith("/") || path.includes("?") || /[\s#]/.test(path) || path.split("/").some((part) => part === ".." || part === ".")) return { error: "give the API path of the write, beginning with /repos/owner/name/, with no query string; nothing was sent" };
+  if (!path || path.includes("?")) return { error: "give the API path of the write, beginning with /repos/owner/name/, with no query string; nothing was sent" };
   const body = bodyGiven && typeof bodyGiven === "object" && !Array.isArray(bodyGiven) ? (bodyGiven as Record<string, unknown>) : bodyGiven === null || bodyGiven === undefined ? {} : undefined;
   if (!body) return { error: "the body of a write is a JSON object; nothing was sent" };
   const found = classifyRest(method, path, body);
@@ -502,7 +552,8 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
   if (op.repo !== repo) return { error: "the path has to be of the repository named; nothing was sent" };
   if (op.tier === "high") return { error: `this is a high-impact write (${op.kind}), which needs an approval this cannot ask for yet; nothing was sent. Tell the person they can do it on GitHub themselves` };
   if (op.tier !== "low") return { error: "this is not a write; nothing was sent" };
-  const number = Number(/\/(?:issues|pulls)\/(\d+)/.exec(path)?.[1]);
+  // (The number of the issue or pull request as the route has it, right after the repository: never a part of the repository's own name.)
+  const number = Number(/^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)\/(\d+)(?:\/|$)/.exec(path)?.[1]);
   const names = (value: unknown) => (Array.isArray(value) ? value.map((each) => (each && typeof each === "object" ? (each as { name?: unknown }).name : each)) : undefined);
   switch (op.kind) {
     case "comment.create":
@@ -511,17 +562,9 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
       return { kind: "issue", args: { repo, title: body.title, body: body.body } };
     case "labels.add":
       return { kind: "labels", args: { repo, number, verb: "add", items: names(body.labels) } };
-    case "labels.remove": {
-      const label = /\/labels\/([^/]+)$/.exec(path)?.[1];
-      if (!label) return { error: "take labels off one at a time: DELETE /repos/owner/name/issues/N/labels/NAME; nothing was sent" };
-      let name: string;
-      try {
-        name = decodeURIComponent(label);
-      } catch {
-        return { error: "the label's name in the path is not readable; nothing was sent" };
-      }
-      return { kind: "labels", args: { repo, number, verb: "remove", items: [name] } };
-    }
+    case "labels.remove":
+      if (label === undefined) return { error: "take labels off one at a time: DELETE /repos/owner/name/issues/N/labels/NAME; nothing was sent" };
+      return { kind: "labels", args: { repo, number, verb: "remove", items: [label] } };
     case "assignees.add":
     case "assignees.remove":
       return { kind: "assignees", args: { repo, number, verb: op.kind === "assignees.add" ? "add" : "remove", items: body.assignees } };

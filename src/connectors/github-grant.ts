@@ -23,6 +23,7 @@ import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
 import { chatIs } from "./feishu-docs";
 import { searchOf } from "./github-search";
+import { attributeEdit, editEventsSince, type EditKind, revertible } from "./github-edits";
 import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWith, differences, draftPull, fromBranch, judge, owned, patchPull, postPull, readPull, stateOf, whyNot } from "./github-pulls";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
@@ -120,7 +121,7 @@ const undoReceipt = (op: Op) => op.kind === "pull_undo";
 const neededBy = (kept: [string, Op][]) => new Set(kept.filter(([, each]) => unsettled(each)).flatMap(([, each]) => [each.opened, each.undoes].filter((one): one is string => typeof one === "string")));
 
 /** What taking something back came to. (unconfirmed: a pull request's step was asked to be put back, and reading it back after did not show it so.) */
-export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[] };
+export type UndoAnswer = { state: "undone" | "already" | "none" | "nothing_left" | "changed" | "unauthorised" | "later" | "no_access" | "moved" | "unknown" | "failed" | "refused" | "unconfirmed" | "presumed_unwritten" | "abandoned" | "uncertain"; op?: Op; why?: Why; detail?: string; check?: string; kind?: Op["kind"]; removed?: Targets; kept?: { target: string; why: string }[]; items?: string[] };
 
 /** What a step of a draft pull request came to. */
 export type PullAnswer =
@@ -315,7 +316,12 @@ export interface Op {
   confirm?: { state: string; account?: number };
 }
 
-export type Edit = { verb: "add" | "remove"; items: string[]; changed?: string[]; attributed?: boolean };
+/**
+ * A change of labels or assignees: what was asked (`verb`, `items`); what GitHub's answer showed done (`changed`); which
+ * of those GitHub's events show as this request's own (`ours`, with the event that shows each: RFC #257 §5), and
+ * `attributed` where any is. `handle`: what it is taken back by (github_undo, `<issue url>#change-<handle>`).
+ */
+export type Edit = { verb: "add" | "remove"; items: string[]; changed?: string[]; attributed?: boolean; ours?: Record<string, { event: number; at: number }>; handle?: string };
 
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
 async function limited(response: Response): Promise<number | undefined> {
@@ -625,6 +631,21 @@ export class GithubGrant extends DurableObject<Env> {
     if (/\/pull\/\d+$/.test(url)) return this.#pullUndo(url, brain, session, anywhere, call || crypto.randomUUID(), recheck);
     // Each asks within its own reach first; only then is the one change to GitHub shared.
     const kept = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()];
+    // A change of labels or assignees: by its own handle, from its own record (RFC #257 §5).
+    const change = /#change-([0-9a-f]{12})$/.exec(url)?.[1];
+    if (change) {
+      const edited = kept.find(([, each]) => each.stage === "posted" && (each.kind === "labels" || each.kind === "assignees") && each.edit?.handle === change && each.target?.url === url.replace(/#change-[0-9a-f]{12}$/, "") && (anywhere || (each.brain === brain && each.session === session)));
+      if (!edited) return { state: "none" };
+      const [key, op] = edited;
+      const lock = editLock(op);
+      if (this.#editing.has(lock)) return { state: "later", op, kind: op.kind };
+      this.#editing.add(lock);
+      try {
+        return await this.#undoEdit(key, recheck);
+      } finally {
+        this.#editing.delete(lock);
+      }
+    }
     const found = kept.find(([, each]) => each.stage === "posted" && !PULL_KINDS.has(each.kind ?? "") && (each.issue?.url === url || each.comment?.url === url) && (anywhere || (each.brain === brain && each.session === session)));
     if (!found) return { state: "none" };
     const [key] = found;
@@ -636,6 +657,66 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   #undoing = new Map<string, Promise<UndoAnswer>>();
+
+  /**
+   * Takes back a change of labels or assignees from its own record (RFC #257 §5): under the giving it was made under, as
+   * the same account, in the repository of that number; only the names GitHub's events showed as its own, and of those
+   * only each whose last event is still that one and that is still as it was left. Anything less is left, and said.
+   */
+  async #undoEdit(key: string, recheck?: () => Promise<"yes" | "no" | "later">): Promise<UndoAnswer> {
+    const op = (await this.ctx.storage.get<Op>(key))!;
+    const kind = op.kind;
+    const edit = op.edit;
+    const ours = edit?.ours ?? {};
+    if (!edit || Object.keys(ours).length === 0 || op.number === undefined) return { state: "nothing_left", op, kind };
+    const held = await this.#token();
+    if (held === "later") return { state: "later", op, kind };
+    if (!held) return { state: "unauthorised", op, kind };
+    const stands = async () => op.mark !== undefined && op.account !== undefined && this.#stands(await this.#load(), { generation: op.generation, mark: op.mark, account: op.account });
+    if (!(await stands()) || held.account !== op.account) return { state: "changed", op, kind };
+    if (op.undone) return { state: "already", op, kind, items: [] };
+    try {
+      const seen = await github(held.token, `/repos/${op.repo}`);
+      if (seen.status === 401) return await this.#refused(held.version), { state: "unauthorised", op, kind };
+      if (seen.status === 404 || seen.status === 403) return { state: "no_access", op, kind };
+      if (seen.status >= 300 && seen.status < 400) return { state: "moved", op, kind };
+      const repository = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown } | null) : null;
+      if (!repository) return { state: "failed", op, kind };
+      if (repository.id !== op.repo_id) return { state: "moved", op, kind };
+      const now = await this.#editNow(held, op);
+      const since = Math.min(...Object.values(ours).map((each) => each.at)) - SKEW_MS;
+      const read = await editEventsSince(getWith(held.token), op.repo, op.number, since, kind as EditKind);
+      if (!now || read === "unreachable") return { state: "unknown", op, kind };
+      const { revert, kept } = revertible(edit.verb, ours, read, now);
+      if (revert.length === 0) return { state: "nothing_left", op, kind, kept };
+      if (recheck && (await recheck()) !== "yes") return { state: "later", op, kind };
+      if (!(await stands())) return { state: "changed", op, kind };
+      const base = `/repos/${op.repo}/issues/${op.number}`;
+      // The inverse of each: what it added taken off (a label one at a time), what it took off put back.
+      const sends: { path: string; method: string; body?: string; items: string[] }[] =
+        kind === "labels"
+          ? edit.verb === "add"
+            ? revert.map((name) => ({ path: `${base}/labels/${encodeURIComponent(name)}`, method: "DELETE", items: [name] }))
+            : [{ path: `${base}/labels`, method: "POST", body: JSON.stringify({ labels: revert }), items: revert }]
+          : [{ path: `${base}/assignees`, method: edit.verb === "add" ? "DELETE" : "POST", body: JSON.stringify({ assignees: revert }), items: revert }];
+      const undone: string[] = [];
+      for (const each of sends) {
+        const answer = await github(held.token, each.path, { method: each.method, ...(each.body ? { body: each.body } : {}) });
+        if (answer.status === 401) return await this.#refused(held.version), { state: "changed", op, kind, items: undone, kept };
+        if (!answer.ok) {
+          kept.push(...each.items.map((target) => ({ target, why: answer.status === 403 ? "no_triage" : "failed" })));
+          continue;
+        }
+        undone.push(...each.items);
+      }
+      if (undone.length === 0) return { state: "failed", op, kind, kept };
+      const next: Op = { ...op, undone: { at: Date.now() } };
+      await this.ctx.storage.put(key, next);
+      return { state: "undone", op: next, kind, items: undone, kept };
+    } catch {
+      return { state: "unknown", op, kind };
+    }
+  }
 
   async #undo(key: string): Promise<UndoAnswer> {
     const op = await this.ctx.storage.get<Op>(key);
@@ -1701,7 +1782,7 @@ export class GithubGrant extends DurableObject<Env> {
         each.number === what.number &&
         each.title === what.title &&
         each.body === what.body &&
-        JSON.stringify(each.edit ?? null) === JSON.stringify(what.edit ?? null),
+        intentOf(each.edit) === intentOf(what.edit),
     );
     if (twice) return { same: twice[0].slice("op:".length) };
     // One is dropped only once nothing can ask about it again (see #room).
@@ -1748,7 +1829,7 @@ export class GithubGrant extends DurableObject<Env> {
       // A change of labels or assignees carries no mark: what is found is only whether it is so now, never that this did it.
       if (editing) {
         const now = await this.#editNow(held, op);
-        return now && reached(op.edit!, now) ? end("posted", { edit: { ...op.edit!, attributed: false } }) : end("lost");
+        return now && reached(op.edit!, now) ? end("posted", { edit: { ...op.edit!, attributed: false, ours: {} } }) : end("lost");
       }
       const found = comment ? await this.#findComment(held, op, mark) : await this.#find(held, op, mark);
       return found ? end("posted", comment ? { comment: found as Op["comment"] } : { issue: found as Op["issue"] }) : end("lost");
@@ -1865,11 +1946,28 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /**
-   * Sends one change of labels or assignees (RFC #257 §5): one write, of what would change only. Done where GitHub's
-   * answer shows it done (and only what it shows: assignees GitHub leaves out were not assigned); nothing written where
-   * GitHub turns it away; anything else is looked at once, read only, and never sent again.
+   * Sends one change of labels or assignees (RFC #257 §5): one write, of what would change only, holding the issue's
+   * lock (by the repository's number and the issue's, not by the call). Done, for what GitHub's answer shows done; this
+   * request's own, for what GitHub's events show the account doing in the window it was sent in, with no one else
+   * touching it then. Nothing written where GitHub turns it away; anything else is looked at once, read only, never
+   * sent again.
    */
   async #sendEdit(call: string, op: Op, held: Acting, end: (stage: Op["stage"], more?: Partial<Op>) => Promise<Op>, looked: (held: Acting) => Promise<Op>): Promise<Op | "unauthorised"> {
+    const lock = editLock(op);
+    // (Another change of the same issue in this person's name under way, here or in an instance that was interrupted: this one waits for nothing and sends nothing.)
+    const busy = [...(await this.ctx.storage.list<Op>({ prefix: "op:" })).entries()].some(([key, each]) => key !== `op:${call}` && (each.kind === "labels" || each.kind === "assignees") && editLock(each) === lock && each.stage === "posting");
+    if (busy || this.#editing.has(lock)) return end("failed", { why: "busy" });
+    this.#editing.add(lock);
+    try {
+      return await this.#sendEditHeld(call, op, held, end, looked);
+    } finally {
+      this.#editing.delete(lock);
+    }
+  }
+
+  #editing = new Set<string>();
+
+  async #sendEditHeld(call: string, op: Op, held: Acting, end: (stage: Op["stage"], more?: Partial<Op>) => Promise<Op>, looked: (held: Acting) => Promise<Op>): Promise<Op | "unauthorised"> {
     const edit = op.edit!;
     const changed = edit.changed ?? [];
     const base = `/repos/${op.repo}/issues/${op.number}`;
@@ -1879,7 +1977,10 @@ export class GithubGrant extends DurableObject<Env> {
           ? { path: `${base}/labels`, method: "POST", body: JSON.stringify({ labels: changed }) }
           : { path: `${base}/labels/${encodeURIComponent(changed[0]!)}`, method: "DELETE" }
         : { path: `${base}/assignees`, method: edit.verb === "add" ? "POST" : "DELETE", body: JSON.stringify({ assignees: changed }) };
-    await this.ctx.storage.put(`op:${call}`, { ...op, stage: "posting" } satisfies Op);
+    const sentAt = Date.now();
+    const handle = edit.handle ?? [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    await this.ctx.storage.put(`op:${call}`, { ...op, edit: { ...edit, handle }, sent_at: sentAt, stage: "posting" } satisfies Op);
+    op = { ...op, edit: { ...edit, handle }, sent_at: sentAt };
     let sent: Response | undefined;
     try {
       sent = await github(held.token, request.path, { method: request.method, ...(request.body ? { body: request.body } : {}) });
@@ -1895,7 +1996,10 @@ export class GithubGrant extends DurableObject<Env> {
         // What GitHub's answer shows of it: done, for what it shows done; what it left out was not done.
         const done = changed.filter((name) => (edit.verb === "add") === now.has(name.toLowerCase()));
         if (done.length === 0) return end("failed", { why: "not_accepted" });
-        return end("posted", { edit: { ...edit, changed: done, attributed: true } });
+        // Whose doing each is, by GitHub's events in the window it was sent in. Not readable: only so now.
+        const read = await editEventsSince(getWith(held.token), op.repo, op.number!, sentAt - SKEW_MS, op.kind as EditKind).catch(() => "unreachable" as const);
+        const ours = read === "unreachable" ? {} : attributeEdit(op.kind as EditKind, edit.verb, done, read, held.account, { from: sentAt, to: Date.now() });
+        return end("posted", { edit: { ...op.edit!, changed: done, ours, attributed: Object.keys(ours).length > 0 } });
       }
     }
     return looked(held);
@@ -2252,6 +2356,11 @@ export function namesOn(kind: "labels" | "assignees", it: unknown): Set<string> 
   return names.every((each) => typeof each === "string") ? new Set((names as string[]).map((each) => each.toLowerCase())) : undefined;
 }
 
+/** What a change was asked to be, and nothing it came to: the verb and the names, as GitHub matches them (for telling the same request again). */
+export function intentOf(edit: Edit | undefined): string {
+  return edit ? JSON.stringify([edit.verb, [...new Set(edit.items.map((each) => each.toLowerCase()))].sort()]) : "";
+}
+
 /** What of a change would change, against what is there now: names to add not there yet, names to remove that are there. */
 export function toChange(edit: Edit, now: Set<string>): string[] {
   return edit.items.filter((name) => (edit.verb === "add") !== now.has(name.toLowerCase()));
@@ -2262,18 +2371,8 @@ export function reached(edit: Edit, now: Set<string>): boolean {
   return (edit.changed ?? edit.items).every((name) => (edit.verb === "add") === now.has(name.toLowerCase()));
 }
 
-/**
- * The inverse of a change this did (RFC #257 §5, the inverse-operation table), as a request through github_api: what
- * it added taken off, what it took off put back. None where it changed nothing, or where it is not certain it did.
- */
-export function inverseOf(op: Op): { method: string; path: string; body?: Record<string, unknown> }[] | undefined {
-  const edit = op.edit;
-  if (!edit?.attributed || !edit.changed?.length || op.number === undefined) return undefined;
-  const base = `/repos/${op.repo}/issues/${op.number}`;
-  if (op.kind === "labels") return edit.verb === "add" ? edit.changed.map((name) => ({ method: "DELETE", path: `${base}/labels/${encodeURIComponent(name)}` })) : [{ method: "POST", path: `${base}/labels`, body: { labels: edit.changed } }];
-  if (op.kind === "assignees") return [{ method: edit.verb === "add" ? "DELETE" : "POST", path: `${base}/assignees`, body: { assignees: edit.changed } }];
-  return undefined;
-}
+/** The lock a change of labels or assignees holds: the issue's, by the repository's number and its own (RFC #257 §5). */
+const editLock = (op: Op) => `issue:${op.repo_id}#${op.number}`;
 
 async function markOf(grant: string, call: string, kind?: Op["kind"]): Promise<string> {
   return `<!-- always-on-agent:request:${(await hex(JSON.stringify([`github ${kind ?? "issue"}`, grant, call]))).slice(0, 32)} -->`;
@@ -2342,6 +2441,7 @@ const why = (kind: Kind, reason: string): string | undefined =>
     issues_off: "issues are turned off in that repository; nothing was created",
     not_accepted: `GitHub did not accept the ${kind} as written; ${NONE[kind]}`,
     no_target: `there is no issue or pull request of that number in that repository that the person can see; ${NONE[kind]}`,
+    busy: `another change of this issue's ${kind} in the person's name was under way just then; ${NONE[kind]}. They can ask again in a moment`,
     no_triage: `GitHub did not let the person change the ${kind} there (it takes triage access to the repository, and an assignee has to be able to be assigned there); ${NONE[kind]}`,
     withdrawn: `the person took this back, or what it waited as has ended (or it waited on a confirmation card, which is no longer used); ${NONE[kind]}. They can ask again`,
     audience: `the repository was made public after this was asked for, so more people would see it than when they asked; ${NONE[kind]}. They can ask again`,
@@ -2462,20 +2562,24 @@ function receipt(op: Op, name = op.repo): Record<string, unknown> | undefined {
     if (!edit || op.number === undefined) return undefined;
     const changed = edit.changed ?? [];
     const what = op.kind === "labels" ? "label" : "assignee";
-    if (changed.length === 0) return { done: true, changed: [], repo: name, number: op.number, on: op.target?.title ?? "", url: op.target?.url ?? "", note: `It was already so: nothing was changed, and nothing was sent.` };
-    const inverse = inverseOf(op);
+    const at = { repo: name, number: op.number, on: op.target?.title ?? "", url: op.target?.url ?? "" };
+    if (changed.length === 0) return { done: true, changed: [], ...at, note: `It was already so: nothing was changed, and nothing was sent.` };
+    const ours = Object.keys(edit.ours ?? {});
+    const soNow = changed.filter((each) => !ours.includes(each));
     const left = edit.items.filter((each) => !changed.some((one) => one.toLowerCase() === each.toLowerCase()));
+    const verbed = edit.verb === "add" ? "added" : "removed";
+    const plural = (list: string[]) => `${what}${list.length === 1 ? "" : "s"}`;
     return {
       done: true,
-      [edit.verb === "add" ? "added" : "removed"]: changed,
-      repo: name,
-      number: op.number,
-      on: op.target?.title ?? "",
-      url: op.target?.url ?? "",
-      ...(inverse ? { undo: inverse } : {}),
-      note: `${edit.verb === "add" ? "Added" : "Removed"} as the person, in their name: ${changed.join(", ")} (${what}${changed.length === 1 ? "" : "s"}).${left.length ? ` Not changed: ${left.join(", ")} (already so, or GitHub did not take ${left.length === 1 ? "it" : "them"}).` : ""}${
-        inverse ? " If they want it taken back, make the request(s) in `undo` with github_api." : " That it was this that changed it could not be confirmed (GitHub's answer was lost; it is so now), so it is not offered to be taken back from here."
-      }`,
+      ...(ours.length ? { [verbed]: ours } : {}),
+      ...(soNow.length ? { so_now: soNow } : {}),
+      ...at,
+      ...(ours.length && op.target?.url && edit.handle ? { undo: { tool: "github_undo", url: `${op.target.url}#change-${edit.handle}` } } : {}),
+      note: [
+        ours.length ? `${verbed[0]!.toUpperCase()}${verbed.slice(1)} as the person, in their name: ${ours.join(", ")} (${plural(ours)}). If they want it taken back: github_undo with the url in \`undo\` (only what is still as this left it is put back).` : "",
+        soNow.length ? `${edit.verb === "add" ? "There" : "Gone"} now, but that this request did it could not be confirmed (GitHub's answer or its record of who did it was not clear): ${soNow.join(", ")}. Say only that it is so now; it is not offered to be taken back.` : "",
+        left.length ? `Not changed: ${left.join(", ")} (already so, or GitHub did not take ${left.length === 1 ? "it" : "them"}).` : "",
+      ].filter(Boolean).join(" "),
     };
   }
   if (op.kind === "comment") {
@@ -2743,7 +2847,7 @@ export function writeThrough(kind: Kind, context: ToolContext, args: Record<stri
 export const githubUndo: ConnectorTool = {
   name: "github_undo",
   description:
-    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted. For a draft pull request opened from their work, the latest step not yet taken back is: being marked ready (it is a draft again), a change of its title and text (put back), or its opening (it is closed); each only while it is as that step left it. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed); anything no longer kept, or anything else, they close or delete on GitHub themselves. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
+    `Takes back an issue or a comment that was made on GitHub as the person who asked, through this, when they ask for that (\"撤回\", \"删掉刚才那条\", \"关掉那个 issue\"): an issue is closed (as not planned), a comment is deleted, a change of labels or assignees is put back (with the \`undo\` url its receipt gave, only what is still as it left it). For a draft pull request opened from their work, the latest step not yet taken back is: being marked ready (it is a draft again), a change of its title and text (put back), or its opening (it is closed); each only while it is as that step left it. \`url\` is its link, as it was given when it was made. Only something made for this same person: in this very conversation (a topic of a chat is one of its own), or anywhere where this is their own chat with the agent; and only while it is still among what is kept for them (a limited number: up to ${MAX_OPS} issues and comments asked for this person in all, the oldest finished ones cleared as room is needed); anything no longer kept, or anything else, they close or delete on GitHub themselves. What GitHub has already sent (notifications, emails, webhooks) and anything someone has already read cannot be taken back: say so.`,
   effect: "act",
   asAsker: true,
   optional: true,
@@ -2982,7 +3086,7 @@ async function personHere(context: ToolContext, nothing: string): Promise<{ who:
 async function undoAct(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const { env, scope } = context;
   const url = String(args.url ?? "").trim();
-  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+(#issuecomment-\d+)?$/.test(url)) return { error: "give the link of the issue, comment or pull request, as it was given when it was made" };
+  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/\d+(#issuecomment-\d+|#change-[0-9a-f]{12})?$/.test(url)) return { error: "give the link of the issue, comment or pull request, as it was given when it was made" };
   const here = await personHere(context, "nothing was taken back");
   if ("error" in here) return here;
   const { who } = here;
@@ -2992,7 +3096,17 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
     const again = await personHere(context, "nothing was taken back").catch(() => ({ error: "later" }));
     return "error" in again ? (/just now|could not be confirmed/.test(again.error) || again.error === "later" ? "later" : "no") : "yes";
   };
-  const { state, op, why, detail, check, kind, removed, kept } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
+  const { state, op, why, detail, check, kind, removed, kept, items } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
+  // A change of labels or assignees (RFC #257 §5): only what GitHub's events showed as its own, and still as it left it.
+  if (kind === "labels" || kind === "assignees") {
+    const leftWhy: Record<string, string> = { changed_since: "was changed again since, by someone", incomplete: "could not be checked just now", no_triage: "could not be changed back (GitHub did not let the person)", failed: "could not be changed back just now" };
+    const left = (kept ?? []).map((each) => `${each.target} ${leftWhy[each.why] ?? each.why}, so was left as is`);
+    const back = op?.edit?.verb === "add" ? "taken off again" : "put back";
+    if (state === "undone") return { undone: true, url, note: `Taken back as the person: ${(items ?? []).join(", ")} ${back}.${left.length ? ` ${left.join("; ")}.` : ""}` };
+    if (state === "already") return { undone: true, already: true, url, note: "This change was already taken back; nothing more was done." };
+    if (state === "nothing_left") return { error: `nothing of this change can be taken back from here${left.length ? `: ${left.join("; ")}` : " (none of it was confirmed as this request's own)"}; nothing was changed. Say how it is now; they can change it on GitHub themselves` };
+    if (state === "failed") return { error: `GitHub did not take it back${left.length ? ` (${left.join("; ")})` : ""}; nothing is known to have changed` };
+  }
   // A request for reviews (RFC #243): only those it asked itself, each only while nothing has happened about them since.
   if (kind === "reviewers") {
     const names = (t?: Targets) => [...(t?.users ?? []).map((u) => `@${u}`), ...(t?.teams ?? []).map((u) => `@${u} (team)`)];
