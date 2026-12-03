@@ -7,16 +7,23 @@ import { WORK_PAGE_SIZE, updatedLabel, type WorkSummary } from "../work";
 import { WorkStatusIcon } from "./WorkStatus";
 import { OverflowTitle } from "./OverflowTitle";
 
-// Radix restores the trigger programmatically. Chromium can retain its previous keyboard
-// focus appearance when the user next opens and selects an item with a pointer.
+// Radix moves focus on hover and restores it on close. Chromium can keep matching
+// :focus-visible while the user switches from the keyboard to a pointer.
 export function useSidebarMenuFocus() {
   useEffect(() => {
     const root = document.documentElement;
     const pointer = () => root.setAttribute("data-pointer-input", "");
     const keyboard = () => root.removeAttribute("data-pointer-input");
+    const hoverItem = (event: PointerEvent) => {
+      if (root.hasAttribute("data-pointer-input") || !(event.movementX || event.movementY)) return;
+      if (event.target instanceof Element && event.target.closest('.menu [role="menuitem"]'))
+        pointer();
+    };
+    document.addEventListener("pointermove", hoverItem, true);
     document.addEventListener("pointerdown", pointer, true);
     document.addEventListener("keydown", keyboard, true);
     return () => {
+      document.removeEventListener("pointermove", hoverItem, true);
       document.removeEventListener("pointerdown", pointer, true);
       document.removeEventListener("keydown", keyboard, true);
       keyboard();

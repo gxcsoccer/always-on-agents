@@ -33,8 +33,7 @@ button:disabled {
   cursor: default;
 }
 button:focus-visible,
-textarea:focus-visible,
-[role="menuitem"]:focus-visible {
+textarea:focus-visible {
   outline: var(--aoa-focus-ring) solid var(--aoa-focus);
   outline-offset: 2px;
 }
@@ -183,15 +182,19 @@ small,
 .menu-trigger > :first-child {
   justify-self: center;
 }
+.menu:focus,
+.menu :where([role="menuitem"]):focus {
+  outline: none;
+}
 .nav {
   height: var(--aoa-space-row);
   padding-block: 0;
 }
-:is(.nav, .menu-trigger, .side-work button):focus-visible {
+:is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
   outline: none;
   background: var(--aoa-hover);
 }
-:is(.nav, .menu-trigger, .side-work button):focus-visible::before {
+:is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible::before {
   content: "";
   position: absolute;
   inset-inline-start: 1px;
@@ -202,14 +205,15 @@ small,
   border-radius: var(--aoa-radius-pill);
   background: var(--aoa-focus);
 }
-:root[data-pointer-input] .menu-trigger:focus-visible::before {
+:root[data-pointer-input] :is(.menu-trigger, .menu [role="menuitem"]):focus-visible::before {
   content: none;
 }
 :root[data-pointer-input] .menu-trigger:focus-visible:not(:hover, [data-state="open"]) {
   background: transparent;
 }
 @media (forced-colors: active) {
-  :is(.nav, .menu-trigger, .side-work button):focus-visible {
+  .menu:focus-visible,
+  :is(.nav, .menu-trigger, .side-work button, .menu [role="menuitem"]):focus-visible {
     outline: var(--aoa-focus-ring) solid Highlight;
     outline-offset: -2px;
   }
@@ -329,6 +333,7 @@ small,
   z-index: 40;
 }
 .menu [role="menuitem"] {
+  position: relative;
   display: flex;
   gap: 8px;
   align-items: center;
