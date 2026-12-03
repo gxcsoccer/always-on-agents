@@ -6,6 +6,9 @@ import {
   Settings,
   LayoutGrid,
   ListTodo,
+  Check,
+  CircleDot,
+  Circle,
   ChevronDown,
   MessageSquare,
   Users,
@@ -373,11 +376,19 @@ function App() {
                     <small>{w.needsMe ? "需要你" : "最近工作"}</small>
                   )}
                   <button
+                    title={w.title}
                     aria-current={workId === w.id ? "page" : undefined}
                     onClick={() => openWork(w.id)}
                   >
+                    {w.state === "已完成" ? (
+                      <Check size={13} aria-hidden="true" />
+                    ) : w.needsMe ? (
+                      <CircleDot size={13} className="attention" aria-hidden="true" />
+                    ) : (
+                      <Circle size={12} aria-hidden="true" />
+                    )}
                     <span>{w.title}</span>
-                    <small>{w.state}</small>
+                    <small className={w.needsMe ? "attention" : undefined}>{w.state}</small>
                   </button>
                 </div>
               ))}

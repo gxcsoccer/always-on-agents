@@ -27,6 +27,7 @@ export interface Step {
 
 export interface WorkDetail extends WorkSummary {
   request: string;
+  createdAt?: number;
   canAdd: boolean;
   steps: Step[];
   trace?: { id: string; name: string; start: number; duration: number; state: string }[];

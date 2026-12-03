@@ -1,4 +1,15 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  MessageSquare,
+  FileText,
+  UserRound,
+} from "lucide-react";
+import { Prose } from "./Prose";
+import { WorkTimeline } from "./WorkTimeline";
 import { Slider, Tabs } from "radix-ui";
 import { timeOf, workOrder, type WorkSummary, type Step, type WorkDetail } from "./work";
 
@@ -20,8 +31,20 @@ function Evidence({ step, tab }: { step?: Step; tab: string }) {
   if (tab === "步骤")
     return (
       <section className="evidence">
-        <h3>{step.label}</h3>
-        <p className="preserve">{step.text || "这一步没有详细记录。"}</p>
+        <div className="evidence-heading">
+          <FileText size={15} aria-hidden="true" />
+          <h3>{step.label}</h3>
+          <small>
+            {step.actor} · {timeOf(step.at)}
+          </small>
+        </div>
+        <div className="evidence-paper">
+          {step.actor === "你" ? (
+            <p className="preserve">{step.text}</p>
+          ) : (
+            <Prose text={step.text || "这一步没有详细记录。"} />
+          )}
+        </div>
       </section>
     );
   if (tab === "改动") {
@@ -95,7 +118,7 @@ function Bench({
       {steps.length > 0 && (
         <footer className="scrubber">
           <button aria-label="上一步" disabled={position === 0} onClick={() => seek(position - 1)}>
-            ‹
+            <ChevronLeft size={15} aria-hidden="true" />
           </button>
           <span>
             {position + 1} / {steps.length}
@@ -105,7 +128,7 @@ function Bench({
             disabled={position >= steps.length - 1}
             onClick={() => seek(position + 1)}
           >
-            ›
+            <ChevronRight size={15} aria-hidden="true" />
           </button>
           {steps.length > 1 && (
             <Slider.Root
@@ -228,88 +251,101 @@ export function WorkPage({
   composer?: React.ReactNode;
 }) {
   const [tab, setTab] = useState("过程");
-  const [pane, setPane] = useState("过程");
+  const [compact, setCompact] = useState(() => matchMedia("(max-width:1100px)").matches);
+  useEffect(() => {
+    const width = matchMedia("(max-width:1100px)");
+    const update = () => setCompact(width.matches);
+    width.addEventListener("change", update);
+    update();
+    return () => width.removeEventListener("change", update);
+  }, []);
+  const view = !compact && tab === "工作台" ? "过程" : tab;
   const [picked, pick] = useState<string | null>(null);
   const last = Math.max(0, work.steps.length - 1);
   const exact = work.steps.findIndex((s) => s.id === picked);
   const pos = exact < 0 ? last : exact;
-  const processEnd = useRef<HTMLDivElement>(null);
+  const timeline = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const split = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!picked) processEnd.current?.scrollIntoView({ block: "nearest" });
-  }, [work.steps.length, picked]);
+    const el = timeline.current;
+    if (el && work.canAdd && !picked && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [work.steps.at(-1)?.id, work.canAdd, picked]);
   const seek = (i: number) => pick(work.steps[i]?.id ?? null);
+  function inspect(i: number) {
+    seek(i);
+    if (compact) {
+      setTab("工作台");
+      requestAnimationFrame(() => {
+        split.current
+          ?.querySelector<HTMLElement>('.bench [role="tab"][aria-selected="true"]')
+          ?.focus({ preventScroll: true });
+      });
+    }
+  }
   return (
-    <Tabs.Root className="work-page" value={tab} onValueChange={setTab}>
+    <Tabs.Root className="work-page" value={view} onValueChange={setTab}>
       <header className="work-head">
         <div className="title-row">
-          <button onClick={all}>工作</button>
-          <span>/</span>
+          <button className="work-crumb" onClick={all} aria-label="全部工作">
+            <ArrowLeft size={16} />
+            <span>工作</span>
+          </button>
+          <span className="crumb-divider" aria-hidden="true">
+            /
+          </span>
           <h1 title={work.title}>{work.title}</h1>
-          <span className={work.needsMe ? "badge attention" : "badge"}>{work.state}</span>
-          <button className="to-chat" onClick={chat}>
-            回到对话
+          <span className="badge work-state" data-state={work.state}>
+            {work.state === "已完成" && <Check size={12} aria-hidden="true" />}
+            {work.state}
+          </span>
+          <button className="to-chat" onClick={chat} aria-label="回到对话" title="回到对话">
+            <MessageSquare size={14} aria-hidden="true" />
+            <span>回到对话</span>
           </button>
         </div>
         <div className="meta-row">
-          <Sections label="工作详情" items={["过程", "链路"]} />
-          <small title={work.id}>
-            {[work.author, work.place, work.worker, work.repository, work.id]
+          <Sections
+            label="工作详情"
+            items={compact ? ["过程", "工作台", "链路"] : ["过程", "链路"]}
+          />
+          <small className="work-meta">
+            <UserRound size={13} aria-hidden="true" />
+            {[work.author, work.place, work.worker, work.repository]
               .filter(Boolean)
-              .join(" · ")}
+              .join(" · ")}{" "}
+            <span title={work.id}>#{work.id.slice(0, 8)}</span>
           </small>
         </div>
       </header>
-      <Tabs.Content className="work-content" value="过程">
-        <div className="pane-toggle" role="group" aria-label="工作视图">
-          {["过程", "工作台"].map((p) => (
-            <button key={p} aria-pressed={pane === p} onClick={() => setPane(p)}>
-              {p}
-            </button>
-          ))}
-        </div>
-        <div className="work-split" data-pane={pane}>
+      <Tabs.Content className="work-content" value={view === "工作台" ? "工作台" : "过程"}>
+        <div className="work-split" ref={split} data-pane={view}>
           <section className="process" aria-label="过程">
-            <div className="timeline">
+            <div
+              className="timeline"
+              ref={timeline}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+              }}
+            >
               <div className="request">
                 <small>
-                  {work.author} 在{work.place}交代
+                  {work.author}在{work.place}交代{" "}
+                  {work.createdAt && <time>· {timeOf(work.createdAt)}</time>}
                 </small>
                 <p>{work.request}</p>
               </div>
-              {work.steps.map((s, i) => (
-                <article className="event" key={s.id}>
-                  <div className="event-icon" aria-hidden="true">
-                    ◇
-                  </div>
-                  <div className={s.label === "结果" ? "work-result" : undefined}>
-                    {s.label === "结果" ? (
-                      <small>结果</small>
-                    ) : (
-                      <>
-                        <strong>{s.actor}</strong> <small>{timeOf(s.at)}</small>
-                      </>
-                    )}
-                    <p className="preserve">{s.text || s.label}</p>
-                    <button
-                      className="step-link"
-                      onClick={() => {
-                        seek(i);
-                        setPane("工作台");
-                      }}
-                    >
-                      查看步骤 · {s.label}
-                    </button>
-                  </div>
-                </article>
-              ))}
-              <div ref={processEnd} />
+              <WorkTimeline compact={compact} steps={work.steps} active={pos} select={inspect} />
             </div>
             {work.decision && (
               <Decision key={work.decision.id} decision={work.decision} submit={submit} />
             )}
             {composer}
             {work.state === "已完成" && (
-              <footer className="work-ended">做完了。可以回看过程，也可以回到对话继续聊。</footer>
+              <footer className="work-ended">
+                做完了。要接着做，<button onClick={chat}>回到对话</button>。
+              </footer>
             )}
           </section>
           <Bench

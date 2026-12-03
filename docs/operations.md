@@ -75,7 +75,7 @@ Operators can authenticate with the admin credential and use `GET /v1/admin/tena
 
 ### Follow work from the web
 
-Ask the agent to hand a task to the cloud sandbox, then open **查看** below the message. Reopen the same work later from the sidebar or **全部工作**. Add instructions at the bottom of the process pane while the sandbox is working. When a decision appears, review the operation, select A or B and press Enter to confirm, or use the buttons. The process records submission and the subsequent outcome separately. Each member can reopen only the work they requested in their own web conversation.
+Ask the agent to hand a task to the cloud sandbox, then open **查看** below the message. Reopen the same work later from the sidebar or **全部工作**. Expand a group of progress updates to inspect an individual step. On narrow screens, switch between **过程**, **工作台** and **链路** above the report. Add instructions at the bottom of the process pane while the sandbox is working. When a decision appears, review the operation, select A or B and press Enter to confirm, or use the buttons. The process records submission and the subsequent outcome separately. Each member can reopen only the work they requested in their own web conversation.
 
 ## The admin API
 

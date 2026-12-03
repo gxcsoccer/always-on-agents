@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Prose } from "./Prose";
 import type { WorkSummary } from "./work";
 import { ArrowUp, CornerUpLeft, X } from "lucide-react";
 const clock = new Intl.DateTimeFormat("zh-CN", {
@@ -186,7 +187,7 @@ export function Chat({
                   {m.author === "person" ? "你" : name} · {clock.format(m.at)}
                 </small>
                 {m.quote && <blockquote>{m.quote}</blockquote>}
-                <p>{m.text}</p>
+                {m.author === "person" ? <p>{m.text}</p> : <Prose text={m.text} />}
                 <div className="message-tools">
                   {links.get(m.id)?.map((w) => (
                     <button key={w.id} onClick={() => openWork(w.id)} title={w.title}>

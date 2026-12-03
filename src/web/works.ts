@@ -166,6 +166,13 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
   const ask = readOutput && !submitted ? decisionFor(row) : null;
   return {
     ...base,
+    // A generated task title can contain information obtained under a grant.
+    // Apply the same output check as for the report, including on later visits.
+    title:
+      (readOutput &&
+        s.rows<{ title: string }>("SELECT title FROM tasks WHERE id=?", row.id)[0]?.title) ||
+      base.title,
+    createdAt: row.created_at,
     request: row.request ?? base.title,
     steps: steps.sort(
       (a, b) => a.at - b.at || Number(a.label === "结果") - Number(b.label === "结果"),

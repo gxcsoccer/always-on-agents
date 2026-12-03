@@ -525,6 +525,7 @@ it("reopens the requester's web work, forwards one note, and executes only the c
       steps: { text: string }[];
       state: string;
     };
+  expect(await detail()).toMatchObject({ title: "Check tests" });
   expect((await detail()).steps.filter((e) => e.text === note.text)).toHaveLength(1);
   for (const [seq, command] of [
     [1, "pwd"],
@@ -556,6 +557,7 @@ it("reopens the requester's web work, forwards one note, and executes only the c
     state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?,?)", guard, "[]");
   });
   expect((await detail()).decision).toBeUndefined();
+  expect(await detail()).toMatchObject({ title: "Please check the tests in the sandbox." });
   expect((await request(url + "/decision", { question, option: "allow" }, owner)).status).toBe(409);
   await runInDurableObject(brain, (_, state) => {
     state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
