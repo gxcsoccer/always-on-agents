@@ -262,7 +262,7 @@ export class Requests implements Wakes {
    * of them. One step: the record, and the message that shows the way in, exist together or not
    * at all, so nothing can be acted on before there is a request to carry on.
    */
-  wait(run: RunRow, acting: { connector: string; person: string; origin: Record<string, string>; events: { said: number[]; recent: number[]; bound?: number[]; anchors?: Acting["anchors"] } }, id: string, tool: string, asked: Waiting["waiting"], replacing?: { record: Continuation; by: string; choosing?: number }, made?: InboxRow[]): unknown {
+  wait(run: RunRow, acting: { connector: string; person: string; origin: Record<string, string>; events: { said: number[]; recent: number[]; bound?: number[]; anchors?: Acting["anchors"]; writes?: unknown } }, id: string, tool: string, asked: Waiting["waiting"], replacing?: { record: Continuation; by: string; choosing?: number }, made?: InboxRow[]): unknown {
     // Where there is nothing for the person to do (what is waited for happens by itself),
     // nothing is put before them: the request is kept, and asked about as any other.
     const shows = asked.interaction !== undefined;

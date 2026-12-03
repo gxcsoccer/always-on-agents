@@ -68,7 +68,7 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES ('watch:oc:1:issue:9', 'one', '{}', '{}')");
       store.setMeta("schema_version", "57");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("58");
+      expect(store.meta("schema_version")).toBe(String(MIGRATIONS.length));
       expect(store.rows("SELECT * FROM watch_events")).toEqual([]);
       expect(store.rows("SELECT idem FROM watch_out")).toEqual([{ idem: "watch:oc:1:issue:9" }]);
       expect(store.rows("SELECT name FROM pragma_table_info('timers') WHERE name = 'delegation'")).toEqual([{ name: "delegation" }]);
@@ -79,7 +79,9 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(58);
+    expect(MIGRATIONS).toHaveLength(59);
+    // (A proposal the agent made, kept with the message that carries it: docs/design/writes-like-a-colleague.zh-CN.md.)
+    expect(MIGRATIONS[58]).toContain("CREATE TABLE IF NOT EXISTS proposals ");
     expect(MIGRATIONS[56]).toContain("CREATE TABLE IF NOT EXISTS task_delegation ");
     expect(MIGRATIONS[57]).toContain("CREATE TABLE IF NOT EXISTS watch_events ");
     expect(MIGRATIONS[54]).toContain("CREATE TABLE IF NOT EXISTS watch_out ");
@@ -106,7 +108,7 @@ describe("the steps a Brain's database is brought up to date by", () => {
       store.sql.exec("INSERT INTO outbox (id, idem, target, text, status, next_at, created_at) VALUES (4, 'old_topic', ?, '', 'sent', 1, 1)", legacyTopic);
       store.setMeta("schema_version", "43");
       migrate(state.storage);
-      expect(store.meta("schema_version")).toBe("58");
+      expect(store.meta("schema_version")).toBe(String(MIGRATIONS.length));
       // What work was handed is kept from here on: work from before has nothing kept (and is gone on from as on nothing).
       expect(store.rows("SELECT task_id FROM task_handed")).toEqual([]);
       // What is heard where listening is on: a table of its own, empty in a database from before.

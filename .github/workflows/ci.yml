@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: 22
           cache: pnpm
@@ -23,6 +24,49 @@ jobs:
       - run: pnpm typecheck
       # brand/spec/moon.css and design/nsh-theme.json are generated from design/tokens.json
       - run: node design/build-tokens.mjs --check
-      # Runs inside the Workers runtime with the model and the sandbox replaced by stand-ins:
-      # no Docker, no keys, no network.
-      - run: pnpm test
+
+      - name: Restore the previous test cache for observation
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules/.vite/task-cache
+          key: vp-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vp-test-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-
+
+      - name: Predict whether the full suite would hit
+        id: probe
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          pnpm --silent tasks --dry-run --json ci-test > "$RUNNER_TEMP/vp-plan.json"
+          status=$(jq -er '.plan["ci-test"].steps | select(length == 1) | .[0].cache.status | strings' "$RUNNER_TEMP/vp-plan.json")
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Run pnpm test
+        id: suite
+        env:
+          CACHE_STATUS: ${{ steps.probe.outputs.status }}
+        run: |
+          echo "Predicted test cache status: ${CACHE_STATUS:-unavailable}" | tee -a "$GITHUB_STEP_SUMMARY"
+          code=0
+          if [[ -z "$CACHE_STATUS" || "$CACHE_STATUS" == hit ]]; then
+            pnpm test || code=$?
+          else
+            # Seed a fresh entry. Even if the plan was stale, this run must execute Vitest.
+            if [[ -d node_modules/.vite/task-cache ]]; then
+              mv node_modules/.vite/task-cache "$RUNNER_TEMP/previous-vp-test-cache"
+            fi
+            pnpm tasks ci-test || code=$?
+          fi
+          echo "Full test command on \`$GITHUB_SHA\` exited with \`$code\`. Elapsed: ${SECONDS}s. Re-run with \`pnpm test\`." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+      - name: Save the freshly tested result for future observations
+        if: success() && steps.restore.outputs.cache-primary-key != '' && steps.probe.outputs.status != '' && steps.probe.outputs.status != 'hit'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.restore.outputs.cache-primary-key }}

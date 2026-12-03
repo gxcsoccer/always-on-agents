@@ -13,6 +13,12 @@ pnpm check        # 先做类型检查，再跑全部测试
 
 测试在 Workers 运行时里运行，模型和沙箱容器用替身代替，所以不需要 Docker、密钥或网络。要在本地运行 agent，还需要一个兼容 Docker 的运行时和一个模型 API key，见 [README](README.zh-CN.md)。
 
+### 本地测试缓存
+
+使用 Node 22（22.18 及以上）、24（24.11 及以上）或 26 及更新版本时，`pnpm tasks ci-test` 运行 Workers 测试并缓存成功结果。首次运行会下载固定版本的 Vite+ 任务运行器。`pnpm --silent tasks --dry-run --json ci-test` 可以查看缓存判断，`pnpm test` 可强制实跑。需要同时做类型检查时用 `pnpm check`。
+
+GitHub Actions 在检查摘要中记录预计是否命中缓存，每次仍实跑全套测试。失败用例附有本地复现命令，恢复和保存缓存的步骤会显示传输耗时。
+
 ## 提交 PR 之前
 
 - `pnpm check` 通过，并且退出状态为 0。每个用例都通过的一次运行仍然可能是失败的（一个未处理的异常就会这样），请看退出状态，不要只看通过数。

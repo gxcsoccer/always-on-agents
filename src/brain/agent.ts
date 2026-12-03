@@ -749,6 +749,8 @@ export class BrainAgent extends DurableObject<Env> {
         // What the person was told in turns no longer kept goes with them (and not with the outbox rows, which age out on their own).
         this.#store.sql.exec("DELETE FROM said WHERE session_id = ? AND (run_id IS NULL OR run_id NOT IN (SELECT DISTINCT run_id FROM items WHERE session_id = ? AND run_id IS NOT NULL))", session.id, session.id);
       }
+      // A proposal goes with the message that carried it (design §2 R3); one never carried, with the run's day.
+      this.#store.sql.exec("DELETE FROM proposals WHERE (said_subject IS NOT NULL AND NOT EXISTS (SELECT 1 FROM said s WHERE s.receipt_subject = proposals.said_subject)) OR (said_subject IS NULL AND created_at < ?)", Date.now() - 24 * 3_600_000);
     });
   }
 
