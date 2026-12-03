@@ -161,10 +161,14 @@ export function manageMembers(
     }
     const entries = sql
       .exec<MemberEntry & Record<string, SqlStorageValue>>(
-        `SELECT coalesce(m.grant_id,a.person) AS id,a.email,m.role,'active' AS state,NULL AS expires FROM web_members m
-       JOIN web_accounts a ON a.sub=m.sub WHERE m.tenant=?1
-       UNION ALL SELECT id,email,role,'pending',expires FROM web_member_invites WHERE tenant=?1 AND expires>?2
-       ORDER BY state,email`,
+        `WITH joined AS (
+           SELECT sub,at FROM web_membership_audit WHERE tenant=?1 AND action='owner.claimed'
+           UNION ALL SELECT actor AS sub,at FROM web_member_audit WHERE tenant=?1 AND action='joined'
+         ), latest AS (SELECT sub,max(at) AS at FROM joined GROUP BY sub)
+         SELECT coalesce(m.grant_id,a.person) AS id,a.email,m.role,'active' AS state,NULL AS expires,j.at AS joinedAt
+         FROM web_members m JOIN web_accounts a ON a.sub=m.sub LEFT JOIN latest j ON j.sub=m.sub WHERE m.tenant=?1
+         UNION ALL SELECT id,email,role,'pending',expires,NULL FROM web_member_invites WHERE tenant=?1 AND expires>?2
+         ORDER BY state,email`,
         tenant,
         now,
       )

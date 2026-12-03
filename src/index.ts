@@ -24,7 +24,7 @@ export default {
     const path = url.pathname.split("/").filter(Boolean);
     try {
       if (url.pathname === "/healthz") return json({ ok: true });
-      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/members)?\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
+      if (env.ASSETS && (request.method === "GET" || request.method === "HEAD") && (url.pathname === "/" || /^\/a\/[a-z0-9][a-z0-9-]{0,39}(?:\/(?:settings\/)?members)?\/?$/.test(url.pathname) || url.pathname === "/account/agents")) {
         // Each release names a different script. An old shell validator must not select a
         // 304 for the new deep link, or the browser can request a bundle that was retired.
         const asset = await env.ASSETS.fetch(new Request(new URL("/", url), { method: request.method }));

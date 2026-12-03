@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Dialog, DropdownMenu } from "radix-ui";
 import {
+  ArrowLeft,
+  Settings,
+  LayoutGrid,
   ChevronDown,
   MessageSquare,
   Users,
@@ -198,7 +201,7 @@ function App() {
     setViewer(undefined);
     void load();
   }, [load]);
-  const route = /^\/a\/([a-z0-9-]+)(\/members)?\/?$/.exec(path);
+  const route = /^\/a\/([a-z0-9-]+)(\/(?:settings\/)?members)?\/?$/.exec(path);
   const agent = viewer?.agents.find((a) => a.id === route?.[1]);
   const membersPage = !!route?.[2];
   const canManage = agent?.role === "owner" || agent?.role === "admin";
@@ -291,7 +294,20 @@ function App() {
   );
   const side = (compact: boolean) => (
     <>
-      <div className="side-top">
+      {agent && membersPage && canManage && (
+        <button
+          className="nav settings-back"
+          aria-label="回到工作"
+          onClick={() => navigate("/a/" + agent.id)}
+        >
+          <ArrowLeft size={16} />
+          {!compact && "回到工作"}
+        </button>
+      )}
+      {agent && membersPage && canManage && !compact && (
+        <strong className="settings-title">设置</strong>
+      )}
+      <div className={"side-top" + (membersPage && canManage ? " settings-agent" : "")}>
         {menu(
           <>
             <img src={avatar} alt="" />
@@ -310,7 +326,7 @@ function App() {
           "切换 agent",
         )}
       </div>
-      {agent && (
+      {agent && (!membersPage || !canManage) && (
         <button
           className={"nav" + (!membersPage ? " selected" : "")}
           aria-label="对话"
@@ -320,15 +336,27 @@ function App() {
           {!compact && "对话"}
         </button>
       )}
-      {agent && canManage && (
-        <button
-          className={"nav" + (membersPage ? " selected" : "")}
-          aria-label="成员"
-          onClick={() => navigate("/a/" + agent.id + "/members")}
-        >
-          <Users size={16} />
-          {!compact && "成员"}
-        </button>
+      {agent && canManage && membersPage && (
+        <>
+          <button
+            className="nav selected"
+            aria-label="成员"
+            aria-current="page"
+            onClick={() => navigate("/a/" + agent.id + "/settings/members")}
+          >
+            <Users size={16} />
+            {!compact && "成员"}
+          </button>
+          {!compact && <span className="settings-group">账号</span>}
+          <button
+            className="nav"
+            aria-label="我的 agent"
+            onClick={() => navigate("/account/agents")}
+          >
+            <LayoutGrid size={16} />
+            {!compact && "我的 agent"}
+          </button>
+        </>
       )}
       <div className="side-bottom">
         {menu(
@@ -346,6 +374,16 @@ function App() {
             </DropdownMenu.Item>
           </>,
           "账号菜单",
+        )}
+        {agent && canManage && !membersPage && (
+          <button
+            className="icon"
+            aria-label="设置"
+            title="设置"
+            onClick={() => navigate("/a/" + agent.id + "/settings/members")}
+          >
+            <Settings size={16} />
+          </button>
         )}
         {!drawer && (
           <button
@@ -393,6 +431,7 @@ function App() {
                 key={agent.id}
                 agent={agent.id}
                 role={agent.role}
+                viewerEmail={viewer.email}
                 onExpired={refreshIdentity}
               />
             ) : (

@@ -251,7 +251,13 @@ it("serves the current shell on a bookmarked route even when the browser validat
       });
     },
   };
-  for (const path of ["/", "/a/web-claim", "/a/web-claim/members", "/account/agents"]) {
+  for (const path of [
+    "/",
+    "/a/web-claim",
+    "/a/web-claim/members",
+    "/a/web-claim/settings/members",
+    "/account/agents",
+  ]) {
     for (const method of ["GET", "HEAD"]) {
       const response = await worker.fetch(
         new Request(origin + path, { method, headers: { "If-None-Match": '"old"' } }),
@@ -312,7 +318,11 @@ it("admits only verified invited Gmail accounts, then binds the role to the Goog
   };
   expect(directory.entries).toHaveLength(2);
   const joined = directory.entries.find((e) => e.email === email)!;
-  expect(joined).toMatchObject({ role: "member", state: "active" });
+  expect(joined).toMatchObject({ role: "member", state: "active", joinedAt: expect.any(Number) });
+  expect(directory.entries.find((e) => e.email === ownerEmail)).toMatchObject({
+    role: "owner",
+    joinedAt: expect.any(Number),
+  });
   expect((await request(url, undefined, guest)).status).toBe(403);
   expect(
     (await request(url, { action: "invite", email: "new@gmail.com", role: "admin" }, guest)).status,

@@ -5,6 +5,7 @@ export interface MemberEntry {
   role: MemberRole;
   state: "active" | "pending";
   expires: number | null;
+  joinedAt: number | null;
 }
 export interface MemberDirectory {
   entries: MemberEntry[];
