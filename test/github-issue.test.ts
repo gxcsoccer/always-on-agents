@@ -10491,7 +10491,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     expect(toolOutputs()[0]).toMatchObject({ title: "要等确认之后才读" });
   });
 
-  it("says later while the hold of its messages is still queued behind fifty others for the registry, and reads once it is recorded", async () => {
+  it("says later while the hold of its messages is still queued behind fifty others for the registry; asked again once the registry answers, a new request reads (the original request is not carried on)", async () => {
     const ann = someone();
     const alone = ann.at();
     world.repos.set(PRIVATE, { ...world.repos.get(PRIVATE)!, members: [ann.account] });
@@ -10530,7 +10530,7 @@ describe("the identity rule and a request's repositories pinned (RFC #257 step 4
     const first = JSON.stringify(modelCalls.flatMap((each) => toolOutputs(each)));
     expect(first).not.toContain("排在第五十一个");
     expect(first).toContain("could not be asked just now");
-    // The next batch records it: asked again, it reads.
+    // Asked again once the registry answers: a new request, which reads. (Not the original request carried on: that ended at "later".)
     model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], ...done("读到了"));
     await alone.says(`再看看 ${PRIVATE}#7`);
     expect(toolOutputs()[0]).toMatchObject({ title: "排在第五十一个" });
