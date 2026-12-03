@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
+import { MIGRATIONS } from "../src/brain/schema";
 import { MAX_CARD_BYTES, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
@@ -8622,6 +8623,30 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(await group.stub.delegationLive(plain)).toBe(true);
       model.replies([say("")], [say("")]);
       await group.stub.taskEvent(plain, 99, "failed", { error: "the test is over" }).catch(() => undefined);
+    });
+
+    it("a reply written before this, held to a reminder as a whole, is never sent, by the upgrade's own step and at every attempt; what else waits goes", async () => {
+      const { group } = await member("oc_rem_old_reply");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 没有关闭的 issue`);
+      const timer = (await rowsOf(group.stub, "SELECT id, delegation FROM timers"))[0];
+      const made = JSON.parse(timer.delegation).created_at;
+      const target = (await rowsOf(group.stub, "SELECT target FROM outbox WHERE target IS NOT NULL ORDER BY id DESC LIMIT 1"))[0].target;
+      // As the earlier version kept it: guarded only by the reminder as a whole and the chat's link; one begun and never heard of.
+      const oldGuard = JSON.stringify([{ connector: "brain", condition: `delegation|${timer.id}|${made}`, generation: 0 }]);
+      const queue = (idem: string, text: string, guard: string | null, started: number) => rowsOf(group.stub, "INSERT INTO outbox (idem, run_id, text, status, created_at, next_at, guard, target, started, uncertain) VALUES (?, NULL, ?, 'pending', ?, 0, ?, ?, ?, ?)", idem, text, Date.now(), guard, target, started, started);
+      await queue("old-private", "旧版本排队的私有内容", oldGuard, 0);
+      await queue("old-started", "旧版本已开始发送的私有内容", oldGuard, 1);
+      await queue("other", "无关的消息照常发出", null, 0);
+      // The upgrade's step, as it runs on such a database:
+      await rowsOf(group.stub, MIGRATIONS[MIGRATIONS.length - 1]!);
+      expect(Object.fromEntries((await rowsOf(group.stub, "SELECT idem, status, text FROM outbox WHERE idem LIKE 'old-%'")).map((row: any) => [row.idem, [row.status, row.text]]))).toEqual({ "old-private": ["void", ""], "old-started": ["unverified", ""] });
+      // And one written so after the step ran (a version going away meanwhile): held at its attempt.
+      await queue("old-late", "旧版本之后才写的私有内容", oldGuard, 0);
+      await rest(group.stub);
+      expect(group.heard().join("\n")).not.toContain("旧版本");
+      expect(group.heard().join("\n")).toContain("无关的消息照常发出");
+      expect((await rowsOf(group.stub, "SELECT status FROM outbox WHERE idem = 'old-late'"))[0].status).toBe("void");
     });
 
     it("one item refused for work does not hold back what the firing read by another", async () => {

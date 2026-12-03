@@ -1166,6 +1166,9 @@ export class Requests implements Wakes {
   /** Why what was read under these may go no further, if so: asked of each condition's owner, now. Throws if one cannot be asked. */
   async over(guards: Guard[]): Promise<string | undefined> {
     if (guards.some((each) => each.retired)) return "it rested on an answer kept for follow-ups, which are retired";
+    // (Held to a reminder as a whole, with nothing of the items it went by: written before those were kept (RFC #257
+    // §24.5). Goes no further, at any attempt.)
+    if (guards.some((each) => each.connector === BRAIN_GUARD && each.condition.startsWith("delegation|")) && !guards.some((each) => each.connector === BRAIN_GUARD && each.condition.startsWith("basis|"))) return "it was held only to a reminder as a whole, before what that reminder reads was kept item by item";
     for (const each of guards) {
       // (The Brain's own: what a timer was given to do in someone's name, asked here, of what is kept.)
       if (each.connector === BRAIN_GUARD) {

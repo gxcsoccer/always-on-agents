@@ -55,7 +55,7 @@ describe("undoReply: one table, every combination", () => {
   }
 });
 
-describe("undoReply: Codex's five cases", () => {
+describe("undoReply: the review's five cases", () => {
   it("done + the repository no longer found: says what was taken back, and why the rest stopped", () => {
     const reply = undoReply([{ name: "p1", step: { state: "done" } }, { name: "p2", step: { state: "planned" } }], { verb: "add", stopped: "the person cannot see or change that repository any more" }) as any;
     expect(reply).toMatchObject({ undone: true, taken_back: ["p1"] });
