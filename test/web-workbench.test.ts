@@ -624,6 +624,14 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   );
   expect(report).toBeDefined();
   expect((await list()).works[0]).toMatchObject({ resultMessage: report!.id });
+  // A final delivery can share a run with housekeeping that has its own principal.
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec(
+      `INSERT INTO inbox(source,source_id,kind,session_key,principal,status,run_id,received_at)
+       SELECT 'timer','coalesced-timer','timer.fired',session_key,'{"id":"timer"}','done',run_id,received_at
+       FROM inbox WHERE kind='worker.result' LIMIT 1`,
+    );
+  });
   expect((await detail()).steps.at(-1)).toMatchObject({
     summary: report!.text,
     text: "Checked the public test fixture.",
@@ -636,6 +644,14 @@ it("reopens the requester's web work, forwards one note, and executes only the c
   await runInDurableObject(brain, (_, state) => {
     state.storage.sql.exec("DELETE FROM meta WHERE key=?", guard);
   });
+  // A reply that also answers another worker's callback stays in the conversation.
+  await runInDurableObject(brain, (_, state) => {
+    state.storage.sql.exec(
+      `UPDATE inbox SET source='worker',kind='worker.result',principal='{"id":"other-work"}'
+       WHERE source_id='coalesced-timer'`,
+    );
+  });
+  expect((await detail()).steps.at(-1)?.summary).toBeUndefined();
   expect((await list(guest)).works).toHaveLength(0);
   expect(
     (

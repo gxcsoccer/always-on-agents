@@ -135,11 +135,11 @@ export function workDetail(s: BrainStore, row: WorkRow, readOutput: boolean) {
     });
   const result = steps.filter((step) => step.label === "结果").at(-1);
   if (readOutput && result && row.resultMessage && row.status === "succeeded") {
-    // A single delivery may answer several inputs. Only reuse it when this task owned the run.
+    // A delivery can include bookkeeping events. Only another work in the same run makes its attribution ambiguous.
     const report = s.rows<{ text: string }>(
       `SELECT msg.text FROM outbox msg WHERE msg.id=? AND msg.status='sent'
        AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.run_id=msg.run_id
-         AND (i.source!='worker' OR json_extract(i.principal,'$.id') IS NOT ?))`,
+         AND i.source='worker' AND json_extract(i.principal,'$.id') IS NOT ?)`,
       Number(row.resultMessage.slice(2)),
       row.id,
     )[0];
