@@ -1112,14 +1112,14 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
       for (const event of reach.gap) missingEvents.add(event);
     }
   }
-  const unavailable = gaps.size ? `Unavailable through this installation, not subscribed: ${[...gaps].join("; ")}. Tell the requester these kinds are unavailable.` : "";
+  const unavailable = gaps.size ? `Unavailable through this installation, not subscribed: ${[...gaps].join("; ")}.` : "";
   const guided = guidanceEnabled(env) && gaps.size > 0;
   if (!kinds.length && !guided) return { error: unavailable };
   const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(guided ? {requested} : {}), ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
   if ((await setterAccess(env, scope.tenant, spec)).state !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
   if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const),
     {scope:scopeName(scope), app:dest.app_id, person:context.person, org:origin.tenant_key});
-  return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
+  return { ok: true, note: `The group audience notice is the setup confirmation. Do not send a second confirmation, even in the request thread. Reply only if you have a separate caveat or question. Updates start after that notice is delivered. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
 }
 
 /** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */

@@ -9238,6 +9238,43 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(JSON.stringify(toolOutputs(modelCalls.at(-2))[0])).toContain("from outside the organisation");
     });
 
+    it.each(["delivered", "retry", "silent"] as const)("one setup disclosure in the original place: %s", async (delivery) => {
+      const { group } = await member("oc_setup_disclosure_" + delivery);
+      const confirmation = "我会每天检查，用你的 GitHub 授权读取这个仓库。";
+      world.messagesHeld = delivery === "retry";
+      model.replies([sets()], ...(delivery === "silent" ? [[say("")]] : done(confirmation)));
+      await group.says(`每天帮我盯着 ${PRIVATE}`);
+      const outputs = modelCalls.flatMap(asked => toolOutputs(asked));
+      expect(outputs.find(o => o?.disclose)?.disclose).toEqual(expect.stringContaining(PRIVATE));
+      expect(outputs.find(o => o?.disclose)?.disclose).toContain("设置人的 GitHub 授权");
+      if (delivery === "retry") {
+        expect(group.heard()).toEqual([]);
+        expect(await rowsOf(group.stub, "SELECT idem FROM outbox WHERE idem LIKE 'timer-setup:%'")).toEqual([]);
+        world.messagesHeld = false;
+        await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      }
+      await rest(group.stub);
+      await rest(group.stub);
+      expect(group.heard()).toEqual([delivery === "silent" ? expect.stringContaining(`设置人的 GitHub 授权读 ${PRIVATE}`) : confirmation]);
+      expect(await rowsOf(group.stub, "SELECT * FROM setup_disclosures")).toEqual([]);
+    });
+
+    it("a reply delivered elsewhere does not suppress the disclosure where the reminder was set", async () => {
+      const { group } = await member("oc_setup_place");
+      world.messagesHeld = true;
+      model.replies([sets()], ...done("另一个话题里的答复"));
+      await group.says(`每天帮我盯着 ${PRIVATE}`);
+      const [disclosure] = await rowsOf(group.stub, "SELECT run_id, target FROM setup_disclosures");
+      // Route the delayed reply into a different thread of the same group before it is delivered.
+      const other = JSON.parse(disclosure.target);
+      Object.assign(other.address, { thread: "1", thread_id: "omt_elsewhere", message_id: "om_elsewhere" });
+      await rowsOf(group.stub, "UPDATE outbox SET target = ?, next_at = 0 WHERE run_id = ? AND authored = 1", JSON.stringify(other), disclosure.run_id);
+      world.messagesHeld = false;
+      await rest(group.stub);
+      expect(await rowsOf(group.stub, "SELECT target FROM outbox WHERE idem LIKE 'timer-setup:%' AND status = 'sent'")).toEqual([{ target: disclosure.target }]);
+      expect(await rowsOf(group.stub, "SELECT target FROM outbox WHERE run_id = ? AND authored = 1 AND status = 'sent'", disclosure.run_id)).toEqual([{ target: JSON.stringify(other) }]);
+    });
+
     it("sets a reminder to read one she did not write out, says in the chat what it reads as it is set, and reads it as her when it fires", async () => {
       const { ann, group } = await member("oc_res_timer");
       model.replies([sets("总结今天的 issue", 86_400, [PRIVATE])], [say("")]);
@@ -10628,11 +10665,27 @@ describe("asking for reviews in a person's name, and a timer doing it as whoever
     });
   });
 
+  it("combines personal read and write scopes in one silent setup confirmation", async () => {
+    const { group } = await member("oc_timer_read_and_write");
+    const set = call("set_timer", { delay_seconds: 60, note: "看 PR 并安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [PRIVATE], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
+    model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
+    await group.says(`每天看 ${PRIVATE}，给 #5 请 bob review`);
+    const [notice] = group.heard();
+    expect(group.heard()).toHaveLength(1);
+    expect(notice).toContain(`读 ${PRIVATE}`);
+    expect(notice).toContain("#5");
+    expect(notice).toContain("请求 review");
+    expect(toolOutputs()[0].disclose).toContain(notice);
+  });
+
   it("a reminder that only writes guards what its run says by its writing, never by a reading it was never given (review on a1155d4)", async () => {
     const { group } = await member("oc_rv_wguard");
     const set = call("set_timer", { delay_seconds: 60, note: "安排 reviewer", repeat_every_seconds: 86_400, stop_after_reminding: null, reads: [], acts: [{ action: "request_reviewers", repo: PRIVATE }] });
     model.replies([set], writesJudged({ when: "when_it_fires", prs: [5] }), [say("")]);
     await group.says(`每天给 ${PRIVATE}#5 请 bob review`);
+    expect(toolOutputs()[0].disclose).toContain(PRIVATE);
+    expect(toolOutputs()[0].disclose).toContain("#5");
+    expect(group.heard()).toEqual([expect.stringContaining("请求 review")]);
     const d = JSON.parse((await rowsOf(group.stub, "SELECT delegation FROM timers WHERE delegation IS NOT NULL LIMIT 1"))[0].delegation);
     expect([d.repos, d.made_from]).toEqual([[], []]);
     expect(d.tools).toContain("github_read");

@@ -862,18 +862,20 @@ export class RunTools {
           // Where it was set: where it speaks when it fires, wherever the conversation has gone by then.
           // (Of a run with no place of its own kept, where its messages go; of one that has none at all, none: it is not thereby one from before.)
           sql.exec("INSERT OR IGNORE INTO timer_where (timer_id, target) SELECT ?1, COALESCE((SELECT target FROM run_place WHERE run_id = ?2), CASE WHEN NOT EXISTS (SELECT 1 FROM run_place WHERE run_id = ?2) THEN (SELECT target FROM sessions WHERE id = ?3) END)", id, run.id, run.session_id);
-          // What it reads, said where it was set, by the system and in fixed words, as it is set (RFC #236): the person
-          // sees then, not when it fires, what it will read in their name.
+          // Keep the fallback with the timer so an interrupted tool call returns the same disclosure.
           if (made) {
-            const place = this.#s.rows<{ target: string | null }>("SELECT target FROM timer_where WHERE timer_id = ?", id)[0]?.target;
-            if (made.repos.length > 0) this.#b.outbox.notify(`timer-reads:${id}`, run.session_id, null, ((line) => line.replace("{repos}", made.repos.join(/[\u4e00-\u9fff]/.test(line) ? "、" : ", ")))(this.#b.outbox.notice("timerReads", run.session_id)), undefined, place ? { target: place } : undefined);
-            // What it will write in their name, said the same way (RFC #243 §4.3).
-            for (const [at, each] of (made.writes ?? []).entries()) {
+            const facts: string[] = [];
+            if (made.repos.length) {
+              const line = this.#b.outbox.notice("timerReads", run.session_id);
+              facts.push(line.replace("{repos}", made.repos.join(/[\u4e00-\u9fff]/.test(line) ? "、" : ", ")));
+            }
+            for (const each of made.writes ?? []) {
               const line = this.#b.outbox.notice("timerWrites", run.session_id);
               const zh = /[\u4e00-\u9fff]/.test(line);
               const scope = each.prs === "all_open" ? (each.condition === "no_reviewer" ? (zh ? "为没有 reviewer 的 PR" : "for open pull requests with no reviewer") : zh ? "为未关闭的 PR" : "for open pull requests") : zh ? `为 ${each.prs.map((n) => `#${n}`).join("、")}` : `for ${each.prs.map((n) => `#${n}`).join(", ")}`;
-              this.#b.outbox.notify(`timer-writes:${id}:${at}`, run.session_id, null, line.replace("{repos}", each.repo).replace("{scope}", scope), undefined, place ? { target: place } : undefined);
+              facts.push(line.replace("{repos}", each.repo).replace("{scope}", scope));
             }
+            if (facts.length) sql.exec("INSERT INTO setup_disclosures (idem, run_id, target, text) SELECT ?, ?, target, ? FROM timer_where WHERE timer_id = ?", `timer-setup:${id}`, run.id, facts.join("\n"), id);
           }
         });
       }
@@ -881,8 +883,8 @@ export class RunTools {
       // that timer has fired for the last time or been cancelled since, that it will not.
       const stored = this.#s.rows<{ due_at: number; status: string }>("SELECT due_at, status FROM timers WHERE id = ?", id)[0];
       if (stored.status !== "active") return { ok: true, id, status: stored.status };
-      const delegated = delegationOf(this.#s, id);
-      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(delegated && delegated.repos.length > 0 ? { reads: `When it fires it reads ${delegated.repos.join(", ")} with the authorisation of whoever set it, and nothing else; the system has told this chat so itself: do not repeat it.` } : {}) };
+      const disclosure = this.#s.rows<{ text: string }>("SELECT text FROM setup_disclosures WHERE idem = ? AND run_id = ?", `timer-setup:${id}`, run.id)[0];
+      return { ok: true, id, fires_at: new Date(stored.due_at).toISOString(), ...(disclosure ? { disclose: `Include these facts in your confirmation to the requester, in your own words: ${disclosure.text}` } : {}) };
     };
 
     // One item of a proposal (design §2 R3): this run's open proposal (not yet carried by a message), merged by pull

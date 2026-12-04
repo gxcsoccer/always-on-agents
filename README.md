@@ -29,7 +29,7 @@ Feishu / GitHub / console / timers / worker reports
 
 - **One brain per scope.** A user, a group chat or a repository each gets its own Durable Object with its own inbox, memory and outbox. Nothing is shared between scopes.
 - **Events in, messages out.** Every trigger is written to the inbox first and handled in a short run. A run that is interrupted by a crash or a deploy picks up where it stopped.
-- **Timers and memory.** The agent can remind, follow up and keep notes across conversations.
+- **Timers and memory.** The agent can remind, follow up and keep notes across conversations. When a reminder uses your GitHub authorisation, its confirmation names what it can read or do. A private repository watch sends one group-wide confirmation before updates start.
 - **Sandboxed workers.** Long work goes to a coding agent in a container that has no credentials and one way out: a proxy that allows the model API and git, and nothing else.
 - **Approvals decided by code.** What leaves the sandbox (a `git push`) is held until a person approves the exact refs and commits. The model only passes the answer on; the rules are enforced outside it.
 - **Connectors.** A plain HTTP console, GitHub (webhooks or a GitHub App), and Feishu/Lark (long connection or webhooks, with approval cards).

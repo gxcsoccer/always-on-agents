@@ -14,6 +14,7 @@ import { type Continuation, type Requests, toldOf } from "./requests";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, Row, Wakes } from "./store";
 import { isWatchWords } from "./watch";
+import { placeOf } from "./reminders";
 import { releaseReviewReceipts, reviewItems } from "./pr-review";
 import { hex } from "../connectors/feishu-api";
 
@@ -295,6 +296,29 @@ export class Outbox implements Wakes {
     }
   }
 
+  /** A setup confirmation can still be in flight after its run ends. Wait for delivery to its original audience. */
+  #settleDisclosures(): void {
+    const due = this.#s.rows<{ idem: string; run_id: string; target: string | null; text: string }>(
+      "SELECT d.* FROM setup_disclosures d JOIN runs r ON r.id = d.run_id WHERE r.status != 'running'",
+    );
+    for (const row of due) {
+      const place = placeOf(row.target);
+      const replies = this.#s.rows<{ status: string; target: string }>(
+        "SELECT status, target FROM outbox WHERE run_id = ? AND authored = 1 AND ask IS NULL AND review IS NULL",
+        row.run_id,
+      ).filter(reply => row.target === reply.target || (place !== undefined && placeOf(reply.target) === place));
+      const sent = replies.some(reply => reply.status === "sent");
+      if (!sent && replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
+      this.#s.transaction(() => {
+        if (row.target && !sent) {
+          const now = Date.now();
+          this.#s.sql.exec("INSERT OR IGNORE INTO outbox (idem, target, text, private, next_at, created_at) VALUES (?, ?, ?, 1, ?, ?)", row.idem, row.target, row.text, now, now);
+        }
+        this.#s.sql.exec("DELETE FROM setup_disclosures WHERE idem = ?", row.idem);
+      });
+    }
+  }
+
   /** Delivers strictly in order: the oldest undelivered message goes first, even while it is backing off. */
   async flush(): Promise<void> {
     // Ways in that are still waited on and are backing off: they step aside for this flush, with whatever is said of
@@ -304,6 +328,7 @@ export class Outbox implements Wakes {
     try {
       for (;;) {
         releaseReviewReceipts(this.#s);
+        this.#settleDisclosures();
         const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
         // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
