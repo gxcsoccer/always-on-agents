@@ -19,6 +19,17 @@ With Node 22 (22.18+), 24 (24.11+), or 26 and newer, `pnpm tasks ci-test` runs t
 
 GitHub Actions records the predicted cache status in the check job summary and executes the full suite each time. Failed cases include a local reproduction command. The restore and save steps show the cost of transporting the cache.
 
+### Rehearsing an upgrade and rollback
+
+From a checkout with the locked dependencies installed, fetch both revisions and run:
+
+```sh
+git fetch origin main github-integration
+node e2e/upgrade-drill.mjs origin/main origin/github-integration
+```
+
+The drill boots the old Worker, the candidate and the old Worker again over the same temporary SQLite storage. Pass two commit SHAs to repeat a particular comparison. All three processes use this checkout’s Wrangler and dependencies. Feishu, GitHub and the model run as local stand-ins. The fixture seeds legacy reminder and task records in SQL and drives the production alarm handlers at each cutover. It checks delivery counts, receipts, outstanding work and a fresh write after rollback. A missing explanation for a withheld answer prints `FINDING` and exits 1 after the rollback checks. Other failed assertions stop the run at the affected step.
+
 ## Before you open a pull request
 
 - `pnpm check` passes, and exits with status 0. A run in which every test passes can still fail (an unhandled error does that); look at the exit status, not only the count.

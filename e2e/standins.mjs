@@ -116,6 +116,7 @@ export async function standins() {
     // CI's Rystic discussion acceptance supplies a fixed model reply and no provider key.
     if (!host && url.pathname === "/fixture/responses" && bearer === "fixture-model") {
       const { input } = JSON.parse(raw_);
+      if (state.fixtureOutput) return json(res, { status: "completed", output: state.fixtureOutput(input), usage: { input_tokens: 1, output_tokens: 1 } });
       const done = input.some(item => item.type === "function_call_output");
       const tool = state.fixtureTool?.(input) ?? { name: "send_message", args: { text: "Received in this discussion." } };
       return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "fixture_" + randomBytes(8).toString("hex"), name: tool.name, arguments: JSON.stringify(tool.args) }], usage: { input_tokens: 1, output_tokens: 1 } });
