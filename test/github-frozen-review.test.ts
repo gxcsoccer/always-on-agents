@@ -2,6 +2,8 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { reviewMessageRefusal } from "../src/brain/pr-review";
+import { BrainStore } from "../src/brain/store";
 import { toolTableProblems } from "./strict-tool-schemas";
 import { pullMentions } from "../src/connectors/github-review-targets";
 import { currentRevisionFeishu, quotedBy, receiveFeishu } from "../src/connectors/feishu";
@@ -51,7 +53,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number; authored?: string; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
+  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -142,7 +144,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     const parent = await options.beforeRequest?.(group, ann, chat);
     const handOver = (publish = true, selected = number) => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? selected : null, attach: publish ? options.attach ?? null : null, then: null });
-    model.replies(...(pinCall ? [[pinCall]] : []), ...(options.resolveNearest === undefined ? [] : [[call("resolve_review_targets", { nearest: options.resolveNearest })]]), ...(options.selections ?? [number]).map(n => [handOver(true, n)]), ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), ...(options.authored ? [[call("send_message", { text: options.authored, notify: null })]] : []), [say("")]);
+    model.replies(...(pinCall ? [[pinCall]] : []), ...(options.resolveNearest === undefined ? [] : [[call("resolve_review_targets", { nearest: options.resolveNearest })]]), ...(options.selections ?? [number]).map(n => [handOver(true, n)]), ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), ...[options.authored ?? []].flat().map(text => [call("send_message", { text, notify: null })]), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"), parent || undefined);
     const started = await rowsOf(group.stub, "SELECT id, op_id FROM tasks ORDER BY created_at DESC");
     for (const row of started) fixtureTasks.add(row.id);
@@ -324,19 +326,55 @@ describe("a Feishu request to review a frozen PR", () => {
       } });
     const tasks = await rowsOf(s.group.stub, "SELECT id FROM tasks ORDER BY created_at");
     expect(tasks).toHaveLength(3);
+    expect(s.group.heard()).toEqual(["我收到了。"]);
     for (const t of tasks) await s.finish(true, t.id);
-    const receipts = s.group.heard();
-    expect(receipts).toHaveLength(1);
+    const [acknowledgement, receipt] = s.group.heard();
+    expect(acknowledgement).toBe("我收到了。");
+    expect(s.group.heard()).toHaveLength(2);
     for (const [n, state] of [[67, a], [68, b], [57, c]] as const) {
-      const line = receipts[0]!.split("\n").find(l => l.includes(PRIVATE + "#" + n));
+      const line = receipt!.split("\n").find(l => l.includes(PRIVATE + "#" + n));
       expect(line).toContain(head.slice(0, 12));
       if (state !== "open") expect(line).toContain(state === "merged" ? "已合并" : "已关闭未合并");
       expect(s.writes.filter(w => w.path.endsWith("/pulls/" + n + "/reviews") && w.body.event === "COMMENT" && w.body.commit_id === head)).toHaveLength(1);
     }
   });
 
+  it("acknowledges a dispatched review once in the DM, before the separate result receipt", async () => {
+    const ack = "好，开始 review #66，完成后在这里回你。";
+    let before = 0;
+    const s = await scenario(PRIVATE, { dm: true, personal: true, number: 66, beforeRequest: async group => { before = group.heard().length; },
+      instruction: "review 下 https://github.com/" + PRIVATE + "/pull/66", authored: [ack, "重复确认"] });
+    expect(s.group.heard().slice(before)).toEqual([ack]);
+    expect(s.writes).toHaveLength(0);
+    const outputs = modelCalls.flatMap(req => toolOutputs(req));
+    expect(outputs).toContainEqual(expect.objectContaining({ work_id: s.task, note: expect.stringContaining("acknowledgement") }));
+    expect(outputs).toContainEqual({ ok: false, note: expect.stringContaining("already") });
+    await s.finish();
+    await s.finish();
+    expect(s.group.heard().slice(before)).toEqual([ack, expect.stringContaining("已审阅 " + PRIVATE + "#66")]);
+    const afterReceipt = await runInDurableObject(s.group.stub, (_, state) => {
+      const store = new BrainStore(state);
+      const [{ run_id }] = store.rows<{ run_id: string }>("SELECT run_id FROM outbox WHERE idem GLOB 'pr_review_batch:*'");
+      return reviewMessageRefusal(store, run_id, "迟到的确认");
+    });
+    expect(afterReceipt).toContain("receipt has already been released");
+    expect(s.writes).toHaveLength(1);
+  });
+
+  it("keeps the result behind an acknowledgement awaiting delivery", async () => {
+    const ack = "开始审阅，完成后回这里。";
+    const s = await scenario(PRIVATE, { authored: ack, beforeRequest: async () => { world.messagesHeld = true; } });
+    await s.finish();
+    expect(s.group.heard()).toEqual([]);
+    expect((await rowsOf(s.group.stub, "SELECT status FROM outbox WHERE idem GLOB 'pr_review_batch:*'"))[0].status).toBe("draft");
+    world.messagesHeld = false;
+    await rowsOf(s.group.stub, "UPDATE outbox SET next_at=0 WHERE authored=1 AND status='pending'");
+    await rest(s.group.stub);
+    expect(s.group.heard()).toEqual([ack, expect.stringContaining("已审阅")]);
+  });
+
   it.each([undefined, "刚才读取 acme/core#7 失败，请稍后再试。"])("delivers exactly one response for a read failure (authored=%s)", async authored => {
-    const s = await scenario(PRIVATE, { readStatus: 503, fallback: true, authored });
+    const s = await scenario(PRIVATE, { readStatus: 503, fallback: true, authored: authored && [authored, "重复说明"] });
     expect(s.writes).toEqual([]);
     const heard = s.group.heard();
     expect(heard).toHaveLength(1);

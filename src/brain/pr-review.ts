@@ -33,6 +33,18 @@ export function recordReviewItem(store: BrainStore, enqueue: Outbox["enqueue"], 
   });
 }
 
+/** Only as long as the receipt is a draft can a run still queue its first authored response. */
+export function reviewMessageRefusal(store: BrainStore, run: string, text: string): string | undefined {
+  const batch = store.rows<{ status: string }>("SELECT status FROM outbox WHERE idem=?", reviewBatchKey(run))[0];
+  if (!batch) return;
+  if (batch.status !== "draft") return "Message not queued. The review receipt has already been released or settled. Finish the turn.";
+  if (store.rows("SELECT 1 FROM outbox WHERE run_id=? AND authored=1 LIMIT 1", run).length)
+    return "Message not queued. A reply was already queued for this review request. Finish the turn.";
+  const items = reviewItems(store, run);
+  if (items.some(item => item.task) && items.some(item => item.reason && text.includes(item.reason)))
+    return "Message not queued. The combined receipt will include that refusal. Send only a brief start acknowledgement.";
+}
+
 export function releaseReviewReceipts(store: BrainStore) {
   const drafts = store.rows<{ idem: string; run_id: string }>(`SELECT o.idem, o.run_id FROM outbox o
     WHERE o.status='draft' AND o.idem GLOB 'pr_review_batch:*'
@@ -45,10 +57,9 @@ export function releaseReviewReceipts(store: BrainStore) {
       return task && !TERMINAL_TASK.has(task.status);
     });
     if (waiting) continue;
-    const replies = items.some(item => item.task) ? [] :
-      store.rows<{ status: string }>("SELECT status FROM outbox WHERE run_id=? AND authored=1", row.run_id);
+    const replies = store.rows<{ status: string }>("SELECT status FROM outbox WHERE run_id=? AND authored=1", row.run_id);
     if (replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
-    const answered = replies.some(reply => reply.status === "sent" || reply.status === "unverified");
+    const answered = !items.some(item => item.task) && replies.some(reply => reply.status === "sent" || reply.status === "unverified");
     store.sql.exec("UPDATE outbox SET status=?, next_at=? WHERE idem=? AND status='draft'", answered ? "void" : "pending", Date.now(), row.idem);
   }
 }

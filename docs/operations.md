@@ -52,7 +52,7 @@ Plain variables are in `wrangler.jsonc`; secrets are set with `wrangler secret p
 
 The sandboxed coding agent and its version are fixed in the `Dockerfile`.
 
-With Feishu PR reviews enabled, one request can cover several open, merged or closed PRs. The sandbox uses the base and head returned by GitHub. Each published review is a `COMMENT` on that head. Feishu sends one combined receipt and labels merged or closed reviews for follow-up.
+With Feishu PR reviews enabled, one request can cover several open, merged or closed PRs. The sandbox uses the base and head returned by GitHub. Each published review is a `COMMENT` on that head. The agent can acknowledge the start in Feishu. After the reviews finish, Feishu sends one combined receipt and labels merged or closed reviews for follow-up.
 
 For a bare number such as `#63`, the agent checks recent visible repository references, the requester's own messages in the same conversation over the past day, and verified chat bindings. If the repository is ambiguous, the requester can reply to the question with `owner/repo`, or supply it as the next message within ten minutes. The original request and that answer are both checked before publication.
 
