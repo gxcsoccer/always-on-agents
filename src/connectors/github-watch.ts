@@ -11,7 +11,7 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
-import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements } from "./github-capabilities";
+import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements, type Readiness } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { scopeName } from "../events";
@@ -753,7 +753,7 @@ const hookTakes = (hook: { linked: boolean; ping: { events: string[]; active: bo
 const grants = (permissions: Record<string, string>, kind: WatchKind) => ["read", "write"].includes(permissions[EVENT[kind].permission] ?? "");
 
 /** How a kind stands for a repository the App's installation covers: it reaches; something is missing, and whose it is to turn on; or not known. */
-export type KindState = { state: "reaches" } | { state: "missing"; who: "operator" | "installation_owner"; gap: string[] } | { state: "unknown" };
+export type KindState = { state: "reaches" } | { state: "missing"; who: "operator" | "installation_owner"; gap: string[]; setup?: Readiness } | { state: "unknown" };
 
 /**
  * How one kind of what is opened in a repository stands, the one rule for setting a watch and for starting a waiting
@@ -777,7 +777,7 @@ export async function kindState(env: Env, tenant: string, name: string, kind: Wa
     if (result.state === "unknown") return { state: "unknown" };
     if (result.state !== "ready") {
       // The #223 adapter preserves existing persisted event keys. The shared checker distinguishes propagation.
-      return { state: "missing", who: result.state === "operator" ? "operator" : "installation_owner", gap: [EVENT[kind].event] };
+      return { state: "missing", who: result.state === "operator" ? "operator" : "installation_owner", gap: [EVENT[kind].event], setup:result };
     }
     arrives = true;
   } else {
@@ -887,7 +887,7 @@ async function reaches(env: Env, tenant: string, name: string, kinds: WatchKind[
       }
       const page = state.state === "ok" ? state.html_url : undefined;
       const account = state.state === "ok" ? state.account : undefined;
-      by[kind] = { waiting: { installation: covered.installation, gap: now.gap, who: [now.who], ...(page ? { page } : {}), ...(account ? { account } : {}), settings: (await app())?.settings ?? "https://github.com/settings/apps" } };
+      by[kind] = { waiting: { installation: covered.installation, gap: now.gap, who: [now.who], setup: now.setup, ...(page ? { page } : {}), ...(account ? { account } : {}), settings: (await app())?.settings ?? "https://github.com/settings/apps" } };
     }
   } else {
     // Not through the App: only through the repository's own webhook, kind by kind; none waits (there is nothing to wait on).
@@ -921,7 +921,7 @@ export async function waitingNow(env: Env, tenant: string, dest: Dest, repoId: n
 
 const KIND_ENGLISH: Record<WatchKind, string> = { issue: "new issues", pr: "new pull requests", "issue.comment": "comments on issues", "issue.state": "issues closed or reopened", "pr.comment": "comments on pull requests", "pr.state": "pull requests closed, merged or reopened", "pr.line": "line comments on pull requests", "pr.request": "review requests", "pr.review": "reviews" };
 const KIND_WORDS: Record<string, string> = { issue: "issue", pr: "PR", "issue.comment": "issue 评论", "issue.state": "issue 状态变化", "pr.comment": "PR 评论", "pr.state": "PR 状态变化", "pr.line": "PR 行内评论", "pr.request": "PR review 请求", "pr.review": "PR review" };
-const kindWords = (kinds: unknown) => {
+export const kindWords = (kinds: unknown) => {
   const words = (Array.isArray(kinds) ? kinds : []).map((each) => KIND_WORDS[String(each)] ?? String(each));
   return words.length <= 1 ? words.join("") : `${words.slice(0, -1).join("、")} 和 ${words.at(-1)}`;
 };
@@ -964,8 +964,16 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   const link = (url: unknown) => (typeof url === "string" && /^https:\/\/github\.com\/[\w./-]+$/.test(url) ? url : undefined);
   const which = kindWords(kinds);
   if (notice.what === "started") return { say: `已开始关注 ${named} 的 ${which}。` };
+  if (notice.what === "over" && guidanceEnabled(env)) return { say: `${named} 的 ${which} 等待已到期。` };
   if (notice.what === "over") return { say: d.plain || gap.length === 0 ? `${named} 的 ${which} 等待已到期，不再等了；需要的话再说一次就行。` : `等了 7 天，${named} 的 ${which} 仍然收不到（缺 ${ticks(gap)} 事件），已经不再等了；开通后再说一次就行。` };
   if (notice.what === "notset") return { say: d.why === "gone" ? `${named} 的 ${which} 关注没有设成：这个组织的 GitHub App 已经不在了。` : "这个群的一项关注没有设成：现在无法从这个群确认那个仓库。" };
+  if (guidanceEnabled(env)) {
+    const active = rows.filter(w => w.status === "active" && (d as {watching_ids?:string[]}).watching_ids?.includes(w.watch_id)).map(w=>w.kind);
+    const lead = active.length ? kindWords(active) + " 已在关注。" : "";
+    const reasons = { operator: "等待开通", installation_owner: "等待批准", syncing: "等待同步", unknown: "暂时查不到", ready: "正在确认" };
+    const pending = rows.filter(w => ids.has(w.watch_id) && w.status === "waiting").map(w => kindWords([w.kind]) + " " + (w.setup ? reasons[w.setup] : "等待开通"));
+    return { say: lead + named + " 的关注状态：" + pending.join("、") + "。生效后会在这里通知。" };
+  }
   const page = link(d.page);
   const ownerLines = (of: string[]) => [`${ticks(of)}：需要 ${plainLine(d.account ?? "这个组织", 60)} 的 GitHub 所有者在设置页检查并批准这个 App 的权限和事件。`, ...(page ? [page] : [])];
   if (notice.what === "more") return { say: [`部署方已经在 App 上改好了 ${named} 的 ${which} 需要的 ${ticks(gap)}，还需要一步：`, ...ownerLines(gap)].join("\n") };
@@ -1012,7 +1020,7 @@ export function setupCard(gap: string[], settings: string, how: { waiting: numbe
 
 export type SetterWatchSpec = {
   dest: Dest; tenantKey: string; setter: string; repo: string; repoId: number; installation: string;
-  kinds: WatchKind[]; missing?: string[]; grant: { account: number; generation: number; mark: string };
+  kinds: WatchKind[]; missing?: string[]; requested?:WatchKind[]; grant: { account: number; generation: number; mark: string };
 };
 
 const grantForWatch = async (env: Env, tenant: string, spec: Pick<SetterWatchSpec, "dest" | "setter" | "tenantKey">) =>
@@ -1088,7 +1096,8 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
   const kinds: WatchKind[] = [];
   const gaps = new Set<string>();
   const missingEvents = new Set<string>();
-  for (const kind of [...bases, ...updateKinds(bases, aspects)]) {
+  const requested = [...bases, ...updateKinds(bases, aspects)];
+  for (const kind of requested) {
     const reach = await kindState(env, scope.tenant, name, kind, false, state, async () => setup ??= await appSetup(env, true), true);
     if (reach.state === "unknown") return { error: REACH_UNKNOWN };
     if (reach.state === "reaches") kinds.push(kind);
@@ -1098,10 +1107,13 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
     }
   }
   const unavailable = gaps.size ? `Unavailable through this installation, not subscribed: ${[...gaps].join("; ")}. Tell the requester these kinds are unavailable.` : "";
-  if (!kinds.length) return { error: unavailable };
-  const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
+  const guided = guidanceEnabled(env) && gaps.size > 0;
+  if (!kinds.length && !guided) return { error: unavailable };
+  const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(guided ? {requested} : {}), ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
   if (await setterAccess(env, scope.tenant, spec) !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
-  return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${unavailable}` };
+  if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const),
+    {scope:scopeName(scope), app:dest.app_id, person:context.person, org:origin.tenant_key});
+  return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
 }
 
 /** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */

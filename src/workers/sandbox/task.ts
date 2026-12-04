@@ -25,7 +25,9 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
-import { pullWhy } from "../../connectors/github-grant";
+import { pullWhy, repositoryOf } from "../../connectors/github-grant";
+import { guidanceEnabled } from "../../connectors/github-capabilities";
+import type { RepoSetup } from "../../connectors/github-guidance";
 import { branchHead } from "../../connectors/github-pulls";
 import { scopeName } from "../../events";
 import { type Plan, publishes, readPlan } from "./plan";
@@ -1217,11 +1219,11 @@ export class TaskSandbox extends DurableObject<Env> {
    * public: being in a tenant is not the same as having access to all of its code. The exception
    * is a group chat that an operator has linked to one repository, for that repository only.
    */
-  async githubToken(): Promise<string | undefined> {
+  async githubToken(expected?: RepoSetup): Promise<string | undefined> {
     const plan = this.#plan();
     const first = plan.repos[await this.repository()];
     if (!this.#state()?.brain) return this.#tenant("write");
-    return first?.by === "tenant" && first.publish ? this.#tenant("write", first.right) : undefined;
+    return first?.by === "tenant" && first.publish ? this.#tenant("write", first.right, expected) : undefined;
   }
 
   /**
@@ -1230,18 +1232,76 @@ export class TaskSandbox extends DurableObject<Env> {
    * GitHub lets them write there now; `false` once that is not to be had: nothing goes out, under nothing else). None
    * for any other.
    */
-  async pushToken(repo: string): Promise<string | false | undefined> {
+  async #publicationTarget(repo: string): Promise<RepoSetup | undefined> {
+    const s = this.#state();
+    if (!s?.brain || !(await this.isActive())) return;
+    const tenant = s.brain.split(":")[0];
+    const lend = readLend(s.lend);
+    const lent = lend && lentRepos(lend).find(r => r.repo === repo);
+    const by = publishes(this.#plan(),repo);
+    if (by === "person" && lent && await this.#lentFor(repo)) return {tenant,repo,id:lent.repo_id,installation:lent.installation};
+    if (s.ci) {
+      if (!s.ci.fix || !s.ci.push || s.ci.repo !== repo) return;
+    } else {
+      const src = this.#plan().repos[repo];
+      if (src?.by !== "tenant" || !src.publish || !src.right || await this.repository() !== repo ||
+          await lentUnder(this.env,{scope:s.brain,by:s.requested_by},repo) !== src.right) return;
+    }
+    const found = await repositoryOf(this.env,tenant,repo,"cover");
+    if (typeof found !== "object" || !found.installation || (s.ci && found.id !== s.ci.repoId)) return;
+    return {tenant,repo,id:found.id,installation:found.installation};
+  }
+
+  /** Only the live original request keeps its body. A disconnect cannot replay an old push. */
+  async awaitPublishSetup(repo: string, feature: "push" | "draft"): Promise<{ready:boolean;target?:RepoSetup}> {
+    if (!guidanceEnabled(this.env) || !this.env.GITHUB_APP_ID) return {ready:true};
+    const before = this.#state();
+    const target = await this.#publicationTarget(repo);
+    if (!before || !target) return {ready:false};
+    target.version = await registry(this.env).githubSetupVersion(target.tenant,target.installation);
+    if (!target.version) return {ready:false};
+    const until = Math.min(before.created_at+lifetimeOf(before), Date.now()+PROXY_HOLD_MS);
+    const lend = readLend(before.lend);
+    const requester = lend ? {scope:lend.brain ?? scopeName({tenant:lend.tenant,kind:"user",id:lend.person}),
+      app:lend.origin.app_id,org:lend.origin.tenant_key,person:lend.person} : undefined;
+    let announced = false;
+    while (Date.now() < until && guidanceEnabled(this.env)) {
+      const status = await registry(this.env).githubSetupFor(target,[feature],announced ? undefined : requester);
+      const current = await this.#publicationTarget(repo);
+      if (!current || current.id !== target.id || current.installation !== target.installation || current.tenant !== target.tenant) break;
+      if (Date.now() >= until || !guidanceEnabled(this.env)) break;
+      if (status[feature]?.state === "ready") return {ready:true,target};
+      if (!status[feature] || status[feature]?.state === "unknown") break;
+      if (!announced) {
+        const s = this.#state();
+        if (!s || !ACTIVE.has(s.phase)) break;
+        this.#emit(s,"progress",{text: feature === "push" ? "推送工作分支的权限待开通。" : "创建草稿 PR 的权限待开通。"});
+        this.#save(s);
+        this.ctx.waitUntil(this.#flush());
+        announced = true;
+      }
+      await scheduler.wait(Math.min(60_000, Math.max(1,until-Date.now())));
+    }
+    return {ready:false};
+  }
+
+  async pushToken(repo: string, expected?: RepoSetup): Promise<string | false | undefined> {
+    if (expected) {
+      const target = await this.#publicationTarget(repo);
+      if (!target || target.id !== expected.id || target.installation !== expected.installation || target.tenant !== expected.tenant ||
+          expected.version !== await registry(this.env).githubSetupVersion(target.tenant,target.installation)) return false;
+    }
     const state = this.#state();
     if (state?.ci) {
       if (!state.brain || !state.ci.fix || state.ci.push !== true || state.ci.repo !== repo || !(await this.isActive())) return false;
       const tenant = state.brain.split(":")[0],
         current = ciRepairRollout(this.env, tenant, repo, state.ci.repoId);
       if (!current?.push || current.epoch !== state.ci.epoch) return false;
-      return (await githubTokenFor(this.env, tenant, repo, "ci-push", undefined, state.ci.repoId))?.token ?? false;
+      return (await githubTokenFor(this.env, tenant, repo, "ci-push", expected?.installation, state.ci.repoId))?.token ?? false;
     }
     if (!state?.brain) return repo === (await this.repository()) ? this.githubToken() : undefined;
     const by = publishes(this.#plan(), repo);
-    if (by === "tenant") return repo === (await this.repository()) ? this.githubToken() : undefined;
+    if (by === "tenant") return repo === (await this.repository()) ? this.githubToken(expected) : undefined;
     return by === "person" ? this.#lentFor(repo, true) : undefined;
   }
 
@@ -1381,6 +1441,15 @@ export class TaskSandbox extends DurableObject<Env> {
       const base = typeof body.base === "string" ? body.base.trim() : "";
       if (!base || base.length > 255 || /\s|\.\.|^-/.test(base)) return no(422, "give the branch it goes into (base)");
       if (pulled) return no(422, `this work already opened ${pulled.url} from its branch: push to it to change what it has in it, or change its title and text (PATCH .../pulls/${pulled.number}); not another`);
+      if (guidanceEnabled(this.env)) {
+        const setup = await this.awaitPublishSetup(repo,"draft");
+        if (!setup.ready || (setup.target && (setup.target.id !== lent.repo_id || setup.target.installation !== lent.installation)))
+          return no(409,"草稿 PR 的权限暂不可用或等待已到期。");
+        const current = await this.#lentFor(repo,true);
+        if (!current || await this.#branchAt(repo,branch,{token:current,account:lend.account}) !== head ||
+            (setup.target && setup.target.version !== await registry(this.env).githubSetupVersion(lend.tenant,lent.installation)) || !(await this.isActive()))
+          return no(409,"工作分支或原请求的授权已变化，请重新确认。");
+      }
       const call = `pull:${repo}:${branch}`;
       answer = await grant.pullOpen(of, call, { repo, repo_id: lent.repo_id, branch, base, title, text, head, ...where });
       if (answer.state === "done") {
@@ -1581,7 +1650,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * is the plan's; it is asked each time, as it is handed over too, whether the conversation still stands under that very
    * right (a link taken away, or made anew, is not that one).
    */
-  async #tenant(to: "write" | "read" | "public", right?: string): Promise<string | undefined> {
+  async #tenant(to: "write" | "read" | "public", right?: string, expected?: RepoSetup): Promise<string | undefined> {
     const kept = to === "write" ? "github_token" : to === "read" ? "github_read_token" : "github_public_token";
     const state = this.#state();
     const repo = await this.repository();
@@ -1602,7 +1671,8 @@ export class TaskSandbox extends DurableObject<Env> {
     if (!still || (!ACTIVE.has(still.phase) && still.phase !== "starting")) return undefined;
     // Checked before the cache: a credential issued under an earlier configuration is not lent on.
     if (Boolean(this.env.GITHUB_APP_ID) !== Boolean(this.env.GITHUB_APP_PRIVATE_KEY)) return undefined;
-    const source = this.env.GITHUB_APP_ID ? `app:${this.env.GITHUB_APP_ID}` : "token";
+    const narrow = to === "write" && guidanceEnabled(this.env) && this.env.GITHUB_APP_ID;
+    const source = this.env.GITHUB_APP_ID ? `app:${this.env.GITHUB_APP_ID}${narrow ? ":push:"+ (expected?.id ?? "") : ""}` : "token";
     // An installation can be given to another tenant. What was issued from it for this one is then
     // no longer this one's to use, however long it would still be good for: asked each time.
     const theirs = async (installation?: string) => fromTheirs(source, installation, tenant, (id) => registry(this.env).tenantForGithubInstallation(id));
@@ -1630,8 +1700,8 @@ export class TaskSandbox extends DurableObject<Env> {
       return token;
     };
     const held = still[kept];
-    if (held && held.source === source && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) return hand(held.token, held.installation);
-    const issued = await githubTokenFor(this.env, tenant, repo, to);
+    if (held && held.source === source && (!expected || held.installation === expected.installation) && held.expires_at - Date.now() > 5 * 60_000 && (await theirs(held.installation))) return hand(held.token, held.installation);
+    const issued = await githubTokenFor(this.env, tenant, repo, narrow ? "ci-push" : to, expected?.installation, expected?.id);
     if (!issued) return undefined;
     // Issuing took time. If the link was removed, the installation given away or the task ended meanwhile, the token is not handed over.
     // (Whether it is still lent one that reads or writes is asked as it is handed over.)

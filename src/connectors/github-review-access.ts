@@ -1,6 +1,7 @@
 import type { Env } from "../env";
 import { parseScope, scopeName, type Scope } from "../events";
 import { registry } from "../registry";
+import { guidanceEnabled } from "./github-capabilities";
 import type { Actor } from "../workers/types";
 import { selectReviewTargets, pullMentions, validReviewRepo, withoutPullReferences } from "./github-review-targets";
 import { standsInChat } from "./feishu-docs";
@@ -13,7 +14,7 @@ import { sameTarget, targetOf, type ReviewTarget } from "./github-pr-review";
 
 type GrantIdentity = { generation: number; account: number; mark: string };
 type Visibility = { kind: "public"; installationRead: boolean; personal?: GrantIdentity } | { kind: "linked"; under: string } | { kind: "personal"; generation: number; account: number; mark: string };
-export type ReviewBinding = { brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget };
+export type ReviewBinding = { brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget; afterSetup?: "notify" | "post" };
 
 export function reviewEnabled(env: Env) { return env.GITHUB_FEISHU_PR_REVIEWS === "1"; }
 
@@ -121,10 +122,15 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
   if (read === "replaced") throw new ReviewRefusal("仓库编号与这次请求确认的记录不一致，请重新确认仓库并发来完整的 PR 链接。");
   if (!read) throw new ReviewRefusal("我无法确认你能查看这个 PR，这次没有发表审阅。");
   if (!read.target) throw new ReviewRefusal("我无法确认这个 PR 仍然开放及其当前提交，这次没有发表审阅。");
-  const installation = await installationAllows(env, read.installation);
+  const installation = guidanceEnabled(env) ? undefined : await installationAllows(env, read.installation);
   if (installation && installation.permissions.pull_requests !== "write")
     throw new ReviewRefusal("这个仓库的 GitHub App 安装没有 PR 写权限，无法发表审阅。");
-  return { brain: scopeName(scope), basis: actor.basis, ...who, target: read.target, visibility: read.visibility };
+  const words = actor.said[0]!.text.replace(/https?:\/\/\S+/g, " ");
+  // A delayed write requires a publication instruction tied to this review or its destination.
+  const publish = !/[?？]|(?:是否|能否|不要|不必|暂缓|先别)|\b(?:if|whether|unless|not|never)\b/i.test(words) &&
+    /(?:发表|发布)(?:这次|该|本次)?(?:审阅|评审)(?:意见|结果)?|(?:发表|发布|贴|发)(?:到|在)\s*(?:这个|该)?\s*(?:PR|GitHub)|\b(?:post|publish)\s+(?:(?:this|the|your)\s+)?(?:PR\s+)?(?:review|findings)\b/i.test(words);
+  return { brain: scopeName(scope), basis: actor.basis, ...who, target: read.target, visibility: read.visibility,
+    ...(guidanceEnabled(env) ? {afterSetup: publish ? "post" as const : "notify" as const} : {}) };
 }
 
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {

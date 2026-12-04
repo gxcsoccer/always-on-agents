@@ -22,6 +22,8 @@ import { ciRepairRollout } from "./github-ci-config";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
+import { guidanceEnabled } from "./github-capabilities";
+import { CI_SOURCES } from "./github-guidance";
 import { githubUnlinkChat, lentHolds, linkHolds, underHolds } from "./github-lend";
 import { LINK_STATE, linkCallback, linkCard, linkConfirm, linkEnded, linkLogin, linkOpened, linkPressed, linkResumed } from "./github-link";
 import { CHAT_LINK_PRESSED } from "../registry";
@@ -35,7 +37,10 @@ const reviewsByItself = (env: Env) => env.GITHUB_AUTO_REVIEW === "on";
 
 export const githubConnector: Connector = {
   name: "github",
-  scheduled: async env => {for (const site of ciSites(env)) await env.BRAIN.getByName(scopeName({tenant:site.tenant,kind:"repo",id:site.repo})).ciEnabled(site.id);},
+  scheduled: async env => {
+    if (guidanceEnabled(env)) await registry(env).scheduleGithubSetup();
+    for (const site of ciSites(env)) await env.BRAIN.getByName(scopeName({tenant:site.tenant,kind:"repo",id:site.repo})).ciEnabled(site.id);
+  },
   // Word of a pull request that was taken in while they were looked at by themselves, and still waits.
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
@@ -520,7 +525,8 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   }
   // What changed for an installation that watches may wait on (#223): only that it is looked at again soon, once for each
   // delivery (by GitHub's id for it); nothing is taken from what it says.
-  if (type === "installation" && installation && ["new_permissions_accepted", "suspend", "unsuspend", "deleted"].includes(String(payload?.action))) {
+  if (installation && ((type === "installation" && ["new_permissions_accepted", "suspend", "unsuspend", "deleted"].includes(String(payload?.action))) ||
+      (guidanceEnabled(env) && ((type === "installation" && payload?.action === "created") || type === "installation_repositories")))) {
     const delivery = request.headers.get("x-github-delivery");
     if (delivery && /^[\w-]{1,100}$/.test(delivery)) await registry(env).installationChanged(installation, delivery);
     return json({ ok: true }, 202);
@@ -530,18 +536,32 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
   const direct = normalized?.event?.data?.github_discussion === true ? normalized.event : undefined;
   if (installation && normalized?.event?.kind === "message" && !Number.isSafeInteger(payload.repository?.id)) return refused();
+  if (!direct && installation && guidanceEnabled(env) && typeof repoName === "string" && /^[\w.-]+\/[\w.-]+$/.test(repoName) && Number.isSafeInteger(payload.repository.id)) {
+    const repo = repoName.toLowerCase(), id = payload.repository.id;
+    if (!await registry(env).githubSetupSeen({tenant,installation,repo,id})) {
+      // Enrollment verifies repository identity and coverage. An observation failure can be retried by cron/first use.
+      await githubTokenFor(env,tenant,repo,"cover",installation,id).catch(() => undefined);
+    }
+  }
+  let mentionUnavailable = false;
   if (direct) {
     const covered = await githubTokenFor(env, tenant, normalized!.repo, "cover", installation, Number(payload.repository.id)).catch(() => "unknown" as const);
     if (covered === "unknown") return json({ error: "installation verification unavailable" }, 503);
     if (!covered?.installation) return refused();
     direct.reply_to!.address.installation = covered.installation;
+    if (guidanceEnabled(env)) {
+      const entry = type === "issues" ? "mention.issue" : type === "pull_request" ? "mention.pr" : type === "pull_request_review_comment" ? "mention.line" : "mention.comment";
+      const setup = await registry(env).githubSetupFor({tenant, installation:covered.installation, repo:normalized!.repo, id:Number(payload.repository.id)}, [entry]);
+      if (!setup[entry] || setup[entry]?.state === "unknown") return json({error:"configuration temporarily unavailable"}, 503);
+      mentionUnavailable = setup[entry]?.state !== "ready";
+    }
   }
   const opened = openedOf(type, payload);
-  if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(installation ? { installation } : {}), ...(direct ? { mention: direct.reply_to!.address } : {}) });
+  if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
   // Updates of what is there (RFC #231): comments, state changes, review requests and reviews; none of their words kept,
   // and nothing of what we did ourselves. And words an update was told from that were taken back.
   const update = updateOf(type, payload, env.GITHUB_APP_ID || undefined);
-  if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct ? { mention: direct.reply_to!.address } : {}) });
+  if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct && !mentionUnavailable ? { mention: direct.reply_to!.address } : {}) });
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 
@@ -551,6 +571,12 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     if (CI_EVENTS.has(type)) {
       const signal = ciSignal(type,payload);
       if (!signal) return json({ignored:"not a supported CI revision"},202);
+      if (guidanceEnabled(env) && installation) {
+        const key = CI_SOURCES.find(k=>k.slice(3) === type)!;
+        const setup = await registry(env).githubSetupFor({tenant,repo:repoName.toLowerCase(),id:signal.repoId,installation},[key]);
+        if (!setup[key] || setup[key]?.state === "unknown") return json({error:"configuration temporarily unavailable"},503);
+        if (setup[key]?.state !== "ready") return json({ignored:"CI source not ready"},202);
+      }
       return json({...(await brain.ciEvent(signal)),scope,kind:"github.ci_signal"},202);
     }
     if (type==="issue_comment" && ciRepairRollout(env,tenant,repoName,payload.repository.id) && payload.issue?.pull_request && ["created","edited","deleted"].includes(payload.action)) {
@@ -583,7 +609,7 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     return json({ ignored: why }, 202);
   };
   const event = normalized.event;
-  if (!event) return dropped("recorded");
+  if (!event || mentionUnavailable) return dropped(mentionUnavailable ? "reply unavailable" : "recorded");
 
   // A linked account acts as that tenant user; an unlinked one is still identified, just not as a
   // user. Accounts are linked by GitHub's numeric id, which never changes hands. A login can be

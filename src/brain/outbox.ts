@@ -366,8 +366,8 @@ export class Outbox implements Wakes {
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
         // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
         // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
-        if (String(row.idem).startsWith("pr_review_receipt:")) {
-          const task = String(row.idem).slice("pr_review_receipt:".length);
+        if (String(row.idem).startsWith("pr_review_receipt:") || String(row.idem).startsWith("pr_review_resumed:")) {
+          const task = String(row.idem).slice(String(row.idem).indexOf(":")+1);
           const text = await this.#b.reviewReceipt(task).catch(() => "已处理");
           this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
           row.text = text;

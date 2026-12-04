@@ -373,7 +373,7 @@ export class Watch implements Wakes {
   sent(row: Row, receipt: { subject?: string } | undefined): void {
     const out = this.#s.rows<{ kind: string; item: string }>("SELECT kind, item FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return;
-    if (out.kind === "setter-notice") this.setters.noticeResult(JSON.parse(out.item).version, !!receipt?.subject);
+    if (out.kind === "setter-notice") { const item=JSON.parse(out.item); this.setters.noticeResult(item.version, !!receipt?.subject,item.added); }
     const message = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt?.subject ?? "")?.[1];
     const item = JSON.parse(out.item) as { repo_id?: number; number?: number; updates?: Update[]; decision?: Decision; counted?: string[] };
     if ((out.kind === "one" || out.kind === "update") && message && item.repo_id !== undefined && item.number !== undefined) {
@@ -394,7 +394,7 @@ export class Watch implements Wakes {
     const out = this.#s.rows<{ kind: string; item: string; dest: string }>("SELECT kind, item, dest FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return;
     this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
-    if (out.kind === "setter-notice") this.setters.noticeResult(JSON.parse(out.item).version, false);
+    if (out.kind === "setter-notice") { const item=JSON.parse(out.item); this.setters.noticeResult(item.version,false,item.added); }
     const ref = how === "unverified" ? String(row.idem) : null;
     if (out.kind === "update-summary") {
       const summary = JSON.parse(out.item) as { items?: { key?: string }[]; counted?: string[] };

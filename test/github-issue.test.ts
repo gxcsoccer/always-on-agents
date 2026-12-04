@@ -4363,6 +4363,32 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       const record = await lent(ann);
       return { ann, alone, record, work: await working(ann, record) };
     };
+    it.each(["ready", "expired", "transferred"])("guided publication keeps the original work and credential: %s", async variant => {
+      const { ann, record, work } = await ready();
+      const previous = fetch;
+      (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { host, pathname } = new URL(input instanceof Request ? input.url : String(input));
+        if (host === "api.github.com" && (pathname === "/app" || pathname === "/app/installations/" + INSTALLED))
+          return Response.json({ slug: "test-app", events: [], permissions: { contents: "write", pull_requests: "write" }, owner: { login: "acme", type: "Organization" } });
+        return previous(input, init);
+      });
+      try {
+        const active = variant === "expired" ? await working(ann, record, { created_at: Date.now() - 30 * 86_400_000 }) : work;
+        const setup = await active.stub.awaitPublishSetup(PRIVATE, "push");
+        if (variant === "transferred") {
+          expect(setup.ready).toBe(true);
+          await registry().createTenant(TENANT + "-new", "New tenant");
+          await registry().linkGithubInstallation(INSTALLED, TENANT + "-new");
+          expect(await active.stub.pushToken(PRIVATE, setup.target)).toBeFalsy();
+        } else {
+          expect(setup.ready).toBe(variant === "ready");
+          expect(await active.open()).toMatchObject({ status: variant === "expired" ? 409 : 201 });
+        }
+        expect(world.pullWrites.map(w => world.tokens.get(w.bearer)?.account)).toEqual(variant === "ready" ? [ann.account] : []);
+      } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; vi.stubGlobal("fetch", previous); }
+    });
+
     const undo = (url: string) => call("github_undo", { url });
 
     it("opens it as a draft, in their name, from the work's branch at the commit it pushed; once; and keeps it with the work", async () => {
@@ -12672,7 +12698,7 @@ describe("a Feishu request to review a frozen PR", () => {
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
     const number = options.number ?? 7;
     const pulls = "/repos/" + repo + "/pulls/";
-    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
+    const flags = { head, readOnly:options.readOnlyInstallation, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
     const writes: { method: string; path: string; body: any; token: string | null }[] = [];
     const reads: { path: string; token: string | null }[] = [];
     const issuance: any[] = [];
@@ -12695,7 +12721,8 @@ describe("a Feishu request to review a frozen PR", () => {
         issuance.push(asked);
         if (flags.denyWrite && asked.permissions?.pull_requests === "write") return Response.json({}, { status: 422 });
       }
-      if (path === "/app/installations/" + installation) return Response.json({ events: ["pull_request"], permissions: { pull_requests: options.readOnlyInstallation ? "read" : "write" } });
+      if (path === "/app" && (env as any).GITHUB_CAPABILITY_GUIDANCE === "1") return Response.json({events:["pull_request"],permissions:{pull_requests:"write"},slug:"test-app",owner:{login:"acme",type:"Organization"}});
+      if (path === "/app/installations/" + installation) return Response.json({ events: ["pull_request"], permissions: { pull_requests: flags.readOnly ? "read" : "write" } });
       if (path.startsWith("/repos/" + repo)) reads.push({ path, token });
       const selected = path.startsWith(pulls) ? Number(path.slice(pulls.length).split("/")[0]) : NaN;
       const pull = pulls + selected;
@@ -12886,6 +12913,55 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(requests()).toEqual([expected]);
     await s.finish();
     expect(s.writes.map(w => w.body.event)).toEqual(["COMMENT"]);
+  });
+
+  it.each(["unchanged", "repository replaced", "binding removed"])("guided review resumes each original numbered PR on its pinned repository: %s", async variant => {
+    (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+    try {
+      const s = await scenario(PRIVATE, {
+        number: 47, selections: [47, 48], repeat: true, pinFirst: true, readOnlyInstallation: true,
+        instruction: "请审阅 PR #47 和 PR #48，并把审阅意见发到 GitHub",
+      });
+      const tasks = await rowsOf(s.group.stub, "SELECT t.id FROM tasks t JOIN meta m ON m.key = 'pr_review:' || t.id");
+      expect(tasks).toHaveLength(2);
+      for (const task of tasks) await s.finish(true, task.id);
+      expect(await rowsOf(s.group.stub, "SELECT task_id FROM review_setup_waits")).toHaveLength(2);
+      expect(s.writes).toEqual([]);
+      s.flags.readOnly = false;
+      if (variant === "repository replaced") world.repos.get(PRIVATE)!.id++;
+      if (variant === "binding removed") await registry().unlinkChatRepo(TENANT, s.chat, PRIVATE);
+      for (let pass = 0; pass < 2; pass++) {
+        await rowsOf(s.group.stub, "UPDATE review_setup_waits SET next_at=0");
+        await runDurableObjectAlarm(s.group.stub);
+      }
+      const paths = variant === "unchanged" ? [47, 48].map(n => `/repos/${PRIVATE}/pulls/${n}/reviews`) : [];
+      expect(s.writes.map(w => w.path).sort()).toEqual(paths);
+      expect(await rowsOf(s.group.stub, "SELECT task_id FROM review_setup_waits")).toEqual([]);
+    } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
+  });
+
+  it.each(["post","notify","head moved","expired","lost response"])("guided review completes locally and resumes the frozen request: %s", async (variant) => {
+    (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+    try {
+      const s = await scenario(PRIVATE,{readOnlyInstallation:true,instruction:(variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7"});
+      await s.finish();
+      expect(s.writes).toHaveLength(0);
+      expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
+      const wake = async () => {
+        await rowsOf(s.group.stub, "UPDATE review_setup_waits SET next_at=0");
+        if (variant === "expired") await rowsOf(s.group.stub, "UPDATE review_setup_waits SET expires=0");
+        // rest runs the registered alarm directly. Scheduling a second immediate alarm races the test driver.
+        await rest(s.group.stub);
+      };
+      s.flags.readOnly = false;
+      if (variant === "head moved") s.flags.head = "3".repeat(40);
+      if (variant === "lost response") s.flags.loseResponse = true;
+      await wake();
+      await wake();
+      const posted = variant === "post" || variant === "lost response";
+      expect(s.writes).toHaveLength(posted ? 1 : 0);
+      expect(s.group.heard().filter(m => m.includes(posted ? "条行内意见" : variant === "expired" ? "等待已到期" : variant === "notify" ? "现在可以" : "PR 已变化"))).toHaveLength(1);
+    } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
   });
 
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {

@@ -4,7 +4,7 @@ import { reviewStanding, type ReviewBinding } from "../connectors/github-review-
 import { reviewExecutorName, type PublishedReview } from "../connectors/github-review-executor";
 import type { BrainStore } from "./store";
 
-export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" };
+export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" | "expired" };
 
 /** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
 export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
@@ -50,6 +50,9 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
     return "已审阅 " + label + " 的提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
+  if (result.state === "expired") return "发表审阅的等待已到期。";
+  if (result.state === "waiting_setup" && standing === "same") return label + " 已完成提交 " + version + " 的审阅，发表权限待开通。";
+  if (result.state === "setup_ready" && standing === "same") return label + " 现在可以在 PR 上发表审阅了。";
   if (result.state === "write_unavailable") return label + " 未能取得这个仓库的 PR 写入凭证，这次审阅没有发表。";
   if (result.state === "restricted") return label + " 的审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
   if (result.state === "pending") return label + " 提交 " + version + " 的审阅发布状态待核实。";

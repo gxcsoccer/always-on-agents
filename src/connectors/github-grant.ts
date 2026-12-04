@@ -12,7 +12,7 @@
  * grant object, sealed, and is used there and nowhere else. See
  * docs/design/github-as-the-person.zh-CN.md.
  */
-import { publishReview, reconcileAppReview, removeReviewComment, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
+import { publishReview, reconcileAppReview, removeReviewComment, resumeReview, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
 import type { ReviewBinding } from "./github-review-access";
 import type { Findings } from "./github-pr-review";
 import { githubFetch, type CallMeta } from "./github-call";
@@ -671,6 +671,23 @@ export class GithubGrant extends DurableObject<Env> {
     if (!stored || stored.bound !== account) return null;
     if (at && (stored.who.chat_app_id !== at.app_id || stored.who.tenant_key !== at.tenant_key)) return null;
     return { person: stored.who.open_id, binding: stored.binding ?? "" };
+  }
+
+  /** Only a bound GitHub account can receive installation approvals in its verified private chat. */
+  async installationOwnerContact(tenant: string, account: number, binding: string, owner: import("./github-app").InstallationOwner) {
+    const stored = await this.#load();
+    if (!stored || stored.who.tenant !== tenant || stored.bound !== account || stored.binding !== binding) return;
+    const held = await this.#token();
+    if (!held || held === "later" || held.account !== account) return;
+    if (owner.type === "User") {
+      if (owner.id !== account) return;
+    } else {
+      const res = await github(held.token, "/user/memberships/orgs/" + encodeURIComponent(owner.login)).catch(() => undefined);
+      const membership = res?.ok ? await res.json() as { organization?: {id?: number}; user?: {id?: number}; role?: string; state?: string } : undefined;
+      if (membership?.organization?.id !== owner.id || membership.user?.id !== account || membership.role !== "admin" || membership.state !== "active") return;
+    }
+    const now = await this.#load();
+    if (now?.bound === account && now.binding === binding && now.grant?.version === held.version) return { app: now.who.chat_app_id, person: now.who.open_id };
   }
 
   /**
@@ -2214,6 +2231,11 @@ export class GithubGrant extends DurableObject<Env> {
   async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
     if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const };
     return publishReview(this.env, this.ctx.storage, binding, task, findings, this.#claimReview);
+  }
+
+  async resumeAppReview(binding: ReviewBinding, task: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return {state:"refused" as const};
+    return resumeReview(this.env, this.ctx.storage, binding, task, this.#claimReview);
   }
 
   async checkAppReview(binding: ReviewBinding, task: string) {

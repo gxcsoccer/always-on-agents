@@ -8,7 +8,7 @@
  * NOT YET VERIFIED AGAINST A REAL GITHUB APP. The JWT construction is tested (the signature
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
-import { TOKEN_PERMISSIONS, type TokenUse } from "./github-capabilities";
+import { TOKEN_PERMISSIONS, guidanceEnabled, type TokenUse } from "./github-capabilities";
 export type { TokenUse } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
@@ -65,6 +65,9 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
     // after this is no longer answered for by GitHub itself.)
     if (to === "public" && (body.repositories[0].private !== false || (body.repositories[0].visibility !== undefined && body.repositories[0].visibility !== "public"))) continue;
     // Which installation it came from is kept with it: that installation may be given to another tenant later.
+    if (guidanceEnabled(env) && Number.isSafeInteger(body.repositories[0].id)) {
+      await registry(env).firstGithubUse({ tenant, installation, repo: repo.toLowerCase(), id: body.repositories[0].id! }).catch(() => {});
+    }
     return { token: body.token, expires_at: Date.parse(body.expires_at), installation };
   }
   return undefined;
@@ -124,18 +127,22 @@ export async function installationOver(env: Env, repo: string): Promise<{ id: st
  * where on GitHub its settings are; or that it is certainly not there (404, 410); or not known (anything else). Only
  * the first two are answers: a server's trouble, a timeout, or the App's own credential refused, are not.
  */
+export type InstallationOwner = { id: number; login: string; type: "Organization" | "User" };
 export type InstallationState =
-  | { state: "ok" | "suspended"; events: string[]; permissions: Record<string, string>; html_url?: string; account?: string }
+  | { state: "ok" | "suspended"; events: string[]; permissions: Record<string, string>; html_url?: string; account?: string; owner?: InstallationOwner }
   | { state: "gone" }
   | { state: "unknown" };
 export async function installationState(env: Env, installation: string): Promise<InstallationState> {
   const found = await asApp(env, `/app/installations/${encodeURIComponent(installation)}`).catch(() => undefined);
   if (found && (found.status === 404 || found.status === 410)) return { state: "gone" };
-  const body = (found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown; permissions?: unknown; suspended_at?: unknown; html_url?: unknown; account?: { login?: unknown } } | null;
+  const body = (found?.ok ? await found.json().catch(() => null) : null) as { events?: unknown; permissions?: unknown; suspended_at?: unknown; html_url?: unknown; account?: { login?: unknown; type?: unknown; id?: number } } | null;
   if (!Array.isArray(body?.events) || !body.events.every((each) => typeof each === "string") || typeof body.permissions !== "object" || body.permissions === null) return { state: "unknown" };
   const page = typeof body.html_url === "string" && /^https:\/\/github\.com\/[\w./-]+$/.test(body.html_url) ? body.html_url : undefined;
   const account = typeof body.account?.login === "string" && /^[A-Za-z0-9-]{1,100}$/.test(body.account.login) ? body.account.login : undefined;
-  return { state: body.suspended_at ? "suspended" : "ok", events: body.events, permissions: body.permissions as Record<string, string>, ...(page ? { html_url: page } : {}), ...(account ? { account } : {}) };
+  const accountType = body.account?.type, id = body.account?.id;
+  const owner = account && Number.isSafeInteger(id) && id! > 0 && (accountType === "User" || accountType === "Organization")
+    ? { id: id!, type: accountType, login: account } as InstallationOwner : undefined;
+  return { state: body.suspended_at ? "suspended" : "ok", events: body.events, permissions: body.permissions as Record<string, string>, ...(page ? { html_url: page } : {}), ...(account ? { account } : {}), ...(owner ? { owner } : {}) };
 }
 
 /** What the App's installation is sent and allowed, where it is installed and not suspended: nothing otherwise. */

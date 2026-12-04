@@ -17,6 +17,7 @@ import { judged } from "../src/connectors/github-link";
 import { githubConnector } from "../src/connectors/github";
 import { githubWatchRepo, openedOf, WATCH_PAGE, WATCH_SINGLES } from "../src/connectors/github-watch";
 import { forgetAppSetup } from "../src/connectors/github-app";
+import { scopeName } from "../src/events";
 import type { ToolContext } from "../src/connectors";
 
 const TENANT = "watch";
@@ -291,6 +292,61 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("CI setup notices", () => {
+  it("leaves lookup, polling and requester handoff dormant when guidance is disabled", async () => {
+    const target = {tenant:TENANT,installation:INSTALLATION,repo:"acme/site",id:501};
+    const caller = {scope:scopeName({tenant:TENANT,kind:"user",id:"ou_private"}),app:APP,org:ORG,person:"ou_private"};
+    const reads = world.asked.length;
+    await registry().firstGithubUse(target);
+    await registry().scheduleGithubSetup();
+    expect(await registry().githubSetupSeen(target)).toBe(false);
+    expect(await registry().githubSetupVersion(TENANT,INSTALLATION)).toBeUndefined();
+    expect(await registry().githubSetupFor(target,["review"],caller)).toEqual({});
+    expect(world.asked.length).toBe(reads);
+    expect(textsTo(caller.person)).toEqual([]);
+  });
+
+  it.each(["activate","cancel","member left","replace"])("retains the original CI subscription through a capability change: %s",async variant=>{
+    const repo="acme/ci-guidance", id=659, chat=newChat();
+    world.repos.set(repo, { ...world.repos.get("acme/site")!, id, full_name: repo });
+    const ctx=context(chat,"请在这里通知 CI 进展");
+    Object.assign(env,{GITHUB_CAPABILITY_GUIDANCE:"1",GITHUB_CI_FOLLOWUP:JSON.stringify([{tenant:TENANT,repo,id,epoch:"ci-guidance",mode:"on"}])});
+    try {
+      world.people.add(ctx.person!);
+      world.appEvents=["check_run"];
+      world.installPermissions.checks="read";
+      world.appLevel.events=["check_run","workflow_run","status"];
+      Object.assign(world.appLevel.permissions,{checks:"read",actions:"read",statuses:"read"});
+      const set=(action:string)=>githubCiFollow.run(ctx,{action,repository:repo,number:null}) as Promise<{ok?:boolean;note?:string}>;
+      const receipt=await set("subscribe");
+      expect(receipt).toMatchObject({ok:true});
+      expect(receipt.note).toContain("已可用：check_run");
+      expect(receipt.note).toContain("workflow_run");
+      expect(receipt.note).not.toMatch(/App|管理|所有者|安装|https?:|cli_|ou_/i);
+      if (variant==="cancel" || variant==="replace") await set("unsubscribe");
+      if (variant==="member left") world.people.delete(ctx.person!);
+      world.appEvents.push("workflow_run","status");
+      Object.assign(world.installPermissions,{actions:"read",statuses:"read"});
+      if (variant==="replace") await set("subscribe");
+      for(let i=0;i<2;i++) await runInDurableObject(registry(),async(o,state)=>{
+        state.storage.sql.exec("UPDATE capability_installations SET next_at=0");
+        await o.alarm();
+      });
+      const notices=textsTo(chat).filter(m=>m.includes("CI 跟进已开始接收"));
+      expect(notices).toHaveLength(variant==="activate"?1:0);
+      if (variant==="activate") {
+        expect(notices[0]).toContain("workflow_run");
+        expect(notices[0]).toContain("status");
+        expect(notices[0]).not.toMatch(/check_suite|settings|installation/);
+      }
+    } finally {
+      await runInDurableObject(registry(), (_, state) => state.storage.sql.exec("DELETE FROM ci_destinations WHERE tenant=? AND repo_id=?", TENANT, id).toArray());
+      delete (env as any).GITHUB_CAPABILITY_GUIDANCE;
+      delete (env as any).GITHUB_CI_FOLLOWUP;
+    }
+  });
+});
+
 describe("private CI handovers", () => {
   it("confirms once in the original browser, checks fresh access on every visit, and revokes even pending confirmations", async () => {
     const repo = "acme/core",
@@ -518,6 +574,67 @@ describe("private watches authorised by their setter", () => {
     return grant;
   }
 
+  it("capability guidance sends installation approval only to an actively verified owner and handles contact replacement", async () => {
+    (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+    try {
+      const former = person(), next = person(), ordinary = person();
+      for (const member of [former,next,ordinary]) await authorise(member);
+      const original = globalThis.fetch;
+      let administrator: typeof former | undefined = former;
+      vi.stubGlobal("fetch", async (input:RequestInfo|URL,init?:RequestInit) => {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        if (u.pathname === "/app/installations/"+INSTALLATION) return Response.json({
+          events:["issues","pull_request","issue_comment","pull_request_review_comment"], permissions:{issues:"write",pull_requests:"read"},
+          account:{id:7,type:"Organization",login:"acme"},html_url:"https://github.com/organizations/acme/settings/installations/88"
+        });
+        if (u.pathname === "/user/memberships/orgs/acme") {
+          const who = [former,next,ordinary].find(p=>new Headers(init?.headers).get("authorization") === "Bearer "+p.token);
+          return Response.json({organization:{id:7},user:{id:who?.account},state:"active",role:who && who === administrator ? "admin" : "member"});
+        }
+        return original(input,init);
+      });
+      world.appLevel.events = ["issues","pull_request","issue_comment","pull_request_review_comment"];
+      const target = {tenant:TENANT,installation:INSTALLATION,repo:"acme/board",id:505};
+      await registry().scheduleGithubSetup();
+      const run = async () => runInDurableObject(registry(),async(o,state)=>{
+        state.storage.sql.exec("UPDATE capability_installations SET next_at=0");
+        await o.alarm();
+      });
+      expect((await registry().githubSetupFor(target,["review"])).review.state).toBe("installation_owner");
+      await run(); await run();
+      expect(textsTo(former.id)).toHaveLength(1);
+      expect(textsTo(former.id)[0]).toContain("Pull requests → Read and write");
+      expect(textsTo(ordinary.id)).toEqual([]);
+      administrator = next;
+      // A cached negative expires; the former owner's positive still requires a live check before another card.
+      await runInDurableObject(registry(), (_, state) => {
+        state.storage.sql.exec("UPDATE capability_owner_checks SET checked=0");
+      });
+      await run();
+      expect(textsTo(next.id)).toHaveLength(1);
+      expect(textsTo(former.id)).toHaveLength(1);
+      expect(textsTo(ordinary.id)).toEqual([]);
+      // Losing the last verified owner gives only the requester a neutral, link-free private handoff.
+      administrator = undefined;
+      const chat = newChat();
+      const requester = {scope:scopeName({tenant:TENANT,kind:"chat",id:chat}), app:APP, org:ORG, person:ordinary.id};
+      await registry().githubSetupFor(target,["review"],requester);
+      await run();
+      await registry().githubSetupFor(target,["review"],requester);
+      await run();
+      expect(textsTo(ordinary.id)).toHaveLength(1);
+      expect(textsTo(ordinary.id)[0]).toContain("请将这条说明转给");
+      expect(textsTo(ordinary.id)[0]).not.toMatch(/https?:|acme|Pull requests|Read and write/);
+      expect(textsTo(chat)).toEqual([]);
+      expect(textsTo(next.id)).toHaveLength(1);
+      const departed = person();
+      await registry().githubSetupFor(target,["review"],{...requester,person:departed.id});
+      await run();
+      expect(textsTo(departed.id)).toEqual([]);
+
+    } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
+  });
+
   const rows = (chat: string, sql: string, ...args: (number|string)[]): Promise<any[]> =>
     runInDurableObject(brainOf(chat), async (_obj, state) => state.storage.sql.exec(sql,...args).toArray());
 
@@ -557,6 +674,30 @@ describe("private watches authorised by their setter", () => {
     expect(waiting).toEqual([{ text: "…" }]);
     return delivery;
   }
+
+  it.each(["ready","departed","cancelled"])("guided setter enables a newly requested category only on its disclosure receipt: %s",async variant=>{
+    (env as any).GITHUB_CAPABILITY_GUIDANCE="1";
+    try {
+      const chat=newChat(), setter=person();
+      await authorise(setter);
+      world.appEvents=["pull_request"];
+      world.appLevel.events=["pull_request"];
+      await request(chat,setter.id,"watch",["pr","issue"]);
+      expect((await rows(chat,"SELECT kind,enabled_at FROM setter_setup_kinds"))).toEqual([{kind:"issue",enabled_at:null}]);
+      if (variant==="departed") world.people.delete(setter.id);
+      if (variant==="cancelled") await request(chat,setter.id,"unwatch",["pr","issue"]);
+      world.appEvents.push("issues"); world.appLevel.events.push("issues");
+      world.busy=true;
+      await rows(chat,"UPDATE setter_watches SET check_at=0");
+      await runDurableObjectAlarm(brainOf(chat));
+      expect(await rows(chat,"SELECT kind FROM setter_setup_kinds WHERE enabled_at IS NOT NULL")).toEqual([]);
+      world.busy=false;
+      await rows(chat,"UPDATE outbox SET next_at=0 WHERE status='pending'");
+      await settle(chat); await settle(chat);
+      expect(await rows(chat,"SELECT kind FROM setter_setup_kinds WHERE enabled_at IS NOT NULL")).toEqual(variant==="ready"?[{kind:"issue"}]:[]);
+      expect(textsTo(chat).filter(m=>m.includes("已开通 issue"))).toHaveLength(variant==="ready"?1:0);
+    } finally {delete (env as any).GITHUB_CAPABILITY_GUIDANCE;}
+  });
 
   it("activates only on the group's disclosure receipt, skips earlier events and explicitly reports missing Issues events", async () => {
     const chat = newChat(), setter = person();
@@ -1751,6 +1892,52 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
   });
   afterEach(async () => {
     await registry().setOperatorContacts([]);
+  });
+
+  it("capability guidance polls a quiet installation, edits the same private card, and keeps a transient failure unknown", async () => {
+    (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+    try {
+      // Begin with an existing installation that has never been enrolled on this rollout.
+      await registry().githubSetupVersion(TENANT, INSTALLATION);
+      await runInDurableObject(registry(), (_, state) => {
+        state.storage.sql.exec("DELETE FROM capability_uses; DELETE FROM capability_installations; DELETE FROM capability_watch_gaps");
+      });
+      const ops = "ou_guidance_ops";
+      await registry().setOperatorContacts([{connector:"feishu",app_id:APP,open_id:ops}]);
+      const target = {tenant:TENANT,installation:INSTALLATION,repo:"acme/board",id:505};
+      world.appEvents = ["issue_comment","pull_request"];
+      world.appLevel.events = [...world.appEvents];
+      world.installPermissions.pull_requests = "read";
+      const look = async () => {
+        forgetAppSetup();
+        await registry().scheduleGithubSetup();
+        await runInDurableObject(registry(),async(o,state) => {
+          state.storage.sql.exec("UPDATE capability_installations SET next_at=0");
+          await o.alarm();
+        });
+      };
+      // The old installation is enrolled by the cron. No webhook or new watch/request.
+      await look();
+      expect(textsTo(ops)).toHaveLength(1);
+      expect(textsTo(ops)[0]).toContain("Subscribe to events → Issues");
+      expect(textsTo(ops)[0]).not.toMatch(/acme\/board|ou_|oc_|installation[s]?\/88/);
+      const baseline = await registry().githubSetupFor(target,["mention.issue","push","review"]);
+      expect(baseline["mention.issue"].state).toBe("operator");
+      expect(baseline.push.state).toBe("ready");
+      expect(baseline.review.state).toBe("installation_owner");
+      expect(await registry().githubSetupFor({...target,tenant:"elsewhere"},["review"])).toEqual({});
+      await look(); await look();
+      expect(textsTo(ops)).toHaveLength(1);
+      world.appDown = true;
+      expect((await registry().githubSetupFor(target,["mention.issue"]))["mention.issue"].state).toBe("unknown");
+      world.appDown = false;
+      world.appLevel.events = world.appEvents = ["issues","pull_request","issue_comment","pull_request_review_comment"];
+      world.installPermissions.pull_requests = "write";
+      await look();
+      expect(textsTo(ops)).toHaveLength(1);
+      expect([...world.patched.values()].some(s => s.includes("本次待办已结束"))).toBe(true);
+      expect((await registry().githubSetupFor(target,["review"])).review.state).toBe("ready");
+    } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
   });
 
   it("activates a pre-guidance waiting row once without a webhook or a new watch version", async () => {
