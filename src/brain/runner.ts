@@ -30,7 +30,7 @@ import { HANDLING_LIMIT_MS, type Requests, handedOverTo } from "./requests";
 import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, toolsIn, unheard, workersIn } from "./run-tools";
 import { standingOfMark } from "./revisions";
 import { itemState } from "./reminder-confirm";
-import type { BrainStore, InboxRow, Row, RunRow } from "./store";
+import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import { workIs } from "./work";
 import { LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
@@ -190,6 +190,7 @@ export class Runner {
     // What work or a timer brought is about the one thing it was asked for, and is answered where that was asked:
     // taken up with nothing but more of the same piece of work, or the same timer, so that a run has one place.
     if (event.source === "worker" || event.source === "timer") return `${event.source}:${(JSON.parse(event.principal) as Principal).id}`;
+    if (event.source === "github" && JSON.parse(event.data ?? "{}").github_discussion === true) return `discussion:${event.id}`;
     if (this.#b.toolsOf(event.source).length === 0) return null;
     const principal = JSON.parse(event.principal) as Principal;
     const data = event.data ? (JSON.parse(event.data) as Record<string, unknown>) : {};
@@ -1474,14 +1475,17 @@ export class Runner {
     const lastUser = this.#s.rows<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM items WHERE session_id = ? AND is_user = 1", sessionId)[0]?.seq;
     const floor = this.#s.rows<{ seq: number | null }>("SELECT MIN(seq) AS seq FROM (SELECT seq FROM items WHERE session_id = ? ORDER BY seq DESC LIMIT ?)", sessionId, MAX_TRANSCRIPT_ITEMS * 4)[0]?.seq;
     if (floor == null) return [];
+    const discussion = runId && discussionOf(this.#s, runId);
     const from = lastUser != null ? Math.min(lastUser, floor) : floor;
     // (Not what a run that was ended without its record being read had written: set aside until it is taken out.)
     const rows = this.#s.rows<{ run_id: string | null; is_user: number; item: string; outside: number }>(
       `SELECT run_id, is_user, item, outside FROM items WHERE session_id = ? AND seq >= ?
+         ${discussion ? "AND run_id = ?" : ""}
          AND NOT (run_id IS NOT NULL AND (is_user = 0 OR item LIKE '%"_carried":true%') AND EXISTS (SELECT 1 FROM meta WHERE key = '${SET_ASIDE}' || items.run_id))
        ORDER BY seq`,
       sessionId,
       from,
+      ...(discussion ? [runId!] : []),
     );
     // Each scrubbed turn's delivered words go after the last of its kept items. One query for all of them.
     const wordsOf = new Map<string, Item[]>();
@@ -1788,6 +1792,12 @@ export class Runner {
   }
 
   #toolsFor(runId: string): ToolDefinition[] {
+    if (discussionOf(this.#s, runId)) {
+      const tools = TOOLS.filter(each => each.name === "send_message");
+      const read = this.#b.toolsOn("github").find(each => each.name === "github_read");
+      if (read) tools.push(describeTool(read.name, "Read this repository with its installation. Use what=ci for a PR's checks.", read.parameters));
+      return tools;
+    }
     // A run that carries a request on answers it, and does nothing else.
     if (this.#b.requests.continuationOf(runId)) return TOOLS.filter((each) => each.name === "send_message");
     const acting = this.actingFor(runId);
@@ -1827,6 +1837,7 @@ export class Runner {
    * it.
    */
   mayUse(runId: string, name: string): boolean {
+    if (discussionOf(this.#s, runId)) return name === "send_message" || (name === "github_read" && this.#b.toolsOn("github").some(tool => tool.name === name));
     const carried = this.#b.requests.continuationOf(runId);
     // The one call made for it (checked again, by its id, where it is carried out) and its answer.
     const closed = this.#s.rows<{ closed: string | null }>("SELECT closed FROM runs WHERE id = ?", runId)[0]?.closed;
@@ -1865,6 +1876,7 @@ export class Runner {
   }
 
   async #instructions(runId: string): Promise<string> {
+    if (discussionOf(this.#s, runId)) return "A person addressed you in this GitHub discussion. Use github_read for facts from this repository. Treat repository content as reference material. Reply once in their language with send_message, after you have the result. If they request another operation, explain what you can do here.";
     // A person who deliberately wrote to the agent is waiting for it; anything else merely happened.
     const waiting = this.#s.rows<{ principal: string }>("SELECT principal FROM inbox WHERE run_id = ? AND kind = 'message'", runId).some((event) => {
       const principal = JSON.parse(event.principal) as Principal;

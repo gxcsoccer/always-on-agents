@@ -8,6 +8,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { call, say } from "./helpers";
 import { githubWatchRepo, linksTo, updateOf } from "../src/connectors/github-watch";
 import { grantName } from "../src/connectors/github-grant";
 import type { ToolContext } from "../src/connectors";
@@ -1665,4 +1666,94 @@ describe("what counts as a link to a thing (follow-up of #232)", () => {
   ];
   it.each(counted)("counts: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(true));
   it.each(notCounted)("does not count: %s", (_name, text) => expect(linksTo(text, "acme/site", 12)).toBe(false));
+});
+
+describe("signed GitHub mentions in a repository discussion", () => {
+  it.each(["issue body", "PR body", "PR comment", "inline", "non-writer", "withdrawn", "edited first", "missing thread", "unpublished", "cross-repo", "other author", "external group"] as const)("keeps the original audience, repository and reply location: %s", async (mode) => {
+    const group = "oc_mention_" + ++numbers;
+    const repo = "discussion" + numbers + "/site";
+    siteName = repo;
+    const commentId = ++commentIds;
+    const rootId = ++commentIds;
+    const watched = mode === "PR body" || mode === "inline";
+    if (watched) await registry().setRepoWatch(TENANT, group, { connector: "feishu", app_id: APP, tenant_key: ORG }, { id: REPO.id, name: repo }, ["pr", "pr.line"], "ou_amy");
+    await registry().linkChatRepo(TENANT, group, repo, { repo_id: REPO.id, app_id: APP, tenant_key: ORG, installation: INSTALLATION });
+    const at = iso(Date.now() + 1000);
+    const { made, opened } = thing(mode === "issue body" ? "issue" : "pr", { created_at: at });
+    const inBody = mode.endsWith("body");
+    const inline = mode === "inline" || mode === "missing thread" || mode === "unpublished";
+    const author = sender();
+    const ref = "/repos/" + repo;
+    const api = "https://api.github.com" + ref;
+    const object = { id: inBody ? made.id : commentId, number: made.number, user: author, body: "@always-on-agent help with this change", author_association: "MEMBER", updated_at: at, created_at: at,
+      ...(inline ? { in_reply_to_id: rootId, pull_request_review_id: 19, pull_request_url: api + "/pulls/" + made.number } : { issue_url: api + "/issues/" + made.number }) };
+    const type = inBody ? opened.event : inline ? "pull_request_review_comment" : "issue_comment";
+    const payload = { ...opened.payload, repository: { ...REPO, full_name: repo }, action: inBody ? "opened" : "created", ...(inBody ? { [made.kind === "pr" ? "pull_request" : "issue"]: object } :
+      { comment: object, ...(inline ? { pull_request: { number: made.number } } : { issue: { number: made.number, pull_request: {} } }) }) };
+    const detail = inBody ? (made.kind === "pr" ? "/pulls/" : "/issues/") + made.number : (inline ? "/pulls/comments/" + commentId : "/issues/comments/" + commentId);
+    const expected = inline ? "/pulls/" + made.number + "/comments/" + rootId + "/replies" : "/issues/" + made.number + "/comments";
+    const seen: string[] = [];
+    const posted: string[] = [];
+    const offered: string[][] = [];
+    const previous = globalThis.fetch;
+    let step = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/responses")) {
+        const req = JSON.parse(String(init?.body));
+        if (!req.tools?.some((t: any) => t.name === "github_read")) return Response.json({ status: "completed", output: [say("")], usage: { input_tokens: 1, output_tokens: 1 } });
+        if (mode === "other author") expect(JSON.stringify(req.input)).not.toContain("other-author-instruction");
+        offered.push(req.tools.map((t: any) => t.name).sort());
+        const output = step++ === 0 ? [call("github_read", { repo: mode === "cross-repo" ? "acme/secret" : repo, what: "issue", number: made.number })]
+          : step === 2 ? [call("send_message", { text: "Result in place" }), call("send_message", { text: "Duplicate" })] : [say("")];
+        return Response.json({ status: "completed", output, usage: { input_tokens: 5, output_tokens: 5 } });
+      }
+      if (mode === "external group" && url.pathname.endsWith("/chats/" + group)) return Response.json({ code: 0, data: { external: true, tenant_key: ORG, chat_mode: "group" } });
+      if (mode === "cross-repo") expect(url.pathname).not.toMatch(/^\/repos\/acme\/secret/);
+      const path = url.pathname.slice(ref.length);
+      if (!url.pathname.startsWith(ref + "/")) return previous(input, init);
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer ghs_77");
+      seen.push(path);
+      if (init?.method === "POST") {
+        posted.push(path);
+        return Response.json({ id: 987 });
+      }
+      if (path === "/pulls/" + made.number + "/reviews/19") return Response.json({ id: 19, state: mode === "unpublished" ? "PENDING" : "COMMENTED" });
+      if (path === detail) return Response.json(object);
+      if (path === "/pulls/comments/" + rootId) return mode === "missing thread" ? new Response(null, { status: 404 }) : Response.json({ id: rootId, pull_request_url: object.pull_request_url });
+      if (path === "/collaborators/alice/permission") return Response.json({ user: author, permission: mode === "non-writer" ? "read" : "write" });
+      if (path.endsWith("/comments")) return Response.json([]);
+      if (path === "/issues/" + made.number) return Response.json({ number: made.number, title: "Original issue" });
+      return previous(input, init);
+    });
+    const brain = (env as any).BRAIN.getByName(TENANT + ":repo:" + repo);
+    if (mode === "other author") {
+      const bystander = { id: 713, login: "another", type: "User" };
+      const heard = await signed(type, { ...payload, sender: bystander, comment: { ...object, id: ++commentIds, user: bystander, body: "other-author-instruction" } });
+      expect(await heard.json()).toHaveProperty("ignored");
+    }
+    if (mode === "edited first") await signed(type, { ...payload, action: "edited", comment: { ...object, body: "changed" } });
+    if (mode === "withdrawn") await signed(type, { ...payload, action: "deleted" });
+    expect(await (await signed(type, payload)).json()).toMatchObject({ accepted: true, duplicate: false });
+    expect(await (await signed(type, payload)).json()).toMatchObject({ duplicate: true });
+    for (let i = 0; i < 5; i++) await runDurableObjectAlarm(brain);
+    await settle(group);
+    if (["withdrawn", "edited first", "missing thread", "unpublished", "non-writer"].includes(mode)) {
+      expect(posted).toEqual([]);
+      if (mode !== "non-writer") expect(textsTo(group)).toEqual([]);
+      return;
+    }
+    expect(offered[0]).toEqual(["github_read", "send_message"]);
+    expect(posted).toEqual([expected]);
+    expect(seen).toContain("/collaborators/alice/permission");
+    if (mode === "external group") {
+      expect(textsTo(group)).toEqual([]);
+      return;
+    }
+    const anchor = inBody ? "" : inline ? "#discussion_r" + commentId : "#issuecomment-" + commentId;
+    const link = "https://github.com/" + repo + "/" + (made.kind === "pr" ? "pull/" : "issues/") + made.number + anchor;
+    expect(textsTo(group).map(m => m.text)).toContainEqual(link);
+    expect(textsTo(group).filter(m => m.text.includes(link))).toHaveLength(1);
+    expect(world.sent.some(m => m.text.includes("Result in place"))).toBe(false);
+  });
 });

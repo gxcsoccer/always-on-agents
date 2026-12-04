@@ -16,7 +16,7 @@ import { type Anchor, type Bound, type ProposalItem, bindWrites, judgeWrites } f
 import { reposIn } from "../connectors/repos-in";
 import { repositoryOf } from "../connectors/github-grant";
 import { reposOf } from "../connectors/github-lend";
-import { personalProof, readingIdentity, reminderGrant } from "../connectors/github-read";
+import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
 import { answered, openHere, queueNotice, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
@@ -36,7 +36,7 @@ import type { Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
 import { ItemPaused, NotKnownYet } from "./tasks";
 import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
-import type { BrainStore, InboxRow, Row, RunRow } from "./store";
+import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import type { Tasks } from "./tasks";
 import { MAX_MESSAGE_TEXT, type ToolHost } from "./tools";
 
@@ -798,6 +798,16 @@ export class RunTools {
 
     const host: ToolHost = {
       connectorTool: async (callId, name, args) => {
+        const discussion = discussionOf(this.#s, run.id);
+        if (discussion && name === "github_read") {
+          this.#b.outside.add(callId);
+          const { subject, holder, revision } = discussion.address;
+          const current = () => standingOfMark(this.#s, { subject, holder, revision: Number(revision) }) === "stands";
+          const stale = { error: "the original GitHub request no longer stands" };
+          if (!current()) return stale;
+          const result = await readDiscussion(this.#b.env, this.#s.scope(), discussion.address, args);
+          return current() ? result : stale;
+        }
         // Decided afresh at the moment of use, from what is stored: also after an interruption.
         // A run a task's result started acts for nobody; what the person's request said was to
         // follow the task is done for them here all the same, on the strength of that request.
@@ -1091,6 +1101,11 @@ export class RunTools {
         }
       },
       sendMessage: (callId, text, notify = [], proposal) => {
+        const discussion = discussionOf(this.#s, run.id);
+        if (discussion) {
+          this.#b.outbox.enqueue(`github-answer:${run.id}`, run.session_id, run.id, text, undefined, undefined, { authored: true, target: JSON.stringify(discussion) });
+          return { ok: true, note: "Your reply is queued for the original discussion. Finish this turn." };
+        }
         const carried = this.#b.requests.continuationOf(run.id);
         // A message that carries a proposal (design §2 R3): the system adds the proposal's list to it, numbered, and binds the
         // proposal to this one message, frozen. Only a proposal of this run, not yet carried by another message.

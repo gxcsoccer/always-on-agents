@@ -174,7 +174,7 @@ function isTiedTo(event: InboxRow, ask: string | undefined): boolean {
 
 /** What a message says about one open question: by its code, or, if it is tied to the question, in plain words. */
 function saysAbout(event: InboxRow, pending: { code: string; ask?: string }): "allow" | "deny" | undefined {
-  if (!isAbout(event, pending.ask)) return undefined;
+  if (JSON.parse(event.data ?? "{}").github_discussion === true || !isAbout(event, pending.ask)) return undefined;
   return isTiedTo(event, pending.ask) ? readTiedDecision(event.text ?? "", pending.code) : readDecision(event.text ?? "", pending.code);
 }
 

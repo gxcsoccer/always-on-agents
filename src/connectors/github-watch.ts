@@ -18,7 +18,7 @@ import { MAX_WATCHED_REPOS, WATCH_ASPECTS, WATCH_DEADLINE_MS, type BaseKind, typ
 import { chatMembers } from "./feishu-api";
 import { chatFactsFor } from "./feishu-api";
 import { appSetup, covers as installationCovers, githubTokenFor, installAddress, installationOver, installationState, linkedNow } from "./github-app";
-import { personAs, retryAt } from "./github";
+import { discussionStands, personAs, retryAt } from "./github";
 import { reposIn } from "./github-grant";
 import type { ConnectorTool } from "./types";
 
@@ -1086,3 +1086,26 @@ export const githubWatchRepo: ConnectorTool = {
     return { ok: true, note: `This chat now watches ${stand.repo.full_name} for ${words(kinds)} (updates in working hours): the system will say each one here itself. Tell them so in a word; do not set a timer for it.${reach.note ? ` ${reach.note}` : ""}${left}` };
   },
 };
+
+/** An explicit mention uses the same intake key as the watch event. Only its link can leave the repository. */
+export type Mentioned = (Opened | Update) & { mention: Record<string, string> };
+
+export async function mentionLink(env: Env, tenant: string, dest: Dest, item: Mentioned, version: string): Promise<"gone" | "unknown" | { url: string }> {
+  const scope = scopeName({ kind: "chat", tenant, id: dest.chat });
+  const link = await linkedNow(env, scope, item.repo);
+  if (link === "unknown") return "unknown";
+  if (typeof link !== "object" || link.under !== "link:" + version || link.repo_id !== item.repo_id || !link.installation || (item.mention.installation && link.installation !== item.mention.installation)) return "gone";
+  const issued = await githubTokenFor(env, tenant, item.repo, item.kind === "pr" ? "pulls" : "issues", link.installation, item.repo_id);
+  if (!issued) return "gone";
+  if (!await discussionStands({ authorization: "Bearer " + issued.token, "user-agent": "always-on-agent" }, item.mention)) return "gone";
+  const { subject, revision, holder } = item.mention;
+  const repoBrain = env.BRAIN.getByName(scopeName({ kind: "repo", tenant, id: item.mention.repo }));
+  const standing = await repoBrain.discussionCurrent(subject, Number(revision), holder);
+  if (standing !== "current") return standing === "changed" ? "gone" : "unknown";
+  const current = await linkedNow(env, scope, item.repo);
+  if (current === "unknown") return "unknown";
+  if (typeof current !== "object" || current.under !== link.under) return "gone";
+  const suffix = item.mention.subject.split(":");
+  const anchor = suffix[1] === "inline" ? "#discussion_r" + suffix[2] : suffix[1] === "comment" ? "#issuecomment-" + suffix[2] : "";
+  return { url: `https://github.com/${item.repo}/${item.kind === "pr" ? "pull" : "issues"}/${item.number}${anchor}` };
+}

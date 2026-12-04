@@ -110,6 +110,19 @@ describe("the GitHub webhook endpoint", () => {
     comment: { id, body, author_association: association, user: { id: 77 } },
   });
 
+  it.each(["issues", "pull_request", "issue_comment", "pull_request_review_comment"])("requires a valid signature before dispatching a discussion entry: %s", async type => {
+    const id = await tenant();
+    const repo = id + "/signed";
+    await registry().linkGithubRepo(repo, id);
+    const base = comment(repo, 195, "@always-on-agent why did CI fail?");
+    const opening = ["issues", "pull_request"].includes(type);
+    const object = { ...base.comment, number: 3, created_at: new Date().toISOString() };
+    const payload = { ...base, repository: { id: 77, full_name: repo }, action: opening ? "opened" : "created", issue: object, pull_request: object, comment: object };
+    expect((await deliver("other secret", type, payload)).status).toBe(401);
+    expect((await post("/v1/github/webhook", JSON.stringify(payload), { "x-github-event": type })).status).toBe(401);
+    expect((await brainFor(id + ":repo:" + repo).inspect()).inbox.pending).toBe(0);
+  });
+
   it("accepts an event signed with the repository's own secret and puts it in that tenant's repository scope", async () => {
     const t = await tenant();
     const { webhook_secret } = await registry().linkGithubRepo(`${t}/demo`, t);
