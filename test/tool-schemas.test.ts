@@ -1,11 +1,8 @@
-/**
- * Every tool's parameters as the model client sends them (strict function schemas), assembled the way a run assembles
- * them: the Brain's own tools, the tools for handing work to every worker, and every connector's tools (optional and
- * offered ones too) wrapped as the Runner wraps them. A schema the model provider turns down in strict mode fails here,
- * before any run does (a free-form object, an object whose keys are not all required, a union with an object in it).
- */
 import { describe, expect, it } from "vitest";
-import { describeTool, LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, workTools } from "../src/brain/tools";
+import { privateSessionKey } from "../src/events";
+import { brain, installFakeModel, message, model, modelCalls, say, wake } from "./helpers";
+import { strictProblems, toolTableProblems } from "./strict-tool-schemas";
+import { describeTool, LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, RESOLVE_REVIEW_TARGETS, TOOLS, workTools } from "../src/brain/tools";
 import { REPLACES } from "../src/brain/runner";
 import { connectors } from "../src/connectors";
 import { workers } from "../src/workers";
@@ -13,40 +10,6 @@ import type { ToolDefinition } from "../src/model/openai";
 import { WRITE_SCHEMA } from "../src/brain/repo-intent";
 import { DECISION, FILTER } from "../src/brain/watch";
 import { SCHEMA as REPLY_SCOPE } from "../src/brain/reply-scope";
-
-const PRIMITIVE = new Set(["string", "number", "integer", "boolean", "null"]);
-
-/** Every place a schema breaks the strict-mode rules, by its path. */
-function strictProblems(schema: unknown, path: string): string[] {
-  if (typeof schema !== "object" || schema === null) return [`${path}: not a schema`];
-  const s = schema as Record<string, unknown>;
-  const problems: string[] = [];
-  if (Array.isArray(s.anyOf)) {
-    s.anyOf.forEach((each, at) => problems.push(...strictProblems(each, `${path}/anyOf/${at}`)));
-    return problems;
-  }
-  const types = Array.isArray(s.type) ? (s.type as unknown[]) : s.type === undefined ? [] : [s.type];
-  if (types.length === 0 && s.enum === undefined && s.const === undefined) problems.push(`${path}: no type`);
-  if (types.length > 1) {
-    for (const each of types) if (!PRIMITIVE.has(String(each)) && each !== "array") problems.push(`${path}/type: a union may hold only primitive types, null or an array of items, not ${String(each)}`);
-  }
-  if (types.includes("object")) {
-    const properties = s.properties as Record<string, unknown> | undefined;
-    if (typeof properties !== "object" || properties === null) problems.push(`${path}: a free-form object (no properties)`);
-    else {
-      if (s.additionalProperties !== false) problems.push(`${path}: additionalProperties must be false`);
-      const required = Array.isArray(s.required) ? (s.required as string[]) : [];
-      const keys = Object.keys(properties);
-      if (required.length !== keys.length || keys.some((key) => !required.includes(key))) problems.push(`${path}: every property must be required`);
-      for (const [key, each] of Object.entries(properties)) problems.push(...strictProblems(each, `${path}/properties/${key}`));
-    }
-  }
-  if (types.includes("array")) {
-    if (s.items === undefined) problems.push(`${path}: an array without items`);
-    else problems.push(...strictProblems(s.items, `${path}/items`));
-  }
-  return problems;
-}
 
 /** Every tool a run could be offered in this deployment, as it is sent. */
 function everyTool(): ToolDefinition[] {
@@ -58,7 +21,7 @@ function everyTool(): ToolDefinition[] {
     true,
   );
   const ofConnectors = connectors.flatMap((connector) => (connector.tools ?? []).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES })));
-  return [...TOOLS, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, LIST_REPO_WATCHES, ...handing, ...ofConnectors];
+  return [...TOOLS, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, RESOLVE_REVIEW_TARGETS, LIST_REPO_WATCHES, ...handing, ...ofConnectors];
 }
 
 describe("every tool's parameters, as the model client sends them", () => {
@@ -68,12 +31,30 @@ describe("every tool's parameters, as the model client sends them", () => {
     expect(names.some((each) => each.startsWith("doubao_"))).toBe(connectors.some((each) => each.name === "doubao" && (each.tools ?? []).length > 0));
   });
 
-  it("keeps to the strict-mode rules: every object closed, every key required, no free-form object, no object in a union", () => {
-    const problems = everyTool().flatMap((each) => {
-      expect(each.strict).toBe(true);
-      return strictProblems(each.parameters, each.name);
+  it("checks the configured catalog including workers not selected by a scripted run", () => {
+    expect(toolTableProblems(everyTool())).toEqual([]);
+  });
+});
+
+describe("provider schema contracts", () => {
+  it.each([["user", privateSessionKey("console", {})], ["chat", "chat"], ["chat", "thread:omt_1"], ["repo", "pr:65"]] as const)(
+    "validates every serialized tool for a %s scope in %s", async (kind, session_key) => {
+      installFakeModel();
+      const { stub } = brain(kind);
+      model.replies([say("")]);
+      await stub.ingest(message("what changed?", { session_key }));
+      await wake(stub);
+      const table = modelCalls.at(-1)?.tools;
+      expect(toolTableProblems(table)).toEqual([]);
+      const names = table.map((tool: ToolDefinition) => tool.name);
+      expect(names).toContain("send_message");
+      expect(names.includes("read_history")).toBe(kind !== "repo");
     });
-    expect(problems).toEqual([]);
+
+  it("rejects an optional tool with an open body and a non-object parameter root on the wire", () => {
+    const tool = { type: "function", strict: true, name: "github_api", parameters: { type: "object", properties: { body: { type: "object", additionalProperties: true } }, required: ["body"], additionalProperties: false } };
+    expect(toolTableProblems([tool]).join(" ")).toContain("github_api/properties/body");
+    expect(toolTableProblems([{ ...tool, parameters: { anyOf: [{ type: "string" }] } }])).toContain("github_api: root parameters must be an object");
   });
 
   it("holds the structured answers asked of the model apart (strict json_schema) to the same rules", () => {

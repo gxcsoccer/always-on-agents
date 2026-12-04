@@ -4,7 +4,8 @@
  */
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { vi } from "vitest";
+import { afterEach, expect, vi } from "vitest";
+import { toolTableProblems } from "./strict-tool-schemas";
 
 import type { InboundEvent } from "../src/events";
 import { notes } from "./notes";
@@ -16,13 +17,27 @@ const script: (Output[] | { status: number; body: string })[] = [];
 /** The request bodies the Brain sent to the model. */
 export const modelCalls: any[] = [];
 
+// Check every serialized variant, even in runs where the Brain catches provider errors.
+const validTables = new Set<string>();
+const invalidTools: string[] = [];
+afterEach(() => { expect(invalidTools.splice(0)).toEqual([]); });
+
 export function installFakeModel() {
   script.length = 0;
   modelCalls.length = 0;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (!url.startsWith("https://model.test/")) throw new Error(`unexpected fetch to ${url}`);
-    modelCalls.push(JSON.parse(String(init?.body)));
+    const body = JSON.parse(String(init?.body));
+    if ("tools" in body) {
+      const key = JSON.stringify(body.tools);
+      if (!validTables.has(key)) {
+        const problems = toolTableProblems(body.tools);
+        if (problems.length) invalidTools.push(...problems);
+        else validTables.add(key);
+      }
+    }
+    modelCalls.push(body);
     const next = script.shift();
     if (!next) throw new Error("the fake model was called more often than the test scripted");
     if (!Array.isArray(next)) return new Response(next.body, { status: next.status });
