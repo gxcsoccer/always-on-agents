@@ -14,6 +14,7 @@ import { type Continuation, type Requests, toldOf } from "./requests";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, Row, Wakes } from "./store";
 import { isWatchWords } from "./watch";
+import { releaseReviewReceipts } from "./pr-review";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
 /**
@@ -299,6 +300,7 @@ export class Outbox implements Wakes {
     const asideOf = new Set<string>();
     try {
       for (;;) {
+        releaseReviewReceipts(this.#s);
         const row = this.#s.rows<Row>(`SELECT * FROM outbox WHERE status = 'pending'${aside.size > 0 ? ` AND id NOT IN (${[...aside].join(",")})` : ""} ORDER BY id LIMIT 1`)[0];
         if (!row) return;
         // Said of a way in that has stepped aside (that it went, or did not): it keeps its place behind it.
@@ -370,8 +372,8 @@ export class Outbox implements Wakes {
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
         // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
         // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
-        if (String(row.idem).startsWith("pr_review_receipt:") || String(row.idem).startsWith("pr_review_resumed:")) {
-          const task = String(row.idem).slice(String(row.idem).indexOf(":")+1);
+        if (/^pr_review_(receipt|resumed|batch):/.test(String(row.idem))) {
+          const task = String(row.idem).startsWith("pr_review_batch:") ? String(row.idem) : String(row.idem).slice(String(row.idem).indexOf(":")+1);
           const text = await this.#b.reviewReceipt(task).catch(() => "已处理");
           this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
           row.text = text;

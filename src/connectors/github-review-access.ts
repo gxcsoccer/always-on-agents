@@ -14,7 +14,7 @@ import { sameTarget, targetOf, type ReviewTarget } from "./github-pr-review";
 
 type GrantIdentity = { generation: number; account: number; mark: string };
 type Visibility = { kind: "public"; installationRead: boolean; personal?: GrantIdentity } | { kind: "linked"; under: string } | { kind: "personal"; generation: number; account: number; mark: string };
-export type ReviewBinding = { brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget; afterSetup?: "notify" | "post" };
+export type ReviewBinding = { requestRun?: string; brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget; afterSetup?: "notify" | "post" };
 
 export function reviewEnabled(env: Env) { return env.GITHUB_FEISHU_PR_REVIEWS === "1"; }
 
@@ -23,7 +23,7 @@ export class ReviewRefusal extends Error {}
 
 /** The tool selects a review. The person's own words bind its destination and can narrow what it may publish. */
 function checkReviewRequest(actor: Actor, repo: string, number: number) {
-  if (actor.connector !== "feishu" || actor.delegated || !actor.basis || actor.said.length !== 1)
+  if (actor.connector !== "feishu" || actor.delegated || !actor.basis || (actor.said.length !== 1 && !(actor.said.length === 2 && actor.reviewSelection?.answered === actor.said[0]?.ref)))
     throw new ReviewRefusal("我无法确认是谁请求发表这次审阅，请直接发来要审阅的 PR 链接。");
   const own = actor.said[0]!;
   const parent = actor.pointed?.filter(p => p.ref === own.ref);
@@ -46,8 +46,12 @@ function checkReviewRequest(actor: Actor, repo: string, number: number) {
 async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who" | "app" | "org">, repo: string, number: number, { frozen, pinned, needsLinkedRepo }: { frozen?: Visibility; pinned?: number; needsLinkedRepo?: boolean } = {}) {
   if (scope.kind === "repo" || (scope.kind === "user" && scope.id !== actor.who)) return;
   if ((await registry(env).feishuApp(actor.app))?.tenant !== scope.tenant) return;
-  if (scope.kind === "chat" && await standsInChat(env, actor.app, scope.id, actor.who, actor.org) !== "yes") return;
+  if (scope.kind === "chat") {
+    const membership = await standsInChat(env, actor.app, scope.id, actor.who, actor.org);
+    if (membership !== "yes") return membership === "unknown" ? "unavailable" as const : undefined;
+  }
   const meta = await repositoryOf(env, scope.tenant, repo, "cover");
+  if (meta === "unknown") return "unavailable" as const;
   if (typeof meta !== "object" || !meta.installation) return;
   if (pinned !== undefined && meta.id !== pinned) return "replaced" as const;
   const path = "/repos/" + repo + "/pulls/" + number;
@@ -56,6 +60,7 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
   let name: string | undefined;
   if (meta.private) {
     const reader = await readingIdentity(env, scope, repo, meta);
+    if (reader.kind === "undetermined") return "unavailable" as const;
     if (reader.kind === "chat-bound") {
       if (reader.link.repo_id !== meta.id || reader.link.installation !== meta.installation) return;
       visibility = { kind: "linked", under: reader.link.under };
@@ -68,7 +73,10 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
     const reader = await publicReader(env, scope, repo, meta, {
       person: actor.who, origin: { app_id: actor.app, tenant_key: actor.org }, unsteered: async () => true,
     }, !frozen || (frozen.kind === "public" && !!frozen.personal));
-    if ("problem" in reader) return;
+    if ("problem" in reader) {
+      if (reader.problem === "moved") return "replaced" as const;
+      return ["limited", "repository", "identity"].includes(reader.problem) ? "unavailable" as const : undefined;
+    }
     audit = reader.audit;
     if (reader.use === "personal") name = reader.name;
     else visibility = { kind: "public", installationRead: reader.use === "installation" };
@@ -80,7 +88,9 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
     const grant = env.GITHUB_GRANTS.getByName(name);
     const expected = frozen?.kind === "personal" ? frozen : frozen?.kind === "public" ? frozen.personal : undefined;
     const read = await grant.read(repo, meta.id, { what: "api", path }, expected && { account: expected.account, giving: { generation: expected.generation, mark: expected.mark } }, !meta.private, audit) as Awaited<ReturnType<GithubGrant["read"]>>;
-    if (typeof read !== "object" || read.answers[0]?.status !== 200) return;
+    if (typeof read !== "object") return read === "unreachable" || read === "later" ? "unavailable" as const : undefined;
+    const answer = read.answers[0];
+    if (answer?.status !== 200) return !answer?.limited && [401, 403, 404, 410].includes(answer?.status ?? 0) ? undefined : "unavailable" as const;
     const personal = { generation: read.generation, mark: read.mark, account: read.account };
     visibility = meta.private ? { kind: "personal", ...personal } : { kind: "public", installationRead: false, personal };
     body = read.answers[0].body;
@@ -88,9 +98,12 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
     if (!visibility) return;
     const installationRead = visibility.kind === "linked" || (visibility.kind === "public" && visibility.installationRead);
     const token = installationRead ? await githubTokenFor(env, scope.tenant, repo, meta.private ? "pulls" : "public", meta.installation, meta.id) : undefined;
-    if (installationRead && !token) return;
+    if (installationRead && !token) return "unavailable" as const;
     const got = await githubFetch("https://api.github.com" + path, { headers: token ? headersFor(token.token) : { "user-agent": "always-on-agent" }, redirect: "manual", signal: AbortSignal.timeout(10_000) }, { entry: "brain", credential: token ? "installation" : "anonymous", context: audit });
-    if (!got.ok) return;
+    if (!got.ok) {
+      const limited = got.headers.get("x-ratelimit-remaining") === "0" || got.headers.has("retry-after");
+      return !limited && [401, 403, 404, 410].includes(got.status) ? undefined : "unavailable" as const;
+    }
     body = await got.json();
   }
   const target = targetOf(scope.tenant, meta.installation, repo, meta.id, number, body);
@@ -106,7 +119,9 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
     throw new ReviewRefusal("我无法确认这个仓库的身份，请发来完整的 PR 链接。");
   const pins = Object.keys(actor.pins ?? {});
   const pinned = actor.pins?.[repo];
-  let expected = pinned;
+  const linked = actor.reviewSelection?.linkedId;
+  if (linked && pinned && linked !== pinned) throw new ReviewRefusal(repo + "#" + number + " 的仓库编号已变化，请重新确认仓库。");
+  let expected = pinned ?? linked;
   if (!mentioned.repo) {
     if (pins.length) {
       if (pins.length !== 1 || !pinned) throw new ReviewRefusal("这次请求里的 PR 编号还不能确定仓库，请发来完整的 PR 链接。");
@@ -118,10 +133,14 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
     }
   }
   const who = { who: actor.person, app: actor.origin.app_id, org: actor.origin.tenant_key };
-  const read = await readPull(env, scope, who, repo, number, { pinned: expected, needsLinkedRepo: !mentioned.repo && pinned === undefined });
-  if (read === "replaced") throw new ReviewRefusal("仓库编号与这次请求确认的记录不一致，请重新确认仓库并发来完整的 PR 链接。");
-  if (!read) throw new ReviewRefusal("我无法确认你能查看这个 PR，这次没有发表审阅。");
-  if (!read.target) throw new ReviewRefusal("我无法确认这个 PR 仍然开放及其当前提交，这次没有发表审阅。");
+  const label = repo + "#" + number;
+  const read = await readPull(env, scope, who, repo, number, { pinned: expected, needsLinkedRepo: !!linked || (!mentioned.repo && pinned === undefined) }).catch(error => {
+    if (error instanceof ReviewRefusal) throw error;
+    return "unavailable" as const;
+  });
+  if (read === "replaced") throw new ReviewRefusal(label + " 的仓库编号已变化，请重新确认仓库并发来完整的 PR 链接。");
+  if (!read) throw new ReviewRefusal(label + " 不存在，或当前身份没有查看权限，本次未发表。");
+  if (read === "unavailable" || !read.target) throw new ReviewRefusal("读取 " + label + " 失败，暂时无法确认 PR 状态和提交，请稍后重试。");
   const installation = guidanceEnabled(env) ? undefined : await installationAllows(env, read.installation);
   if (installation && installation.permissions.pull_requests !== "write")
     throw new ReviewRefusal("这个仓库的 GitHub App 安装没有 PR 写权限，无法发表审阅。");
@@ -135,6 +154,6 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
 
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {
   const read = await readPull(env, parseScope(b.brain), b, b.target.repo, b.target.number, { pinned: b.target.repoId, frozen: b.visibility });
-  if (!read || read === "replaced" || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
+  if (!read || typeof read === "string" || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
   return sameTarget(b.target, read.target) ? "same" : "moved";
 }

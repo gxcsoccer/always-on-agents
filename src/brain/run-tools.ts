@@ -5,8 +5,8 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
-import { reviewRefusalKey, taskReview } from "./pr-review";
-import { labelPull, pullMentions, selectReviewTargets, type PullMention } from "../connectors/github-review-targets";
+import { recordReviewItem, reviewBatchKey, reviewItems, taskReview } from "./pr-review";
+import { labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
 import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { SideChat } from "./side-chat";
@@ -432,11 +432,60 @@ export class RunTools {
     return this.#pointed(events);
   }
 
+  #recordRepoQuestion(run: RunRow, event: InboxRow, choice: ReviewSelection) {
+    if (!choice.needsRepo || !choice.clarify) return;
+    for (const target of pullMentions(event.text ?? "").filter(t => !t.repo)) {
+      recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run,
+        { repo: "", number: target.number, question: event.id, reason: choice.clarify });
+    }
+  }
+
+  /** Only a delivered repository question can be completed, once, by its original requester. */
+  #answeredReview(event: InboxRow, session: string, person: string, place: string, repo: string): ReviewSelection | undefined {
+    const data = JSON.parse(event.data ?? "{}");
+    const since = event.received_at - 10 * 60_000;
+    const replies = this.#s.rows<{ run_id: string; subject: string; target: string; text: string }>(
+      `SELECT o.run_id, a.receipt_subject AS subject, a.target, raw.text FROM ${this.#s.answers} a
+       JOIN said raw ON raw.outbox_id=a.outbox_id JOIN outbox o ON o.id=a.outbox_id
+       WHERE a.session_id=? AND a.sent_at BETWEEN ? AND ? AND (o.authored=1 OR o.idem GLOB 'pr_review_batch:*')
+       AND (? IS NULL OR a.receipt_subject=?) ORDER BY a.outbox_id DESC LIMIT 1`,
+      session, since, event.received_at, data.replied_directly ? data.replies_to ?? "" : null, data.replies_to ?? null);
+    const reply = replies[0];
+    if (!reply || placeOf(reply.target) !== place || !reply.subject ||
+        this.#s.rows("SELECT 1 FROM revisions WHERE subject=? AND deleted=1", reply.subject).length) return;
+    const items = reviewItems(this.#s, reply.run_id);
+    const question = items.find(i => i.question);
+    if (!question || items.some(i => i.task || (i.answeredBy && i.answeredBy !== event.id))) return;
+    if (reply.text !== question.reason && !/(?:仓库|repo(?:sitory)?|PR\s*链接)/i.test(reply.text)) return;
+    const original = this.#s.rows<InboxRow>(
+      `SELECT * FROM inbox WHERE id=? AND id<? AND run_id=? AND source='feishu' AND kind='message'
+       AND session_key=? AND received_at BETWEEN ? AND ? AND json_extract(principal,'$.id')=?
+       AND json_extract(data,'$.origin.app_id')=? AND json_extract(data,'$.origin.tenant_key')=?`,
+      question.question!, event.id, reply.run_id, event.session_key, since, event.received_at, person,
+      data.origin?.app_id ?? "", data.origin?.tenant_key ?? "")[0];
+    if (!original || placeOf(original.reply_to) !== place) return;
+    const visible = this.#b.history.named(session, ["m" + original.id], { place, group: this.#s.scope().kind === "chat" }).get("m" + original.id);
+    if (!visible || visible.text !== original.text) return;
+    if (!data.replied_directly && (this.#s.rows("SELECT 1 FROM inbox WHERE session_key=? AND kind='message' AND id>? AND id<? LIMIT 1", event.session_key, original.id, event.id).length ||
+      this.#s.rows("SELECT 1 FROM side_chat WHERE session_key=? AND after_inbox>=? AND after_inbox<? AND source_id<>? LIMIT 1", event.session_key, original.id, event.id, event.source_id).length)) return;
+    const numbers = items.filter(i => i.question === original.id).map(i => i.number);
+    const targets = pullMentions(visible.text).filter(t => !t.repo && numbers.includes(t.number)).map(t => ({ repo, number: t.number }));
+    if (!targets.length) return;
+    this.#s.setMeta(reviewBatchKey(reply.run_id), JSON.stringify(items.map(i => i.question === original.id ? { ...i, answeredBy: event.id } : i)));
+    return { targets, answered: original.id };
+  }
+
   /** Recent identifiers only, from the same places the requester may read. Never hand other people's words to a worker. */
-  #reviewSelection(runId: string, event: InboxRow, person: string, nearest?: number) {
+  async #reviewSelection(runId: string, event: InboxRow, person: string, nearest?: number): Promise<ReviewSelection> {
     const session = this.#s.rows<{ id: string }>("SELECT session_id AS id FROM runs WHERE id = ?", runId)[0];
     const place = placeOf(event.reply_to);
     if (!session || !place || event.source !== "feishu") return { targets: [] };
+    const supplied = repositoryAnswer(event.text ?? "");
+    if (supplied) {
+      const answered = this.#answeredReview(event, session.id, person, place, supplied);
+      if (answered) return answered;
+      return { targets: [] };
+    }
     const own = pullMentions(event.text ?? "");
     if (own.length && own.every(t => t.repo)) return { targets: own };
     const group = this.#s.scope().kind === "chat";
@@ -484,6 +533,35 @@ export class RunTools {
       }
     }
     const choice = selectReviewTargets(event.text ?? "", parent, recent, nearest);
+    if (own.some(t => !t.repo)) {
+      const unresolved = own.filter(t => !t.repo);
+      const explicitParent = parent?.length && unresolved.every(t => parent.some(p => p.repo && p.number === t.number));
+      if (!explicitParent) {
+        const evidence = new Set(nearby.flatMap(m => reposIn(m.text)));
+        const origin = JSON.parse(event.data ?? "{}").origin ?? {};
+        const day = askedAt - 86_400_000;
+        const prior = this.#s.rows<{ id: number }>(
+          `SELECT id FROM inbox WHERE source='feishu' AND kind='message' AND session_key=? AND id<? AND received_at>=?
+           AND coalesce(json_extract(data,'$.written_at'),received_at) BETWEEN ? AND ?
+           AND json_extract(principal,'$.id')=? AND json_extract(data,'$.origin.app_id')=?
+           AND json_extract(data,'$.origin.tenant_key')=? AND instr(text,'/')>0 ORDER BY id DESC LIMIT 65`,
+          event.session_key, event.id, day, day, askedAt, person, origin.app_id ?? "", origin.tenant_key ?? "");
+        for (const message of this.#b.history.named(session.id, prior.map(r => "m" + r.id), { place, group }).values())
+          for (const repo of reposIn(message.text)) evidence.add(repo);
+        const scope = this.#s.scope();
+        const links = scope.kind === "chat" ? (await registry(this.#b.env).chatRepos(scope.tenant, scope.id))
+          .filter(l => l.repo_id_source === "verified" && l.repo_id && l.installation && l.app_id === origin.app_id && l.tenant_key === origin.tenant_key) : [];
+        const pins = pinsOf(this.#s, "run:" + runId);
+        const names = new Set([...evidence, ...links.map(l => l.repo), ...Object.keys(pins)]);
+        if (names.size === 1 && prior.length < 65) {
+          const repo = [...names][0]!;
+          const link = links.find(l => l.repo === repo);
+          return { targets: own.map(t => t.repo ? t : { ...t, repo }), ...(link && !evidence.has(repo) && !pins[repo] ? { linkedId: link.repo_id! } : {}) };
+        }
+        return { targets: own, needsRepo: true, clarify: "请告诉我 " + unresolved.map(labelPull).join("、") + " 所属的 GitHub 仓库（owner/repo），或发来完整的 PR 链接。" };
+      }
+      if (choice.clarify) return { ...choice, needsRepo: true };
+    }
     // A lone older addressed PR may have been followed by links the app never received.
     if (group && !listening && !own.length && parent === undefined && choice.targets.length === 1 && !choice.clarify)
       return { targets: [], clarify: "我无法确认你指的是群里哪条 PR，请回复那条消息或发来 PR 编号或链接。" };
@@ -491,11 +569,11 @@ export class RunTools {
   }
 
   /** Re-read the same visible evidence before handing over. A withdrawal cannot promote an older PR into the chosen set. */
-  #selectedReview(runId: string, event: InboxRow, person: string) {
+  async #selectedReview(runId: string, event: InboxRow, person: string) {
     const record = this.#s.meta("review_choices:" + runId);
     if (!record) return this.#reviewSelection(runId, event, person);
     const given = JSON.parse(record) as { nearest?: number; labels: string[] };
-    const current = this.#reviewSelection(runId, event, person, given.nearest);
+    const current = await this.#reviewSelection(runId, event, person, given.nearest);
     return { ...current, targets: current.targets.filter(t => given.labels.includes(labelPull(t))) };
   }
 
@@ -1183,6 +1261,10 @@ export class RunTools {
         }
       },
       sendMessage: (callId, text, notify = [], proposal) => {
+        const reviews = reviewItems(this.#s, run.id);
+        if (reviews.some(item => item.task)) return { ok: true, note: "The system will deliver one receipt for the selected PRs. Finish the turn." };
+        if (reviews.length && this.#s.rows("SELECT 1 FROM outbox WHERE run_id=? AND authored=1 AND status NOT IN ('void','dead')", run.id).length)
+          return { ok: true, note: "The requester already has the reply. Finish the turn." };
         const discussion = discussionOf(this.#s, run.id);
         if (discussion) {
           this.#b.outbox.enqueue(`github-answer:${run.id}`, run.session_id, run.id, text, undefined, undefined, { authored: true, target: JSON.stringify(discussion) });
@@ -1278,12 +1360,13 @@ export class RunTools {
        * what it gave is not kept once the run is over. Decided where it is carried out, as for any
        * tool a run may not have.
        */
-      resolveReviewTargets: (nearest) => {
+      resolveReviewTargets: async (nearest) => {
         const acting = this.#b.actingFor(run.id);
         const basis = this.#b.requests.basis(run.id);
         if (!reviewEnabled(this.#b.env) || acting?.connector !== "feishu" || acting.delegated || basis.length !== 1 || !this.#b.workers().some(w => w.name === "sandbox"))
           throw new Error('there is no tool "resolve_review_targets" in this run');
-        const choice = this.#reviewSelection(run.id, basis[0]!, acting.person, nearest);
+        const choice = await this.#reviewSelection(run.id, basis[0]!, acting.person, nearest);
+        this.#recordRepoQuestion(run, basis[0]!, choice);
         const labels = choice.targets.map(labelPull);
         this.#s.setMeta("review_choices:" + run.id, JSON.stringify({ nearest, labels }));
         this.#s.setMeta("history:" + run.id, "1");
@@ -1475,8 +1558,12 @@ export class RunTools {
         // authorise, their authorisation used to look): the request stands as theirs, as frozen. Asked again after the
         // look (stillWaited), at every start, at every use of what is lent, and before what it comes to is said. (Only for
         // work its worker looks at before it is written and that is on a repository: no other is lent anyone's own.)
+        const requestRows = this.#b.requests.basis(run.id);
+        const review = name === "sandbox" && own.review_pr != null && !carried && acting?.connector === "feishu" && !acting.delegated && requestRows.length === 1
+          ? await this.#selectedReview(run.id, requestRows[0]!, acting.person) : undefined;
+        const reviewRows = review?.answered ? [...this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE id=?", review.answered), ...requestRows] : requestRows;
         if (acting && !acting.delegated && worker.prepareStart !== undefined && (reposOf(own).length > 0 || continueFrom !== null)) {
-          const own = await unsteeredFor(acting, resolveBasis(this.#s, key), carried ? undefined : this.#b.requests.basis(run.id), new Set())();
+          const own = await unsteeredFor(acting, resolveBasis(this.#s, key), carried ? undefined : reviewRows, new Set())();
           if (own === "no basis") throw new Error("this request was kept from before what it rests on was kept with it, so it is not gone on with; nothing was handed over. The person can ask again");
           if (own === "later") {
             if (carried && this.#b.requests.continuationOf(run.id)?.id === key) {
@@ -1507,7 +1594,7 @@ export class RunTools {
         // nor anything the model said: only the run's own acting, decided from what is stored.
         // (Put together only for a worker that looks: no other is told any of it.)
         const looks = acting !== undefined && worker.prepareStart !== undefined;
-        const basis = looks ? this.#b.requests.basis(run.id) : [];
+        const basis = looks ? reviewRows : [];
         // (By what a timer was given to do: what the person named in setting it, and the delegation itself, never paired
         // with this run's messages, which are the timer's.)
         const actor = acting && looks
@@ -1516,10 +1603,10 @@ export class RunTools {
               connector: acting.connector,
               origin: acting.origin,
               ...(acting.shared ? { shared: true as const } : {}),
-              said: acting.delegated ? [] : acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
+              said: acting.delegated ? [] : review?.answered ? basis.map(row => ({ ref: row.id, text: row.text ?? "" })) : acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
               // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
               recent: [],
-              ...(own.review_pr != null && !carried && !acting.delegated && basis.length === 1 ? { reviewSelection: this.#selectedReview(run.id, basis[0]!, acting.person) } : {}),
+              ...(review ? { reviewSelection: review } : {}),
               ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
               ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}) } } : {}),
               // (The request's acting basis, by its id, and the repositories pinned in it: the work goes by the same.)
@@ -1558,8 +1645,9 @@ export class RunTools {
           if (own.review_pr != null && name === "sandbox" && acting?.connector === "feishu" && !carried && !acting.delegated) {
             const reason = err instanceof ReviewRefusal ? err.message : "暂时无法启动这个 PR 的审阅，这次没有发表。";
             const repo = reposOf(own)[0] ?? "";
-            this.#b.outbox.enqueue(reviewRefusalKey(run.id, repo), run.session_id, run.id, reason);
-            throw new Error(reason + " The reason is queued for the person. Do not silently retry with review_pr: null or promise feedback in this chat.");
+            if (review?.needsRepo) this.#recordRepoQuestion(run, requestRows[0]!, review);
+            else recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run, { repo, number: Number(own.review_pr), reason });
+            throw new Error(reason + " Tell the requester once why this PR could not be reviewed. A fixed notice is used if you stay silent. Do not silently retry with review_pr: null.");
           }
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
           if (err instanceof ItemPaused && acting?.delegated) {
