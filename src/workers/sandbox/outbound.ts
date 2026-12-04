@@ -285,9 +285,9 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // (And asked for as a description, not in another form of it: a pull request as its diff
       // is not something that can be gone through here, and is read as a stranger would.)
       const described = (request.headers.get("accept") ?? "").split(",").map((each) => each.split(";")[0].trim().toLowerCase()).filter(Boolean).every((type) => /^(?:\*\/\*|application\/json|application\/vnd\.github(?:\.[\w.-]+)?\+json)$/.test(type));
-      const open = request.method === "GET" && described && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && [...url.searchParams.keys()].every((name) => plain.has(name));
-      // A person's own authorisation (lent for this repository) reads only what it is lent for: the issues, pull
-      // requests, their comments and the search of them, in the plain ways; anything else there is refused, not read.
+      const jsonRead = request.method === "GET" && described;
+      const params = [...url.searchParams.keys()];
+      const open = jsonRead && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && params.every((name) => plain.has(name));
       lentToPerson = await this.#task.lentToPerson(own);
       // (A search with a person's own authorisation has to say which kind it is of: GitHub turns one that does not down
       // with 422 for a GitHub App's user token. Turned away here instead, as no search, with how to ask it.)
@@ -295,7 +295,13 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
         await note(400, { rejected: true });
         return new Response(`${SEARCH_BY_KIND}\n`, { status: 400 });
       }
-      if (!open && lentToPerson) return (await note(403, {}), this.#refuse(request, url, "with the person's own authorisation only the repository's issues, pull requests, their comments and the search of them can be read on api.github.com"));
+      if (lentToPerson && !open) {
+        const review = jsonRead && PERSON_PR_DETAILS.test(url.pathname) && params.every((name) => name === "page" || name === "per_page");
+        if (!review) {
+          await note(403, { rejected: true });
+          return this.#refuse(request, url, "the person's credential is limited to issue and pull request reads for this repository. For PR reviews and changed files, " + PR_REST_READS);
+        }
+      }
       const lent = await this.#task.githubReadToken(own);
       // Lent a person's for it, and that is no longer to be had: nothing is read, not as anyone nor with any other.
       if (lent === false) return (await note(403, {}), this.#refuse(request, url, "what this task read this repository with is no longer lent to it"));
@@ -498,6 +504,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
   async #refuse(request: Request, url: URL, message: string): Promise<Response> {
     // Recorded on the task: a blocked request is a fact the Brain should be able to see.
     await this.#task.observe("blocked_request", { method: request.method, host: url.hostname, path: url.pathname, why: message });
+    // gh reads the message field of API errors. Keep the local decision visible in its terminal output.
+    if (url.origin === "https://api.github.com") return json({ message: "Sandbox egress refused this request before contacting GitHub. " + message }, 403);
     return new Response(`${message}\n`, { status: 403 });
   }
 }
@@ -528,9 +536,10 @@ export function oneKind(query: string): boolean {
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */
 export const WRITES_ELSEWHERE =
   "nothing is written to GitHub from this sandbox (no comment, label, issue, review or merge): say in your report exactly what should be written, and where, and the agent that handed you this work makes it in the person's name. Pushing your branch with git, and the draft pull request of this work, are the exceptions";
+const PR_REST_READS = "use gh api repos/OWNER/REPO/pulls/N/reviews --paginate and gh api repos/OWNER/REPO/pulls/N/files --paginate.";
 /** Why a GraphQL query is not sent for this task: only its own installation's token reads with GraphQL. */
 export const GRAPHQL_HERE =
-  "GitHub's GraphQL API is not available for this task (it reads with GraphQL only under the organisation's own installation for the repository it was started on); read with the REST API instead (GET https://api.github.com/repos/<owner>/<name>/..., or gh api repos/<owner>/<name>/...)";
+  "GraphQL requires this task's own repository installation. Read with the REST API. For PR reviews and changed files, " + PR_REST_READS;
 const MAX_GRAPHQL_BYTES = 256 * 1024;
 const GRAPHQL_ENDPOINT = "https://api.github.com/graphql";
 
@@ -549,6 +558,9 @@ function passed(answer: Response, body: BodyInit | null): Response {
 
 /** What of a public repository's issues and pull requests is read with the credential that is allowed nothing: the list, one of them, the comments on one or on all. */
 const OPEN_TO_ANYONE = /^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)(?:\/\d+(?:\/comments)?|\/comments(?:\/\d+)?)?$/i;
+
+/** Additional REST reads under a person's grant for one pull request. The public credential keeps its own set above. */
+const PERSON_PR_DETAILS = /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/(?:reviews(?:\/\d+(?:\/comments)?)?|files|commits)$/i;
 
 /** The ways of listing issues and pull requests, and of searching them, that are the same whoever asks. */
 const LISTED_BY = new Set(["state", "labels", "sort", "direction", "since", "per_page", "page", "milestone", "assignee", "creator", "mentioned", "head", "base"]);
