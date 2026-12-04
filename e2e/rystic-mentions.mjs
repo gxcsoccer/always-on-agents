@@ -39,6 +39,7 @@ export async function mentionLocations(base, chat, stood, adminKey) {
     ["pull_request_review_comment", "created", { pull_request: pr, comment: inline }, inline, pr.number, "pull"],
   ];
   const writes = [];
+  const traffic = [];
   stood.useGithubTwin({
     handles: url => url.pathname.startsWith(root + "/"),
     async answer(method, url, credential, raw) {
@@ -50,7 +51,9 @@ export async function mentionLocations(base, chat, stood, adminKey) {
         writes.push(path);
       }
       // The twin issues its own fixture credentials. Production's scoped token was verified above.
-      return request(url.pathname + url.search, method, "ghp_tb_maintainer", method === "GET" ? undefined : raw);
+      const response = await request(url.pathname + url.search, method, "ghp_tb_maintainer", method === "GET" ? undefined : raw);
+      traffic.push({ method, path: url.pathname.slice(root.length), status: response.status });
+      return response;
     },
   });
   try {
@@ -58,6 +61,7 @@ export async function mentionLocations(base, chat, stood, adminKey) {
       assert.equal(source.user.id, sender.id);
       const payload = JSON.stringify({ ...container, action, repository, installation: { id: Number(installation) }, sender });
       const start = stood.state.sent.length;
+      traffic.length = 0;
       const anchor = event === "issue_comment" ? "#issuecomment-" + source.id : event === "pull_request_review_comment" ? "#discussion_r" + source.id : "";
       const link = "https://github.com/" + repo + "/" + kind + "/" + number + anchor;
       const inlineReply = event === "pull_request_review_comment";
@@ -70,6 +74,10 @@ export async function mentionLocations(base, chat, stood, adminKey) {
         links = stood.state.sent.slice(start).filter(m => m.to === group && m.text.includes(link));
         if (added.length && links.length) break;
       }
+      if (added?.length !== 1 || links?.length !== 1) console.log(JSON.stringify({
+        event, source_id: source.id, author: source.user.login, association: source.author_association,
+        created_at: source.created_at, replies: added?.length, links: links?.length, traffic,
+      }));
       assert.equal(added?.length, 1, event + ": reply count");
       assert.ok(added[0].body.includes("<!-- always-on-agent:"), event + ": reply authoring marker");
       if (inlineReply) assert.equal(added[0].in_reply_to_id, source.id);
