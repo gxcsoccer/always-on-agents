@@ -12,7 +12,7 @@ export interface Env {
   REGISTRY: DurableObjectNamespace<Registry>;
   FEISHU_LINKS: DurableObjectNamespace<FeishuLink>;
   /** Which version of the Worker this code is, where the platform says: see wrangler.jsonc. */
-  VERSION?: { id: string };
+  VERSION?: { id: string; timestamp?: string };
   FEISHU_GRANTS: DurableObjectNamespace<FeishuGrant>;
   DOUBAO_GRANTS: DurableObjectNamespace<DoubaoGrant>;
   GITHUB_GRANTS: DurableObjectNamespace<GithubGrant>;

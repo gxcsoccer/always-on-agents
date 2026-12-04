@@ -286,6 +286,7 @@ export class GateTask extends TaskSandbox {
 export class FakeFeishu extends DurableObject {
   #server?: WebSocket;
   #received: number[][] = [];
+  #closeCodes: number[] = [];
   async fetch(_request: Request): Promise<Response> {
     const pair = new WebSocketPair();
     const server = pair[1];
@@ -294,6 +295,7 @@ export class FakeFeishu extends DurableObject {
     server.addEventListener("message", (event) => {
       this.#received.push([...new Uint8Array(event.data as ArrayBuffer)]);
     });
+    server.addEventListener("close", event => this.#closeCodes.push(event.code));
     this.#server = server;
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -302,6 +304,9 @@ export class FakeFeishu extends DurableObject {
   }
   async received(): Promise<number[][]> {
     return this.#received;
+  }
+  async closeCodes(): Promise<number[]> {
+    return this.#closeCodes;
   }
   async connected(): Promise<boolean> {
     return this.#server !== undefined;

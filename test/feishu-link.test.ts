@@ -1,6 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { feishuConnector } from "../src/connectors/feishu";
 import { CONTROL, DATA, type Frame, decodeFrame, encodeFrame, headerOf } from "../src/connectors/feishu-frame";
 
 const registry = () => (env as any).REGISTRY.getByName("global");
@@ -52,6 +53,12 @@ const message = (appId: string, id: string, text: string) => ({
   event: { sender: { sender_type: "user", tenant_key: "org", sender_id: { open_id: "ou_frank" } }, message: { message_id: id, chat_id: "oc_dm", chat_type: "p2p", message_type: "text", content: JSON.stringify({ text }) } },
 });
 
+const cardPress = (appId: string, eventId: string) => ({
+  schema: "2.0",
+  header: { event_id: eventId, event_type: "card.action.trigger", app_id: appId, tenant_key: "org" },
+  event: { operator: { open_id: "ou_frank", tenant_key: "org" }, action: { value: { aoa: "answer", decision: "deny", code: "K7PW", q: "ask:11111111-2222-3333-4444-555555555555:1", to: "user" } }, context: { open_chat_id: "oc_dm" } },
+});
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("the Feishu long connection", () => {
@@ -78,6 +85,53 @@ describe("the Feishu long connection", () => {
     const scope = await (env as any).BRAIN.getByName(`${tenant}:user:ou_frank`).inspect();
     expect(scope.recent_events[0]).toMatchObject({ kind: "message", text: "hello over the link" });
     expect(await link.status()).toMatchObject({ events: 1 });
+  });
+
+  it.each(["previous", "new"])("recycles once for a newer Worker and reconnects on the %s code", async version => {
+    const feishu = fakeFeishu();
+    const { appId, link } = await linkedApp();
+    const current = { id: "v2", timestamp: "2026-01-02T00:00:00Z" };
+    const newer = { id: "v3", timestamp: "2026-01-03T00:00:00Z" };
+    const previous = (env as any).VERSION;
+    Object.assign(env, { VERSION: current });
+    const alarmAt = () => runInDurableObject(link, (_instance, state) => state.storage.getAlarm());
+    try {
+      await link.ensure(appId, true);
+      await runDurableObjectAlarm(link);
+      await feishu.waitFor(1);
+      const watch = await alarmAt();
+      for (const hint of [current, { ...current, id: "same-time" }, { id: "v1", timestamp: "2026-01-01" }, { id: "unknown" }]) {
+        await link.status(hint);
+        expect(await alarmAt()).toBe(watch);
+      }
+      const caller = { ...env, VERSION: newer } as any;
+      if (version === "new") {
+        await feishuConnector.admin!({ method: "GET", path: ["feishu-links", appId], url: new URL("https://agent.test"), body: async () => ({}) }, caller);
+      } else {
+        // Limit this cron tick to this case's app; the link, alarm and socket are real.
+        caller.REGISTRY = { getByName: () => ({ feishuLongConnectionApps: async () => [appId] }) };
+        await feishuConnector.scheduled!(caller);
+      }
+      expect(await alarmAt()).toBeLessThan(watch!);
+      await expect(runDurableObjectAlarm(link)).rejects.toThrow("Feishu link code update");
+      await expect.poll(() => feishu.peer.closeCodes()).toEqual([1000]);
+      if (version === "new") Object.assign(env, { VERSION: newer });
+      // Rebind after abort: Cloudflare poisons stubs that have seen a disconnected RPC.
+      const replacement = (env as any).FEISHU_LINKS.getByName(appId);
+      const next = await runInDurableObject(replacement, (_i, state) => state.storage.getAlarm());
+      expect(next).not.toBeNull();
+      expect(next).toBeLessThanOrEqual(Date.now() + 500);
+      expect(await replacement.status()).toMatchObject({ connected: false, connects: 1 });
+      await runDurableObjectAlarm(replacement);
+      await feishu.waitFor(2);
+      expect(await replacement.status(newer)).toMatchObject({ connected: true, connects: 2, version: version === "new" ? newer.id : current.id });
+      await replacement.status(current);
+      await runDurableObjectAlarm(replacement);
+      expect(feishu.state.discoveries).toBe(2);
+    } finally {
+      if (previous === undefined) delete (env as any).VERSION;
+      else Object.assign(env, { VERSION: previous });
+    }
   });
 
   it("does nothing on its watch while the deployment has the connector turned off, and connects again once it is on", async () => {
@@ -143,11 +197,7 @@ describe("the Feishu long connection", () => {
     await link.ensure(appId, true);
     await runDurableObjectAlarm(link);
     await feishu.waitFor(1);
-    const press = {
-      schema: "2.0",
-      header: { event_id: "press-1", event_type: "card.action.trigger", app_id: appId, tenant_key: "org" },
-      event: { operator: { open_id: "ou_frank", tenant_key: "org" }, action: { value: { aoa: "answer", decision: "deny", code: "K7PW", q: "ask:11111111-2222-3333-4444-555555555555:1", to: "user" } }, context: { open_chat_id: "oc_dm" } },
-    };
+    const press = cardPress(appId, "press-1");
     // Sent as type "card" here; Feishu's newer callbacks come as "event". Both are taken.
     await feishu.send(feishu.data("card", press));
     const answer = JSON.parse(new TextDecoder().decode((await feishu.waitFor(2))[1].payload));
@@ -157,6 +207,67 @@ describe("the Feishu long connection", () => {
     expect(shown.toast.content).toContain("已收到你的选择：拒绝");
     const scope = await (env as any).BRAIN.getByName(`${tenant}:user:ou_frank`).inspect();
     expect(scope.recent_events[0]).toMatchObject({ kind: "message", text: "deny K7PW" });
+  });
+
+  it("asks Feishu to redeliver a card when filing fails", async () => {
+    const feishu = fakeFeishu();
+    const { tenant, appId, link } = await linkedApp();
+    await link.ensure(appId, true);
+    await runDurableObjectAlarm(link);
+    await feishu.waitFor(1);
+    const brain = (env as any).BRAIN.getByName(tenant + ":user:ou_frank");
+    await brain.inspect();
+    const sql = (query: string) => runInDurableObject(brain, (_i, state) => { state.storage.sql.exec(query); });
+    const frame = feishu.data("card", cardPress(appId, "failed-press"));
+    await sql("CREATE TRIGGER refuse_press BEFORE INSERT ON inbox BEGIN SELECT RAISE(ABORT, 'filing unavailable'); END");
+    try {
+      await feishu.send(frame);
+      const retry = (await feishu.waitFor(2))[1];
+      expect(JSON.parse(new TextDecoder().decode(retry.payload))).toEqual({ code: 500 });
+      expect((await brain.inspect()).recent_events).toHaveLength(0);
+    } finally { await sql("DROP TRIGGER refuse_press"); }
+    await feishu.send(frame);
+    const ack = (await feishu.waitFor(3))[2];
+    expect(JSON.parse(new TextDecoder().decode(ack.payload)).code).toBe(200);
+    expect((await brain.inspect()).recent_events).toHaveLength(1);
+  });
+
+  it("leaves a slow card unacknowledged across a restart and files its redeliveries once", async () => {
+    const feishu = fakeFeishu();
+    const { tenant, appId, link } = await linkedApp();
+    await link.ensure(appId, true);
+    await runDurableObjectAlarm(link);
+    await feishu.waitFor(1);
+    const brain = (env as any).BRAIN.getByName(tenant + ":user:ou_frank");
+    const frame = feishu.data("card", cardPress(appId, "restart-press"));
+    // Keep the real filing RPC behind the Brain's input gate past the webhook's two-second toast budget.
+    let entered = false;
+    const release = Promise.withResolvers<void>();
+    const held = runInDurableObject(brain, (_i, state) => state.blockConcurrencyWhile(() => {
+      entered = true;
+      return release.promise;
+    }));
+    try {
+      await expect.poll(() => entered).toBe(true);
+      await feishu.send(frame);
+      await expect.poll(async () => (await link.status()).in_flight).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 2_100));
+      expect(await feishu.peer.received()).toHaveLength(1); // Only the opening ping.
+      await expect(runInDurableObject(link, (_i, state) => state.abort("test: interrupted before ACK"))).rejects.toThrow();
+    } finally {
+      release.resolve();
+      await held;
+    }
+    const replacement = (env as any).FEISHU_LINKS.getByName(appId);
+    await runDurableObjectAlarm(replacement);
+    expect((await feishu.waitFor(2)).map(f => f.method)).toEqual([CONTROL, CONTROL]);
+    for (const count of [3, 4]) {
+      await feishu.send(frame);
+      const ack = (await feishu.waitFor(count))[count - 1];
+      expect(JSON.parse(new TextDecoder().decode(ack.payload)).code).toBe(200);
+    }
+    const events = (await brain.inspect()).recent_events;
+    expect(events.filter((e: { text: string }) => e.text === "deny K7PW")).toHaveLength(1);
   });
 
   it("puts a message that came in pieces back together, and tells Feishu to redeliver what it cannot handle", async () => {
