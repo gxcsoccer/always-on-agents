@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { mentionCI } from "./github-mention.mjs";
+import { setterWatch } from "./rystic-setter-watch.mjs";
 import { mentionLocations } from "./rystic-mentions.mjs";
 import { triageWithRystic } from "./rystic-triage.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
@@ -193,9 +194,11 @@ async function feishu(base, stood) {
     let lastScope;
     const says = async (text, { chat, mention = Boolean(chat) } = {}) => {
       const id = `om_${randomBytes(6).toString("hex")}`;
+      const message = { message_id: id, chat_id: chat ?? own, chat_type: chat ? "group" : "p2p", message_type: "text", create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_e2e_bot" }, name: "Agent", mentioned_type: "bot" }] : [] };
+      stood.state.sourceMessages.set(id, { ...message, msg_type: "text", body: { content: message.content }, update_time: message.create_time, updated: false,
+        mentions: message.mentions.map(m => ({ ...m, id: m.id.open_id, id_type: "open_id" })) });
       const delivered = await deliver("im.message.receive_v1", {
-        sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: openId } },
-        message: { message_id: id, chat_id: chat ?? own, chat_type: chat ? "group" : "p2p", message_type: "text", create_time: String(Date.now()), content: JSON.stringify({ text: mention ? `@_user_1 ${text}` : text }), mentions: mention ? [{ key: "@_user_1", id: { open_id: "ou_e2e_bot" }, name: "Agent", mentioned_type: "bot" }] : [] },
+        sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: openId } }, message,
       });
       lastScope = delivered.scope;
       return id;
@@ -368,6 +371,12 @@ const scenarios = {
     async run(base, stood) {
       const chat = await feishu(base, stood);
       return mentionCI(base, chat, stood, vars.ADMIN_KEY);
+    },
+  },
+  "rystic-setter-watch": {
+    needs: ["rystic"], stood: true, app: true, sandbox: false,
+    async run(base, stood) {
+      return setterWatch(base, await feishu(base, stood), stood);
     },
   },
   "rystic-mentions": {
@@ -811,7 +820,7 @@ let failed = 0;
 try {
 const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
 if (stood) started.push(() => stood.stop());
-if (stood && asked.length === 1 && asked[0] === "rystic-mentions" && process.env.E2E_SCRIPTED_MODEL === "1") {
+if (stood && asked.length === 1 && ["rystic-mentions", "rystic-setter-watch"].includes(asked[0]) && process.env.E2E_SCRIPTED_MODEL === "1") {
   Object.assign(stood.vars, { OPENAI_BASE_URL: stood.origin + "/fixture", OPENAI_API_KEY: "fixture-model" });
 }
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };

@@ -519,6 +519,12 @@ export interface ToolContext {
    * timer was given to do, or for nobody: such a run has no live words to go by.
    */
   unsteered?(forWrite?: boolean): Promise<boolean | "later" | "no basis">;
+  /** Own personal subscriptions in the current group, tied to this request by the Brain. */
+  setterWatches?: {
+    set(spec: import("./github-watch").SetterWatchSpec): boolean;
+    cancel(repoId: number): boolean;
+    kinds(repoId: number): import("../registry").WatchKind[] | undefined;
+  };
   /**
    * Pins a repository's name to its number for this request (RFC #257 §2.2, §24): the first use pins it, atomically;
    * every later use, in this run or any run carrying the request on (a retry, after authorising, from a new run), must

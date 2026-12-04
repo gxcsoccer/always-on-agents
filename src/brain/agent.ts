@@ -41,7 +41,7 @@ import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { Watch } from "./watch";
-import type { Dest, Mentioned, Opened, Update } from "../connectors/github-watch";
+import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
 import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
@@ -99,6 +99,8 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store = new BrainStore(ctx);
     this.#side = new SideChat(this.#store);
     this.#watch = new Watch(this.#store, {
+      settle: () => this.#holdersOwed(),
+      platform: (ids) => this.#platformStands(ids),
       get env() {
         return brain.env;
       },
@@ -200,6 +202,9 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
+      setterWatchKinds: (setter, repoId) => this.#watch.setters.kinds(setter, repoId),
+      setterWatch: (spec, version, source, marks) => this.#watch.setters.set(spec, version, source, marks),
+      cancelSetterWatch: (setter, repoId) => this.#watch.setters.cancel(setter, repoId),
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
       platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),
@@ -1088,6 +1093,12 @@ export class BrainAgent extends DurableObject<Env> {
   async discussionCurrent(subject: string, revision: number, holder: string): Promise<"current" | "changed" | "unknown"> {
     if (!this.#store.rows("SELECT 1 FROM revisions WHERE subject = ?", subject).length) return "unknown";
     return standingOfMark(this.#store, { subject, revision, holder }) === "stands" ? "current" : "changed";
+  }
+
+  async watchFromSetters(item: SetterEvent, versions: string[]): Promise<boolean> {
+    const done = await this.#watch.setters.accept(item, versions);
+    await this.#wakeBy(Date.now());
+    return done;
   }
 
   async watchMention(dest: Dest, item: Mentioned, version: string): Promise<{ ok: true }> {

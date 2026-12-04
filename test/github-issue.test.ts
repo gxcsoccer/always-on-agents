@@ -9035,7 +9035,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await queue("old-started", "旧版本已开始发送的私有内容", oldGuard, 1);
       await queue("other", "无关的消息照常发出", null, 0);
       // The upgrade's step, as it runs on such a database:
-      await rowsOf(group.stub, MIGRATIONS[MIGRATIONS.length - 1]!);
+      await rowsOf(group.stub, MIGRATIONS[59]!);
       expect(Object.fromEntries((await rowsOf(group.stub, "SELECT idem, status, text FROM outbox WHERE idem LIKE 'old-%'")).map((row: any) => [row.idem, [row.status, row.text]]))).toEqual({ "old-private": ["void", ""], "old-started": ["unverified", ""] });
       // And one written so after the step ran (a version going away meanwhile): held at its attempt.
       await queue("old-late", "旧版本之后才写的私有内容", oldGuard, 0);

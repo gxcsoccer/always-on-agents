@@ -2799,7 +2799,9 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number }, publicOnly = false): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+    const giving = expect?.giving && { account: expect.account, ...expect.giving };
+    if (giving && !await this.#standsNow(giving)) return "other_account";
     const sees = await this.sees(repo, repoId, false, publicOnly);
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
     if (typeof sees !== "object") return sees;
@@ -2807,6 +2809,10 @@ export class GithubGrant extends DurableObject<Env> {
     if (!held || held === "later") return held ?? "unauthorised";
     // (The token it is read with, as it is about to be used: of the very account expected, or nothing is asked.)
     if (expect && held.account !== expect.account) return "other_account";
+    if (giving) {
+      const stored = await this.#load();
+      if (!this.#same(stored, giving) || stored?.grant?.version !== held.version) return "other_account";
+    }
     const answers: ReadAnswer[] = [];
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;

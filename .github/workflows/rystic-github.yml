@@ -20,6 +20,8 @@ on:
       - 'src/events.ts'
       - 'src/registry.ts'
       - 'src/brain/agent.ts'
+      - 'src/brain/setter-watch.ts'
+      - 'src/brain/watch.ts'
       - 'src/brain/store.ts'
       - 'src/brain/schema.ts'
       - 'test/entry.ts'
@@ -88,6 +90,7 @@ jobs:
           trap 'rm -f .dev.vars' EXIT
           printf '%s\n' 'OPENAI_API_KEY=fixture-model' 'ADMIN_KEY=fixture-admin' >.dev.vars
           pnpm e2e rystic-mentions
+          pnpm e2e rystic-setter-watch
 
       - name: Show recent runtime logs on failure
         if: failure()
