@@ -1,4 +1,4 @@
-import { attestReviewRead, type ReviewRead } from "./review-source";
+import { attestReviewRead, type ReviewRead } from "../../connectors/github-review-source";
 import type { RepoSetup } from "../../connectors/github-guidance";
 /**
  * The sandbox's only way out. The container has no internet and holds no real credential, so every

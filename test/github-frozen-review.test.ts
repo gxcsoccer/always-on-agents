@@ -10,7 +10,7 @@ import { toolTableProblems } from "./strict-tool-schemas";
 import { githubReviewOptions, pullMentions } from "../src/connectors/github-review-targets";
 import { currentRevisionFeishu, quotedBy, receiveFeishu } from "../src/connectors/feishu";
 import { githubApi } from "../src/connectors/github-read";
-import { restrictedSource } from "../src/workers/sandbox/review-source";
+import { restrictedSource } from "../src/connectors/github-review-source";
 import { call, model, modelCalls, say } from "./helpers";
 import {
   TENANT, CHAT_APP, ORG, APP, PUBLIC, PRIVATE, world, rowsOf, registry,

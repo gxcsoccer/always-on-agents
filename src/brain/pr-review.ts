@@ -1,5 +1,5 @@
 import { pinnedReview, type Worker } from "../workers/types";
-import { RESTRICTED_SOURCE, sourceCategory, type RestrictedSource } from "../workers/sandbox/review-source";
+import { RESTRICTED_SOURCE, sourceCategory, type RestrictedSource } from "../connectors/github-review-source";
 import type { Env } from "../env";
 import { reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
 import { publishReviewReport, type PublishedReview } from "../connectors/github-review-executor";

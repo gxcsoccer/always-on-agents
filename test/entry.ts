@@ -1,7 +1,7 @@
 // First: it adds a connector to the configuration, which the modules below read as they load.
 import "./notes";
 import { withPlan } from "./plan-input";
-import { restrictedSource, type ReviewRead } from "../src/workers/sandbox/review-source";
+import { restrictedSource, type ReviewRead } from "../src/connectors/github-review-source";
 import { TaskSandbox } from "../src/workers/sandbox/task";
 import { DurableObject } from "cloudflare:workers";
 

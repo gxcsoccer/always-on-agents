@@ -156,6 +156,8 @@ export interface ReviewEvidence {
   head: string;
   text: string;
   restricted: boolean;
+  /** Optional host category for a withheld source. The connector renders approved codes only. */
+  source?: string;
 }
 
 /** A host-started worker that can pin both revisions, confine material and verify its result. */

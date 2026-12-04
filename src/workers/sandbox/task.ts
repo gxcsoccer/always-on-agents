@@ -27,7 +27,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
-import { restrictedSource, sourceCategory, type ReviewRead } from "./review-source";
+import { restrictedSource, sourceCategory, type ReviewRead } from "../../connectors/github-review-source";
 import { pullWhy, repositoryOf } from "../../connectors/github-grant";
 import { guidanceEnabled } from "../../connectors/github-capabilities";
 import type { RepoSetup } from "../../connectors/github-guidance";
