@@ -7,7 +7,7 @@ import { simulator } from "./rystic-triage.mjs";
 import { redeliver, verifiedGroup } from "./github-mention.mjs";
 
 export async function mentionLocations(base, chat, stood, adminKey) {
-  const { request, api } = simulator(Number(process.env.RYSTIC_PORT));
+  const { request, api } = simulator(Number(process.env.RYSTIC_PORT), "api.github.com");
   assert.equal((await api("/_rystic/version")).product, "github-pulls-twin");
   const repo = "tb-owner/tb-repo";
   const root = "/repos/" + repo;
@@ -32,7 +32,10 @@ export async function mentionLocations(base, chat, stood, adminKey) {
   const changes = await api(root + "/pulls/" + pr.number + "/files");
   const file = changes.find(f => f.status !== "removed" && f.patch);
   assert.ok(file, "the fixture needs a changed line for a review thread");
-  const inline = await api(root + "/pulls/" + pr.number + "/comments", { body, commit_id: pr.head.sha, path: file.filename, position: 1 });
+  const reviews = root + "/pulls/" + pr.number + "/reviews";
+  const review = await api(reviews, { event: "COMMENT", body: "Published review", commit_id: pr.head.sha, comments: [{ body, path: file.filename, position: 1 }] });
+  const [inline] = await api(reviews + "/" + review.id + "/comments");
+  assert.equal(inline?.pull_request_review_id, review.id);
 
   const cases = [
     ["issues", "opened", { issue }, issue, issue.number, "issues"],

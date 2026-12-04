@@ -10,15 +10,15 @@ const actor = "ghp_tb_maintainer"; // Built-in simulator identity.
 const terminalTasks = new Set(["succeeded", "failed", "cancelled", "canceled"]);
 const openDeliveries = new Set(["pending", "draft", "reconciling"]);
 
-export function simulator(port) {
+export function simulator(port, host = "github.com") {
+  assert.ok(["github.com", "api.github.com"].includes(host));
   assert.ok(Number.isInteger(port) && port > 0 && port < 65536, "RYSTIC_PORT must name a local simulator");
   const origin = "http://127.0.0.1:" + port;
-  // Rystic builds links from the request's Host and scheme. Keep the actual TCP destination on
-  // loopback while presenting the same Actions detail URLs that the connector sees on GitHub.
+  // Rystic builds links from the request's Host and scheme. Keep transport on loopback. Actions detail URLs use github.com while REST parent URLs use api.github.com.
   const request = (path, method, token, body) => new Promise((resolve, reject) => {
     const req = httpRequest(origin + path, {
       method, signal: AbortSignal.timeout(8000),
-      headers: { host: "github.com", "x-forwarded-proto": "https", authorization: "Bearer " + token, "content-type": "application/json" },
+      headers: { host, "x-forwarded-proto": "https", authorization: "Bearer " + token, "content-type": "application/json" },
     }, async (res) => {
       try {
         const chunks = [];
