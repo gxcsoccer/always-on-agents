@@ -69,7 +69,7 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
 }
 
 /** What each use of an installation's token is allowed, and no more. */
-export type TokenUse = "write" | "read" | "public" | "cover" | "issues" | "pulls" | "ci" | "actions" | "review" | "followup";
+export type TokenUse = "write" | "read" | "public" | "cover" | "issues" | "pulls" | "ci" | "actions" | "review" | "followup" | "ci-push";
 const PERMISSIONS: Record<TokenUse, Record<string, string>> = {
   write: { contents: "write", pull_requests: "write", issues: "write" },
   read: { contents: "read", pull_requests: "read", issues: "read" },
@@ -80,6 +80,7 @@ const PERMISSIONS: Record<TokenUse, Record<string, string>> = {
   review: { pull_requests: "write" },
   ci: { pull_requests: "read", checks: "read" },
   actions: { actions: "read" },
+  "ci-push": {contents:"write"},
   followup: { contents: "read", pull_requests: "read", checks: "read", statuses: "read", actions: "read" },
 };
 

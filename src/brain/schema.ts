@@ -553,14 +553,25 @@ export const MIGRATIONS: string[] = [
   // are not kept. (Every attempt is also held to the same rule as it is made: see Requests.over.)
   `UPDATE outbox SET status = CASE WHEN started = 1 AND uncertain = 1 THEN 'unverified' ELSE 'void' END, text = '', review = NULL, error = NULL WHERE status IN ('pending', 'draft') AND guard LIKE '%"delegation|%' AND guard NOT LIKE '%"basis|%';`,
   // CI delivery ledger, open PR index and durable readback queue. Each activation owns its work.
-  `CREATE TABLE ci_sites (repo_id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1, scan_at INTEGER NOT NULL, scan_since INTEGER NOT NULL);
-   CREATE TABLE ci_signals (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, head TEXT NOT NULL, signal TEXT NOT NULL, received_at INTEGER NOT NULL);
-   CREATE INDEX ci_signal_head ON ci_signals(repo_id,epoch,head,received_at);
-   CREATE TABLE ci_pulls (repo_id INTEGER NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
-   CREATE INDEX ci_pull_head ON ci_pulls(repo_id,head);
-   CREATE TABLE ci_reads (repo_id INTEGER NOT NULL, head TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repo_id,head));
-   CREATE TABLE ci_rounds (repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, state TEXT NOT NULL, original TEXT NOT NULL, shape TEXT NOT NULL, quiet_since INTEGER NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(repo_id,epoch,number,head));
-   CREATE INDEX ci_round_head ON ci_rounds(repo_id,epoch,head);`,
+  `CREATE TABLE IF NOT EXISTS ci_sites (repo_id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1, scan_at INTEGER NOT NULL, scan_since INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS ci_signals (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, head TEXT NOT NULL, signal TEXT NOT NULL, received_at INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS ci_signal_head ON ci_signals(repo_id,epoch,head,received_at);
+   CREATE TABLE IF NOT EXISTS ci_pulls (repo_id INTEGER NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE INDEX IF NOT EXISTS ci_pull_head ON ci_pulls(repo_id,head);
+   CREATE TABLE IF NOT EXISTS ci_reads (repo_id INTEGER NOT NULL, head TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repo_id,head));
+   CREATE TABLE IF NOT EXISTS ci_rounds (repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, state TEXT NOT NULL, original TEXT NOT NULL, shape TEXT NOT NULL, quiet_since INTEGER NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(repo_id,epoch,number,head));
+   CREATE INDEX IF NOT EXISTS ci_round_head ON ci_rounds(repo_id,epoch,head);`,
+  `CREATE TABLE IF NOT EXISTS ci_cards (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, place TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, due INTEGER, receipt TEXT, first_try INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_cards_due ON ci_cards(due);
+   CREATE TABLE IF NOT EXISTS ci_pr_notices(repo_id INTEGER NOT NULL,epoch TEXT NOT NULL,number INTEGER NOT NULL,head TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER, PRIMARY KEY(repo_id,epoch,number,head,version));
+   CREATE INDEX IF NOT EXISTS ci_pr_notices_due ON ci_pr_notices(due);`,
+  `CREATE TABLE IF NOT EXISTS ci_proposals (id TEXT PRIMARY KEY, task TEXT NOT NULL, held TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, old_sha TEXT NOT NULL, patch TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, question TEXT, rev INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL DEFAULT 0, approved_by INTEGER, UNIQUE(task,held));
+   CREATE INDEX IF NOT EXISTS ci_proposal_pr ON ci_proposals(repo_id,number,state);
+   CREATE TABLE IF NOT EXISTS ci_comments (proposal TEXT NOT NULL, key TEXT NOT NULL, action TEXT NOT NULL, comment TEXT NOT NULL, author INTEGER NOT NULL, PRIMARY KEY(proposal,key));
+   CREATE TABLE IF NOT EXISTS ci_objections(proposal TEXT NOT NULL, message TEXT NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(proposal,message));
+   CREATE TABLE IF NOT EXISTS ci_stops(repo_id INTEGER NOT NULL, number INTEGER NOT NULL, stopped INTEGER NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE TABLE IF NOT EXISTS ci_control_words(key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL,action TEXT NOT NULL,word TEXT NOT NULL,due INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_control_due ON ci_control_words(due);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

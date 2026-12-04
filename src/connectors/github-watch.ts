@@ -213,7 +213,7 @@ async function present(env: Env, tenant: string, dest: Dest, tenantKey: string |
  * anyone (through the tenant's installation where there is one, else as anyone), then, for one that is not public,
  * with the tenant's credential to read it, where the chat's link to it stands and is for that very repository.
  */
-async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, tenantKey: string | null, botThere = false): Promise<Standing> {
+export async function standing(env: Env, tenant: string, dest: Dest, repoId: number, name: string, tenantKey: string | null, botThere = false): Promise<Standing> {
   // (`botThere`: found out just now by the caller, for several repositories at once: not asked again for each.)
   const here = botThere ? "yes" : await present(env, tenant, dest, tenantKey);
   if (here === "no") return { state: "ended", reason: GONE_FROM_CHAT };

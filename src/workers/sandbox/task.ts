@@ -152,6 +152,7 @@ interface InboxItem {
 export interface TaskState {
   publicReviewCheckout?: true;
   review?: ReviewTarget;
+  ci?: import("../../connectors/github-ci-approval").CiTask;
   id: string;
   /** Sent by the container with every report. Only valid for this task. */
   token: string;
@@ -318,6 +319,7 @@ export interface TaskState {
 export interface StartInput {
   publicReviewCheckout?: true;
   review?: ReviewTarget;
+  ci?: import("../../connectors/github-ci-approval").CiTask;
   /** Scope name of the Brain to report to. Without it the task runs but reports to nobody. */
   brain?: string;
   /** The one person the Brain established asked for this, where there is one. */
@@ -613,6 +615,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const others = input.seed ? onceEach(input.seed.repository ?? "", [...kept, ...(input.repositories ?? [])]) : input.repository && input.repositories ? onceEach(input.repository, input.repositories) : [];
     const state: TaskState = {
       ...(input.review ? { review: input.review, ...(input.publicReviewCheckout ? { publicReviewCheckout: true } : {}) } : {}),
+      ...(input.ci ? {ci:input.ci}:{}),
       id: input.id,
       token: crypto.randomUUID(),
       phase: "starting",
@@ -759,6 +762,10 @@ export class TaskSandbox extends DurableObject<Env> {
           TRUST_ENV,
         );
         if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.slice(-1_000)}`);
+        if (input.ci) {
+          const actual=await this.#run(["/usr/bin/git","rev-parse","--verify","HEAD^{commit}"],REPOSITORY_DIRECTORY,TRUST_ENV);
+          if(actual.exitCode!==0 || actual.stdout.trim()!==input.ci.head)throw new Error("The CI PR head changed before checkout.");
+        }
         // The others, each beside it (read with its own credential, through the same way out).
         for (const other of state.others ?? []) {
           const beside = await this.#run(["git", "clone", "--depth", "1", "--no-single-branch", "--", other, besideDirectory(other)], WORKSPACE_DIRECTORY, TRUST_ENV);
@@ -849,6 +856,7 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async snapshot(): Promise<{ record: DirectoryBackupRecord; cwd: string; repository?: string; others?: string[]; until: number; under?: string; plan?: Plan; material?: true; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> } | { lent: true; repositories: string[]; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled>; plan?: Plan } | null> {
     const state = this.#state();
+    if (state?.ci) return null;
     // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
     // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
     if (state?.review) return null;
@@ -1152,9 +1160,10 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** Whether the task is still entitled to reach the outside world. */
-  async outboundMode(): Promise<false | "work" | "review"> {
+  async outboundMode(): Promise<false | "work" | "review" | "ci"> {
     if (!await this.isActive()) return false;
-    return this.#state()?.review ? "review" : "work";
+    const state=this.#state();
+    return state?.ci ? (state.ci.fix ? "ci" : "review") : state?.review ? "review" : "work";
   }
 
   async noteReviewSource(observedApiPath: string): Promise<void> {
@@ -1221,6 +1230,10 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async pushToken(repo: string): Promise<string | false | undefined> {
     const state = this.#state();
+    if(state?.ci){
+      if(!state.brain || !state.ci.fix || state.ci.repo!==repo || !await this.isActive())return false;
+      return (await githubTokenFor(this.env,state.brain.split(":")[0],repo,"ci-push",undefined,state.ci.repoId))?.token ?? false;
+    }
     if (!state?.brain) return repo === (await this.repository()) ? this.githubToken() : undefined;
     const by = publishes(this.#plan(), repo);
     if (by === "tenant") return repo === (await this.repository()) ? this.githubToken() : undefined;
@@ -1650,6 +1663,41 @@ export class TaskSandbox extends DurableObject<Env> {
     if (!state) return { state: "deny", reason: "no such task" };
     // An answer is filed under the id of the one held request it was given for, and removed when
     // that request collects it. No other request, however similar, can use it.
+    if (state.ci) {
+      const ci = state.ci;
+      const ref = refs[0];
+      if (
+        !ci.fix ||
+        state.phase !== "running" ||
+        !state.brain ||
+        action !== "git_push" ||
+        resource.toLowerCase() !== ci.repo ||
+        refs.length !== 1 ||
+        ref.ref !== "refs/heads/" + ci.ref ||
+        ref.old !== ci.head ||
+        !/^[0-9a-f]{40}$/.test(ref.new) ||
+        /^0+$/.test(ref.new)
+      )
+        return { state: "deny", reason: "This is not the proposed CI patch." };
+      const key = "ci_patch:" + requestId;
+      let patch = this.ctx.storage.kv.get<{ paths: string[]; summary: string }>(key);
+      if (!patch) {
+        const git = (args: string[]) =>
+          this.#run(["/usr/bin/git", "--no-replace-objects", ...args], REPOSITORY_DIRECTORY, { ...TRUST_ENV, GIT_GRAFT_FILE: "/dev/null" });
+        const ancestor = await git(["merge-base", "--is-ancestor", ref.old, ref.new]);
+        if (ancestor.exitCode !== 0) return { state: "deny", reason: "Only a fast-forward from the verified PR head is allowed." };
+        const diff = await git(["diff", "--no-textconv", "--no-ext-diff", "--no-renames", "--name-only", "-z", ref.old, ref.new, "--"]);
+        if (diff.exitCode !== 0 || !diff.stdout.endsWith("\0") || diff.stdout.length > 48_000)
+          return { state: "deny", reason: "Cannot verify the changed paths." };
+        const stat = await git(["diff", "--no-ext-diff", "--no-textconv", "--shortstat", ref.old, ref.new, "--"]);
+        const summary = stat.stdout.trim();
+        if (stat.exitCode !== 0 || !summary || summary.length > 280 || /[\x00-\x1f\x7f]/.test(summary))
+          return { state: "deny", reason: "Cannot verify the change summary." };
+        patch = { paths: diff.stdout.slice(0, -1).split("\0"), summary };
+        this.ctx.storage.kv.put(key, patch);
+      }
+      return this.env.BRAIN.getByName(state.brain).ciPush(state.id, requestId, ci, { ...ref, ...patch });
+    }
     const grant = state.grants[requestId];
     if (grant) {
       delete state.grants[requestId];

@@ -51,7 +51,12 @@ describe("CI readback", () => {
     );
     const verdict = (e: typeof current) => ciVerdict(e, first.failed, ["test"], [], 0, QUIET_MS);
     expect(verdict(current).recovered).toBe(true);
-    const other = await readCiEvidence(fixture([run(11, 2, "success"), run(13, 1, "failure")], [check(16, 222, "success")]), repo, 17, head);
+    const other = await readCiEvidence(
+      fixture([run(11, 2, "success"), run(13, 1, "failure")], [check(16, 222, "success")]),
+      repo,
+      17,
+      head,
+    );
     expect(verdict(other)).toMatchObject({ failed: [JSON.stringify(["workflow", file, 13])], recovered: false });
     const pending = await readCiEvidence(fixture([run(11, 2, "success"), run(13, 1, null)], [check(16, 222, "success")]), repo, 17, head);
     expect(verdict(pending).recovered).toBe(false);
@@ -77,7 +82,7 @@ describe("CI readback", () => {
       auto: false,
       wait_for: ["unit"],
       ignore: ["flaky"],
-      max_rounds: 3,
+      max_rounds: 5,
       instructions: "Run make verify.",
     });
     for (const yaml of ["wait_for: lint", "wait_for: [lint]\nignore: [lint]", "grant: all", "auto: false\nauto: true"])

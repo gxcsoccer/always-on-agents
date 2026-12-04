@@ -8,6 +8,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { githubCiFollow } from "../src/connectors/github-ci-chat";
 import { githubUnlinkChat } from "../src/connectors/github-lend";
 import { judged } from "../src/connectors/github-link";
 import { githubConnector } from "../src/connectors/github";
@@ -262,6 +263,182 @@ afterEach(() => {
   delete (env as any).GITHUB_APP_ID;
   delete (env as any).GITHUB_APP_PRIVATE_KEY;
   vi.unstubAllGlobals();
+});
+
+describe("private CI handovers", () => {
+  it("confirms once in the original browser, checks fresh access on every visit, and revokes even pending confirmations", async () => {
+    const repo = "acme/core",
+      id = 502,
+      number = 18,
+      person = "ou_private",
+      head = "c".repeat(40);
+    (env as any).GITHUB_CI_FOLLOWUP = JSON.stringify([{ tenant: TENANT, repo, id, epoch: "private", mode: "off" }]);
+    const http = (url: string, init?: RequestInit) =>
+      (exports as any).default.fetch(new Request(url, { redirect: "manual", ...init })) as Promise<Response>;
+    const ctx = context(person, "跟进 " + repo + " #18 的 CI", { scope: { kind: "user", tenant: TENANT, id: person }, person });
+    const cmd = (action: string) =>
+      githubCiFollow.run(ctx, { action, repository: repo, number }) as Promise<{ url?: string; ok?: boolean }>;
+    let visible = true;
+    const use = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.href === "https://github.com/login/oauth/access_token") {
+        expect((init?.body as URLSearchParams).get("code_verifier")).toBeTruthy();
+        return Response.json({ access_token: "test-browser-proof" });
+      }
+      if (new Headers(init?.headers).get("authorization") === "Bearer test-browser-proof") {
+        if (!visible) return Response.json({}, { status: 404 });
+        if (url.pathname === "/repos/" + repo) return Response.json({ id });
+        if (url.pathname.endsWith("/pulls/" + number))
+          return Response.json({
+            number,
+            state: "open",
+            draft: true,
+            user: { type: "User" },
+            head: { sha: head, ref: "work", repo: { id } },
+            base: { repo: { id } },
+          });
+      }
+      return use(input, init);
+    });
+    async function open(url: string) {
+      const login = await http(url + "/login", { method: "POST" });
+      expect(login.status, await login.clone().text()).toBe(303);
+      const redirect = new URL(login.headers.get("location")!);
+      expect(redirect.searchParams.get("code_challenge_method")).toBe("S256");
+      const cookie = login.headers.get("set-cookie")!.split(";")[0];
+      const back = "https://agent.test/v1/github/oauth/callback?code=fixture&state=" + redirect.searchParams.get("state");
+      expect((await http(back)).status).toBe(403);
+      const response = await http(back, { headers: { cookie } });
+      return { cookie, status: response.status, html: await response.text() };
+    }
+    const confirm = (opened: { cookie: string; html: string }, cookie = opened.cookie) =>
+      http("https://agent.test/v1/github/ci/confirm", {
+        method: "POST",
+        headers: { cookie },
+        body: new URLSearchParams({
+          visit: /name="visit" value="([^"]+)"/.exec(opened.html)![1],
+          confirm: /name="confirm" value="([^"]+)"/.exec(opened.html)![1],
+        }),
+      });
+    try {
+      const ticket = (await cmd("follow")).url!;
+      expect(ticket).toMatch(/\/v1\/github\/ci\//);
+      const landingResponse = await http(ticket);
+      expect(landingResponse.status, await landingResponse.clone().text()).toBe(200);
+      const landing = await landingResponse.text();
+      expect(landing).not.toContain(repo);
+      const first = await open(ticket);
+      expect(first.status).toBe(200);
+      expect(first.html).toContain("确认交办");
+      expect((await confirm(first, "unrelated=browser")).status).toBe(403);
+      visible = false;
+      expect((await confirm(first)).status).toBe(403);
+      expect(await registry().ciDestinations(TENANT, id, number)).toEqual([]);
+      visible = true;
+      const second = await open(ticket);
+      expect((await confirm(second)).status).toBe(200);
+      expect((await confirm(second)).status).toBe(403);
+      expect(await registry().ciDestinations(TENANT, id, number)).toHaveLength(1);
+      visible = false;
+      const revoked = await open(ticket);
+      expect(revoked.status).toBe(403);
+      expect(revoked.html).not.toContain(repo);
+      visible = true;
+      expect((await open(ticket)).html).toContain(repo);
+      const pending = await open((await cmd("follow")).url!);
+      await cmd("unfollow");
+      expect((await confirm(pending)).status).toBe(403);
+      expect((await http(ticket)).status).toBe(403);
+      expect(await registry().ciDestinations(TENANT, id, number)).toEqual([]);
+    } finally {
+      delete (env as any).GITHUB_CI_FOLLOWUP;
+    }
+  });
+});
+
+describe("CI round cards", () => {
+  it("subscribes only to notices, updates one card after recovery, and withholds the next update after the audience changes", async () => {
+    const repo = "acme/site",
+      id = 501,
+      chat = newChat(),
+      head = "a".repeat(40),
+      brain = repoBrain(repo);
+    const config = JSON.stringify([{ tenant: TENANT, repo, id, epoch: "card", mode: "off" }]);
+    (env as any).GITHUB_CI_FOLLOWUP = config;
+    await registry().setWatchHours(TENANT, { zone: "UTC", from: 0, to: 24, days: [1, 2, 3, 4, 5, 6, 7] });
+    let state = "failure",
+      currentId = 75;
+    const pulling = {
+      number: 12,
+      state: "open",
+      head: { sha: head, ref: "fix", repo: { id } },
+      base: { repo: { id } },
+      draft: false,
+      user: { type: "User" },
+    };
+    const use = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const p = url.pathname;
+      if (url.hostname === "api.github.com") {
+        if (p === "/repos/" + repo + "/pulls") return Response.json([pulling]);
+        if (p === "/repos/" + repo + "/pulls/12") return Response.json(pulling);
+        if (p === "/repos/" + repo + "/contents/.aoa/ci.md") return Response.json({}, { status: 404 });
+        if (p.endsWith("/statuses")) return Response.json([{ id: currentId, context: "vendor", state }]);
+        if (p.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+        if (p.endsWith("/actions/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
+        if (p === "/repos/" + repo) {
+          const r = await use(input, init);
+          const body = (await r.json()) as object;
+          return Response.json({ ...body, default_branch: "main" }, { status: r.status });
+        }
+      }
+      return use(input, init);
+    });
+    const sql = (query: string) => runInDurableObject(brain, (_i: unknown, s: DurableObjectState) => s.storage.sql.exec(query).toArray());
+    try {
+      expect(
+        await githubCiFollow.run(context(chat, "关注 " + repo + " 的 CI 通知"), { action: "subscribe", repository: repo, number: null }),
+      ).toMatchObject({ ok: true });
+      const send = (id: number) => {
+        currentId = id;
+        return signed("status", {
+          repository: { id: 501, full_name: repo },
+          installation: { id: Number(INSTALLATION) },
+          sha: head,
+          context: "vendor",
+          state,
+          id,
+        });
+      };
+      await send(75);
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect(textsTo(chat)).toHaveLength(1);
+      expect(textsTo(chat)[0]).toContain("检查失败");
+      expect(await sql("SELECT 1 FROM inbox WHERE kind='github.ci_failed'")).toHaveLength(0);
+      state = "success";
+      await send(76);
+      await runDurableObjectAlarm(brain);
+      await sql("UPDATE ci_rounds SET quiet_since=0");
+      await sql("UPDATE ci_reads SET due=0");
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect(textsTo(chat)).toHaveLength(1);
+      expect([...world.patched.values()].join("")).toContain("已核实");
+      world.external.add(chat);
+      const last = [...world.patched.values()];
+      state = "failure";
+      await send(77);
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect((await sql("SELECT state FROM ci_rounds"))[0]).toMatchObject({ state: "failed" });
+      expect([...world.patched.values()]).toEqual(last);
+    } finally {
+      delete (env as any).GITHUB_CI_FOLLOWUP;
+    }
+  });
 });
 
 describe("what GitHub says was opened, taken apart from the repository's own conversation", () => {

@@ -13,7 +13,10 @@ import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
 import type { Env } from "../env";
 import { ciSignal, ciPull, CI_EVENTS, CI_PR_ACTIONS } from "./github-ci-events";
-import { ciRollout } from "./github-ci-config";
+import { CI_STATE,ciCallback,ciConfirm,ciVisitPage } from "./github-ci-visit";
+import { ciComment } from "./github-ci-approval";
+import { githubCiFollow } from "./github-ci-chat";
+import { ciRollout, ciSites } from "./github-ci-config";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
@@ -30,11 +33,12 @@ const reviewsByItself = (env: Env) => env.GITHUB_AUTO_REVIEW === "on";
 
 export const githubConnector: Connector = {
   name: "github",
+  scheduled: async env => {for (const site of ciSites(env)) await env.BRAIN.getByName(scopeName({tenant:site.tenant,kind:"repo",id:site.repo})).ciEnabled(site.id);},
   // Word of a pull request that was taken in while they were looked at by themselves, and still waits.
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo],
+  tools: [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo, githubCiFollow],
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);
@@ -51,7 +55,7 @@ export const githubConnector: Connector = {
     // (Watching a repository is the chat's, not one person's authorisation: offered in a group of a chat app of the tenant's, whatever else is.)
     const appId = (event.data?.origin as { app_id?: unknown } | undefined)?.app_id;
     const group = event.data?.group === true && typeof appId === "string" && (await registry(env).feishuApp(appId)) !== null;
-    return [...offered, ...(offered.length > 0 && group ? [githubUnlinkChat.name] : []), ...(group ? [githubWatchRepo.name] : [])];
+    return [...offered, ...(env.GITHUB_CI_FOLLOWUP && (group || offered.length) ? [githubCiFollow.name] : []), ...(offered.length > 0 && group ? [githubUnlinkChat.name] : []), ...(group ? [githubWatchRepo.name] : [])];
   },
   invitation: (env, interaction) => (interaction.startsWith("github.link.") ? linkCard(env, interaction.slice("github.link.".length)) : grantInvitation(env, interaction)),
   // (The one card of this connector's with choices on it: the confirmation of an issue whose repository the person had not written out whole.)
@@ -65,6 +69,10 @@ export const githubConnector: Connector = {
     // Back from GitHub after the App was installed or given a repository: at the address set for that, or (where the
     // App asks for a person's authorisation as it is installed) at the callback, with no state of ours.
     if (request.method === "GET" && ((path[0] === "setup" && path.length === 1) || (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && !new URL(request.url).searchParams.has("state") && new URL(request.url).searchParams.has("installation_id")))) return linkResumed(request, env);
+    if(path[0]==="ci" && path[1]==="confirm" && path.length===2 && request.method==="POST") return ciConfirm(request,env);
+    if(path[0]==="ci" && path.length===2 && request.method==="GET") return ciVisitPage(env,path[1],false);
+    if(path[0]==="ci" && path[2]==="login" && path.length===3 && request.method==="POST") return ciVisitPage(env,path[1],true);
+    if(path[0]==="oauth" && path[1]==="callback" && path.length===2 && request.method==="GET" && CI_STATE.test(new URL(request.url).searchParams.get("state")??"")) return ciCallback(request,env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET" && LINK_STATE.test(new URL(request.url).searchParams.get("state") ?? "")) return linkCallback(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET") return grantCallback(request, env);
     if (path[0] === "link" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return linkConfirm(request, env);
@@ -480,6 +488,10 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       if (!signal) return json({ignored:"not a supported CI revision"},202);
       return json({...(await brain.ciEvent(signal)),scope,kind:"github.ci_signal"},202);
     }
+    if (type==="issue_comment" && payload.issue?.pull_request && ["created","edited","deleted"].includes(payload.action)) {
+      const comment=ciComment(payload.comment);
+      if (comment && Number.isSafeInteger(payload.issue.number)) await brain.ciPushComment(payload.repository.id,payload.issue.number,payload.action,comment,payload.sender?.id===comment.account && payload.sender?.type==="User");
+    }
     if (type === "pull_request" && CI_PR_ACTIONS.has(payload.action)) {
       const pull = ciPull(payload.pull_request,payload.repository.id);
       await brain.ciPullChanged(payload.repository.id,payload.pull_request?.number,pull?.head ?? null,payload.action === "ready_for_review");
@@ -684,6 +696,25 @@ export async function verifySignature(secret: string, body: string, header: stri
   let diff = 0;
   for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ Number.parseInt(given.slice(i * 2, i * 2 + 2), 16);
   return diff === 0;
+}
+
+/** A verified round speaks on its original PR using only its single-repository installation. */
+export async function deliverCiNotice(env:Env,tenant:string,repo:string,n:{id:number;epoch:string;number:number;head:string;version:number;state:string;created:number},current:()=>boolean) {
+  const token=await githubTokenFor(env,tenant,repo,"review",undefined,n.id);
+  if(!token?.installation)return false;
+  const headers={authorization:"Bearer "+token.token,accept:"application/vnd.github+json","content-type":"application/json","user-agent":"always-on-agent"};
+  const base="https://api.github.com/repos/"+repo;
+  const comments=base+"/issues/"+n.number+"/comments";
+  const marker="<!-- always-on-agent:ci-notice:"+[n.id,n.epoch,n.number,n.head,n.version].join(":")+" -->";
+  if(await earlierComment(headers,comments,marker,n.created-60_000,self(env)))return true;
+  const result=await githubFetch(base+"/pulls/"+n.number,{headers,redirect:"error",signal:AbortSignal.timeout(10_000)},{entry:"event",credential:"installation"});
+  if(result.status===404 || result.status===410)return true;
+  if(result.status!==200)return false;
+  const pr=ciPull(await result.json(),n.id);
+  if(pr?.number!==n.number || pr.head!==n.head || !current())return true;
+  const words=n.state==="failed"?"CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。":"已核实原失败项及预期检查全部通过。";
+  const sent=await githubFetch(comments,{method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(10_000),body:JSON.stringify({body:words+"\n\nCommit: `"+n.head+"`\n\n"+marker})},{entry:"event",credential:"installation"});
+  return sent.status===201;
 }
 
 /**

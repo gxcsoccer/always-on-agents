@@ -40,6 +40,7 @@ export interface CiEvidence {
   complete: boolean;
   statuses: Record<string, number>;
   attempts: Record<string, number>;
+  failures: Set<string>;
 }
 const known = new Set(["success", "neutral", "skipped"]);
 const checkState = (x: Item) =>
@@ -73,10 +74,17 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
     complete: checks.whole && statuses.whole && runs.whole,
     statuses: Object.create(null),
     attempts: Object.create(null),
+    failures: new Set(),
   };
   const latest = new Map<number, Item>();
   for (const r of runs.items) {
-    if (commitSha(r.head_sha) !== head || r.repository?.id !== repoId || !positiveId(r.run_attempt) || typeof r.path !== "string" || !r.path) {
+    if (
+      commitSha(r.head_sha) !== head ||
+      r.repository?.id !== repoId ||
+      !positiveId(r.run_attempt) ||
+      typeof r.path !== "string" ||
+      !r.path
+    ) {
       out.complete = false;
       continue;
     }
@@ -84,6 +92,7 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
   }
   for (const r of latest.values()) {
     out.attempts[r.id] = r.run_attempt;
+    if (ciFailure(checkState(r))) out.failures.add("workflow_run:" + r.id);
     out.checks.push({ key: key("workflow", r.path, r.id), name: r.path, state: checkState(r), instance: key(r.id, r.run_attempt) });
   }
   // GitHub orders statuses newest first. Keep the first record for each context, including pending.
@@ -94,6 +103,7 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
     }
     if (Object.hasOwn(out.statuses, s.context)) continue;
     out.statuses[s.context] = s.id;
+    if (ciFailure(s.state)) out.failures.add("status:" + s.id);
     out.checks.push({ key: key("status", s.context), name: s.context, state: s.state, instance: String(s.id) });
   }
 
@@ -131,6 +141,10 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
         if (!list.items.some((j) => j.id === Number(ids.job))) continue;
       }
       identity = key("job", run.path, c.name);
+    }
+    if (ciFailure(checkState(c))) {
+      out.failures.add("check_run:" + c.id);
+      if (positiveId(c.check_suite?.id)) out.failures.add("check_suite:" + c.check_suite.id);
     }
     out.checks.push({ key: identity, name: c.name, state: checkState(c), instance: String(c.id) });
   }

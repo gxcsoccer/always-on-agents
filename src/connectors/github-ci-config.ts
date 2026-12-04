@@ -16,9 +16,36 @@ export function ciRollout(env: Env, tenant: string, repo: string, repoId: number
     if (typeof r.epoch !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(r.epoch)) return;
     if (![undefined, "on", "forbid"].includes(r.org) || ![undefined, "on", "off", "forbid"].includes(r.mode)) return;
     const allowed = r.org !== "forbid" && r.mode !== "forbid";
-    return { epoch: r.epoch as string, automatic: allowed && (r.mode ?? r.org) === "on", handover: allowed };
+    return {
+      epoch: r.epoch as string,
+      automatic: allowed && (r.mode ?? r.org) === "on",
+      handover: allowed,
+      fix: allowed && r.fix === true,
+      push: allowed && r.fix === true && r.push === true,
+    };
   } catch {
     return;
+  }
+}
+
+export function ciSites(env: Env): { tenant: string; repo: string; id: number }[] {
+  try {
+    const entries: unknown = JSON.parse(env.GITHUB_CI_FOLLOWUP || "[]");
+    return Array.isArray(entries)
+      ? entries
+          .filter(
+            (x) =>
+              x &&
+              typeof x.tenant === "string" &&
+              /^[a-z0-9][a-z0-9-]{0,39}$/.test(x.tenant) &&
+              typeof x.repo === "string" &&
+              /^[\w.-]+\/[\w.-]+$/.test(x.repo) &&
+              ciRollout(env, x.tenant, x.repo, x.id),
+          )
+          .map((x) => ({ tenant: x.tenant, repo: x.repo.toLowerCase(), id: x.id }))
+      : [];
+  } catch {
+    return [];
   }
 }
 
@@ -31,7 +58,7 @@ export type CiRules = {
   instructions: string;
   invalid?: string;
 };
-const defaults = (): CiRules => ({ auto: true, wait_for: [], ignore: [], protected_paths: [], max_rounds: 3, instructions: "" });
+const defaults = (): CiRules => ({ auto: true, wait_for: [], ignore: [], protected_paths: [], max_rounds: 5, instructions: "" });
 
 export function parseCiRules(text: string, blob: string): CiRules {
   const rules = defaults();
@@ -51,7 +78,8 @@ export function parseCiRules(text: string, blob: string): CiRules {
       else if (field === "max_rounds" && typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)
         rules.max_rounds = Math.min(raw, rules.max_rounds);
       else if (field === "wait_for" || field === "ignore" || field === "protected_paths") {
-        if (!Array.isArray(raw) || raw.length > 100 || !raw.every((x) => typeof x === "string" && x.length && x.length <= 256)) return invalid();
+        if (!Array.isArray(raw) || raw.length > 100 || !raw.every((x) => typeof x === "string" && x.length && x.length <= 256))
+          return invalid();
         rules[field] = [...new Set<string>(raw)];
       } else return invalid();
     }
