@@ -4,7 +4,7 @@
  */
 import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toolTableProblems } from "./strict-tool-schemas";
 import { pullMentions } from "../src/connectors/github-review-targets";
@@ -804,7 +804,22 @@ async function authorised(person: ReturnType<typeof someone>, repo = PUBLIC) {
   return alone;
 }
 
+// An attempt limit in rest() cannot help when the alarm RPC itself stays pending.
+async function fixtureStep<T>(phase: string, action: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("GitHub fixture timed out after 3s while " + phase)), 3000);
+  });
+  try {
+    return await Promise.race([timeout, action()]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 beforeEach(async () => {
+  // Replace the Workers storage and its alarms together with the fake services for each case.
+  await fixtureStep("resetting Durable Objects for the next case", reset);
   installFakeModel();
   installWorld();
   await registry().createTenant(TENANT, TENANT);
@@ -12704,13 +12719,9 @@ describe("a Feishu request to review a frozen PR", () => {
   const head = "2".repeat(40);
   useGithubInstallation(installation);
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
-  // Each case installs a new GitHub/Feishu world. Its registry, jobs and scheduled alarms must
-  // have the same lifetime, including when an earlier case stopped partway through a review.
-  beforeAll(() => reviewStep("clearing earlier Durable Objects", reset));
-  afterEach(async () => {
+  afterEach(() => {
     delete (env as any).GITHUB_FEISHU_PR_REVIEWS;
     delete (env as any).GITHUB_BOT_HANDLE;
-    await reviewStep("clearing the review's Durable Objects", reset);
   });
 
   async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
@@ -13116,25 +13127,12 @@ describe("a Feishu request to review a frozen PR", () => {
     } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
   });
 
-  // An attempt limit in rest() cannot help when the alarm RPC itself stays pending.
-  async function reviewStep<T>(phase: string, action: () => Promise<T>): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Guided PR review timed out after 3s while " + phase)), 3000);
-    });
-    try {
-      return await Promise.race([timeout, action()]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   it.each(["post", "notify", "head moved", "expired", "lost response"])("guided review completes locally and resumes the frozen request: %s", async variant => {
     (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
     try {
       const instruction = (variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7";
-      const s = await reviewStep("starting the review", () => scenario(PRIVATE, { readOnlyInstallation: true, instruction }));
-      await reviewStep("delivering the local review", () => s.finish());
+      const s = await fixtureStep("starting the review", () => scenario(PRIVATE, { readOnlyInstallation: true, instruction }));
+      await fixtureStep("delivering the local review", () => s.finish());
       expect(s.writes).toHaveLength(0);
       expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
       s.flags.readOnly = false;
@@ -13148,8 +13146,8 @@ describe("a Feishu request to review a frozen PR", () => {
         if (first) expect(due).toEqual([{ task_id: s.task }]);
         await rest(s.group.stub);
       }
-      await reviewStep("resuming the original request", () => advance(true));
-      await reviewStep("checking for duplicate delivery", () => advance(false));
+      await fixtureStep("resuming the original request", () => advance(true));
+      await fixtureStep("checking for duplicate delivery", () => advance(false));
       const posted = variant === "post" || variant === "lost response";
       expect(s.writes).toHaveLength(posted ? 1 : 0);
       expect(s.group.heard().filter(m => m.includes(posted ? "条行内意见" : variant === "expired" ? "等待已到期" : variant === "notify" ? "现在可以" : "PR 已变化"))).toHaveLength(1);
