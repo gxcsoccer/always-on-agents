@@ -348,6 +348,7 @@ export type Place =
   | { kind: "dm" }
   | { kind: "internal_group"; linked: string[] }
   | { kind: "external_group" }
+  | { kind: "public_only" } // No verified audience identity for this public read.
   | { kind: "repo_conversation"; repo: string }
   /** `chosen`: the credential chosen when it was set, where a record of that exists; none, where it does not. */
   | { kind: "unattended"; chosen?: CredentialKind };
@@ -400,6 +401,8 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
   }
   const discovery = op.kind === "search" || op.kind === "discover";
   switch (place.kind) {
+    case "public_only":
+      return op.tier === "read" && facts.visibility === "public" ? { use: "anonymous" } : { refuse: "only verified public reads are available" };
     case "external_group":
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return { refuse: "nothing private and no writes in a chat with people from outside" };

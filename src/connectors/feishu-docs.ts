@@ -264,7 +264,6 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // their own messages names what it is about exactly; a reply to one of the agent's answers can
   // only be about what that answer was written from. Text the agent has read or written cannot
   // widen any of this, and neither can a word that merely looks like a document's id.
-  const documents = documentsOf;
   const matches = (each: DocumentRef) => each.kind === target.kind && each.token === target.token;
   // What this request itself links. What the message it replies to links is not that: it is
   // what the reply points at, and is judged as such below.

@@ -12858,6 +12858,36 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes.map(w => [w.path, w.body.event])).toEqual([[`/repos/${PRIVATE}/pulls/65/reviews`, "COMMENT"]]);
   });
 
+  it.each([
+    ["unbound with a grant", false, false, true, "personal"],
+    ["unbound without a grant", false, false, false, "anonymous"],
+    ["bound group", true, false, true, "installation"],
+    ["installed in DM", false, true, true, "installation"],
+  ] as const)("reads the same public PR with the same identity for the tool and review: %s", async (_place, linked, dm, personal, expected) => {
+    const repo = "acme/public-pull";
+    const path = "/repos/" + repo + "/pulls/7";
+    world.repos.set(repo, { id: 177, full_name: repo, installation, private: false, members: [] });
+    const s = await scenario(repo, { linked, dm, personal });
+    const requests = () => s.reads.filter(r => r.path === path).map(({ token }) => {
+      if (!token) return "anonymous";
+      if (token === "Bearer ghs_" + installation) return "installation";
+      return world.tokens.get(token.replace(/^Bearer /, ""))?.account === s.ann.account ? "personal" : "unexpected";
+    });
+    expect(requests()).toEqual([expected]);
+    expect(s.task).toBeTruthy();
+    const binding = JSON.parse((await rowsOf(s.group.stub, "SELECT value FROM meta WHERE key=?", "pr_review:" + s.task))[0]!.value);
+    expect(binding.visibility.installationRead).toBe(expected === "installation");
+    expect(binding.visibility.personal?.account).toBe(expected === "personal" ? s.ann.account : undefined);
+    s.reads.length = 0;
+    const ctx = { env, scope: dm ? { tenant: TENANT, kind: "user", id: s.ann.openId } : { tenant: TENANT, kind: "chat", id: s.chat },
+      origin: { app_id: CHAT_APP, tenant_key: ORG }, person: s.ann.openId, said: [{ text: repo, data: {} }],
+      callId: "read-public-pull", recent: [], identified: vi.fn(), outcome: vi.fn(), unsteered: vi.fn(async () => true) };
+    expect(await githubApi.run(ctx as any, { method: "GET", repo, path })).toMatchObject({ by: expected === "personal" ? "person" : expected });
+    expect(requests()).toEqual([expected]);
+    await s.finish();
+    expect(s.writes.map(w => w.body.event)).toEqual(["COMMENT"]);
+  });
+
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
     const repo = "gxcsoccer/always-on-agents";
     world.repos.set(repo, { id: 27501, full_name: repo, installation, private: false, members: [] });
@@ -13003,6 +13033,23 @@ describe("a Feishu request to review a frozen PR", () => {
     await yes.finish();
     expect(yes.reads.some((r) => r.path.endsWith("/pulls/7") && r.token?.includes("ghu_"))).toBe(true);
     expect(yes.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it("retries the same report when the Brain was unreachable before the claim", async () => {
+    const s = await scenario();
+    await runInDurableObject(s.group.stub, (brain: any) => {
+      vi.spyOn(Object.getPrototypeOf(brain), "aboutToSend").mockRejectedValueOnce(new Error("temporarily unreachable"));
+    });
+    try {
+      await expect(s.finish()).rejects.toThrow("Retry this report");
+    } finally {
+      await runInDurableObject(s.group.stub, (brain: any) => { vi.mocked(Object.getPrototypeOf(brain).aboutToSend).mockRestore(); });
+    }
+    expect(s.writes).toHaveLength(0);
+    expect(await rowsOf(s.group.stub, "SELECT 1 FROM task_events WHERE task_id=? AND seq=1", s.task)).toEqual([]);
+    expect((await s.finish()).join(" ")).toContain("2 条行内意见");
+    await s.finish();
+    expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
   });
 
   it("reconciles a lost GitHub response using only reads; another result cannot cause another POST", async () => {

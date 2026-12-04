@@ -1184,7 +1184,6 @@ export class Registry extends DurableObject<Env> {
   }
 
   async settleChatLink(visit: string, confirm: string, browser: string, seen: { repo_id: number; installation?: string; claim?: true; login: string }, now = Date.now()): Promise<{ outcome: "linked" | "already" | "full" | "unlinked" | "changed"; invitation: ChatLinkInvitation; version?: string; claimed?: true } | null> {
-    const sql = this.ctx.storage.sql;
     const settled = this.ctx.storage.transactionSync(() => {
       const held = this.#held(visit, confirm, browser, now);
       if (!held) return null;
