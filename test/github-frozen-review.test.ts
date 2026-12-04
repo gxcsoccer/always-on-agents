@@ -222,6 +222,24 @@ describe("a Feishu request to review a frozen PR", () => {
       for (const spy of spies) spy.mockRestore();
     }
   });
+  function resultModel(answer: unknown, during?: () => void | Promise<void>) {
+    const previous = globalThis.fetch;
+    const inputs: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(input instanceof Request ? input.url : String(input)).host === "model.test") {
+        const request = JSON.parse(String(init?.body));
+        if (request.text?.format?.name === "review_result") {
+          expect(request.store).toBe(false);
+          expect(request.tools).toBeUndefined();
+          inputs.push(request.input[0].content);
+          await during?.();
+          return Response.json({ status: "completed", output: [say(JSON.stringify(answer))] });
+        }
+      }
+      return previous(input, init);
+    });
+    return inputs;
+  }
 
   describe.each(["DM", "group"] as const)("live Responses tool table in a Feishu %s", place => {
     it.each([
@@ -423,6 +441,127 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes).toHaveLength(1);
   });
 
+  it.each(["linked", "personal"] as const)("returns a body finding from the verified private review with zero inlines: %s", async identity => {
+    const s = await scenario(PRIVATE, { authored: "开始审阅。", linked: identity === "linked", personal: identity === "personal" });
+    const quote = "重试可能重复提交，尚未复现。";
+    const inputs = resultModel({ findings: [0] }, () => { s.flags.head = "4".repeat(40); });
+    const report = { head, base: "1".repeat(40), text: JSON.stringify({ commit: head, summary: quote, comments: [] }) };
+    await s.finish(true, s.task, report);
+    await s.finish(true, s.task, report);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toContain(quote);
+    expect(s.group.heard()).toEqual(["开始审阅。", expect.stringContaining(quote)]);
+    const text = s.group.heard()[1]!;
+    expect(text).toContain("0 条行内意见");
+    expect(text).toContain("只覆盖该提交");
+    expect(text).toContain(head.slice(0, 12));
+    expect(text).toContain("https://github.com/" + PRIVATE + "/pull/7#pullrequestreview-600");
+    expect(s.writes).toHaveLength(1);
+    expect(JSON.stringify(await rowsOf(s.group.stub, "SELECT text,error FROM outbox"))).not.toContain(quote);
+  });
+
+  it.each(["verbatim", "table", "preference"] as const)("respects the original request before the local preference: %s", async mode => {
+    const words = mode === "verbatim" ? "，原样发我" : mode === "table" ? "，按影响、建议列表格" : "";
+    const s = await scenario(PRIVATE, { instruction: "请审阅 https://github.com/" + PRIVATE + "/pull/7" + words });
+    await rowsOf(s.group.stub, "INSERT OR REPLACE INTO memory VALUES ('instructions.md',?,?)",
+      mode === "preference" ? "本群审阅结果按影响、建议列表格" : mode === "verbatim" ? "本群审阅结果用表格" : "本群审阅结果用原文", Date.now());
+    const quote = mode === "verbatim" ? "  尚未复现。\r\n\n  两处空格。  " : "影响：可能重复发送\n建议：先验证重试";
+    const inputs = resultModel({ findings: [0] });
+    await s.finish(true, s.task, { head, base: "1".repeat(40), text: JSON.stringify({ commit: head, summary: quote, comments: [] }) });
+    expect(s.group.heard()[0]?.split("\n\n已审阅")[0]).toBe(quote);
+    expect(inputs).toHaveLength(mode === "verbatim" ? 0 : 1);
+  });
+
+  it.each(["forged", "silent", "timeout", "invalid ref", "interrupted"] as const)("uses the same fixed slot for a %s draft", async mode => {
+    const s = await scenario(PRIVATE, { authored: "开始。" });
+    if (mode === "interrupted") await rowsOf(s.group.stub, "INSERT INTO meta(key,value) SELECT 'pr_review_result:'||run_id,'null' FROM outbox WHERE idem GLOB 'pr_review_batch:*'");
+    const inputs = resultModel(mode === "forged" ? { findings: [0], link: "https://forged.invalid", count: 37 } : mode === "invalid ref" ? { findings: [99] } : {},
+      mode === "timeout" ? () => { throw new DOMException("timeout", "TimeoutError"); } : undefined);
+    await s.finish();
+    expect(inputs.length).toBe(mode === "interrupted" ? 0 : 1);
+    expect(s.group.heard()).toEqual(["开始。", expect.stringContaining("#pullrequestreview-600")]);
+    expect(s.group.heard()[1]).not.toMatch(/Review of the diff|forged.invalid|37 条/);
+  });
+
+  it.each(["external", "left", "unknown", "revoked", "restricted", "during read", "after draft"] as const)("withholds protected findings on %s", async mode => {
+    const s = await scenario(PRIVATE, { restricted: mode === "restricted", authored: "开始。" });
+    const canary = "HIDDEN_REVIEW_7129";
+    const report = { head, base: "1".repeat(40), text: JSON.stringify({ commit: head, summary: canary, comments: [] }) };
+    const inputs = resultModel({ findings: [0] }, mode === "after draft" ? () => { world.external.add(s.chat); } : undefined);
+    // Keep the already-published result behind the start acknowledgement until its audience changes.
+    if (mode !== "restricted" && mode !== "after draft") {
+      await rowsOf(s.group.stub, "UPDATE outbox SET status='pending',next_at=? WHERE authored=1", Date.now()+60000);
+      await s.finish(true, s.task, report);
+      if (mode === "external") world.external.add(s.chat);
+      if (mode === "left") world.gone.add(s.chat + ":" + s.ann.openId);
+      if (mode === "unknown") world.chatsDown = true;
+      if (mode === "revoked") await registry().unlinkChatRepo(TENANT, s.chat, PRIVATE);
+      if (mode === "during read") {
+        const previous = globalThis.fetch;
+        vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (new URL(input instanceof Request ? input.url : String(input)).pathname.endsWith("/reviews/600/comments")) world.external.add(s.chat);
+          return previous(input, init);
+        });
+      }
+      await rowsOf(s.group.stub, "UPDATE outbox SET status='sent' WHERE authored=1");
+      await rest(s.group.stub);
+    } else await s.finish(true, s.task, report);
+    expect(inputs).toHaveLength(mode === "after draft" ? 1 : 0);
+    expect(s.group.heard()[1]).toEqual(mode === "restricted" ? expect.stringContaining("本次未发表") : "已处理");
+    for (const sql of ["SELECT text FROM inbox", "SELECT text,error FROM outbox", "SELECT * FROM task_events", "SELECT * FROM said", "SELECT * FROM items", "SELECT * FROM meta"])
+      expect(JSON.stringify(await rowsOf(s.group.stub, sql))).not.toContain(canary);
+  });
+
+  it("composes one answer using only independently visible batch items", async () => {
+    const s = await scenario(PRIVATE, { authored: "开始。", instruction: "请审阅 " + PRIVATE + "#7 和 #8", selections: [7,8] });
+    const tasks = await rowsOf(s.group.stub, "SELECT json_extract(value,'$.target.number') AS number,substr(key,11) AS task FROM meta WHERE key GLOB 'pr_review:*'");
+    expect(tasks).toHaveLength(2);
+    const inputs = resultModel({ findings: [0] });
+    await rowsOf(s.group.stub, "UPDATE outbox SET status='pending',next_at=? WHERE authored=1", Date.now()+60000);
+    for (const t of tasks) await s.finish(true, t.task, { head, base: "1".repeat(40), text: JSON.stringify({
+      commit: head, summary: t.number === 7 ? "可见发现。" : "HIDDEN_BATCH_71", comments: [],
+    }) });
+    const previous = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      new URL(input instanceof Request ? input.url : String(input)).pathname.endsWith("/pulls/8")
+        ? Promise.resolve(Response.json({}, { status: 404 })) : previous(input, init));
+    await rowsOf(s.group.stub, "UPDATE outbox SET status='sent' WHERE authored=1");
+    await rest(s.group.stub);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).not.toContain("HIDDEN_BATCH");
+    expect(s.group.heard()).toEqual(["开始。", expect.stringContaining("可见发现。")]);
+    expect(s.group.heard()[1]).not.toMatch(/HIDDEN_BATCH|#8\b|已处理|pull\/8/);
+    expect(s.writes).toHaveLength(2);
+  });
+
+  it.each(["accepted", "rejected"] as const)("rechecks disclosure after an %s send without replaying protected text", async delivery => {
+    const s = await scenario(PRIVATE, { authored: "开始。" });
+    const inputs = resultModel({ findings: [0] });
+    const previous = globalThis.fetch;
+    let interrupted = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = String(init?.body ?? "");
+      if (!interrupted && request.includes("#pullrequestreview-600") && init?.method === "POST") {
+        interrupted = true;
+        if (delivery === "rejected") return Response.json({ code: 99991400, msg: "busy" }, { status: 429 });
+        await previous(input, init);
+        throw new Error("connection closed after acceptance");
+      }
+      return previous(input, init);
+    });
+    await s.finish();
+    expect(interrupted).toBe(true);
+    expect(await rowsOf(s.group.stub, "SELECT text,status,uncertain FROM outbox WHERE idem GLOB 'pr_review_batch:*'")).toEqual([
+      { text: "", status: "pending", uncertain: Number(delivery === "accepted") },
+    ]);
+    world.external.add(s.chat);
+    await rowsOf(s.group.stub, "UPDATE outbox SET next_at=0 WHERE idem GLOB 'pr_review_batch:*'");
+    await rest(s.group.stub);
+    expect(inputs).toHaveLength(1);
+    expect(s.group.heard()).toEqual(["开始。", delivery === "accepted" ? expect.stringContaining("Review of the diff.") : "已处理"]);
+    expect((await rowsOf(s.group.stub, "SELECT status FROM outbox WHERE idem GLOB 'pr_review_batch:*'"))[0].status).toBe(delivery === "accepted" ? "unverified" : "sent");
+  });
+
   it("keeps the result behind an acknowledgement awaiting delivery", async () => {
     const ack = "开始审阅，完成后回这里。";
     const s = await scenario(PRIVATE, { authored: ack, beforeRequest: async () => { world.messagesHeld = true; } });
@@ -553,11 +692,15 @@ describe("a Feishu request to review a frozen PR", () => {
     const report = { head, base, text: JSON.stringify({ commit: head, summary: "Review of the Rystic fixture diff.", comments,
       ...(fixture.merged ? { complete: false, coverage_reason: "A generated hunk was unreadable." } : { complete: true }),
     }) };
+    const resultInputs = resultModel({ findings: [0] });
     await s.finish(true, s.task, report);
     await s.finish(true, s.task, report);
+    expect(resultInputs).toHaveLength(1);
     const receipts = s.group.heard().filter(text => text.includes(`已审阅 ${repo}#${number}`));
     expect(receipts, outcome()).toHaveLength(1);
     expect(s.group.heard(), outcome()).toEqual([ack, receipts[0]]);
+    expect(receipts[0]).toContain("Review of the Rystic fixture diff.");
+    expect(receipts[0]).toContain("https://github.com/" + repo + "/pull/" + number + "#pullrequestreview-");
     if (fixture.merged) {
       expect(receipts[0]).toContain("已合并");
       expect(receipts[0]).toContain("部分覆盖");
@@ -687,7 +830,8 @@ describe("a Feishu request to review a frozen PR", () => {
       const s = await fixtureStep("starting the review", () => scenario(PRIVATE, { readOnlyInstallation: true, instruction }));
       await fixtureStep("delivering the local review", () => s.finish());
       expect(s.writes).toHaveLength(0);
-      expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
+      expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(false);
+      expect(await rowsOf(s.group.stub, "SELECT status FROM outbox WHERE idem GLOB 'pr_review_batch:*'")).toEqual([{ status: "draft" }]);
       s.flags.readOnly = false;
       if (variant === "head moved") s.flags.head = "3".repeat(40);
       if (variant === "lost response") s.flags.loseResponse = true;

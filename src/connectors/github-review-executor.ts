@@ -146,6 +146,19 @@ export async function resumeReview(env: Env, storage: DurableObjectStorage, b: R
   return publishReview(env, storage, b, task, original.findings, claim, true);
 }
 
+/** Reads only the immutable report that produced this verified publication. A changed or deleted
+ * review/comment cannot supply a new quotation under the old receipt. Never return sandbox attachments. */
+export async function publishedFindings(env: Env, storage: DurableObjectStorage, binding: ReviewBinding, task: string, receipt: ReviewReceipt) {
+  if (await reviewStanding(env, binding) === "hidden") return;
+  const op = await storage.get<RecordOfReview>("review:" + task);
+  if (!op?.post || !op.receipt || JSON.stringify(op.binding) !== JSON.stringify(binding) ||
+      JSON.stringify(op.receipt) !== JSON.stringify(receipt) || op.post.commit_id !== binding.target.head.sha) return;
+  const api = await apiFor(env, binding, false);
+  const now = api && await verifyReview(api, binding.target, op.post, op.login, receipt.review);
+  if (!now || JSON.stringify(now.inline) !== JSON.stringify(receipt.inline) || await reviewStanding(env, binding) === "hidden") return;
+  return op.findings;
+}
+
 /** Recovery uses the record actually claimed and can run with new publications disabled. */
 export async function reconcileAppReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string): Promise<PublishedReview> {
   const key = "review:" + task;

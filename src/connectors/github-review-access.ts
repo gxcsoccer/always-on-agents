@@ -160,6 +160,6 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
 
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {
   const read = await readPull(env, parseScope(b.brain), b, b.target.repo, b.target.number, { pinned: b.target.repoId, frozen: b.visibility });
-  if (!read || typeof read === "string" || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
+  if (!read || typeof read === "string" || !read.target || read.target.pullId !== b.target.pullId || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
   return sameTarget(b.target, read.target) ? "same" : "moved";
 }

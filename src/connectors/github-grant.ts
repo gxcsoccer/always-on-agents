@@ -14,9 +14,9 @@ import { recheckAndClaim } from "./github-prewrite";
  * docs/design/github-as-the-person.zh-CN.md.
  */
 import { isCommitId } from "../git-object-id";
-import { publishReview, reconcileAppReview, removeReviewComment, resumeReview, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
+import { publishedFindings, publishReview, reconcileAppReview, removeReviewComment, resumeReview, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
 import type { ReviewBinding } from "./github-review-access";
-import type { Findings } from "./github-pr-review";
+import type { Findings, ReviewReceipt } from "./github-pr-review";
 import { githubFetch, type CallMeta } from "./github-call";
 import { DurableObject } from "cloudflare:workers";
 
@@ -2250,6 +2250,10 @@ export class GithubGrant extends DurableObject<Env> {
   async resumeAppReview(binding: ReviewBinding, task: string) {
     if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
     return resumeReview(this.env, this.ctx.storage, binding, task, this.#claimReview);
+  }
+
+  async readPublishedReview(binding: ReviewBinding, task: string, receipt: ReviewReceipt) {
+    if (this.ctx.id.name === reviewExecutorName(binding)) return publishedFindings(this.env, this.ctx.storage, binding, task, receipt);
   }
 
   async checkAppReview(binding: ReviewBinding, task: string) {

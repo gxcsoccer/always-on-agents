@@ -14,7 +14,8 @@ import { type Continuation, type Requests, toldOf } from "./requests";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, Row, Wakes } from "./store";
 import { isWatchWords } from "./watch";
-import { releaseReviewReceipts } from "./pr-review";
+import { releaseReviewReceipts, reviewItems } from "./pr-review";
+import { hex } from "../connectors/feishu-api";
 
 const OUTBOX_RETRY_DELAYS_MS = [2_000, 10_000, 60_000, 300_000, 900_000];
 /**
@@ -124,7 +125,7 @@ export interface OutboxHost {
    * shown (still open, the setter still there, the chat the organisation's own); "plain" where only the
    * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
    */
-  reviewReceipt(task: string): Promise<string>;
+  reviewReceipt(task: string): Promise<string | null>;
   confirmGate(idem: string): Promise<{ text: string } | "plain" | "void">;
   /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
   noticeRedacted(idem: string): void;
@@ -153,6 +154,7 @@ class GithubDeliveryChanged extends Error {}
 export class Outbox implements Wakes {
   readonly #s: BrainStore;
   readonly #b: OutboxHost;
+  readonly #reviewDeliveries = new Map<number, Promise<boolean>>();
   readonly #githubDeliveries = new Map<number, Promise<boolean>>();
 
   constructor(store: BrainStore, host: OutboxHost) {
@@ -372,9 +374,9 @@ export class Outbox implements Wakes {
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
         // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
         // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
-        if (/^pr_review_(receipt|resumed|batch):/.test(String(row.idem))) {
-          const task = String(row.idem).startsWith("pr_review_batch:") ? String(row.idem) : String(row.idem).slice(String(row.idem).indexOf(":")+1);
-          const text = await this.#b.reviewReceipt(task).catch(() => "已处理");
+        if (/^pr_review_(receipt|resumed):/.test(String(row.idem))) {
+          const task = String(row.idem).slice(String(row.idem).indexOf(":") + 1);
+          const text = (await this.#b.reviewReceipt(task).catch(() => null)) ?? "已处理";
           this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
           row.text = text;
         }
@@ -459,6 +461,13 @@ export class Outbox implements Wakes {
   /** One attempt to deliver a row. Returns whether it was delivered. */
   async #attempt(row: Row, status: "pending" | "reconciling"): Promise<boolean> {
     const target = JSON.parse(row.target) as Target;
+    if (target.connector === "feishu" && String(row.idem).startsWith("pr_review_batch:")) {
+      const existing = this.#reviewDeliveries.get(row.id);
+      if (existing) return existing;
+      const attempt = this.#sendReviewResult(row, target).finally(() => this.#reviewDeliveries.delete(row.id));
+      this.#reviewDeliveries.set(row.id, attempt);
+      return attempt;
+    }
     if (target.connector !== "github") return this.#deliver(row, status, target);
     // Concurrent flushes share the lookup, send and receipt for this row. After eviction the marker settles the outcome.
     const existing = this.#githubDeliveries.get(row.id);
@@ -466,6 +475,30 @@ export class Outbox implements Wakes {
     const attempt = this.#deliver(row, status, target).finally(() => this.#githubDeliveries.delete(row.id));
     this.#githubDeliveries.set(row.id, attempt);
     return attempt;
+  }
+
+  async #sendReviewResult(row: Row, target: Target): Promise<boolean> {
+    // Persist only the fingerprint of the actual wire text. A retry must still have authority
+    // for the identical payload if Feishu may have received the previous attempt.
+    const text = await this.#b.reviewReceipt(row.idem).catch(() => "已处理");
+    const key = "pr_review_wire:" + String(row.run_id);
+    const digest = text === null ? null : await hex(text);
+    const prior = this.#s.meta(key);
+    const gate = await this.#b.requests.gate(row);
+    if (gate !== "send" && gate !== "void") {
+      this.#s.sql.exec("UPDATE outbox SET next_at=? WHERE id=? AND status='pending'", Date.now() + HELD_LONG_MS, row.id);
+      return false;
+    }
+    if (gate === "void" || text === null || (row.uncertain && (prior ? digest !== prior : text !== row.text))) {
+      this.#s.sql.exec("UPDATE outbox SET status=?,text='',error=NULL WHERE id=? AND status='pending'", row.uncertain ? "unverified" : "void", row.id);
+      return true;
+    }
+    // A delivered, fixed repository clarification is matched when its requester answers it.
+    const items = reviewItems(this.#s, row.run_id);
+    const question = items.length > 0 && items.every(i => !i.task) && items.some(i => i.question && i.reason === text);
+    if (!this.#s.sql.exec("UPDATE outbox SET private=?,text=? WHERE id=? AND status='pending' AND next_at=? AND attempts=?", question ? row.private : 1, question ? text : "", row.id, row.next_at, row.attempts).rowsWritten) return true;
+    this.#s.setMeta(key, digest!);
+    return this.#deliver({ ...row, text }, "pending", target);
   }
 
   async #deliver(row: Row, status: "pending" | "reconciling", target: Target): Promise<boolean> {
