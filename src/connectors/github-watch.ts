@@ -1032,7 +1032,7 @@ export async function setterAccess(env: Env, tenant: string, spec: SetterWatchSp
   return sees.account === spec.grant.account && sees.generation === spec.grant.generation && sees.mark === spec.grant.mark ? "yes" : "no";
 }
 
-type SetterDelivery = { repo: string; repo_id: number; kind: BaseKind; number: number; installation: string; received_at: number };
+type SetterDelivery = { repo: string; repo_id: number; kind: BaseKind; number: number; installation: string; received_at: number; deadline: number };
 export type SetterEvent = SetterDelivery & (
   { object_id: number; opened_at: number } | { event_key: string; watch: WatchKind; aspect: WatchAspect; at: number; material?: string }
 );
@@ -1075,7 +1075,7 @@ export async function setterSummary(env: Env, tenant: string, spec: SetterWatchS
 
 async function setForMember(context: ToolContext, dest: Dest, name: string, id: number, bases: BaseKind[], aspects: WatchAspect[]) {
   const { env, scope, origin } = context;
-  if (!context.setterWatch || !origin.tenant_key || !context.person || await context.unsteered?.(true) !== true) return { error: UNSEEN };
+  if (!context.setterWatches || !origin.tenant_key || !context.person || await context.unsteered?.(true) !== true) return { error: UNSEEN };
   if (context.pin?.(name, id) !== "ok" || await standsInChat(env, dest.app_id, dest.chat, context.person, origin.tenant_key) !== "yes") return { error: UNSEEN };
   const route = { dest, tenantKey: origin.tenant_key, setter: context.person };
   const grant = await (await grantForWatch(env, scope.tenant, route)).sees(name, id);
@@ -1099,7 +1099,7 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
   const unavailable = gaps.size ? `Unavailable through this installation, not subscribed: ${[...gaps].join("; ")}. Tell the requester these kinds are unavailable.` : "";
   if (!kinds.length) return { error: unavailable };
   const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
-  if (await setterAccess(env, scope.tenant, spec) !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatch(spec)) return { error: UNSEEN };
+  if (await setterAccess(env, scope.tenant, spec) !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
   return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${unavailable}` };
 }
 
@@ -1143,11 +1143,14 @@ export const githubWatchRepo: ConnectorTool = {
     const stand = typeof found === "object" ? await standing(env, scope.tenant, dest, found.id, name, key, true) : undefined;
     // (One it may not see now is ended here as on saying anything of it, by the same rule; the answer is the same either way.)
     if (stand?.state === "ended" && typeof found === "object") await registry(env).endRepoWatch(scope.tenant, scope.id, found.id, stand.reason, before?.seen ?? []);
-    if (typeof found === "object" && args.action === "unwatch" && context.cancelSetterWatch && await context.unsteered?.(true) === true && context.cancelSetterWatch(found.id)) return { ok: true, note: "Stopped your own subscription." };
+    if (typeof found === "object" && args.action === "unwatch" && context.setterWatches && await context.unsteered?.(true) === true && context.setterWatches.cancel(found.id)) return { ok: true, note: "Stopped your own subscription." };
     const bases: BaseKind[] = Array.isArray(args.kinds) && args.kinds.length > 0 ? [...new Set(args.kinds.filter((each): each is BaseKind => each === "issue" || each === "pr"))] : ["issue", "pr"];
-    if (typeof found === "object" && !found.public && stand?.state === "ended" && args.action === "watch" && bases.length && context.setterWatch &&
+    if (typeof found === "object" && !found.public && stand?.state === "ended" && args.action === "watch" && bases.length && context.setterWatches &&
         !(await registry(env).chatRepos(scope.tenant, scope.id)).some((link) => link.repo === name || link.repo_id === found.id)) {
-      const aspects = Array.isArray(args.updates) ? WATCH_ASPECTS.filter((aspect) => (args.updates as unknown[]).includes(aspect)) : [...WATCH_ASPECTS];
+      const previous = context.setterWatches.kinds(found.id);
+      const aspects = Array.isArray(args.updates)
+        ? WATCH_ASPECTS.filter((aspect) => (args.updates as unknown[]).includes(aspect))
+        : previous ? WATCH_ASPECTS.filter((aspect) => previous.some((kind) => aspectOf(kind) === aspect)) : [...WATCH_ASPECTS];
       return setForMember(context, dest, name, found.id, bases, aspects);
     }
     if (typeof found !== "object" || stand?.state !== "open") return { error: UNSEEN };

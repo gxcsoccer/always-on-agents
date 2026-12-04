@@ -35,13 +35,18 @@ export class SetterWatches {
       if (!previous && this.store.rows<{ n: number }>("SELECT COUNT(*) AS n FROM setter_watches WHERE ended = 0")[0].n >= MAX_WATCHED_REPOS) return false;
       if (previous) this.#end(previous, false);
       const now = Date.now();
-      const basis = 'setter-watch:' + version;
-      this.store.setMeta('basis:' + basis, JSON.stringify({ source, marks, pins: { [spec.repo]: spec.repoId } }));
-      this.store.sql.exec("INSERT INTO setter_watches(version,setter,repo_id,spec,basis,created_at,check_at) VALUES (?,?,?,?,?,?,?)", version,spec.setter,spec.repoId,JSON.stringify(spec),basis,now,now + 60 * MINUTE);
+      const basis = "setter-watch:" + version;
+      this.store.setMeta("basis:" + basis, JSON.stringify({ source, marks, pins: { [spec.repo]: spec.repoId } }));
+      this.store.sql.exec("INSERT INTO setter_watches(version,setter,repo_id,spec,basis,created_at,check_at) VALUES (?,?,?,?,?,?,?)", version, spec.setter, spec.repoId, JSON.stringify(spec), basis, now, now + 60 * MINUTE);
       requireHeld(this.store, basis);
-      this.host.enqueue('watch-setter-notice:' + version, 'setter-notice', { version }, spec.dest);
+      this.host.enqueue("watch-setter-notice:" + version, "setter-notice", { version }, spec.dest);
       return true;
     });
+  }
+
+  kinds(setter: string, repoId: number) {
+    const row = this.store.rows<Subscription>("SELECT spec FROM setter_watches WHERE setter = ? AND repo_id = ? AND ended = 0", setter, repoId)[0];
+    return row && (JSON.parse(row.spec) as SetterWatchSpec).kinds;
   }
 
   cancel(setter: string, repoId: number): boolean {
@@ -57,7 +62,7 @@ export class SetterWatches {
       toSync(this.store, (basisOf(this.store, row.basis).marks ?? []).map((mark) => mark.subject));
       this.store.sql.exec(`UPDATE outbox SET text = '', status = CASE WHEN uncertain = 1 THEN 'unverified' ELSE 'void' END
         WHERE status = 'pending' AND idem IN (SELECT idem FROM watch_out WHERE kind IN ('setter-notice','setter-event') AND json_extract(item,'$.version') = ?)`, row.version);
-      if (tell) this.host.enqueue('watch-setter-stop:' + row.version, 'setter-stop', { version: row.version }, (JSON.parse(row.spec) as SetterWatchSpec).dest);
+      if (tell) this.host.enqueue("watch-setter-stop:" + row.version, "setter-stop", { version: row.version }, (JSON.parse(row.spec) as SetterWatchSpec).dest);
     });
   }
 
@@ -96,7 +101,7 @@ export class SetterWatches {
   async accept(event: SetterEvent, versions: string[]): Promise<boolean> {
     const idem = "event_key" in event ? `watch-setter-event:${event.repo_id}:${event.event_key}` : `watch:${this.store.scope().id}:${event.repo_id}:${event.kind}:${event.object_id}`;
     const queued = () => this.store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length > 0;
-    if (queued()) return true;
+    if (queued() || Date.now() >= event.deadline) return true;
     for (const version of versions) {
       const row = this.#row(version);
       if (!row || !this.#eligible(row, event)) continue;
@@ -111,7 +116,7 @@ export class SetterWatches {
       const enqueue = await this.#check(row);
       if (enqueue === "later") return false;
       if (enqueue === "yes" && this.#local(row) === "yes") {
-        if (!queued()) this.host.enqueue(idem, "setter-event", { version, event }, spec.dest);
+        if (!queued() && Date.now() < event.deadline) this.host.enqueue(idem, "setter-event", { version, event }, spec.dest);
         return true;
       }
     }
@@ -129,9 +134,10 @@ export class SetterWatches {
     const spec = JSON.parse(row.spec) as SetterWatchSpec;
     const tenant = this.store.scope().tenant;
     const event = item.event;
+    if (event && (Date.now() >= event.deadline || late(Date.now()))) return "void";
     const hours = event && "at" in event ? await this.host.hours().catch(() => undefined) : undefined;
-    if (event && "at" in event && !hours) return { hold: Date.now() + MINUTE };
-    const deadline = event ? (hours ? dueBy(event.received_at, hours) : event.received_at + WATCH_DEADLINE_MS) : row.created_at + WATCH_DEADLINE_MS;
+    if (event && "at" in event && !hours) return { hold: Math.min(event.deadline, Date.now() + MINUTE) };
+    const deadline = event ? (hours ? Math.min(dueBy(event.received_at, hours), event.deadline) : event.deadline) : row.created_at + WATCH_DEADLINE_MS;
     const expired = () => Date.now() >= deadline || late(Date.now());
     const hold = () => ({ hold: Math.min(deadline, Date.now() + MINUTE) });
     if (expired()) {
@@ -157,7 +163,7 @@ export class SetterWatches {
     const last = await this.#check(row);
     if (expired() || last === "no") return "void";
     if (last === "later" || this.#local(row) !== "yes") return hold();
-    if (hours && !withinHours(Date.now(), hours)) return { hold: Math.min(deadline,nextWithin(Date.now(),hours)) };
+    if (hours && !withinHours(Date.now(), hours)) return { hold: Math.min(deadline, nextWithin(Date.now(), hours)) };
     return send(read.text);
   }
 

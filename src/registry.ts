@@ -14,9 +14,9 @@ import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits"
 import { DEFAULT_WORK_HOURS, type WorkHours, dueBy, validHours } from "./watch-hours";
 
 /** The group receives only routing identifiers until the person's own read succeeds. */
-function setterEvent(item: Opened | Update, installation: string, received_at: number): SetterEvent {
+function setterEvent(item: Opened | Update, installation: string, received_at: number, deadline: number): SetterEvent {
   const { repo, repo_id, kind, number } = item;
-  const dest = { repo, repo_id, kind, number, installation, received_at };
+  const dest = { repo, repo_id, kind, number, installation, received_at, deadline };
   if ("opened_at" in item) return { ...dest, object_id: item.object_id, opened_at: item.opened_at };
   const material = item.material ?? (item.watch === "pr.review" ? /:(review:\d+)$/.exec(item.event_key)?.[1] : undefined);
   return { ...dest, watch: item.watch, aspect: item.aspect, event_key: item.event_key, at: item.at, ...(material ? { material } : {}) };
@@ -1906,10 +1906,10 @@ export class Registry extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => {
         for (const { chat } of page) {
           const candidates = intake.installation ? sql.exec<{ version: string }>("SELECT version FROM setter_routes WHERE tenant = ? AND repo_id = ? AND chat = ? AND installation = ? AND since <= ? AND ? IN (SELECT value FROM json_each(kinds)) ORDER BY since,version", intake.tenant, intake.repo_id, chat, intake.installation, Math.min(intake.at, intake.received_at), intake.kind).toArray() : [];
-          const eligible = candidates?.length && !sql.exec(`SELECT 1 FROM chat_repo_watches WHERE tenant = ?1 AND chat = ?2 AND repo_id = ?3 AND kind = ?4 AND status = 'active' AND enabled_at <= ?5
+          const personallyRouted = candidates.length > 0 && !sql.exec(`SELECT 1 FROM chat_repo_watches WHERE tenant = ?1 AND chat = ?2 AND repo_id = ?3 AND kind = ?4 AND status = 'active' AND enabled_at <= ?5
             UNION ALL SELECT 1 FROM chat_repo_links WHERE ?6 AND tenant = ?1 AND chat = ?2 AND repo_id = ?3 AND repo = ?7 AND linked_at <= ?5 AND installation IS NOT NULL AND app_id IS NOT NULL AND tenant_key IS NOT NULL AND repo_id_source = 'verified' LIMIT 1`, intake.tenant, chat, intake.repo_id, intake.kind, intake.at, intake.mention, intake.repo).toArray().length;
           // Freeze candidate versions once. A retry or a second copy from another webhook cannot select a new authority.
-          const first = sql.exec("INSERT OR IGNORE INTO watch_routes (key,chat,versions) VALUES (?,?,?) RETURNING key", intake.key, chat, eligible ? JSON.stringify(candidates.map((row) => row.version)) : null).toArray();
+          const first = sql.exec("INSERT OR IGNORE INTO watch_routes (key,chat,versions) VALUES (?,?,?) RETURNING key", intake.key, chat, personallyRouted ? JSON.stringify(candidates.map((row) => row.version)) : null).toArray();
           if (first.length) sql.exec("INSERT OR IGNORE INTO watch_handoffs (key, chat, next_at) VALUES (?, ?, ?)", intake.key, chat, now);
         }
         if (page.length < WATCH_PAGE) sql.exec("UPDATE watch_intake SET done = 1, cursor = ? WHERE key = ?", page.at(-1)?.chat ?? intake.cursor, intake.key);
@@ -1925,8 +1925,17 @@ export class Registry extends DurableObject<Env> {
       const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
       const to = dest ? { connector: dest.connector, app_id: dest.app_id, chat: due.chat } : undefined;
       // (Past its time, nothing of it is said: not handed on. An update's time is its working day, as at every step: see dueBy.)
-      const pastDue = due.what === "update" ? now > dueBy(due.received_at, await this.watchHours(due.tenant)) : now - due.received_at > WATCH_DEADLINE_MS;
-      const handed = due.versions ? pastDue || !item.installation || await brain.watchFromSetters(setterEvent(item, item.installation, due.received_at), JSON.parse(due.versions)).catch(() => false) : !to || pastDue ? true : await (link ? brain.watchMention(to, { ...item, received_at: due.received_at }, link.version) : due.what === "update" ? brain.watchUpdate(to, { ...JSON.parse(due.opened), received_at: due.received_at }) : brain.watchOpened(to, { ...JSON.parse(due.opened), received_at: due.received_at })).then(() => true, () => false);
+      const deadline = due.what === "update" ? dueBy(due.received_at, await this.watchHours(due.tenant)) : due.received_at + WATCH_DEADLINE_MS;
+      const pastDue = now > deadline;
+      let handed = true;
+      if (!pastDue && due.versions && item.installation) {
+        const event = setterEvent(item, item.installation, due.received_at, deadline);
+        handed = await brain.watchFromSetters(event, JSON.parse(due.versions)).catch(() => false);
+      } else if (!pastDue && !due.versions && to) {
+        const event = { ...item, received_at: due.received_at };
+        const send = link ? brain.watchMention(to, event, link.version) : "event_key" in event ? brain.watchUpdate(to, event) : brain.watchOpened(to, event);
+        handed = await send.then(() => true, () => false);
+      }
       if (handed || (!due.versions && due.tries + 1 >= WATCH_HANDOFF_TRIES)) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
       else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** Math.min(due.tries, 5), due.key, due.chat);
     }

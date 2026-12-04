@@ -467,6 +467,36 @@ describe("private watches authorised by their setter", () => {
     await request(other,setter.id);
     expect(await rows(other,"SELECT 1 FROM setter_watches")).toHaveLength(0);
   });
+  it("accepts only installation ingress even when the repository webhook delivers first", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id);
+    const { webhook_secret } = await registry().linkGithubRepo(repo, TENANT);
+    const delivery = newest();
+    const { installation: _installation, ...bare } = delivery.payload;
+    await signed(delivery.event, bare, webhook_secret);
+    await settle(chat);
+    expect(world.personalReads).toEqual([]);
+    await signed(delivery.event, delivery.payload);
+    await settle(chat);
+    await signed(delivery.event, bare, webhook_secret);
+    await settle(chat);
+    expect(textsTo(chat).filter(text => text.includes(delivery.item.title))).toHaveLength(1);
+  });
+
+  it("drops expired work before reading content again, even during an outage", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id);
+    const delivery = await queue(chat);
+    await rows(chat, "UPDATE watch_out SET item = json_set(item, '$.event.deadline', 0) WHERE kind = 'setter-event'");
+    const reads = world.personalReads.length;
+    world.chatsDown = true;
+    await settle(chat);
+    expect(await rows(chat, "SELECT status,text FROM outbox WHERE idem LIKE 'watch:%'")).toEqual([{ status: "void", text: "" }]);
+    expect(world.personalReads).toHaveLength(reads);
+    expect(textsTo(chat).join(" ")).not.toContain(delivery.item.title);
+  });
   it("drops an unreadable item permanently and never substitutes installation content", async () => {
     const chat = newChat(), setter = person();
     await authorise(setter); await request(chat,setter.id);

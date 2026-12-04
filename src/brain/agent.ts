@@ -202,8 +202,9 @@ export class BrainAgent extends DurableObject<Env> {
       get env() {
         return brain.env;
       },
-      setterWatch: (spec,version,source,marks) => this.#watch.setters.set(spec,version,source,marks),
-      cancelSetterWatch: (setter,repoId) => this.#watch.setters.cancel(setter,repoId),
+      setterWatchKinds: (setter, repoId) => this.#watch.setters.kinds(setter, repoId),
+      setterWatch: (spec, version, source, marks) => this.#watch.setters.set(spec, version, source, marks),
+      cancelSetterWatch: (setter, repoId) => this.#watch.setters.cancel(setter, repoId),
       watchList: (name, dest) => this.#watch.list(name, dest),
       settleHolders: () => this.#holdersOwed(),
       platformStands: (ids, cacheMs) => this.#platformStands(ids, cacheMs),

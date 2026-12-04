@@ -85,9 +85,13 @@ export class Watch implements Wakes {
     this.#s = store;
     this.#b = host;
     this.setters = new SetterWatches(store, {
-      get env() { return host.env; }, settle: () => host.settle(), platform: (ids) => host.platform(ids), hours: () => registry(host.env).watchHours(store.scope().tenant), enqueue: (idem, kind, item, dest) => store.transaction(() => {
+      get env() { return host.env; },
+      settle: () => host.settle(),
+      platform: (ids) => host.platform(ids),
+      hours: () => registry(host.env).watchHours(store.scope().tenant),
+      enqueue: (idem, kind, item, dest) => store.transaction(() => {
         if (store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length) return;
-        store.sql.exec("INSERT INTO watch_out (idem,kind,item,dest) VALUES (?,?,?,?)", idem,kind,JSON.stringify(item),JSON.stringify(dest));
+        store.sql.exec("INSERT INTO watch_out (idem,kind,item,dest) VALUES (?,?,?,?)", idem, kind, JSON.stringify(item), JSON.stringify(dest));
         host.enqueue(idem, this.#session(), "…", targetOf(dest));
       }),
     });
