@@ -8218,6 +8218,85 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(pending).toMatchObject({ state: "asked", item: { repo: PRIVATE, repo_id: 921 } });
     });
 
+    it.each(["moved", "unknown"] as const)("a repository change first observed at sandbox start: %s", async (observation) => {
+      const { group } = await member("oc_rem_start_" + observation);
+      model.replies([sets("看", 86_400, [PUBLIC, PRIVATE])], [say("")]);
+      await group.says(`每天帮我盯着 ${PUBLIC} 和 ${PRIVATE}`);
+      const start = sandboxWorker.start;
+      const probe = vi.spyOn(sandboxWorker, "start").mockImplementationOnce(async (runtime, work) => {
+        if (observation === "moved") moved(PUBLIC, 923);
+        else world.reposDown = true;
+        try {
+          return await start(runtime, work);
+        } finally {
+          world.reposDown = false;
+        }
+      });
+      try {
+        model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PUBLIC}`, then: null })], ...done("没开始"));
+        await fire(group.stub);
+        expect(probe).toHaveBeenCalled();
+        const [task] = await rowsOf(group.stub, "SELECT id, status FROM tasks");
+        expect(task?.status).toBe("failed");
+        const calls = await (env as any).TASKS.getByName(task.id).calls();
+        expect(calls.filter((row: any) => row.method === "start")).toHaveLength(0);
+        const pauses = await rowsOf(group.stub, "SELECT key, value FROM meta WHERE key LIKE 'reminder_pause:%'");
+        const notices = await pendingsOf(group.stub);
+        if (observation === "unknown") {
+          expect(pauses).toHaveLength(0);
+          expect(notices).toHaveLength(0);
+        } else {
+          expect(pauses).toHaveLength(1);
+          expect(pauses[0].key).toMatch(PUBLIC);
+          expect(JSON.parse(pauses[0].value)).toMatchObject({ why: "name moved", source: "repository" });
+          expect(notices).toHaveLength(1);
+          expect(notices[0]).toMatchObject({ state: "asked", item: { repo: PUBLIC, repo_id: 923 } });
+          await rest(group.stub);
+          expect(await pendingsOf(group.stub)).toHaveLength(1);
+        }
+      } finally {
+        probe.mockRestore();
+      }
+    });
+
+    it("a queued reminder pauses only the item that changed when its turn came", async () => {
+      const { group } = await member("oc_rem_late_queue");
+      world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: false });
+      model.replies([sets("看", 86_400, [VAULT, PUBLIC])], [say("")]);
+      await group.says(`每天帮我盯着 ${VAULT} 和 ${PUBLIC}`);
+      const handover = (repo: string, from: string | null) => call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: from, repository: `https://github.com/${repo}`, then: null });
+      model.replies([handover(VAULT, null)], [say("")]);
+      await fire(group.stub);
+      const [first] = await rowsOf(group.stub, "SELECT id FROM tasks WHERE status = 'running'");
+      model.replies([handover(PUBLIC, first.id)], [say("")]);
+      // The predecessor also has an overdue timer. Only the recurring reminder is due on this tick.
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE id IN (SELECT timer_id FROM task_delegation WHERE task_id = ?)", Date.now() - 1, first.id);
+      await rest(group.stub);
+      const [queued] = await rowsOf(group.stub, "SELECT id FROM tasks WHERE status = 'queued'");
+      expect(queued).toBeDefined();
+      const start = sandboxWorker.start;
+      const probe = vi.spyOn(sandboxWorker, "start").mockImplementationOnce(async (runtime, work) => {
+        moved(PUBLIC, 924);
+        return start(runtime, work);
+      });
+      try {
+        model.replies([say("")], [say("")]);
+        // The predecessor has finished. Exercise the queued dispatch alarm without starting a separate result conversation.
+        await rowsOf(group.stub, "UPDATE tasks SET status = 'succeeded', updated_at = ? WHERE id = ?", Date.now(), first.id);
+        await rowsOf(group.stub, "UPDATE task_queued SET next_at = 0 WHERE task_id = ?", queued.id);
+        await wake(group.stub);
+        const [task] = await rowsOf(group.stub, "SELECT status FROM tasks WHERE id = ?", queued.id);
+        expect(task.status).toBe("failed");
+        expect(probe).toHaveBeenCalledOnce();
+        const calls = await (env as any).TASKS.getByName(queued.id).calls();
+        expect(calls.filter((row: any) => row.method === "start")).toHaveLength(0);
+        expect((await rowsOf(group.stub, "SELECT key FROM meta WHERE key LIKE 'reminder_pause:%'")).map(row => row.key.split(":").at(-1))).toEqual([PUBLIC]);
+        expect((await pendingsOf(group.stub)).map((row: any) => [row.item.repo_id, row.state])).toEqual([[924, "asked"]]);
+      } finally {
+        probe.mockRestore();
+      }
+    });
+
     it("work going on from earlier work a reminder handed over: started, by the one plan (what it is on, named or carried on), read as anyone where so bound", async () => {
       const { group } = await member("oc_rem_continue");
       reported(PUBLIC, 3, "公开的");
@@ -8269,9 +8348,10 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.stub.taskEvent(second, 99, "failed", { error: "the test is over" }).catch(() => undefined);
     });
 
-    it("work going on under a link that was made anew meanwhile: a definite change, paused and asked about (not a skip)", async () => {
-      const { group } = await member("oc_rem_link_anew");
-      await registry().linkChatRepo(TENANT, "oc_rem_link_anew", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+    it.each([false, true])("work going on under a replaced link pauses even when anonymously readable: %s", async (isPublic) => {
+      const chat = isPublic ? "oc_rem_replaced_public" : "oc_rem_replaced_private";
+      const { group } = await member(chat);
+      await registry().linkChatRepo(TENANT, chat, VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
       model.replies([sets("看", 86_400, [VAULT])], [say("")]);
       await group.says(`每天帮我盯着 ${VAULT}`);
       model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${VAULT}`, then: null })], [say("")]);
@@ -8281,8 +8361,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await group.stub.taskEvent(first, 1, "result", { text: "看完了" });
       await rest(group.stub);
       // The link taken away and made anew: another version of it.
-      await registry().unlinkChatRepo(TENANT, "oc_rem_link_anew", VAULT);
-      await registry().linkChatRepo(TENANT, "oc_rem_link_anew", VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      await registry().unlinkChatRepo(TENANT, chat, VAULT);
+      await registry().linkChatRepo(TENANT, chat, VAULT, { repo_id: 103, installation: INSTALLED, app_id: CHAT_APP, tenant_key: ORG });
+      if (isPublic) world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: false });
       model.replies([call("hand_over", { worker: "sandbox", title: "接着看", brief: "接着看。", continue_from: first, then: null })], ...done("没开始"));
       await fire(group.stub);
       expect((await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id).toBe(first);

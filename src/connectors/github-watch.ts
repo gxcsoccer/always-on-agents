@@ -11,6 +11,7 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
+import { membershipVerdict, personalVerdict, type ItemVerdict } from "./github-scheduled-authority";
 import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements, type Readiness } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
@@ -1027,18 +1028,23 @@ const grantForWatch = async (env: Env, tenant: string, spec: Pick<SetterWatchSpe
   env.GITHUB_GRANTS.getByName(await grantName({ tenant, chat_app_id: spec.dest.app_id, tenant_key: spec.tenantKey, open_id: spec.setter }));
 
 /** Only metadata is looked up under the installation. The subscription can never select a replacement grant. */
-export async function setterAccess(env: Env, tenant: string, spec: SetterWatchSpec): Promise<"yes" | "no" | "later"> {
-  const app = await registry(env).feishuApp(spec.dest.app_id);
-  if (app?.tenant !== tenant || await registry(env).tenantForGithubInstallation(spec.installation) !== tenant) return "no";
-  const member = await standsInChat(env, spec.dest.app_id, spec.dest.chat, spec.setter, spec.tenantKey);
-  if (member !== "yes") return member === "unknown" ? "later" : "no";
-  const covered = await installationCovers(env, spec.installation, spec.repo, spec.repoId);
-  if (covered !== true) return covered === false ? "no" : "later";
+export async function setterAccess(env: Env, tenant: string, spec: SetterWatchSpec): Promise<ItemVerdict> {
+  const app = await registry(env).feishuApp(spec.dest.app_id).catch(() => "unknown" as const);
+  if (app === "unknown") return { state: "later", source: "chat app" };
+  if (app?.tenant !== tenant) return { state: "no", source: "chat app", why: "chat app changed" };
+  const installed = await registry(env).tenantForGithubInstallation(spec.installation).catch(() => undefined);
+  if (installed === undefined) return { state: "later", source: "installation" };
+  if (installed !== tenant) return { state: "no", source: "installation", why: "not the organisation's" };
+  const member = membershipVerdict(await standsInChat(env, spec.dest.app_id, spec.dest.chat, spec.setter, spec.tenantKey).catch(() => "unknown" as const));
+  if (member.state !== "yes") return member;
+  const covered = await installationCovers(env, spec.installation, spec.repo, spec.repoId).catch(() => null);
+  if (covered === false) return { state: "no", source: "installation", why: "not the organisation's" };
+  if (covered !== true) return { state: "later", source: "installation" };
   const grant = await grantForWatch(env, tenant, spec);
-  if (!await grant.holds(spec.grant)) return "no";
-  const sees = await grant.sees(spec.repo, spec.repoId);
-  if (typeof sees !== "object") return sees === "later" || sees === "unreachable" ? "later" : "no";
-  return sees.account === spec.grant.account && sees.generation === spec.grant.generation && sees.mark === spec.grant.mark ? "yes" : "no";
+  const held = await grant.holds(spec.grant).catch(() => "unknown" as const);
+  if (held === "unknown") return { state: "later", source: "authorisation" };
+  if (!held) return { state: "no", source: "authorisation", why: "authorisation refused" };
+  return personalVerdict(spec.grant, await grant.sees(spec.repo, spec.repoId).catch(() => "unreachable" as const));
 }
 
 type SetterDelivery = { repo: string; repo_id: number; kind: BaseKind; number: number; installation: string; received_at: number; deadline: number };
@@ -1110,7 +1116,7 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
   const guided = guidanceEnabled(env) && gaps.size > 0;
   if (!kinds.length && !guided) return { error: unavailable };
   const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(guided ? {requested} : {}), ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
-  if (await setterAccess(env, scope.tenant, spec) !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
+  if ((await setterAccess(env, scope.tenant, spec)).state !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
   if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const),
     {scope:scopeName(scope), app:dest.app_id, person:context.person, org:origin.tenant_key});
   return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
