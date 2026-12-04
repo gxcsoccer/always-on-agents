@@ -191,6 +191,9 @@ export function collectAnchors(store: BrainStore): void {
       AND json_extract(i.value,'$.task')=substr(meta.key, instr(meta.key, ':') + 1))`);
   store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_batch:*'
     AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.idem=meta.key AND (o.status IN ('pending','draft') OR o.created_at>?))`, Date.now() - 10 * 60_000);
+  store.sql.exec(`DELETE FROM meta WHERE (key GLOB 'pr_review_result:*' OR key GLOB 'pr_review_wire:*')
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem='pr_review_batch:' || substr(meta.key,instr(meta.key,':')+1)
+      AND status IN ('draft','pending'))`);
   store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_request:*'
     AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = meta.value)
     AND NOT EXISTS (SELECT 1 FROM inbox WHERE id = CAST(substr(meta.key, instr(meta.key, ':') + 1) AS INTEGER))`);

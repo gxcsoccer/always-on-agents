@@ -1,6 +1,6 @@
 # RFC · Returning delegated work to the requester
 
-**Decided 2026-12-04.** Implementation is pending.
+**Decided 2026-12-04.** Phase 1 covers Feishu PR review batches. The Brain selects up to three complete passages from verified GitHub reviews. It uses one result-only model call without tools or history. The sender fills in the commit, count and review URL. An explicit verbatim request bypasses the model. Long reports link to the protected review. Tables use labelled fields in plain Feishu text. The other adapters are pending.
 
 [Full design and decisions in Chinese](handoff-result-reply.zh-CN.md)
 

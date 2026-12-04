@@ -20,6 +20,15 @@ export async function publishReviewReport(env: Env, b: ReviewBinding, task: stri
   }
 }
 
+/** Compare the registered adapter's current evidence to the immutable GitHub publication.
+ * The connector alone interprets the report format and owns all GitHub readback. */
+export async function readPublishedReport(env: Env, binding: ReviewBinding, task: string, receipt: ReviewReceipt, text: string) {
+  const expected = findingsOf(text, binding.target.head.sha);
+  if (!expected.findings) return;
+  const saved = await env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).readPublishedReview(binding, task, receipt);
+  if (saved && JSON.stringify(saved) === JSON.stringify(expected.findings)) return saved;
+}
+
 type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; reason?: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
@@ -144,6 +153,19 @@ export async function resumeReview(env: Env, storage: DurableObjectStorage, b: R
     return {state:setup.review?.state === "ready" ? "setup_ready" as const : "waiting_setup" as const};
   }
   return publishReview(env, storage, b, task, original.findings, claim, true);
+}
+
+/** Reads only the immutable report that produced this verified publication. A changed or deleted
+ * review/comment cannot supply a new quotation under the old receipt. Never return sandbox attachments. */
+export async function publishedFindings(env: Env, storage: DurableObjectStorage, binding: ReviewBinding, task: string, receipt: ReviewReceipt) {
+  if (await reviewStanding(env, binding) === "hidden") return;
+  const op = await storage.get<RecordOfReview>("review:" + task);
+  if (!op?.post || !op.receipt || JSON.stringify(op.binding) !== JSON.stringify(binding) ||
+      JSON.stringify(op.receipt) !== JSON.stringify(receipt) || op.post.commit_id !== binding.target.head.sha) return;
+  const api = await apiFor(env, binding, false);
+  const now = api && await verifyReview(api, binding.target, op.post, op.login, receipt.review);
+  if (!now || JSON.stringify(now.inline) !== JSON.stringify(receipt.inline) || await reviewStanding(env, binding) === "hidden") return;
+  return op.findings;
 }
 
 /** Recovery uses the record actually claimed and can run with new publications disabled. */

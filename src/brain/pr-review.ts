@@ -10,7 +10,19 @@ export type ReviewOutcome = PublishedReview | { state: "incomplete"; reason?: st
 /** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
 export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
 
-type ReviewItem = { repo: string; number: number; task?: string; reason?: string; question?: number; answeredBy?: number };
+export type ReviewLayout = { mode: "verbatim" | "summary" | "table"; columns?: string[] };
+const columns = ["严重程度", "优先级", "问题", "发现", "影响", "位置", "建议", "依据"];
+const DEFAULT: ReviewLayout = { mode: "summary" };
+export function reviewLayout(words: string): ReviewLayout | undefined {
+  if (/原样|逐字|原文|\bverbatim\b|word.for.word/i.test(words)) return { mode: "verbatim" };
+  if (/表格|[列成做]表|\btable\b/i.test(words)) {
+    const specified = columns.filter(c => words.includes(c)).sort((a,b) => words.indexOf(a) - words.indexOf(b));
+    return { mode: "table", columns: specified.length ? specified : ["问题","影响","建议"] };
+  }
+  if (/总结|摘要|概括|\bsummar(?:ize|ise|y)\b/i.test(words)) return DEFAULT;
+}
+
+type ReviewItem = { oneResult?: true; repo: string; number: number; task?: string; reason?: string; layout?: ReviewLayout; question?: number; answeredBy?: number };
 export const reviewBatchKey = (run: string) => "pr_review_batch:" + run;
 export function reviewItems(store: BrainStore, run: string): ReviewItem[] {
   const raw = store.meta(reviewBatchKey(run));
@@ -27,8 +39,8 @@ export function recordReviewItem(store: BrainStore, enqueue: Outbox["enqueue"], 
       store.sql.exec("UPDATE outbox SET status='draft' WHERE idem=? AND status='pending' AND started=0", key);
     }
     const at = items.findIndex(other => other.repo === item.repo && other.number === item.number);
-    if (at < 0) items.push(item);
-    else if (!items[at]!.task) items[at] = item;
+    if (at < 0) items.push({ ...item, oneResult: true });
+    else if (!items[at]!.task) items[at] = { ...item, oneResult: true };
     store.setMeta(key, JSON.stringify(items));
   });
 }
@@ -52,7 +64,9 @@ export function releaseReviewReceipts(store: BrainStore) {
   for (const row of drafts) {
     const items = reviewItems(store, row.run_id);
     const waiting = items.some(item => {
-      if (!item.task || store.meta("pr_review_receipt:" + item.task)) return false;
+      if (!item.task) return false;
+      if (store.rows("SELECT 1 FROM review_setup_waits WHERE task_id=?", item.task).length) return true;
+      if (store.meta("pr_review_receipt:" + item.task)) return false;
       const task = store.rows<{ status: string }>("SELECT status FROM tasks WHERE id=?", item.task)[0];
       return task && !TERMINAL_TASK.has(task.status);
     });
@@ -89,25 +103,21 @@ export async function postCheckedReview(env: Env, worker: Worker | undefined, ta
 }
 
 export async function reviewReceiptText(env: Env, store: BrainStore, task: string): Promise<string> {
-  if (task.startsWith("pr_review_batch:")) {
-    const items = reviewItems(store, task.slice("pr_review_batch:".length));
-    const lines = await Promise.all(items.map(item => item.task
-      ? reviewReceiptText(env, store, item.task).catch(() => "已处理")
-      : item.reason ?? "已处理"));
-    return [...new Set(lines)].join("\n") || "已处理";
-  }
   const b = taskReview(store, task);
   const status = store.meta("pr_review_receipt:" + task);
   if (!b || !status) return "已处理";
   const standing = await reviewStanding(env, b).catch(() => "hidden" as const);
   if (standing === "hidden") return "已处理";
-  const result: ReviewOutcome = JSON.parse(status);
+  return reviewFactText(b, JSON.parse(status), standing);
+}
+
+export function reviewFactText(b: ReviewBinding, result: ReviewOutcome, standing: "same" | "moved") {
   const label = b.target.repo + "#" + b.target.number;
   const version = b.target.head.sha.slice(0, 12);
   if (result.state === "posted") {
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
     const followUp = b.target.state === "merged" ? "（已合并，这些意见供后续跟进）" : b.target.state === "closed" ? "（已关闭未合并，这些意见供后续跟进）" : "";
-    return "已审阅 " + label + followUp + " 的提交 " + version + (result.receipt.partial ? "（部分覆盖）" : "") + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
+    return "已审阅 " + label + followUp + " 的提交 " + version + (result.receipt.partial ? "（部分覆盖）" : "") + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。\n查看本次审阅 https://github.com/" + b.target.repo + "/pull/" + b.target.number + "#pullrequestreview-" + result.receipt.review;
   }
   if (result.state === "expired") return "发表审阅的等待已到期。";
   if (result.state === "waiting_setup" && standing === "same") return label + " 已完成提交 " + version + " 的审阅，发表权限待开通。";

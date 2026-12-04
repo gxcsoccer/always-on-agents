@@ -11,7 +11,7 @@ import { ciRepairRollout } from "../connectors/github-ci-config";
 import type { CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
 import { reposOf } from "../connectors/github-lend";
-import { notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
+import { reviewLayout, notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import { guidanceEnabled } from "../connectors/github-capabilities";
 import { freezeReview, reviewInput, ReviewRefusal, type ReviewBinding, type ReviewInput } from "../connectors/github-review-access";
@@ -867,7 +867,7 @@ export class Tasks implements Wakes {
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (review && actor && reviewRequest) {
-          recordReviewItem(this.#s, (...args) => this.#b.enqueue(...args), run, { repo: review.target.repo, number: review.target.number, task: id });
+          recordReviewItem(this.#s, (...args) => this.#b.enqueue(...args), run, { repo: review.target.repo, number: review.target.number, task: id, layout: reviewLayout(actor.said.map(m => m.text).join("\n")) });
           this.#s.setMeta(reviewRequest, id);
           const basis = resolveBasis(this.#s, review.basis);
           requireHeld(this.#s, basis);
@@ -2229,13 +2229,19 @@ export class Tasks implements Wakes {
         this.#s.sql.exec("UPDATE review_setup_waits SET next_at=MIN(expires,?) WHERE task_id=?",Date.now()+5*60_000,id);
         const held = await this.requestsHoldNow(id);
         if (held === "later") continue;
-        result = held === "yes" ? await this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).resumeAppReview(binding,id) : {state:"refused", reason: "原审阅请求或其授权已失效"};
+        const executor = this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding));
+        if (held !== "yes") result = {state:"refused", reason: "原审阅请求或其授权已失效"};
+        else {
+          try { result = await executor.resumeAppReview(binding, id); }
+          catch { result = await executor.checkAppReview(binding, id).catch(() => ({ state: "pending" as const })); }
+        }
         if (result.state === "waiting_setup" || result.state === "pending" || result.state === "retryable") continue;
       }
       this.#s.transaction(() => {
         if (!this.#s.sql.exec("DELETE FROM review_setup_waits WHERE task_id=?",id).rowsWritten) return;
         this.#s.setMeta("pr_review_receipt:"+id, JSON.stringify(result));
         // If the first notice has never been attempted it will render the final state on delivery.
+        if (binding?.requestRun && reviewItems(this.#s, binding.requestRun).some(i => i.task === id && i.oneResult)) return;
         const original = binding?.requestRun ? reviewBatchKey(binding.requestRun) : "pr_review_receipt:" + id;
         if (this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status IN ('draft','pending') AND started=0",original).length) return;
         const dest = this.#s.rows<{target:string;session:string}>("SELECT w.target,s.id AS session FROM task_where w JOIN tasks t ON t.id=w.task_id JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
