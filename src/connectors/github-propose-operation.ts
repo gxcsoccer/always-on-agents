@@ -90,6 +90,65 @@ export async function operationPlaceStands(env: Env, r: OperationRequest) {
   return true;
 }
 
+export async function operationRoutes(
+  env: Env,
+  scope: ToolContext["scope"],
+  app: string,
+  org: string,
+  person: string,
+  repo: string,
+  personalOnly: boolean,
+  allowInstallation: boolean,
+  includeLogin = false,
+) {
+  const identity = await readingIdentity(env, scope, repo);
+  if (identity.kind === "undetermined" || identity.kind === "chat-elsewhere")
+    return { error: "repository scope could not be verified" };
+  const repository = identity.repository;
+  const repoId =
+    typeof repository === "object"
+      ? repository.id
+      : identity.kind === "public"
+        ? identity.id
+        : undefined;
+  if (!repoId) return { error: "repository is unavailable in this conversation" };
+  const grant = await grantName({
+    tenant: scope.tenant,
+    open_id: person,
+    chat_app_id: app,
+    tenant_key: org,
+  });
+  const broker = env.GITHUB_GRANTS.getByName(grant);
+  const access = await broker.sees(repo, repoId, includeLogin);
+  const reader: PersonalRoute | undefined =
+    typeof access === "object"
+      ? { grant, account: access.account, mark: access.mark, generation: access.generation }
+      : undefined;
+  const personal = typeof access === "object" && access.push ? reader : undefined;
+  const privateRepo = typeof repository === "object" && repository.private;
+  const link = identity.kind === "chat-bound" ? identity.link.under : undefined;
+  if (privateRepo && !link && !reader)
+    return { error: "this requester cannot read the original private repository here" };
+  if (personalOnly && !personal)
+    return { error: "a formal review requires the requester's own current GitHub write grant" };
+  const installation =
+    allowInstallation && !personalOnly && typeof repository === "object"
+      ? repository.installation
+      : undefined;
+  if (!personal && !installation) return { error: "no eligible approval route for this operation" };
+  const place = { private: privateRepo, ...(link ? { link } : {}), ...(reader ? { reader } : {}) };
+  return {
+    identity,
+    repoId,
+    broker,
+    reader,
+    personal,
+    installation,
+    place,
+    login: typeof access === "object" ? access.login : undefined,
+  };
+}
+
 export async function proposeOperation(
   context: ToolContext,
   repo: string,
@@ -129,39 +188,18 @@ export async function proposeOperation(
       (await standsInChat(env, origin.app_id, scope.id, person, origin.tenant_key)) !== "yes")
   )
     return { error: "cannot verify this conversation and its requester" };
-  const identity = await readingIdentity(env, scope, repo);
-  if (identity.kind === "undetermined" || identity.kind === "chat-elsewhere")
-    return { error: "repository scope could not be verified" };
-  const repository = identity.repository;
-  const repoId =
-    typeof repository === "object"
-      ? repository.id
-      : identity.kind === "public"
-        ? identity.id
-        : undefined;
-  if (!repoId) return { error: "repository is unavailable in this conversation" };
-  const grant = await grantName({
-    tenant: scope.tenant,
-    open_id: person,
-    chat_app_id: origin.app_id,
-    tenant_key: origin.tenant_key,
-  });
-  const broker = env.GITHUB_GRANTS.getByName(grant);
-  const access = await broker.sees(repo, repoId);
-  const reader: PersonalRoute | undefined =
-    typeof access === "object"
-      ? { grant, account: access.account, mark: access.mark, generation: access.generation }
-      : undefined;
-  const personal = typeof access === "object" && access.push ? reader : undefined;
-  const privateRepo = typeof repository === "object" && repository.private;
-  const link = identity.kind === "chat-bound" ? identity.link.under : undefined;
-  if (privateRepo && !link && !reader)
-    return { error: "this requester cannot read the original private repository here" };
-  if (asked.kind === "review" && !personal)
-    return { error: "a formal review requires the requester's own current GitHub write grant" };
-  const installation =
-    asked.kind !== "review" && typeof repository === "object" ? repository.installation : undefined;
-  if (!personal && !installation) return { error: "no eligible approval route for this operation" };
+  const routes = await operationRoutes(
+    env,
+    scope,
+    origin.app_id,
+    origin.tenant_key,
+    person,
+    repo,
+    asked.kind === "review",
+    true,
+  );
+  if ("error" in routes) return { error: routes.error };
+  const { identity, repoId, broker, reader, personal, installation, place } = routes;
   const brain = scopeName(scope),
     owner = env.BRAIN.getByName(brain);
   const originProof = await owner.githubRequestOrigin(
@@ -173,7 +211,7 @@ export async function proposeOperation(
     refs as string[],
   );
   if (!originProof) return { error: "the original Feishu request is no longer current" };
-  const place = { private: privateRepo, ...(link ? { link } : {}), ...(reader ? { reader } : {}) };
+
   // Read with the identity chosen for this place. A failed personal read is never repeated as the App.
   const frozen =
     asked.kind === "review" && personal

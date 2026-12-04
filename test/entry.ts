@@ -18,6 +18,24 @@ export { Outbound } from "../src/workers/sandbox/outbound";
 
 /** Stands in for the sandbox worker: records what the Brain asked of it and answers as told. */
 export class FakeTask extends DurableObject {
+  // Signed-publication integration tests run the real sandbox object with the recorded handoff.
+  async prepareSigned(envelope: unknown) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).prepareSigned(envelope);
+  }
+  async approvedSignedInput(r: import("../src/connectors/github-operation").OperationRequest) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).approvedSignedInput(r);
+  }
+  async noteSignedCommit(
+    r: import("../src/connectors/github-operation").OperationRequest,
+    oid: string,
+  ) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).noteSignedCommit(r, oid);
+  }
+
+  async noteSignedSource(path: string, source?: ReviewRead) {
+    this.#record("signed_source", { path, source });
+  }
+
   async checkedReview() { return this.ctx.storage.kv.get("checked_review") ?? null; }
 
   async start(input: unknown) {

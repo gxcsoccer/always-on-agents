@@ -1,3 +1,4 @@
+import { signedPayload } from "../connectors/github-signed-commit";
 import type { Env } from "../env";
 import { githubTokenFor } from "../connectors/github-app";
 import { getWith } from "../connectors/github-reviewers";
@@ -38,12 +39,11 @@ export class OperationRunner {
     readonly approvals: GitHubOperations,
   ) {}
   track(r: OperationRequest) {
-    if (r.op.kind === "close" || r.op.kind === "merge" || r.op.kind === "review")
-      this.store.sql.exec(
-        "INSERT OR IGNORE INTO github_operation_jobs(id,due) VALUES (?,?)",
-        r.id,
-        Date.now(),
-      );
+    this.store.sql.exec(
+      "INSERT OR IGNORE INTO github_operation_jobs(id,due) VALUES (?,?)",
+      r.id,
+      Date.now(),
+    );
   }
   nextWakeAt() {
     return (
@@ -102,7 +102,10 @@ export class OperationRunner {
     const r = JSON.parse(j.proposal) as OperationRequest;
     const origin = this.env.BRAIN.getByName(r.origin.brain);
     if (j.result) {
-      await origin.githubOperationOutcome(r, JSON.parse(j.result));
+      const result = JSON.parse(j.result) as OperationReceipt;
+      if (r.op.kind === "signed" && r.origin.task && result.state === "done" && result.oid)
+        await this.env.TASKS.getByName(r.origin.task).noteSignedCommit(r, result.oid);
+      await origin.githubOperationOutcome(r, result);
       this.store.sql.exec("UPDATE github_operation_jobs SET delivered=1 WHERE id=?", j.id);
       return;
     }
@@ -183,11 +186,13 @@ export class OperationRunner {
           if (!frozen.installation || !j.github_question)
             return { not: "installation is not an eligible executor" };
           const use =
-            frozen.op.kind === "merge"
-              ? "merge"
-              : frozen.op.kind === "close" && frozen.op.object === "issue"
-                ? "issue-close"
-                : "review";
+            frozen.op.kind === "signed"
+              ? "signed"
+              : frozen.op.kind === "merge"
+                ? "merge"
+                : frozen.op.kind === "close" && frozen.op.object === "issue"
+                  ? "issue-close"
+                  : "review";
           const credential = await githubTokenFor(
             this.env,
             this.store.scope().tenant,
@@ -199,7 +204,11 @@ export class OperationRunner {
           if (
             !credential ||
             credential.installation !== frozen.installation ||
-            !(await targetStands(getWith(credential.token), frozen))
+            !(await targetStands(
+              getWith(credential.token),
+              frozen,
+              await signedPayload(this.env, frozen),
+            ))
           )
             return { not: "installation or frozen target changed" };
           account = JSON.parse(j.github_question).account;
@@ -264,7 +273,13 @@ export class OperationRunner {
             nonce,
           )
         : token
-          ? await sendApprovedWrite(token, r, claimed.ok)
+          ? await sendApprovedWrite(
+              token,
+              r,
+              claimed.ok,
+              await signedPayload(this.env, r),
+              async () => !!(await signedPayload(this.env, r)),
+            )
           : { state: "unknown" as const, why: "execution credential unavailable" };
     this.finish(r, result);
   }

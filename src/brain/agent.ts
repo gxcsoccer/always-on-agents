@@ -393,6 +393,53 @@ export class BrainAgent extends DurableObject<Env> {
     return !!origin && origin.expires>Date.now() && await operationPlaceStands(this.env,JSON.parse(origin.proposal));
   }
 
+  /** The worker cannot nominate a speaker, conversation or PR discussion as approval authority. */
+  async githubSignedOrigin(task: string) {
+    const t = this.#store.rows<{ run: string; session: string; person: string; target: string }>(
+      "SELECT tr.run_id AS run,t.session_key AS session,t.requested_by AS person,w.target FROM tasks t JOIN task_run tr ON tr.task_id=t.id JOIN task_where w ON w.task_id=t.id WHERE t.id=? AND t.status IN ('running','needs_input','dispatching') AND NOT EXISTS (SELECT 1 FROM task_delegation d WHERE d.task_id=t.id)",
+      task,
+    )[0];
+    if (!t?.person || !(await this.delegationLive(task, undefined, true))) return null;
+    const rows = this.#store.rows<InboxRow>(
+      "SELECT * FROM inbox WHERE run_id=? AND kind='message' ORDER BY id",
+      t.run,
+    );
+    if (
+      !rows.length ||
+      rows.length > 50 ||
+      rows.some(
+        (i) =>
+          i.source !== "feishu" ||
+          i.session_key !== t.session ||
+          JSON.parse(i.principal).id !== t.person ||
+          !i.data ||
+          !i.reply_to,
+      )
+    )
+      return null;
+    const { app_id: app, tenant_key: org } = JSON.parse(rows[0]!.data!).origin ?? {};
+    if (!app || !org || !rows.some((i) => i.reply_to === t.target)) return null;
+    return {
+      run: t.run,
+      session: t.session,
+      person: t.person,
+      app: String(app),
+      org: String(org),
+      brain: this.#store.scopeName(),
+      target: JSON.parse(t.target) as Target,
+      basis: rows.map((i) => "feishu:message:" + i.source_id),
+      task,
+    };
+  }
+
+  async githubSignedResult(id: string): Promise<OperationReceipt | null> {
+    const job = this.#store.rows<{ result: string | null }>(
+      "SELECT j.result FROM github_operation_jobs j JOIN github_operations o USING(id) WHERE j.id=? AND json_extract(o.proposal,'$.op.kind')='signed'",
+      id,
+    )[0];
+    return job?.result ? JSON.parse(job.result) : null;
+  }
+
   async githubRequestOrigin(run:string,session:string,person:string,app:string,org:string,ids:string[]) {
     if(!ids.length || ids.length>50 || !this.#store.rows("SELECT 1 FROM runs r JOIN sessions s ON r.session_id=s.id WHERE r.id=? AND s.session_key=? AND r.status='running'",run,session).length)return null;
     const rows=this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE run_id=? AND kind='message' ORDER BY id",run);
@@ -408,7 +455,7 @@ export class BrainAgent extends DurableObject<Env> {
     if(r.origin.brain!==this.#store.scopeName())return;
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
-    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.signature ? "GitHub 签名核验："+result.signature : "",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
     this.#sayFixed(r.id+":result",r.origin.target,text);
     await this.#wakeBy(Date.now());
   }

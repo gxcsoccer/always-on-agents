@@ -1,3 +1,4 @@
+import { signedReadback, signedStands, sendSigned, type SignedInput } from "./github-signed-commit";
 import { reviewReadback, sendPersonalReview, type ReviewArgs } from "./github-personal-review";
 import { isCommitId } from "../git-object-id";
 import { githubFetch } from "./github-call";
@@ -15,6 +16,7 @@ export type OperationReceipt = {
   why: string;
   oid?: string;
   reviewId?: number;
+  signature?: "verified" | "unverified" | "unknown";
   status?: number;
 };
 export interface WriteTicket {
@@ -190,8 +192,13 @@ export async function freezeWrite(
   };
 }
 
-export async function targetStands(get: Get, r: OperationRequest): Promise<boolean> {
+export async function targetStands(
+  get: Get,
+  r: OperationRequest,
+  input?: SignedInput,
+): Promise<boolean> {
   const op = r.op;
+  if (op.kind === "signed") return signedStands(get, r, input);
   if (op.kind === "review") {
     if (!r.personal || r.installation) return false;
     const live = await freezeWrite(
@@ -226,6 +233,7 @@ export async function operationReadback(
 ): Promise<OperationReceipt> {
   const op = r.op,
     merge = op.kind === "merge";
+  if (op.kind === "signed") return signedReadback(get, r, t);
   if (op.kind === "review") return reviewReadback(get, r, op, t);
   if (!merge && op.kind !== "close") return { state: "unknown", why: "unsupported receipt" };
   const base = "/repos/" + r.repo,
@@ -290,8 +298,14 @@ export async function sendApprovedWrite(
   token: string,
   r: OperationRequest,
   t: WriteTicket,
+  input?: SignedInput,
+  stillLive?: () => Promise<boolean>,
 ): Promise<OperationReceipt> {
   const op = r.op;
+  if (op.kind === "signed")
+    return input
+      ? sendSigned(token, r, t, input, stillLive)
+      : { state: "refused", why: "approved signed input is no longer available" };
   if (op.kind === "review") return sendPersonalReview(token, r, op, t);
   if (op.kind !== "close" && op.kind !== "merge")
     return { state: "refused", why: "unsupported operation" };

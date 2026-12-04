@@ -8,6 +8,7 @@ export const TOKEN_PERMISSIONS = {
   write: { contents: "write", pull_requests: "write", issues: "write" },
   read: { contents: "read", pull_requests: "read", issues: "read" },
   public: { metadata: "read" },
+  signed: { contents: "write", pull_requests: "read" },
   merge: { contents: "write", pull_requests: "read" },
   "issue-close": { issues: "write" },
   cover: { metadata: "read" },
