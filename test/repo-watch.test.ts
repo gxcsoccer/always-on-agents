@@ -351,6 +351,11 @@ describe("private CI handovers", () => {
     try {
       const ticket = (await cmd("follow")).url!;
       expect(ticket).toMatch(/\/v1\/github\/ci\//);
+      const repair = (env as any).GITHUB_CI_REPAIR;
+      delete (env as any).GITHUB_CI_REPAIR;
+      expect((await http(ticket)).status).toBe(403);
+      expect((await http(ticket + "/login", { method: "POST" })).status).toBe(403);
+      (env as any).GITHUB_CI_REPAIR = repair;
       const landingResponse = await http(ticket);
       expect(landingResponse.status, await landingResponse.clone().text()).toBe(200);
       const landing = await landingResponse.text();

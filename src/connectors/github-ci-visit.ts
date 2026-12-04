@@ -23,8 +23,14 @@ const browser = async (req: Request, id: string) =>
 export const ticketUrl = (env: Env, id: string) =>
   redirectUri(env) ? env.PUBLIC_ORIGIN!.replace(/\/+$/, "") + "/v1/github/ci/" + id : undefined;
 
+function enabled(env: Env, ticket: CiTicket) {
+  return ciRepairRollout(env, ticket.tenant, ticket.repo, ticket.repoId)?.epoch === ticket.epoch;
+}
+
 export async function ciVisitPage(env: Env, id: string, login: boolean) {
-  if (!name.test(id) || !setUp(env) || !(await registry(env).ciTicket(id))) return gone();
+  if (!name.test(id) || !setUp(env)) return gone();
+  const ticket = await registry(env).ciTicket(id);
+  if (!ticket || !enabled(env, ticket.spec)) return gone();
   if (!login)
     return page(
       "查看 CI 跟进",
@@ -55,8 +61,7 @@ export async function ciVisitPage(env: Env, id: string, login: boolean) {
 }
 
 async function access(env: Env, t: CiTicket, token: string) {
-  const config = ciRepairRollout(env, t.tenant, t.repo, t.repoId);
-  if (!config?.handover || config.epoch !== t.epoch || (await registry(env).feishuApp(t.dest.app))?.tenant !== t.tenant) return;
+  if (!enabled(env, t) || (await registry(env).feishuApp(t.dest.app))?.tenant !== t.tenant) return;
   const meta = await repositoryOf(env, t.tenant, t.repo, "cover");
   if (typeof meta !== "object" || meta.id !== t.repoId || !meta.installation) return;
   const get = getWith(token),
@@ -78,7 +83,7 @@ export async function ciCallback(req: Request, env: Env) {
     exchange = await reg.ciVisitExchange(id, who);
   if (!exchange) return gone();
   const ticket = await reg.ciTicket(exchange.ticket);
-  if (!ticket) return gone();
+  if (!ticket || !enabled(env, ticket.spec)) return gone();
   const answer = await fetch("https://github.com/login/oauth/access_token", {
     method: "POST",
     redirect: "error",
