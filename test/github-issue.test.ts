@@ -12652,7 +12652,7 @@ describe("a Feishu request to review a frozen PR", () => {
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
   afterEach(() => { delete (env as any).GITHUB_FEISHU_PR_REVIEWS; delete (env as any).GITHUB_BOT_HANDLE; });
 
-  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean } = {}) {
+  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -12663,7 +12663,8 @@ describe("a Feishu request to review a frozen PR", () => {
       world.repos.get(repo)!.members.push(ann.account);
     }
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
-    const pull = "/repos/" + repo + "/pulls/7";
+    const number = options.number ?? 7;
+    const pull = "/repos/" + repo + "/pulls/" + number;
     const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
     const writes: { method: string; path: string; body: any; token: string | null }[] = [];
     const reads: { path: string; token: string | null }[] = [];
@@ -12682,11 +12683,12 @@ describe("a Feishu request to review a frozen PR", () => {
         issuance.push(asked);
         if (flags.denyWrite && asked.permissions?.pull_requests === "write") return Response.json({}, { status: 422 });
       }
+      if (path === "/app/installations/" + installation) return Response.json({ events: ["pull_request"], permissions: { pull_requests: options.readOnlyInstallation ? "read" : "write" } });
       if (path.startsWith("/repos/" + repo)) reads.push({ path, token });
       if (path === pull) {
         if (!token && repo === PUBLIC) return Response.json({}, { status: 429 });
         const revision = (sha: string) => ({ sha, repo: { id, full_name: repo } });
-        return Response.json({ id: 900, number: 7, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
+        return Response.json({ id: 900, number, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
       }
       if (path === pull + "/files") {
         if (flags.moveAtFiles) flags.head = "3".repeat(40);
@@ -12718,8 +12720,12 @@ describe("a Feishu request to review a frozen PR", () => {
       }
       return existing(input, init);
     });
-    const handOver = () => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: 7, then: null });
-    model.replies([handOver()], ...(options.repeat ? [[handOver()]] : []), [say("")]);
+    if (options.otherFirst) {
+      model.replies([say("")]);
+      await someone().at(chat).saysViaFeishu("帮我看看这个问题");
+    }
+    const handOver = (publish = true) => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? number : null, attach: publish ? options.attach ?? null : null, then: null });
+    model.replies([handOver()], ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"));
     const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id;
     const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
@@ -12733,6 +12739,38 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => comments };
   }
+
+  it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
+    const repo = "gxcsoccer/always-on-agents";
+    world.repos.set(repo, { id: 27501, full_name: repo, installation, private: false, members: [] });
+    const instruction = `review 下 https://github.com/${repo}/pull/275`;
+    const s = await scenario(repo, { linked: false, number: 275, instruction, attach: ["m1"] });
+    await s.finish();
+    expect(world.received.get(s.msg)).toMatchObject({ updated: true, msg_type: "text" });
+    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks")).toHaveLength(1);
+    expect(await rowsOf(s.group.stub, "SELECT task_id FROM task_material")).toEqual([]);
+    expect(s.reads).toContainEqual({ path: `/repos/${repo}/pulls/275`, token: null });
+    expect(s.writes).toHaveLength(1);
+    expect(s.writes[0]).toMatchObject({ path: `/repos/${repo}/pulls/275/reviews`, body: { event: "COMMENT" } });
+  });
+
+  it.each(["private feedback", "hidden PR", "another person’s attachment", "read-only installation"])("explains %s to the person and blocks silent unpublished redispatch", async (reason) => {
+    const privateFeedback = reason === "private feedback";
+    const other = reason === "another person’s attachment";
+    const readOnly = reason === "read-only installation";
+    const s = await scenario(PRIVATE, {
+      linked: privateFeedback || other || readOnly,
+      instruction: (privateFeedback ? "只给我看 " : "review 下 ") + "https://github.com/acme/core/pull/7",
+      attach: ["m1"], fallback: true, otherFirst: other, readOnlyInstallation: readOnly,
+    });
+    const why = privateFeedback ? "只给你看" : other ? "其他人的消息" : readOnly ? "没有 PR 写权限" : "确认你能查看";
+    expect(s.group.heard().filter(line => line.includes(why))).toHaveLength(1);
+    const outputs = modelCalls.flatMap(req => toolOutputs(req)).filter(value => value.error);
+    expect(outputs.some(value => value.error.includes(why))).toBe(true);
+    expect(outputs.some(value => value.error.includes("review_pr: null"))).toBe(true);
+    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks")).toEqual([]);
+    expect(s.writes).toEqual([]);
+  });
 
   it("posts one App COMMENT with two actual inline IDs, keeps an uncertain finding in the body and delivers one receipt", async () => {
     const s = await scenario();
@@ -12786,12 +12824,12 @@ describe("a Feishu request to review a frozen PR", () => {
   });
 
   it("preserves the requester's focus and the hand-over brief ahead of the structured report format", async () => {
-    const instruction = "请审阅 https://github.com/acme/core/pull/7，重点检查并发重试";
+    const instruction = "帮我从重复提交的角度看看 https://github.com/acme/core/pull/7，重点检查并发重试";
     const s = await scenario(PRIVATE, { instruction });
     expect(s.task).toBeTruthy();
     const calls = await (env as any).TASKS.getByName(s.task).calls();
     const started = calls.find((entry: any) => entry.method === "start").args;
-    expect(started.prompt).toContain("重点检查并发重试");
+    expect(started.prompt).toContain(instruction);
     expect(started.prompt).toContain("review");
     expect(started.prompt).toContain("run appropriate local checks");
     expect(started.prompt).toContain("complete: false");
@@ -12836,6 +12874,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     const heard = await s.finish(reason !== "no checkout");
     expect(s.writes).toEqual([]);
+    if (reason === "no installation write") expect(heard.join(" ")).toContain("未能取得这个仓库的 PR 写入凭证");
     if (reason === "member left" || reason === "unlink" || reason === "private now") expect(heard.join(" ")).not.toContain(head.slice(0, 12));
   });
 

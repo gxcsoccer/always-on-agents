@@ -6,6 +6,9 @@ import type { BrainStore } from "./store";
 
 export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" };
 
+/** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
+export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
+
 export function taskReview(store: BrainStore, task: string): ReviewBinding | undefined {
   const json = store.meta("pr_review:" + task);
   return json && JSON.parse(json);
@@ -46,6 +49,7 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
     return "已审阅提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
+  if (result.state === "write_unavailable") return "未能取得这个仓库的 PR 写入凭证，这次审阅没有发表。";
   if (result.state === "restricted") return "审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
   if (result.state === "pending") return "提交 " + version + " 的审阅发布状态待核实。";
   if (result.state === "moved" || standing === "moved") return "审阅基于提交 " + version + "。PR 已变化，本次未发表。";

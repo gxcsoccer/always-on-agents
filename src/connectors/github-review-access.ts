@@ -3,7 +3,7 @@ import { parseScope, scopeName, type Scope } from "../events";
 import { registry } from "../registry";
 import type { Actor } from "../workers/types";
 import { standsInChat } from "./feishu-docs";
-import { githubTokenFor, linkedNow } from "./github-app";
+import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
 import { type GithubGrant, grantName, headersFor, repositoryOf } from "./github-grant";
 import { sameTarget, targetOf, type ReviewTarget } from "./github-pr-review";
 
@@ -12,19 +12,27 @@ export type ReviewBinding = { brain: string; basis: string; who: string; app: st
 
 export function reviewEnabled(env: Env) { return env.GITHUB_FEISHU_PR_REVIEWS === "1"; }
 
-/** Only a direct review instruction and an unambiguous link in it or its direct quote authorize publication. */
-export function requestedReview(actor: Actor, repo: string, number: number): boolean {
-  if (actor.connector !== "feishu" || actor.delegated || !actor.basis || actor.said.length !== 1) return false;
+/** These fixed reasons can be delivered to the requester in their original conversation. */
+export class ReviewRefusal extends Error {}
+
+/** The tool selects a review. The person's own words bind its destination and can narrow what it may publish. */
+function checkReviewRequest(actor: Actor, repo: string, number: number) {
+  if (actor.connector !== "feishu" || actor.delegated || !actor.basis || actor.said.length !== 1)
+    throw new ReviewRefusal("我无法确认是谁请求发表这次审阅，请直接发来要审阅的 PR 链接。");
   const own = actor.said[0]!;
   const url = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?=$|[\s.,!。，！？）)])/gi;
-  const links = [...own.text.matchAll(url), ...(actor.pointed ?? []).filter((p) => p.ref === own.ref).flatMap((p) => [...p.text.matchAll(url)])];
-  if (!links.length || links.some((m) => m[1]!.toLowerCase() !== repo || Number(m[2]) !== number)) return false;
-  const request = own.text.replace(url, " PR ").trim();
-  // A qualifier can narrow what to review. It cannot convert private feedback, a status
-  // question, or a request for a vote into permission to publish an App comment.
-  if (/只(?:给我看|私聊|回我)|仅(?:私聊|供我)|(?:不(?:要|用)|别|勿|禁止).{0,8}(?:发|贴|评论|公开)|批准|要求修改|\b(?:approve|request changes|privately|private feedback|for my eyes only)\b|\b(?:do not|don't|never)\s+(?:post|publish|comment)\b/i.test(request)) return false;
-  const instruction = request.split(/(?:\s*[,，。;；:\n]\s*|\s+)(?:请?重点(?:关注|检查|审查|看)?|尤其(?:关注|检查)?|focus(?:ing)?\s+on\b|especially\b)/i, 1)[0]!.trim().replace(/[。.!！?？]+$/, "").trim();
-  return /^(?:(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:审阅|审查|审一下|审一审|审|review)\s*(?:一下)?\s*(?:这个|这条|这个拉取请求)?\s*(?:PR|pull request)?\s*(?:PR)?|(?:please\s+)?review\s+(?:(?:this|the)\s+)?(?:PR|pull request)(?:\s+PR)?)$/i.test(instruction);
+  const links = [...own.text.matchAll(url), ...(actor.pointed ?? []).filter(p => p.ref === own.ref).flatMap(p => [...p.text.matchAll(url)])];
+  if (!links.length || links.some(m => m[1]!.toLowerCase() !== repo || Number(m[2]) !== number))
+    throw new ReviewRefusal("我无法从你的消息确认唯一的目标 PR，请发来一个完整的 GitHub PR 链接。");
+  const words = own.text.replace(url, " ").trim();
+  if (/只(?:给我看|私聊|回我)|仅(?:私聊|供我)|\b(?:privately|private feedback|for my eyes only)\b/i.test(words))
+    throw new ReviewRefusal("你说了只给你看，这次审阅不会发到 GitHub。");
+  if (/(?:不(?:要|用)|别|勿|禁止).{0,8}(?:发|贴|评论|公开)|\b(?:do not|don't|never)\s+(?:post|publish|comment)\b/i.test(words))
+    throw new ReviewRefusal("你要求不要发布，这次审阅不会发到 GitHub。");
+  if (/批准|要求修改|\b(?:approve|request changes)\b/i.test(words))
+    throw new ReviewRefusal("我只能在 PR 上发表审阅意见，无法代你批准或要求修改。");
+  if (/^(?:查下状态|只查状态|status only)[。.!！?？]?$/i.test(words))
+    throw new ReviewRefusal("你问的是 PR 状态，本次不会发表审阅。");
 }
 
 async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who" | "app" | "org">, repo: string, number: number) {
@@ -62,11 +70,19 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
   return { target, visibility, id: meta.id, installation: meta.installation };
 }
 
-export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefined, repo: string, number: number): Promise<ReviewBinding | undefined> {
-  if (!reviewEnabled(env) || !actor?.basis || !requestedReview(actor, repo, number) || !actor.origin.app_id || !actor.origin.tenant_key) return;
+export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefined, repo: string, number: number): Promise<ReviewBinding> {
+  if (!reviewEnabled(env)) throw new ReviewRefusal("当前没有启用从飞书发表 GitHub PR 审阅的功能。");
+  if (!actor?.basis || !actor.origin.app_id || !actor.origin.tenant_key)
+    throw new ReviewRefusal("我无法确认这次请求来自谁，请在原对话中直接发来 PR 链接。");
+  checkReviewRequest(actor, repo, number);
   const who = { who: actor.person, app: actor.origin.app_id, org: actor.origin.tenant_key };
   const read = await readPull(env, scope, who, repo, number);
-  if (read?.target) return { brain: scopeName(scope), basis: actor.basis, ...who, target: read.target, visibility: read.visibility };
+  if (!read) throw new ReviewRefusal("我无法确认你能查看这个 PR，这次没有发表审阅。");
+  if (!read.target) throw new ReviewRefusal("我无法确认这个 PR 仍然开放及其当前提交，这次没有发表审阅。");
+  const installation = await installationAllows(env, read.installation);
+  if (installation && installation.permissions.pull_requests !== "write")
+    throw new ReviewRefusal("这个仓库的 GitHub App 安装没有 PR 写权限，无法发表审阅。");
+  return { brain: scopeName(scope), basis: actor.basis, ...who, target: read.target, visibility: read.visibility };
 }
 
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {

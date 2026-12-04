@@ -4,8 +4,8 @@ import { headersFor } from "./github-grant";
 import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
 import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
 
-export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "pending" | "moved" | "refused" | "conflict" };
-type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "moved"; login: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
+export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
+type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
 
@@ -32,17 +32,17 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
   if (!record) return { state: "refused" };
   if (JSON.stringify(record.binding) !== JSON.stringify(b) || JSON.stringify(record.findings) !== JSON.stringify(findings) || record.login !== login) return { state: "conflict" };
   if (record.receipt) return { state: "posted", receipt: record.receipt };
-  if (record.phase === "refused" || record.phase === "moved") return { state: record.phase };
+  if (record.phase !== "planned" && record.phase !== "sending") return { state: record.phase };
   const save = async (change: Partial<RecordOfReview>) => storage.transaction(async (txn) => {
     const current = await txn.get<RecordOfReview>(key);
     if (current) await txn.put(key, { ...current, ...change });
   });
-  const stopPlanned = (reason: "moved" | "refused") => storage.transaction(async (txn): Promise<PublishedReview> => {
+  const stopPlanned = (reason: "moved" | "refused" | "write_unavailable") => storage.transaction(async (txn): Promise<PublishedReview> => {
     const current = await txn.get<RecordOfReview>(key);
     if (current?.receipt) return { state: "posted", receipt: current.receipt };
     if (current?.phase === "sending") return { state: "pending" };
     if (current?.phase === "planned") await txn.put(key, { ...current, phase: reason });
-    return { state: current?.phase === "moved" || current?.phase === "refused" ? current.phase : reason };
+    return { state: current && current.phase !== "planned" ? current.phase : reason };
   });
   const read = await apiFor(env, b, false);
   if (!read) return stopPlanned("refused");
@@ -57,7 +57,7 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     const mapped = await reviewStanding(env, b);
     if (mapped !== "same") return stopPlanned(mapped === "moved" ? "moved" : "refused");
     const write = await apiFor(env, b, true);
-    if (!write) return stopPlanned("refused");
+    if (!write) return stopPlanned("write_unavailable");
     let last: Awaited<ReturnType<typeof reviewStanding>> = "same";
     const result = await claim({
       grant: reviewExecutorName(b), brain: b.brain, call: "pr-review:" + task,
@@ -98,7 +98,8 @@ export async function reconcileAppReview(env: Env, storage: DurableObjectStorage
   const op = await storage.get<RecordOfReview>(key);
   if (!op || JSON.stringify(op.binding) !== JSON.stringify(b)) return { state: "refused" };
   if (op.receipt) return { state: "posted", receipt: op.receipt };
-  if (op.phase !== "sending" || !op.post) return { state: op.phase === "moved" ? "moved" : "refused" };
+  if (op.phase !== "sending") return { state: op.phase === "planned" ? "refused" : op.phase };
+  if (!op.post) return { state: "refused" };
   const read = await apiFor(env, b, false);
   const receipt = read && await verifyReview(read, b.target, op.post, op.login, op.responseId);
   if (!receipt) return { state: "pending" };
