@@ -73,6 +73,9 @@ export class FeishuLink extends DurableObject<Env> {
   #lastPingAt = 0;
   #lastFrameAt = 0;
   #connecting = false;
+  #newerVersionAt = 0;
+  #drainUntil = 0;
+  #handlingFrames = 0;
   #inFlight = 0;
   /**
    * The app, as the registry last said within the minute, for telling a group message for nobody
@@ -95,11 +98,12 @@ export class FeishuLink extends DurableObject<Env> {
    * Says which app this object serves and makes sure the watchdog is running. `fresh` is passed
    * when the app's registration has just been written: whatever went wrong before is forgotten.
    */
-  async ensure(appId: string, fresh = false): Promise<{ connected: boolean }> {
+  async ensure(appId: string, fresh = false, caller?: Env["VERSION"]): Promise<{ connected: boolean }> {
     this.ctx.storage.kv.put("app_id", appId);
     if (fresh) this.#note({ failures: 0, retry_at: undefined, trouble: undefined, trouble_code: undefined });
     const alarm = await this.ctx.storage.getAlarm();
     if (fresh || alarm === null || alarm > Date.now() + WATCH_MS) await this.ctx.storage.setAlarm(Date.now() + 100);
+    await this.#noticeVersion(caller);
     return { connected: this.#open() };
   }
 
@@ -116,7 +120,8 @@ export class FeishuLink extends DurableObject<Env> {
     this.#forgotten += 1;
   }
 
-  async status(): Promise<Record<string, unknown>> {
+  async status(caller?: Env["VERSION"]): Promise<Record<string, unknown>> {
+    if (this.ctx.storage.kv.get("app_id")) await this.#noticeVersion(caller);
     // Which version of the Worker this object is running, where the platform says: after a deploy
     // an object that is busy takes the new code up to some minutes later, and this shows when it has.
     const stats = this.#stats();
@@ -124,9 +129,58 @@ export class FeishuLink extends DurableObject<Env> {
       listening_forgotten: this.#forgotten, app_id: this.ctx.storage.kv.get("app_id") ?? null, version: this.env.VERSION?.id ?? null, connected: this.#open(), ping_every_ms: this.#pingEveryMs, in_flight: this.#inFlight, ...stats, ignored: (stats.ignored ?? 0) + this.#ignoredUnsaved };
   }
 
+  /** Only trusted Worker entry points supply version metadata. Its timestamp is the upload time. */
+  async #noticeVersion(caller: Env["VERSION"]): Promise<void> {
+    const own = this.env.VERSION;
+    if (!own?.id || !caller?.id) return;
+    const ownAt = Date.parse(own.timestamp ?? "");
+    const callerAt = Date.parse(caller.timestamp ?? "");
+    if (!Number.isFinite(ownAt) || !Number.isFinite(callerAt)) return;
+    const kv = this.ctx.storage.kv;
+    const floor = kv.get<number>("version_floor") ?? 0;
+    if (ownAt > floor) kv.put("version_floor", ownAt);
+    if (caller.id === own.id || callerAt <= Math.max(ownAt, floor, this.#newerVersionAt)) return;
+    if (!this.#newerVersionAt) this.#drainUntil = Date.now() + 10_000;
+    this.#newerVersionAt = callerAt;
+    // Return the caller's RPC before recycling. The next alarm owns the handoff.
+    await this.ctx.storage.setAlarm(Date.now() + 100);
+  }
+
   async alarm(): Promise<void> {
     const appId = this.ctx.storage.kv.get<string>("app_id");
     if (!appId) return;
+    if (this.#newerVersionAt) {
+      // The platform chooses the next version. If the old one comes back, the same hint must
+      // leave it connected. Commit both the attempted timestamp and the wakeup before aborting.
+      const target = this.#newerVersionAt;
+      this.ctx.storage.kv.put("version_floor", target);
+      await this.ctx.storage.setAlarm(Date.now() + 500);
+      await this.ctx.storage.sync();
+      if (target !== this.#newerVersionAt) return;
+      if (Date.now() >= this.#drainUntil) {
+        // Another alarm will run the normal watchdog. The persisted floor suppresses another attempt.
+        this.#newerVersionAt = 0;
+        return;
+      }
+      // Check after the last await. No new frame can enter between observing idle and dropping the socket.
+      if (this.#handlingFrames || this.#inFlight || this.#parts.size) return;
+      const socket = this.#socket;
+      if (socket?.readyState === 1) {
+        // close() queues a frame. Aborting in the same turn can replace code 1000 with 1006.
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(limit);
+            socket.removeEventListener("close", done);
+            resolve();
+          };
+          const limit = setTimeout(done, 250);
+          socket.addEventListener("close", done);
+          this.#drop();
+        });
+      }
+      this.ctx.abort("Feishu link code update", { retryAlarm: false });
+      return;
+    }
     // Rearm first: whatever throws below, the watchdog keeps running.
     await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
     // Turned off by the deployment: no connection, and nothing asked of Feishu; still watching, to connect once it is on again.
@@ -276,7 +330,10 @@ export class FeishuLink extends DurableObject<Env> {
       socket.binaryType = "arraybuffer";
       socket.accept();
       socket.addEventListener("message", (event) => {
-        this.ctx.waitUntil(this.#onMessage(socket, event.data).catch(() => this.#trouble("frame_invalid")));
+        this.#handlingFrames++;
+        this.ctx.waitUntil(this.#onMessage(socket, event.data)
+          .catch(() => this.#trouble("frame_invalid"))
+          .finally(() => { this.#handlingFrames--; }));
       });
       const gone = () => {
         if (this.#socket === socket) this.#socket = undefined;
@@ -343,15 +400,14 @@ export class FeishuLink extends DurableObject<Env> {
       reply.code = 500;
       this.#trouble("too_busy");
     } else {
-      // The slot is held until everything started for this message has finished, including work
-      // that carries on after the answer has gone back.
+      // Keep the slot through deferred card filing, including after Feishu has shown the pending toast.
       this.#inFlight += 1;
       const later: Promise<unknown>[] = [];
       try {
         const body = JSON.parse(new TextDecoder().decode(assembled));
         const app = await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "");
         if (!app || body?.header?.app_id !== app.app_id) throw new Error("not for this app");
-        const answer = await receiveFeishu(this.env, app, body, (work) => later.push(work));
+        const answer = await receiveFeishu(this.env, app, body, work => later.push(work));
         // Only a card callback has an answer Feishu shows to anyone.
         if (body?.header?.event_type === "card.action.trigger") reply.data = base64(JSON.stringify(answer));
         this.#note({ events: this.#stats().events + 1, last_event_at: Date.now() });
@@ -359,11 +415,7 @@ export class FeishuLink extends DurableObject<Env> {
         reply.code = 500;
         this.#trouble("handling_failed");
       } finally {
-        this.ctx.waitUntil(
-          Promise.allSettled(later).then(() => {
-            this.#inFlight -= 1;
-          }),
-        );
+        this.ctx.waitUntil(Promise.allSettled(later).then(() => { this.#inFlight--; }));
       }
     }
     if (socket === this.#socket && socket.readyState === 1) {

@@ -47,7 +47,7 @@ export const feishuConnector: Connector = {
     return json({ error: "not found" }, 404);
   },
   async admin({ method, path, url, body }, env) {
-    if (path[0] === "feishu-links" && path[1] && method === "GET") return json(await env.FEISHU_LINKS.getByName(path[1]).status());
+    if (path[0] === "feishu-links" && path[1] && method === "GET") return json(await env.FEISHU_LINKS.getByName(path[1]).status(env.VERSION));
     // How this one app's authorisations are obtained: which token endpoint, and whether they can be renewed.
     if (path[0] === "feishu-apps" && path[1] && path[2] === "oauth" && path.length === 3 && method === "POST") {
       const { token_endpoint: endpoint, offline_access: offline, group_documents: shared } = await body();
@@ -142,7 +142,7 @@ export const feishuConnector: Connector = {
     });
     // Over the long connection there is nothing for Feishu to call; we connect to it instead.
     if (app.transport === "long_connection") {
-      return json({ ok: true, transport: "long_connection", link: await env.FEISHU_LINKS.getByName(String(app.app_id)).ensure(String(app.app_id), true) });
+      return json({ ok: true, transport: "long_connection", link: await env.FEISHU_LINKS.getByName(String(app.app_id)).ensure(String(app.app_id), true, env.VERSION) });
     }
     return json({ ok: true, webhook: `${url.origin}/v1/feishu/events/${app.app_id}` });
   },
@@ -152,7 +152,7 @@ export const feishuConnector: Connector = {
    */
   async scheduled(env) {
     for (const appId of await registry(env).feishuLongConnectionApps()) {
-      await env.FEISHU_LINKS.getByName(appId).ensure(appId).catch((err) => console.log(JSON.stringify({ feishu_link_not_ensured: String(err).slice(0, 300), app: appId })));
+      await env.FEISHU_LINKS.getByName(appId).ensure(appId, false, env.VERSION).catch((err) => console.log(JSON.stringify({ feishu_link_not_ensured: String(err).slice(0, 300), app: appId })));
     }
   },
   // A bot's messages cannot be changed by anyone else, and a person's are read once: no `standing`.
@@ -247,6 +247,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
         () => {
           // Nothing of the error is logged: it can quote what was to be decided on.
           console.log(JSON.stringify({ feishu_press_not_decided: true, app: app.app_id }));
+          if (app.transport === "long_connection") throw new Error("card decision unavailable");
           return { type: "error", content: "没能处理你的选择，请再点一次" };
         },
       );
@@ -270,6 +271,7 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
           // Nothing of the error itself is logged: its text can quote what the person sent.
           void err;
           console.log(JSON.stringify({ feishu_press_not_filed: true, app: app.app_id }));
+          if (app.transport === "long_connection") throw new Error("card filing unavailable");
           return "failed" as const;
         },
       );
