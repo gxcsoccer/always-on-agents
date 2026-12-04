@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildInstructions } from "../src/brain/prompt";
 import { shows } from "../src/connectors";
+import { githubApi } from "../src/connectors/github-read";
 
 const parts = (over: Record<string, unknown> = {}) => ({ scope: { tenant: "t", kind: "chat" as const, id: "oc_1" }, situation: "conversation" as const, now: 0, work: [], ...over });
 
@@ -56,4 +57,14 @@ describe("a request only part of which can be done", () => {
     expect(githubWatchRepo.description).toMatch(/cannot be sure to know everything already talked about here/);
     expect(githubWatchRepo.description).not.toMatch(/leaves out what this chat was already told or said/);
   });
+});
+
+it("tells the model it can propose a close, merge or personal review for approval", () => {
+  const { description } = githubApi;
+  expect(description).toMatch(/propose closing an issue or PR/i);
+  expect(description).toContain("PUT /pulls/N/merge");
+  expect(description).toMatch(/formal review in the requester.s own name.*POST \/pulls\/N\/reviews.*APPROVE or REQUEST_CHANGES/);
+  expect(description).toMatch(/card or reply.*only after approval/);
+  expect(description).toMatch(/signed commits.*sandbox.*createCommitOnBranch/i);
+  expect(description).not.toContain("Merging, approving, closing and the like are not done here yet");
 });

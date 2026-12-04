@@ -627,7 +627,7 @@ export function oneKind(query: string): boolean {
 
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */
 export const WRITES_ELSEWHERE =
-  "nothing is written to GitHub from this sandbox (no comment, label, issue, review or merge): say in your report exactly what should be written, and where, and the agent that handed you this work makes it in the person's name. The exceptions are pushing the assigned branch, its individually approved signed commit, and this work’s draft pull request";
+  "This sandbox supports pushes and approved signed commits on the assigned branch, and this work’s draft pull request. For other writes, say in your report exactly what should be written and where. The main agent can propose a close, merge or formal review through github_api for approval.";
 const PR_REST_READS = "use gh api repos/OWNER/REPO/pulls/N/reviews --paginate and gh api repos/OWNER/REPO/pulls/N/files --paginate.";
 /** Why a GraphQL query is not sent for this task: only its own installation's token reads with GraphQL. */
 export const GRAPHQL_HERE =
