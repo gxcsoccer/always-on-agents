@@ -19,7 +19,11 @@ export function requestedReview(actor: Actor, repo: string, number: number): boo
   const url = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)(?=$|[\s.,!。，！？）)])/gi;
   const links = [...own.text.matchAll(url), ...(actor.pointed ?? []).filter((p) => p.ref === own.ref).flatMap((p) => [...p.text.matchAll(url)])];
   if (!links.length || links.some((m) => m[1]!.toLowerCase() !== repo || Number(m[2]) !== number)) return false;
-  const instruction = own.text.replace(url, " PR ").trim().replace(/[。.!！?？]+$/, "").trim();
+  const request = own.text.replace(url, " PR ").trim();
+  // A qualifier can narrow what to review. It cannot convert private feedback, a status
+  // question, or a request for a vote into permission to publish an App comment.
+  if (/只(?:给我看|私聊|回我)|仅(?:私聊|供我)|(?:不(?:要|用)|别|勿|禁止).{0,8}(?:发|贴|评论|公开)|批准|要求修改|\b(?:approve|request changes|privately|private feedback|for my eyes only)\b|\b(?:do not|don't|never)\s+(?:post|publish|comment)\b/i.test(request)) return false;
+  const instruction = request.split(/(?:\s*[,，。;；:\n]\s*|\s+)(?:请?重点(?:关注|检查|审查|看)?|尤其(?:关注|检查)?|focus(?:ing)?\s+on\b|especially\b)/i, 1)[0]!.trim().replace(/[。.!！?？]+$/, "").trim();
   return /^(?:(?:请|麻烦)?\s*(?:你)?\s*(?:帮我)?\s*(?:审阅|审查|审一下|审一审|审|review)\s*(?:一下)?\s*(?:这个|这条|这个拉取请求)?\s*(?:PR|pull request)?\s*(?:PR)?|(?:please\s+)?review\s+(?:(?:this|the)\s+)?(?:PR|pull request)(?:\s+PR)?)$/i.test(instruction);
 }
 

@@ -580,6 +580,8 @@ export class Tasks implements Wakes {
         const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
         review = await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr));
         if (!review) throw new Error("I could not verify this request to post a review or access to the PR. Nothing was posted.");
+        const original = actor!.said[0]!.text.trim();
+        if (!brief.includes(original)) brief = original + "\n\n" + brief;
       }
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
@@ -1827,7 +1829,7 @@ export class Tasks implements Wakes {
     if (review && kind === "progress") body = { text: "Review in progress." };
     if (review && kind === "needs_input") {
       kind = "failed";
-      body = { error: "The review could not finish using the frozen diff alone." };
+      body = { error: "The review needs further input and cannot be published." };
       this.#b.waitUntil(this.#b.env.TASKS.getByName(taskId).cancel().catch(() => undefined));
     }
     let letGo: (() => void) | undefined;

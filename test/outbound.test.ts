@@ -984,3 +984,17 @@ describe("a draft pull request asked for over the proxy (docs/design/draft-prs.z
     expect(await answer.json()).toEqual({ message: expect.stringContaining("someone else has pushed") });
   });
 });
+
+it("serves the review worker's normal Git and repository reads and rejects pushes and API writes", async () => {
+  const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+  const remote = "https://github.com/acme/demo.git";
+  expect((await send(remote + "/info/refs?service=git-upload-pack")).status).toBe(200);
+  const path = "/repos/acme/demo/contents/context.ts";
+  answers.push(() => Response.json({ name: "context.ts" }));
+  expect((await send("https://api.github.com" + path)).status).toBe(200);
+  expect(await recorded("review_source")).toEqual([path]);
+  const reads = forwarded.length;
+  expect((await send(remote + "/info/refs?service=git-receive-pack")).status).toBe(403);
+  expect((await send("https://api.github.com/repos/acme/demo/pulls", { method: "POST", body: "{}" })).status).toBe(403);
+  expect(forwarded).toHaveLength(reads);
+});

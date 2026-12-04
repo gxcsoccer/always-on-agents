@@ -33,7 +33,7 @@ export function sameTarget(a: ReviewTarget, b: ReviewTarget | undefined): boolea
 export function findingsOf(text: string, head: string): Findings | undefined {
   let body;
   try { body = JSON.parse(text); } catch { return; }
-  if (body?.commit !== head || !reviewSha(head) || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return;
+  if (body?.commit !== head || (body.complete !== undefined && body.complete !== true) || !reviewSha(head) || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return;
   const comments: Finding[] = [];
   for (const item of body.comments) {
     if (typeof item?.path !== "string" || !item.path || item.path.length > 300 || /[\\\x00-\x1f]/.test(item.path) || item.path.split("/").some((p: string) => !p || p === ".." || p === ".") || !reviewNumber(item.line) || (item.side !== "LEFT" && item.side !== "RIGHT") || typeof item.body !== "string" || !item.body.trim() || item.body.length > 2_000) return;

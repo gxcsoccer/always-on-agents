@@ -111,6 +111,11 @@ export class FakeTask extends DurableObject {
     this.#record("callback", { kind, token, body });
     return { ok: token === "good" };
   }
+  async outboundMode() {
+    if (!await this.isActive()) return false;
+    return (this.#policy() as { review?: boolean }).review ? "review" : "work";
+  }
+  async noteReviewSource(path: string) { this.#record("review_source", path); }
   async isActive() {
     return this.#policy().ended !== true;
   }

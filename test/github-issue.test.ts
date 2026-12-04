@@ -12580,7 +12580,7 @@ describe("a Feishu request to review a frozen PR", () => {
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
   afterEach(() => { delete (env as any).GITHUB_FEISHU_PR_REVIEWS; delete (env as any).GITHUB_BOT_HANDLE; });
 
-  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean } = {}) {
+  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -12650,11 +12650,11 @@ describe("a Feishu request to review a frozen PR", () => {
     model.replies([handOver()], ...(options.repeat ? [[handOver()]] : []), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"));
     const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id;
-    const text = JSON.stringify({ commit: head, summary: "Review of the diff.", comments: [
+    const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
       { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
     async function finish(proof = true) {
       expect(task, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
-      if (proof) await runInDurableObject((env as any).TASKS.getByName(task), (_, state) => { state.storage.kv.put("checked_review", { task, head, base, text }); });
+      if (proof) await runInDurableObject((env as any).TASKS.getByName(task), (_, state) => { state.storage.kv.put("checked_review", { task, head, base, text, restricted: options.restricted === true }); });
       await group.stub.taskEvent(task, 1, "result", { text });
       await rest(group.stub);
       return group.heard();
@@ -12704,6 +12704,25 @@ describe("a Feishu request to review a frozen PR", () => {
     model.replies([call("send_review", { work_id: s.task, undo_inline: 610, commit: null, summary: "", comments: [] })], [say("")]);
     await s.group.saysViaFeishu("删除评论 610");
     expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it.each(["incomplete", "restricted"])("keeps %s findings off the PR", async (kind) => {
+    const s = await scenario(PRIVATE, { incomplete: kind === "incomplete", restricted: kind === "restricted" });
+    const heard = await s.finish();
+    expect(s.writes).toEqual([]);
+    expect(heard.join(" ")).toContain("本次未发表");
+  });
+
+  it("preserves the requester's focus and the hand-over brief ahead of the structured report format", async () => {
+    const instruction = "请审阅 https://github.com/acme/core/pull/7，重点检查并发重试";
+    const s = await scenario(PRIVATE, { instruction });
+    expect(s.task).toBeTruthy();
+    const calls = await (env as any).TASKS.getByName(s.task).calls();
+    const started = calls.find((entry: any) => entry.method === "start").args;
+    expect(started.prompt).toContain("重点检查并发重试");
+    expect(started.prompt).toContain("review");
+    expect(started.prompt).toContain("run appropriate local checks");
+    expect(started.prompt).toContain("complete: false");
   });
 
   it("two distinct model hand-overs for one human request share one worker and one GitHub review", async () => {

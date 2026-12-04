@@ -4,7 +4,7 @@ import { reviewStanding, type ReviewBinding } from "../connectors/github-review-
 import { reviewExecutorName, type PublishedReview } from "../connectors/github-review-executor";
 import type { BrainStore } from "./store";
 
-export type ReviewOutcome = PublishedReview | { state: "incomplete" };
+export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" };
 
 export function taskReview(store: BrainStore, task: string): ReviewBinding | undefined {
   const json = store.meta("pr_review:" + task);
@@ -23,6 +23,7 @@ export function notSteered(store: BrainStore, task: string, binding: ReviewBindi
 export async function postCheckedReview(env: Env, task: string, b: ReviewBinding, text: unknown): Promise<ReviewOutcome> {
   const proof = await env.TASKS.getByName(task).checkedReview();
   if (!proof || proof.task !== task || proof.base !== b.target.base.sha || proof.head !== b.target.head.sha || proof.text !== text) return { state: "incomplete" };
+  if (proof.restricted) return { state: "restricted" };
   const findings = findingsOf(proof.text, b.target.head.sha);
   if (!findings) return { state: "incomplete" };
   const executor = env.GITHUB_GRANTS.getByName(reviewExecutorName(b));
@@ -45,6 +46,7 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
     return "已审阅提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
+  if (result.state === "restricted") return "审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
   if (result.state === "pending") return "提交 " + version + " 的审阅发布状态待核实。";
   if (result.state === "moved" || standing === "moved") return "审阅基于提交 " + version + "。PR 已变化，本次未发表。";
   return result.state === "incomplete" ? "未能核实对提交 " + version + " 的审阅已完成，本次未发表。" : "未能发表本次审阅，请检查请求和 GitHub App 的 PR 写入权限。";

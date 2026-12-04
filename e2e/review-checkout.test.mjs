@@ -1,22 +1,19 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const script = fileURLToPath(new URL("../container/prepare-review.sh", import.meta.url));
-test("the sandbox prepares only the pinned three-dot diff and refuses a moved pull ref", (t) => {
+
+test("review checkout retains the frozen head, surrounding code and history for local checks on a large PR", (t) => {
   const root = mkdtempSync(join(tmpdir(), "aoa-review-checkout-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const repo = join(root, "repo");
+  const repo = join(root, "remote");
   mkdirSync(repo);
-  function git(...args) {
-    const r = spawnSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: repo, encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
-    return r.stdout.trim();
-  }
+  const git = (...args) => execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: repo, encoding: "utf8" }).trim();
   function commit(name, text) {
     writeFileSync(join(repo, name), text);
     git("add", name);
@@ -24,24 +21,29 @@ test("the sandbox prepares only the pinned three-dot diff and refuses a moved pu
     return git("rev-parse", "HEAD");
   }
   git("init", "-q", "-b", "base");
-  commit("confidential-context", "unrelated material that is outside the patch");
+  const common = commit("context.mjs", "export const expected = 42;\n");
   git("switch", "-qc", "feature");
-  const head = commit("change", "hello from the head\n");
+  commit("large.txt", "new review line\n".repeat(5000));
+  const head = commit("check.mjs", "import assert from 'node:assert/strict'; import { expected } from './context.mjs'; assert.equal(expected, 42);\n");
   git("update-ref", "refs/pull/7/head", head);
   git("switch", "-q", "base");
-  const base = commit("base-only", "unrelated changes on the base");
-  function run(name, expected) {
+  const base = commit("base-only", "later change on the base branch");
+  function prepare(name, wanted) {
     const cwd = join(root, name);
-    mkdirSync(join(cwd, "scratch"), { recursive: true });
-    const result = spawnSync("sh", [script, pathToFileURL(repo).href, base, expected, "7"], { cwd });
-    assert.deepEqual(readdirSync(cwd), ["scratch"]);
-    return { result, cwd };
+    mkdirSync(cwd);
+    return { result: spawnSync("sh", [script, pathToFileURL(repo).href, base, wanted, "7"], { cwd }), checkout: join(cwd, "repo") };
   }
-  const { result, cwd } = run("valid", head);
+  const { result, checkout } = prepare("valid", head);
   assert.equal(result.status, 0, result.stderr.toString());
-  const patch = readFileSync(join(cwd, "scratch", "review.patch"), "utf8");
-  assert.ok(patch.includes("+hello from the head"));
-  assert.ok(!patch.includes("confidential-context") && !patch.includes("base-only"));
+  const read = (...args) => execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();
+  assert.equal(read("rev-parse", "HEAD"), head);
+  assert.equal(read("merge-base", "refs/review/base", "HEAD"), common);
+  assert.equal(read("remote", "get-url", "origin"), pathToFileURL(repo).href);
+  const patch = read("diff", base + "..." + head);
+  assert.ok(Buffer.byteLength(patch) > 48_000);
+  assert.ok(!patch.includes("base-only") && !patch.includes("diff --git a/context.mjs"));
+  assert.match(readFileSync(join(checkout, "context.mjs"), "utf8"), /expected = 42/);
+  execFileSync(process.execPath, ["check.mjs"], { cwd: checkout });
   git("update-ref", "refs/pull/7/head", base);
-  assert.notEqual(run("stale", head).result.status, 0);
+  assert.notEqual(prepare("stale", head).result.status, 0);
 });

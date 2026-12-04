@@ -132,7 +132,8 @@ interface Run {
 }
 
 interface ResultSummary {
-  read_review_patch?: boolean;
+  reviewed_head?: string;
+  review_truncated?: true;
   text?: string;
   stop_reason?: string;
   turns: number;
@@ -625,7 +626,7 @@ export class TaskSandbox extends DurableObject<Env> {
       ...((input.seed?.published ?? input.published) ? { published: input.seed?.published ?? input.published } : {}),
       branches: branchesFor(input, readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others])),
       ...(pullsOf(input.seed?.pulls ?? input.pulls) ? { pulls: pullsOf(input.seed?.pulls ?? input.pulls) } : {}),
-      cwd: input.seed ? input.seed.cwd : input.repository && !input.review ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
+      cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
       ...(input.material !== undefined || input.seed?.material ? { material: true as const } : {}),
@@ -745,11 +746,8 @@ export class TaskSandbox extends DurableObject<Env> {
       } else if (input.review) {
         const t = input.review;
         if (input.seed || input.material || input.repositories?.length || repositoryNamed(input.repository) !== t.repo || !reviewSha(t.base.sha) || !reviewSha(t.head.sha) || !Number.isSafeInteger(t.number) || t.number < 1) throw new Error("invalid review checkout");
-        // Only the host sees the object database. The reviewing process sees the patch of these two commits alone.
-        await this.#files.mkdir(SCRATCH_DIRECTORY);
         const prepare = await this.#run(["sh", "/opt/agent/prepare-review.sh", input.repository!, t.base.sha, t.head.sha, String(t.number)], WORKSPACE_DIRECTORY, TRUST_ENV);
-        if (prepare.exitCode !== 0) throw new Error("could not verify the checkout and complete patch for the requested commits");
-        this.ctx.storage.kv.put("review_checkout", { base: t.base.sha, head: t.head.sha });
+        if (prepare.exitCode !== 0) throw new Error("could not check out the requested PR head and base");
       } else if (input.repository) {
         const t1 = Date.now();
         const branch = input.ref ? ["--branch", input.ref] : [];
@@ -807,9 +805,7 @@ export class TaskSandbox extends DurableObject<Env> {
         }
         this.ctx.storage.kv.put("start_input", null);
       }
-      const patch = input.review ? await this.#readTail(SCRATCH_DIRECTORY + "/review.patch", 48_000) : undefined;
-      if (input.review && !patch) throw new Error("no complete reviewed diff was available");
-      await this.#launch(state, input.seed ? "follow_up" : "first", patch ? "Frozen PR diff:\n" + patch : input.material?.text);
+      await this.#launch(state, input.seed ? "follow_up" : "first", input.material?.text);
       // Re-read: the agent is running now and may already have reported.
       const fresh = this.#state() ?? state;
       // Started: nothing of its first start is to be done again, whatever becomes of it later (a recovery is from its own checkpoint).
@@ -938,11 +934,10 @@ export class TaskSandbox extends DurableObject<Env> {
   /** Host evidence for publication. The guest's callback and the model's proposed SHA cannot certify a checkout. */
   async checkedReview() {
     const state = this.#state();
-    const checkout = this.ctx.storage.kv.get<{ base: string; head: string }>("review_checkout");
     const run = state?.runs.at(-1);
-    if (!state?.review || state.phase !== "succeeded" || !checkout || checkout.base !== state.review.base.sha || checkout.head !== state.review.head.sha ||
-        run?.exit_code !== 0 || !run.result?.text || !run.result.read_review_patch || !state.model_calls) return null;
-    return { task: state.id, base: checkout.base, head: checkout.head, text: run.result.text };
+    if (!state?.review || state.phase !== "succeeded" || run?.exit_code !== 0 || !run.result?.text || run.result.reviewed_head !== state.review.head.sha ||
+        run.result.review_truncated || !run.result.tool_calls || !state.model_calls) return null;
+    return { task: state.id, base: state.review.base.sha, head: run.result.reviewed_head, text: run.result.text, restricted: Boolean(this.ctx.storage.kv.get("review_restricted_source")) };
   }
 
   async status(): Promise<TaskState | { error: string }> {
@@ -961,7 +956,7 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async tell(note: { id: string; text: string }): Promise<{ state: "taken" } | { state: "closed" } | { state: "refused"; error: string }> {
     const state = this.#state();
-    if (state?.review) return { state: "refused", error: "A published review only takes its frozen diff. Request a new review for different instructions." };
+    if (state?.review) return { state: "refused", error: "The review target and instructions were fixed at hand-over. Request a new review to change them." };
     if (!state) return { state: "closed" };
     if (state.notes?.some((each) => each.id === note.id)) return { state: "taken" };
     if (state.notes_refused?.includes(note.id)) return { state: "closed" };
@@ -1157,9 +1152,27 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** Whether the task is still entitled to reach the outside world. */
-  async isActive(forGithub = false): Promise<boolean> {
+  async outboundMode(): Promise<false | "work" | "review"> {
+    if (!await this.isActive()) return false;
+    return this.#state()?.review ? "review" : "work";
+  }
+
+  async noteReviewSource(observedApiPath: string): Promise<void> {
     const state = this.#state();
-    if (forGithub && state?.review && this.ctx.storage.kv.get("review_checkout")) return false;
+    if (state?.review && observedApiPath) {
+      const target = state.review;
+      const prefix = "/repos/" + target.repo + "/";
+      const route = observedApiPath.toLowerCase().startsWith(prefix) ? observedApiPath.slice(prefix.length) : "";
+      // Code, commits, history and the named PR are shared with the PR audience. Other
+      // successful API reads still reach the worker, but require separate disclosure authority.
+      const code = /^(?:contents(?:\/.*)?|git\/(?:blobs|trees|commits|ref|refs)\/.+|commits(?:\/[\w.-]+)?|compare\/.+|(?:branches|tags)(?:\/.+)?)$/.test(route);
+      const pull = route === "pulls/" + target.number || ["files", "commits", "reviews", "comments"].some((suffix) => route === "pulls/" + target.number + "/" + suffix);
+      if (!code && !pull) this.ctx.storage.kv.put("review_restricted_source", true);
+    }
+  }
+
+  async isActive(): Promise<boolean> {
+    const state = this.#state();
     return Boolean(state) && (ACTIVE.has(state!.phase) || state!.phase === "starting" || state!.phase === "idle");
   }
 
@@ -1416,7 +1429,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const state = this.#state();
     if (state?.review && state.publicReviewCheckout) {
       const t = state.review;
-      if (repo !== t.repo || this.ctx.storage.kv.get("review_checkout")) return false;
+      if (repo !== t.repo) return false;
       return (await githubTokenFor(this.env, t.tenant, t.repo, "public", t.installation, t.repoId))?.token ?? false;
     }
     return this.#readWith(repo ?? (await this.repository()), "git");
@@ -2168,7 +2181,6 @@ export class TaskSandbox extends DurableObject<Env> {
       PI_SKIP_VERSION_CHECK: "1",
       PI_TELEMETRY: "0",
       TASK_ID: state.id,
-      ...(state.review ? { REVIEW_PATCH_PATH: SCRATCH_DIRECTORY + "/review.patch" } : {}),
       TASK_PASS: state.token,
       // Which process this is, for the fetching of notes (see `run`).
       TASK_RUN: state.run ?? "",
@@ -2205,7 +2217,6 @@ export class TaskSandbox extends DurableObject<Env> {
       // The gate. It runs inside the pi process; if it throws, pi blocks the tool call.
       "--extension",
       "/opt/agent/gate.ts",
-      ...(state.review ? ["--tools", "read"] : []),
       // A cloned repository must not be able to load its own extensions or settings.
       "--no-approve",
       // Sessions are kept so a later round can test resuming after a container is lost.
@@ -2292,6 +2303,13 @@ export class TaskSandbox extends DurableObject<Env> {
       }
     }
 
+    // Observe the actual checkout after the guest process exits. This durable proof belongs to the run
+    // settled below; a concurrent cancellation or recovery invalidates it via the same round check.
+    let reviewedHead: string | undefined;
+    if (before.review && !lost && exitCode === 0) {
+      const actual = await this.#run(["/usr/bin/git", "rev-parse", "--verify", "HEAD^{commit}"], REPOSITORY_DIRECTORY, TRUST_ENV).catch(() => undefined);
+      if (actual?.exitCode === 0 && actual.stdout.trim() === before.review.head.sha) reviewedHead = before.review.head.sha;
+    }
     // The agent has stopped and its files are still: a last copy of the workspace is taken now,
     // so that what a later task goes on from is what this one left, not what it had some seconds
     // before. Whether it is kept is decided below, once it is known how the task ended. Failing
@@ -2358,7 +2376,8 @@ export class TaskSandbox extends DurableObject<Env> {
         stop_reason: summary.stop_reason,
         turns: summary.turns,
         tool_calls: summary.tool_calls,
-        ...(state.review ? { read_review_patch: summary.successful_read && (summary.text?.length ?? 0) <= MAX_RESULT_TEXT } : {}),
+        ...(reviewedHead ? { reviewed_head: reviewedHead } : {}),
+        ...(state.review && (summary.text?.length ?? 0) > MAX_RESULT_TEXT ? { review_truncated: true } : {}),
         duration_ms: run.ended_at - run.started_at,
         usage: summary.usage,
       };
@@ -2438,7 +2457,6 @@ function summarize(jsonl: string) {
   const summary = {
     session_id: undefined as string | undefined,
     settled: false,
-    successful_read: false,
     text: undefined as string | undefined,
     stop_reason: undefined as string | undefined,
     error: undefined as string | undefined,
@@ -2457,10 +2475,7 @@ function summarize(jsonl: string) {
     else if (event?.type === "agent_settled") summary.settled = true;
     else if (event?.type === "turn_end") {
       summary.turns += 1;
-      if (Array.isArray(event.toolResults)) {
-        summary.tool_calls += event.toolResults.length;
-        if (event.toolResults.some((r: any) => r?.role === "toolResult" && r.toolName === "read" && r.isError === false)) summary.successful_read = true;
-      }
+      summary.tool_calls += Array.isArray(event.toolResults) ? event.toolResults.length : 0;
     } else if (event?.type === "message_end" && event.message?.role === "assistant") {
       const message = event.message;
       summary.stop_reason = message.stopReason;

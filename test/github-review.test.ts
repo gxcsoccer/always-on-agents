@@ -300,6 +300,7 @@ describe("a frozen Feishu review", () => {
     for (const why of ["no such line on this side", "renamed file", "changed-file list incomplete"]) expect(post.body).toContain(why);
     expect(post.comments[1]!.body).toContain("`@friend`");
     expect(findingsOf("truncated", target.head.sha)).toBeUndefined();
+    expect(findingsOf(JSON.stringify({ ...found, complete: false }), target.head.sha)).toBeUndefined();
     expect(findingsOf(JSON.stringify(found), target.base.sha)).toBeUndefined();
     expect(sameTarget(target, { ...target, head: { ...target.head, id: 999 } })).toBe(false);
   });
