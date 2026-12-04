@@ -124,7 +124,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(64);
+    expect(MIGRATIONS).toHaveLength(65);
+    expect(MIGRATIONS[64]).toContain("CREATE TRIGGER IF NOT EXISTS withheld_one_shot_notice");
     expect(at("setter_watches")).toBe(60);
     expect([at("ci_sites"), at("ci_cards"), at("ci_proposals")]).toEqual([61, 62, 63]);
     // (Step 59: what a reminder's run wrote before its items were kept, never sent (RFC #257 §24.5).)
