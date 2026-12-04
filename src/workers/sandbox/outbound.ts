@@ -81,7 +81,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     }
     if (url.origin === "https://api.github.com") {
       const read = request.method === "GET" || request.method === "HEAD" || (request.method === "POST" && url.pathname === "/graphql");
-      if (mode === "review" && !read) return this.#refuse(request, url, WRITES_ELSEWHERE);
+      if ((mode === "review" || mode === "ci") && !read) return this.#refuse(request, url, WRITES_ELSEWHERE);
       const response = await this.#githubApi(request, url);
       if (mode === "review" && response.ok) await this.#task.noteReviewSource(url.pathname);
       return response;

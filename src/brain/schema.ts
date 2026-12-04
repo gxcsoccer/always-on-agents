@@ -568,6 +568,13 @@ export const MIGRATIONS: string[] = [
    CREATE INDEX IF NOT EXISTS ci_cards_due ON ci_cards(due);
    CREATE TABLE IF NOT EXISTS ci_pr_notices(repo_id INTEGER NOT NULL,epoch TEXT NOT NULL,number INTEGER NOT NULL,head TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER, PRIMARY KEY(repo_id,epoch,number,head,version));
    CREATE INDEX IF NOT EXISTS ci_pr_notices_due ON ci_pr_notices(due);`,
+  `CREATE TABLE IF NOT EXISTS ci_proposals (id TEXT PRIMARY KEY, task TEXT NOT NULL, held TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, old_sha TEXT NOT NULL, patch TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, question TEXT, rev INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL DEFAULT 0, approved_by INTEGER, UNIQUE(task,held));
+   CREATE INDEX IF NOT EXISTS ci_proposal_pr ON ci_proposals(repo_id,number,state);
+   CREATE TABLE IF NOT EXISTS ci_comments (proposal TEXT NOT NULL, key TEXT NOT NULL, action TEXT NOT NULL, comment TEXT NOT NULL, author INTEGER NOT NULL, PRIMARY KEY(proposal,key));
+   CREATE TABLE IF NOT EXISTS ci_objections(proposal TEXT NOT NULL, message TEXT NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(proposal,message));
+   CREATE TABLE IF NOT EXISTS ci_stops(repo_id INTEGER NOT NULL, number INTEGER NOT NULL, stopped INTEGER NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE TABLE IF NOT EXISTS ci_control_words(key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL,action TEXT NOT NULL,word TEXT NOT NULL,due INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_control_due ON ci_control_words(due);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

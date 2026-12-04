@@ -59,12 +59,16 @@ describe("a token for one repository", () => {
     expect((await githubTokenFor(withApp, "tok", "acme/demo", "public"))?.token).toBe("t3");
     expect((await githubTokenFor(withApp, "tok", "acme/demo", "ci"))?.token).toBe("t4");
     expect((await githubTokenFor(withApp, "tok", "acme/demo", "actions"))?.token).toBe("t5");
+    expect((await githubTokenFor(withApp, "tok", "acme/demo", "ci-repair-read"))?.token).toBe("t6");
+    expect((await githubTokenFor(withApp, "tok", "acme/demo", "ci-push"))?.token).toBe("t7");
     expect(asked).toEqual([
       { repositories: ["demo"], permissions: { contents: "write", pull_requests: "write", issues: "write" } },
       { repositories: ["demo"], permissions: { contents: "read", pull_requests: "read", issues: "read" } },
       { repositories: ["demo"], permissions: { metadata: "read" } },
       { repositories: ["demo"], permissions: { pull_requests: "read", checks: "read" } },
       { repositories: ["demo"], permissions: { actions: "read" } },
+      { repositories: ["demo"], permissions: { contents: "read", pull_requests: "read" } },
+      { repositories: ["demo"], permissions: { contents: "write" } },
     ]);
     // One for what anyone may read is not given for a repository that is not public, or not said to be: the others are, whatever it is.
     for (const not of [{ private: true, visibility: "private" }, { private: false, visibility: "internal" }, {}, { private: "false" }]) {
@@ -82,6 +86,8 @@ describe("a token for one repository", () => {
     expect(await githubTokenFor(without, "tok", "acme/demo", "read")).toBeUndefined();
     expect(await githubTokenFor(without, "tok", "acme/demo", "public")).toBeUndefined();
     expect(await githubTokenFor(without, "tok", "acme/demo", "ci")).toBeUndefined();
+    expect(await githubTokenFor(without, "tok", "acme/demo", "ci-repair-read")).toBeUndefined();
+    expect(await githubTokenFor(without, "tok", "acme/demo", "ci-push")).toBeUndefined();
     expect(asked).toHaveLength(before);
     vi.unstubAllGlobals();
   });

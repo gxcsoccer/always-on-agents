@@ -8,6 +8,8 @@
  * Built on the Brain's database. What only the Brain holds (the set of calls that read outside
  * text, the connectors, the registry, the model) and the other parts are handed in (RunnerHost).
  */
+import { ciRepairRollout } from "../connectors/github-ci-config";
+import type { CiTask } from "../connectors/github-ci-approval";
 import type { ConnectorTool, Quoted } from "../connectors";
 import type { Picture, PictureRef } from "../connectors/types";
 import type { Env } from "../env";
@@ -1791,13 +1793,23 @@ export class Runner {
     return this.#s.rows<{ session_key: string }>("SELECT s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0]?.session_key ?? "";
   }
 
-  /** A diagnosis can report the signed CI evidence in its PR conversation. */
-  #ciDiagnosis(runId: string): boolean {
-    return this.#s.rows("SELECT 1 FROM inbox WHERE run_id=? AND source='github' AND kind='github.ci_failed' AND json_extract(data,'$.ci_round')=1 LIMIT 1",runId).length > 0;
+  /** A verified failure can hand over only when both its recorded admission and the current repair rollout allow it. */
+  #ciDiagnosis(runId: string): "report" | "repair" | undefined {
+    const rows = this.#s.rows(
+      "SELECT json_extract(data,'$.ci_target') target FROM inbox WHERE run_id=? AND source='github' AND kind='github.ci_failed' AND json_extract(data,'$.ci_round')=1",
+      runId,
+    );
+    if (!rows.length) return;
+    const { tenant, kind, id: repo } = this.#s.scope();
+    if (kind !== "repo" || rows.length !== 1 || !rows[0].target) return "report";
+    const target = JSON.parse(rows[0].target) as CiTask;
+    if (!target.fix || target.repo !== repo) return "report";
+    const repair = ciRepairRollout(this.#b.env, tenant, repo, target.repoId);
+    return repair?.epoch === target.epoch ? "repair" : "report";
   }
 
   #toolsFor(runId: string): ToolDefinition[] {
-    if (this.#ciDiagnosis(runId)) return TOOLS.filter(tool => tool.name === "send_message");
+    if (this.#ciDiagnosis(runId) === "report") return TOOLS.filter((tool) => tool.name === "send_message");
     if (discussionOf(this.#s, runId)) {
       const tools = TOOLS.filter(each => each.name === "send_message");
       const read = this.#b.toolsOn("github").find(each => each.name === "github_read");
@@ -1843,7 +1855,8 @@ export class Runner {
    * it.
    */
   mayUse(runId: string, name: string): boolean {
-    if (this.#ciDiagnosis(runId)) return name === "send_message";
+    const ci = this.#ciDiagnosis(runId);
+    if (ci) return name === "send_message" || (ci === "repair" && name === "hand_over");
     if (discussionOf(this.#s, runId)) return name === "send_message" || (name === "github_read" && this.#b.toolsOn("github").some(tool => tool.name === name));
     const carried = this.#b.requests.continuationOf(runId);
     // The one call made for it (checked again, by its id, where it is carried out) and its answer.

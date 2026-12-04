@@ -1,9 +1,12 @@
 import { deliverCiNotice } from "../connectors/github";
+import { stopped } from "./ci-controls";
 import { registry, type CiDestination } from "../registry";
 import { parseScope } from "../events";
 import type { Env } from "../env";
 import type { BrainStore, Row } from "./store";
 import { ciChatStanding, ciChatTarget } from "../connectors/github-ci-chat";
+import { ticketUrl } from "../connectors/github-ci-visit";
+import { ciRepairRollout } from "../connectors/github-ci-config";
 import { ciRollout } from "../connectors/github-ci-rollout";
 import { ciPull } from "../connectors/github-ci-events";
 import { githubTokenFor } from "../connectors/github-app";
@@ -39,7 +42,7 @@ export function queueCiCards(
       work.head,
       place,
       state,
-      version,
+      version * 1_000_000,
       now,
     );
   }
@@ -54,6 +57,7 @@ export async function flushCiPrNotice(db: BrainStore, env: Env, now: number) {
     db.sql.exec("UPDATE ci_pr_notices SET due=? WHERE repo_id=? AND epoch=? AND number=? AND head=? AND version=?", at, ...key);
   const current = () =>
     ciRollout(env, tenant, repo, row.repo_id)?.epoch === row.epoch &&
+    !stopped(db, row.repo_id, row.number) &&
     db.rows("SELECT 1 FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head=? AND version=? AND state=?", ...key, row.state)
       .length > 0;
   if (!current()) {
@@ -104,14 +108,28 @@ export async function flushCiCard(db: BrainStore, env: Env, now: number) {
     return routes.filter((r) => placeOf(r.dest) === row.place && (r.number || r.since <= row.started)).sort((a, b) => b.number - a.number);
   }
   let dest: CiDestination | undefined,
-    waiting = false;
+    waiting = false,
+    privatePage: string | undefined;
   for (const r of await eligible()) {
     const allowed = await ciChatStanding(env, tenant, repo, row.repo_id, r.dest, Boolean(r.number));
     if (allowed === "later") {
       waiting = true;
       continue;
     }
-    if (allowed !== "visible") continue;
+    if (allowed === "gone") continue;
+    if (r.number && r.dest.ticket && parseScope(r.dest.scope).kind === "user") {
+      if (ciRepairRollout(env, tenant, repo, row.repo_id)?.epoch !== row.epoch) continue;
+      const ticket = await registry(env).ciTicket(r.dest.ticket);
+      if (
+        !ticket?.confirmed ||
+        ticket.spec.repoId !== row.repo_id ||
+        ticket.spec.number !== row.number ||
+        ticket.spec.dest.scope !== r.dest.scope
+      )
+        continue;
+      privatePage = ticketUrl(env, r.dest.ticket);
+      if (!privatePage) continue;
+    } else if (allowed !== "visible") continue;
     if (!r.number) {
       const at = nextWithin(now, await registry(env).watchHours(tenant));
       if (at > now) {
@@ -136,6 +154,18 @@ export async function flushCiCard(db: BrainStore, env: Env, now: number) {
   }
   if (!(await eligible()).some((r) => JSON.stringify(r.dest) === JSON.stringify(dest))) return;
   if (!db.rows("SELECT 1 FROM ci_cards WHERE id=? AND version=?", row.id, row.version).length) return;
+  const question =
+    row.state === "approval"
+      ? db.rows(
+          "SELECT id FROM ci_proposals WHERE repo_id=? AND number=? AND old_sha=? AND state='open'",
+          row.repo_id,
+          row.number,
+          row.head,
+        )[0]?.id
+      : undefined;
+  const bind = async (receipt: string) => {
+    if (question && dest) await registry(env).bindCiCard(tenant, dest, receipt, db.scopeName(), question);
+  };
   const card: Invitation = {
     title: "PR #" + row.number + " · CI",
     text:
@@ -144,12 +174,19 @@ export async function flushCiCard(db: BrainStore, env: Env, now: number) {
       row.head.slice(0, 12) +
       "\n" +
       ({
+        approval: "修复已准备好，请有写权限的人在 PR 上确认。要否决，请回复这张卡片。",
+        veto: "已否决这次推送。",
         failed: "检查失败",
         verifying: "正在核对检查",
         recovered: "已核实原失败项和预期检查通过",
       }[row.state as string] ?? "正在跟进"),
     action: { label: "查看 PR", url: "https://github.com/" + repo + "/pull/" + row.number },
   };
+  if (privatePage) {
+    card.title = "CI 跟进";
+    card.text = "你交办的 CI 跟进有新进展。";
+    card.action = { label: "核验后查看", url: privatePage };
+  }
   const target = ciChatTarget(dest);
   if (row.receipt) {
     const id = /^feishu:message:([\w-]{1,100})$/.exec(row.receipt)?.[1];
@@ -165,6 +202,7 @@ export async function flushCiCard(db: BrainStore, env: Env, now: number) {
       signal: AbortSignal.timeout(10_000),
     });
     if (result.ok && ((await result.json()) as { code?: number }).code === 0) {
+      await bind(row.receipt);
       set(null);
     }
     return;
@@ -182,6 +220,7 @@ export async function flushCiCard(db: BrainStore, env: Env, now: number) {
   });
   if (receipt?.subject) {
     db.sql.exec("UPDATE ci_cards SET receipt=? WHERE id=?", receipt.subject, row.id);
+    await bind(receipt.subject);
     set(null);
   }
 }
