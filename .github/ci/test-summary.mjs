@@ -1,10 +1,23 @@
-// Vitest calls this reporter in the coordinator, after results from all Workers have arrived.
-import { appendFileSync } from "node:fs";
+// Runs in the Vitest coordinator, outside the Workers that execute the tests.
+import { appendFileSync, writeSync } from "node:fs";
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 400);
 
 export default class TestSummary {
+  // An alarm RPC has wedged workerd together with its test timeout. Keep this clock in Node.
+  onTestModuleStart(file) {
+    if (file.relativeModuleId !== "test/github-frozen-review.test.ts") return;
+    this.reviewDeadline = setTimeout(() => {
+      writeSync(2, `Workers did not finish ${file.relativeModuleId} within 90s. Re-run: pnpm exec vitest run ${quote(file.relativeModuleId)}\n`);
+      process.exit(1);
+    }, 90_000).unref();
+  }
+
+  onTestModuleEnd(file) {
+    if (file.relativeModuleId === "test/github-frozen-review.test.ts") clearTimeout(this.reviewDeadline);
+  }
+
   onTestRunEnd(modules, unhandledErrors) {
     const summary = process.env.GITHUB_STEP_SUMMARY;
     if (!summary) return;
