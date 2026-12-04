@@ -763,7 +763,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#store.sql.exec("DELETE FROM continuations WHERE ended_at IS NOT NULL AND ended_at < ?", old);
       // (With what was kept beside each by its id: what it read under, what it read back, what was set aside or owed of it.)
       for (const gone of this.#store.rows<{ id: string }>("DELETE FROM runs WHERE status != 'running' AND ended_at < ? RETURNING id", old)) {
-        for (const prefix of ["sources:", "history:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
+        for (const prefix of ["sources:", "history:", "review_choices:", "personal:", "run_owes:", "intent:", "anchor_try:", "writes:", "write_try:", "delegated_reads:"]) this.#store.sql.exec("DELETE FROM meta WHERE key = ?", `${prefix}${gone.id}`);
         // (What each reminder it set was to write by was judged under, by the run and the call: with the run.)
         this.#store.sql.exec("DELETE FROM meta WHERE key LIKE ? OR key LIKE ?", `writes:${gone.id}:%`, `write_try:${gone.id}:%`);
         // What a run ended without its record being read had written stays set aside for as long as any of it is

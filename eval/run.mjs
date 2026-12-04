@@ -28,6 +28,7 @@ await esbuild.build({
   outfile: out,
   bundle: true,
   platform: "node",
+  external: ["yaml"],
   format: "esm",
   alias: { "cloudflare:workers": join(here, "stub.js") },
   loader: { ".md": "text" },

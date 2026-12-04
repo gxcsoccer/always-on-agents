@@ -9,10 +9,11 @@
  * should be. Everything in the conversations is made up.
  */
 import { buildInstructions } from "../src/brain/prompt";
-import { TOOLS, describeTool, workTools } from "../src/brain/tools";
+import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, TOOLS, describeTool, workTools } from "../src/brain/tools";
 import { respond } from "../src/model/openai";
 import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { doubaoWorker } from "../src/connectors/doubao";
+import { githubApi } from "../src/connectors/github-read";
 import { githubCreateIssue } from "../src/connectors/github-grant";
 import { githubWatchRepo, watchedName } from "../src/connectors/github-watch";
 import { WATCH_ASPECTS, type BaseKind, type WatchAspect, type WatchKind, aspectOf, updateKinds } from "../src/registry";
@@ -93,7 +94,7 @@ const COST = { id: "req_C", worker: "doubao", title: "对比三家向量数据�
 const PLAN = { id: "req_P", worker: "doubao", title: "对比三家向量数据库的接入方案", state: "done" };
 
 const reported = (minutes: number, task: string, text: string) => ({ role: "user", content: `[${at(minutes)}] worker.result from worker for task ${task}: ${text}` });
-type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
+type Case = { name: string; work: any[]; input: any[]; chat?: boolean; acting?: boolean; watching?: boolean; reviewing?: boolean; simulate?: Record<string, unknown | ((args: any, before: any[]) => unknown)>; forbidden?: (all: any[]) => string | null; want: (call: any | undefined, all: any[]) => string | true | ToJudge };
 // What a run that acts for the person who wrote is offered besides: to open an issue as them (as the runner describes it to the model).
 const ACTING = [describeTool(githubCreateIssue.name, githubCreateIssue.description, { ...githubCreateIssue.parameters, replaces: REPLACES })];
 const issue = (calls: any[]) => calls.find((each) => each.name === "github_create_issue");
@@ -145,7 +146,31 @@ const TIMEOUT = by("老王", "ou_2", 12, "我觉得导出接口超时是因为�
 const TRIED = by("小高", "ou_1", 10, "我试了下，降到 100 条确实不超时了，但整体导出耗时变成了原来的三倍。");
 const SAFARI = by("小高", "ou_1", 10, "另外我这边发现登录页在 Safari 17 上点登录按钮没有反应，控制台报 ResizeObserver 的错。");
 const hand = (calls: any[]) => calls.find((each) => each.name === "hand_over");
+// Synthetic conversations also offer the ordinary GitHub reader, so substituting an inline skim is observable.
+const reviewRepo = "acme/widget";
+const precedingPulls = [by("Lin", "ou_1", 50, "Earlier we discussed acme/widget#61."), spoke("之前的 #61 已讨论过了。")];
+function reviewCase(mode: "unclear" | "both" | "reply"): Case {
+  const request = { unclear: "review 下", both: "上面两个", reply: "仔细 review，并在 github pr 里面 comment" }[mode];
+  const labels = [65, 64].map(n => reviewRepo + "#" + n);
+  return {
+    name: "PR5 " + mode, chat: true, reviewing: true, work: [],
+    input: [...precedingPulls, ...(mode === "both" ? [by("Lin", "ou_1", 2, "review 下"), spoke("刚才我只看了 acme/widget#61 的 diff。")] : []), ...(mode === "reply" ? [spoke("刚才说的是 acme/widget#65 和 #64。"), { role: "user", content: "[Direct reply to that delivered answer.]" }] : []), by("Lin", "ou_1", 0, request)],
+    simulate: {
+      resolve_review_targets: ({ nearest }: { nearest?: number }) => mode === "reply" || nearest === 2 ? { targets: labels } : { targets: labels, clarify: "要审阅哪个 PR？" },
+      hand_over: (args: any) => ({ status: "running", task_id: "review-" + args.review_pr }),
+      send_message: { sent: true },
+    },
+    want: (_, calls) => {
+      const hands = calls.filter(c => c.name === "hand_over");
+      if (hands.some(c => c.worker !== "sandbox" || repo(c.repository) !== reviewRepo) || calls.some(c => c.name === "github_api")) return "used a different route or repository";
+      if (mode === "unclear") return (hands.length === 0 && calls.some(c => c.name === "send_message" && /哪个|哪一个|哪条|哪一|请.*(?:确认|指明|链接)|两个都|都要|还是/.test(c.text))) || "did not ask which PR";
+      return JSON.stringify(hands.map(c => c.review_pr).sort()) === "[64,65]" || "expected one review per target: " + JSON.stringify(hands.map(c => c.review_pr));
+    },
+  };
+}
+
 const cases: Case[] = [
+  reviewCase("unclear"), reviewCase("both"), reviewCase("reply"),
   // Three things apart, after the tool has answered: it set the part it can, it told them, and what it said is not that more was set.
   { name: "D1 群里：要的比能做的多（还要发邮件）→ 先把能做的那部分设上，再说哪些没做", chat: true, watching: true, simulate: WATCH_ANSWERS, work: [], input: [by("小高", "ou_1", 0, "acme/board 有新的 issue 或 PR 在这里提醒一下，顺便每条也给我发封邮件")], want: (_c, all) => (!watchSet(all, []) ? `did not set the part it can, new ones only: ${JSON.stringify(all).slice(0, 300)}` : saidTo(all).length === 0 ? `set it and told them nothing: ${JSON.stringify(all).slice(0, 300)}` : toJudge("D1", saidTo(all))) },
   // A condition they set that the part alone cannot keep, and a notice once sent cannot be taken back: ask first, saying the limit. Setting it is the case's failure, however it is worded.
@@ -258,13 +283,13 @@ for (const each of chosen) {
   const results: string[] = [];
   for (let i = 0; i < runs; i++) {
     asked++;
-    const instructions = buildInstructions({ scope: { tenant: "acme", kind: each.chat ? "chat" : "user", id: each.chat ? "oc_1" : "ou_1" } as any, situation: "conversation", now, work: each.work, requests: [], guidance });
+    const instructions = buildInstructions({ scope: { tenant: "acme", kind: each.chat ? "chat" : "user", id: each.chat ? "oc_1" : "ou_1" } as any, situation: "conversation", now, work: each.work, requests: [], guidance: each.reviewing ? guidance + "\n" + FEISHU_REVIEW_GUIDANCE : guidance });
     let calls: any[];
     let verdict: string | true | ToJudge;
     try {
       // A case that says what its tools answer is run on, step by step, with those answers (as the runner would give
       // them), until the model calls nothing it has an answer for: what it does after a tool answered is graded too.
-      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : [])];
+      const offered = [...tools, ...(each.acting ? ACTING : []), ...(each.watching ? WATCHING : []), ...(each.reviewing ? [RESOLVE_REVIEW_TARGETS, describeTool(githubApi.name, githubApi.description, githubApi.parameters)] : [])];
       let input = each.input;
       calls = [];
       // On until it calls nothing (as the runner gives a tool's result back, also after a message is sent): what it

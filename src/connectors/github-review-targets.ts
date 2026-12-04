@@ -1,0 +1,71 @@
+import { reposIn } from "./repos-in";
+
+/** Identifiers alone may come from conversation context. Only the requester's message asks to publish. */
+export type PullMention = { repo?: string; number: number };
+export type ReviewSelection = { targets: PullMention[]; clarify?: string };
+
+const url = /https?:\/\/[^\s<>"'，。！？、）)\]]+/gi;
+const pullUrl = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#][^\s]*)?$/i;
+const reference = /(?<![\w./@-])(?:([\w.-]+\/[\w.-]+)#|\bPR\s*#?\s*|#)([1-9]\d*)(?![\w-]|\.\d)|^\s*([1-9]\d*)\s*$/gi;
+
+export function validReviewRepo(repo: string) {
+  return /^[a-z\d](?:[a-z\d-]*[a-z\d])?\/[\w.-]+$/i.test(repo) && !/^\.+$/.test(repo.split("/")[1]!);
+}
+
+function unique(targets: PullMention[]) {
+  return [...new Map(targets.map(t => [(t.repo ?? "") + "#" + t.number, t])).values()];
+}
+
+export function pullMentions(text: string): PullMention[] {
+  const found: PullMention[] = [];
+  const words = text.replace(url, value => {
+    const m = pullUrl.exec(value.replace(/[.,!:;]+$/, ""));
+    if (m) found.push({ repo: m[1]!.toLowerCase(), number: Number(m[2]) });
+    return " ";
+  });
+  const named = [...new Set([...found.map(t => t.repo!), ...reposIn(words)])];
+  for (const m of words.replace(/(\d)\/(?=#\d)/g, "$1 ").matchAll(reference)) {
+    const repo = m[1]?.toLowerCase() ?? (named.length === 1 ? named[0] : undefined);
+    found.push({ ...(repo ? { repo } : {}), number: Number(m[2] ?? m[3]) });
+  }
+  return unique(found.filter(t => Number.isSafeInteger(t.number) && (!t.repo || validReviewRepo(t.repo))));
+}
+
+export function withoutPullReferences(text: string) {
+  return text.replace(url, " ").replace(reference, " ").trim();
+}
+
+export function labelPull(t: PullMention) {
+  return (t.repo ?? "") + "#" + t.number;
+}
+
+/** Recent human references are newest first. A direct reply narrows the conversation to its exact parent. */
+export function selectReviewTargets(words: string, parent: PullMention[] | undefined, recentMessages: PullMention[][], nearest?: number): ReviewSelection {
+  const recent = unique(recentMessages.flat());
+  const own = pullMentions(words);
+  const mentioned = own.length ? own : parent;
+  if (mentioned !== undefined) {
+    const direct = own.length ? parent ?? [] : [];
+    const targets = unique(mentioned.flatMap(t => {
+      if (t.repo) return [t];
+      const replied = direct.filter(c => c.repo && c.number === t.number);
+      const matching = unique(replied.length ? replied : recent.filter(c => c.repo && c.number === t.number));
+      return matching.length ? matching : [t];
+    }));
+    if (mentioned.some(t => !t.repo && targets.filter(c => c.number === t.number).length > 1))
+      return { targets, clarify: "同一编号对应多个仓库，请发来要审阅的完整 PR 链接。" };
+    return { targets };
+  }
+  // The model resolves references such as “the two above”. A single message naming several PRs does not order them by recency.
+  if (nearest !== undefined) {
+    let batch: PullMention[] = [];
+    for (const message of recentMessages) {
+      batch = unique([...batch, ...message]);
+      if (batch.length === nearest) return { targets: batch };
+      if (batch.length > nearest) break;
+    }
+    if (batch.length < nearest) return { targets: batch, clarify: "对话里可核实的 PR 数量不足，请发来要审阅的 PR 链接。" };
+  }
+  if (recent.length > 1) return { targets: recent, clarify: "你要审阅哪个 PR？" + recent.map(labelPull).join("、") + "，请指明编号或回复对应消息。" };
+  return { targets: recent };
+}
