@@ -124,12 +124,19 @@ export function isPrivateSession(sessionKey: string): boolean {
 /** Events a worker sends back to the Brain that started it. */
 export type WorkerEventKind = "progress" | "needs_input" | "withdrawn" | "result" | "failed" | "lost" | "recovered";
 
+/** A connector's observation captured in the same read as the message text. */
+export interface MessageSnapshot {
+  message_id: string;
+  origin: Record<string, string>;
+  content_digest: string;
+}
+
 /**
  * One message further up the chain of replies a message stands in, as kept with that message
  * (`data.chain`): its name; where it had to be fetched, the person's own words and what they
  * link, or that it is not theirs. A last entry `cut` says the chain goes on but was not followed.
  */
-export type ChainLevel = { subject?: string; text?: string; documents?: unknown[]; hidden?: true; cut?: true };
+export type ChainLevel = { snapshot?: MessageSnapshot; subject?: string; text?: string; documents?: unknown[]; hidden?: true; cut?: true };
 
 /**
  * What stands above the message a message replies to, nearest first. Read the same way by

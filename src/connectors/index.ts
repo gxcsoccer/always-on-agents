@@ -262,10 +262,16 @@ export async function quoted(env: Env, name: string, scope: Scope, event: { prin
   return ask(env, scope, event).catch(() => ({}));
 }
 
+/** The authenticated Console's append-only inbox is itself the authoritative message store. */
+export function immutableInbox(name: string): boolean {
+  return byName.get(name)?.channel?.currentRevision === "immutable-inbox";
+}
+
 /** How a message stands on its platform now (see Channel.currentRevision). "unsupported" where the connector cannot say. Never throws. */
-export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision | "unsupported"> {
+export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string, inbox?: () => CurrentRevision): Promise<CurrentRevision | "unsupported"> {
   const ask = byName.get(name)?.channel?.currentRevision;
   if (!ask) return "unsupported";
+  if (ask === "immutable-inbox") return inbox?.() ?? "no baseline";
   return ask(env, scope, event, subject).catch(() => "unknown" as const);
 }
 

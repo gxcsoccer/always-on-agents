@@ -1436,6 +1436,22 @@ describe("the run loop, by itself", () => {
       const NOTE = "(written as a reply to an earlier message of their own that you were not sent, shown just before this)";
       const CHAIN = "(that stands in a chain of replies: what it leads back to is shown just before this, oldest first)";
 
+      it("keeps a fetched ancestor's text beside its same-read snapshot as context only", async () => {
+        await within(async b => {
+          const subject = "feishu:message:ancestor";
+          const snapshot = { message_id: "ancestor", origin: ORIGIN, content_digest: "a".repeat(64) };
+          fetches(b, { [UNSEEN]: { text: "parent", replies_to: subject }, [subject]: { text: "quoted ancestor", snapshot } });
+          bare(b);
+          const id = (await b.runner.next())!;
+          const [row] = b.store.rows<{ data: string }>("SELECT data FROM inbox WHERE run_id = ?", id);
+          expect(JSON.parse(row!.data).chain).toEqual([{ subject, text: "quoted ancestor", snapshot }]);
+          await b.runner.execute(id);
+          const prompt = JSON.stringify(b.asked[0].input);
+          expect(prompt).toContain("quoted ancestor");
+          expect(prompt).not.toContain(snapshot.content_digest);
+        });
+      });
+
       it("shows what the message replied to was itself written in reply to: an answer of the agent's, or an earlier message of their own, each from where it is kept", async () => {
         await within(async (b) => {
           // The agent's answer, as it reached them; then their own message replying to it, which the agent was never sent; then a reply to that.

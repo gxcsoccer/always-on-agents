@@ -12,6 +12,7 @@
  * The request's id: the call that first acted (a call that waits keeps that id as its request); what follows work
  * refers to the hand-over call's id (`then_basis:<request>`). Every last boundary asks `basisHolds`.
  */
+import { immutableInbox } from "../connectors";
 import { AS_HEARD, type Mark, followsLive, heldNow, markNow, markNowOf, requestsInUse, syncing, toSync } from "./delegation";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
@@ -21,7 +22,7 @@ export const UNVERIFIABLE_REQUEST = "I could not verify the original message. Pl
 const BASELINE_WAIT_MS = 5 * 60_000;
 
 export type Basis = {
-  marks?: Mark[];
+  marks?: (Mark & { role?: "request" | "reference" })[];
   gone?: true;
   held?: true;
   missingBaselineSince?: number;
@@ -61,6 +62,7 @@ export function missingBaseline(store: BrainStore, id: string, now: number): "la
 /** Keep the connector's observation with the mark, even if the inbox row later ages out. */
 function receivedMark(store: BrainStore, row: InboxRow): Mark | undefined {
   const mark = markNow(store, row);
+  if (mark && immutableInbox(row.source)) return { ...mark, inboxRow: row.id };
   const data = JSON.parse(row.data ?? "{}");
   if (!mark || data.message_id !== row.source_id || !data.origin || typeof data.content_digest !== "string") return mark;
   return { ...mark, snapshot: { message_id: row.source_id, origin: data.origin, content_digest: data.content_digest } };
@@ -84,9 +86,14 @@ export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
       const arrived = subject.startsWith(prefix) ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", each.source, subject.slice(prefix.length))[0] : undefined;
       parents.push(kept && kept.subject === subject ? (standingOfMark(store, kept) === "stands" ? kept : undefined) : arrived ? receivedMark(store, arrived) : markNowOf(store, { subject, revision: 0, holder: AS_HEARD }));
     }
-    const marks = [...own.map((each) => receivedMark(store, each)), ...parents];
+    // Only the requester's own turns confer authority. A direct reference constrains the
+    // meaning of those turns. Earlier ancestors are conversation context only.
+    const marks = [...own.map((each) => {
+      const mark = receivedMark(store, each);
+      return mark && { ...mark, role: "request" as const };
+    }), ...parents.map(mark => mark && { ...mark, role: "reference" as const })];
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
-    const kept = marks.filter((each): each is Mark => each !== undefined);
+    const kept = marks.filter(each => each !== undefined);
     return { ...now, marks: kept, ...(kept.length < marks.length || own.length === 0 ? { gone: true as const } : {}) };
   });
 }

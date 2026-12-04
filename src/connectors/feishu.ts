@@ -723,7 +723,7 @@ export async function quotedFeishu(env: Env, scope: Scope, event: { principal: {
   const who = { open_id: event.principal.id, tenant_key: origin.tenant_key };
   const bearer = await tenantAccessToken(env, app.app_id, event.signal);
   // Whether the message named is the one this was written in reply to itself, as the event said.
-  const directly = event.data?.replied_directly === true;
+  const directly = event.data?.replied_directly === true ? true : event.data?.ancestor === true ? "ancestor" : false;
   const found = await quotedBy(bearer, app, scope.id, parent, who, event.signal, directly);
   if (found !== "lapsed") return found;
   // The app's token lapsed before its time: forgotten, and the message asked for once more.
@@ -742,7 +742,7 @@ export async function quotedFeishu(env: Env, scope: Scope, event: { principal: {
  * at it by replying. A bot's, or someone's from outside the organisation, is not handed on.
  * Whatever is not given is still reported as there, so the model knows something was pointed at.
  */
-export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, messageId: string, asker: { open_id: string; tenant_key: string }, signal?: AbortSignal, directly = false): Promise<Quoted | "lapsed"> {
+export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, messageId: string, asker: { open_id: string; tenant_key: string }, signal?: AbortSignal, directly: boolean | "ancestor" = false): Promise<Quoted | "lapsed"> {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(messageId)) return {};
   try {
     const response = await fetch(`${API}/im/v1/messages/${messageId}?user_id_type=open_id`, { headers: { authorization: `Bearer ${bearer}` }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000) });
@@ -769,7 +769,7 @@ export async function quotedBy(bearer: string, app: FeishuApp, chatId: string, m
     // Only where it is certain that this is the very message replied to, in the same conversation:
     // the event named it as its parent (not merely as where the exchange began), and it does not
     // stand in a topic, which is a conversation of its own that a reply from outside it is not part of.
-    if (other && (!directly || found.thread_id)) return further;
+    if (other && (directly !== true || found.thread_id)) return further;
     // Their own, with nothing that can be read in it: the chain still goes on from it.
     if (typeof found.body?.content !== "string") return further;
     let content: any;
