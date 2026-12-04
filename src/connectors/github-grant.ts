@@ -453,7 +453,7 @@ async function limited(response: Response): Promise<number | undefined> {
 interface Stored {
   who: Who;
   generation: number;
-  pending: { nonce: string; verifier: string; redirect: string; expires_at: number; state?: "taken" | "done" | "refused"; at?: number; brain?: string; call?: string; what?: { text: string; where: "private" | "chat"; action?: string }; held?: Held }[];
+  pending: { nonce: string; verifier: string; redirect: string; expires_at: number; state?: "taken" | "done" | "refused"; anotherAccount?: true; at?: number; brain?: string; call?: string; what?: { text: string; where: "private" | "chat"; action?: string }; held?: Held }[];
   /** `refresh`: absent where the App's tokens do not run out. `account`: whose it is on GitHub, by number. */
   /** `mark`: which giving of the authorisation this is. Made as it is given, kept through every renewal, and never the same for one given anew. */
   grant?: { access: string; refresh?: string; version: string; expires_at: number; refresh_expires_at?: number; since: number; account: number; login: string; mark?: string };
@@ -614,11 +614,12 @@ export class GithubGrant extends DurableObject<Env> {
   }
 
   /** An invitation someone came back through came to nothing. Says how it stands after this. */
-  async refuse(nonce: string): Promise<"done" | "refused" | undefined> {
+  async refuse(nonce: string, anotherAccount?: true): Promise<"done" | "refused" | undefined> {
     const stored = await this.#load();
     const through = stored?.pending.find((each) => each.nonce === nonce);
     if (!stored || !through || through.state !== "taken") return through?.state === "done" || through?.state === "refused" ? through.state : undefined;
     through.state = "refused";
+    if (anotherAccount) through.anotherAccount = true;
     delete through.held;
     stored.owed = this.#owed(stored, `refused:${nonce}`);
     void this.ctx.storage.put("grant", stored);
@@ -632,7 +633,7 @@ export class GithubGrant extends DurableObject<Env> {
     if ((stored?.generation ?? 1) !== generation) return { state: "gone" };
     const shown = stored?.pending.find((each) => each.nonce === nonce);
     if (!shown) return { state: "gone" };
-    if (shown.state === "refused") return { state: "gone", refused: true };
+    if (shown.state === "refused") return { state: "gone", refused: true, ...(shown.anotherAccount ? { anotherAccount: true } : {}) };
     if (shown.state === "taken") return { state: "not_yet", again_in_ms: 3_000 };
     if (!stored?.grant || !this.#usable(stored.grant)) return { state: "not_yet" };
     return { state: "holds", since: shown.state === "done" && shown.at ? Math.min(shown.at, stored.grant.since) : stored.grant.since };
@@ -4303,7 +4304,7 @@ export async function grantConfirm(request: Request, env: Env): Promise<Response
     if (how === "done") return page("授权成功", "现在可以回到聊天里。如果你刚才的请求还在等待，我会接着处理，不用再发一遍。");
     if (how === undefined) return page("这个链接已经用过或已失效", "请回到聊天里，重新向我发起请求。", 400);
     console.log(JSON.stringify({ github_authorisation_refused: "another_person" }));
-    await grant.refuse(state[2]);
+    await grant.refuse(state[2], true);
     return page("这个 GitHub 账号不能用在这里", "在这个组织里，这个 GitHub 账号已经属于另一位成员，或者你已经授权过另一个 GitHub 账号。要换账号，请先在聊天里让我取消原来的授权；否则请用你自己的账号重新操作，或联系管理员。", 403);
   } catch {
     return page("授权没有成功", "请回到聊天里，需要的话再跟我说一遍。如果一直不成功，请联系管理员。", 400);

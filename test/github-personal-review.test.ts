@@ -8,8 +8,12 @@ import {
   APP,
   ORG,
   PUBLIC,
+  PRIVATE,
   TENANT,
   authorised,
+  consent,
+  linkOn,
+  useGithubInstallation,
   rest,
   rowsOf,
   setupGithubWorld,
@@ -236,5 +240,267 @@ describe("an explicit formal review request from Feishu", () => {
     );
     expect(result.state).toBe(mode === "changed head" ? "refused" : "done");
     if (votes) expect(result.reviewId).toBe(123);
+  });
+});
+
+describe("a first personal grant for a group operation", () => {
+  beforeEach(setupGithubWorld);
+  useGithubInstallation("413");
+  it.each(["close", "review", "replaced repository", "different explicit head"])(
+    "private unlinked repository: %s",
+    async (mode) => {
+      const person = someone(),
+        room = "oc_private_" + person.openId,
+        group = person.at(room);
+      const repo = world.repos.get(PRIVATE)!;
+      repo.members.push(person.account);
+      const old = globalThis.fetch,
+        item = "/repos/" + PRIVATE + "/pulls/19";
+      const readers: (number | undefined)[] = [];
+      let writes = 0;
+      vi.stubGlobal("fetch", async (input: any, init?: RequestInit) => {
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        if (
+          u.host === "model.test" &&
+          typeof init?.body === "string" &&
+          JSON.parse(init.body).text?.format?.name === "requested_github_operation"
+        )
+          return Response.json({
+            status: "completed",
+            output: [say(JSON.stringify({ requested: true }))],
+          });
+        if (u.host === "api.github.com" && u.pathname.startsWith(item)) {
+          if ((init?.method ?? "GET") !== "GET") writes++;
+          readers.push(
+            world.tokens.get((new Headers(init?.headers).get("authorization") ?? "").slice(7))
+              ?.account,
+          );
+          return Response.json({
+            id: 82,
+            number: 19,
+            state: "open",
+            merged: false,
+            base: { repo: { id: repo.id } },
+            head: { sha: head },
+            user: { id: 9123 },
+          });
+        }
+        return old(input, init);
+      });
+      const close = mode === "close";
+      const args = {
+        method: close ? "PATCH" : "POST",
+        repo: PRIVATE,
+        path: close ? item : item + "/reviews",
+        body: JSON.stringify(
+          close
+            ? { state: "closed" }
+            : {
+                event: "APPROVE",
+                commit_id: mode === "different explicit head" ? "b".repeat(40) : head,
+              },
+        ),
+      };
+      model.replies([call("github_api", args)], [say("")]);
+      await group.saysViaFeishu(
+        "Please " + (close ? "close" : "formally approve") + " " + PRIVATE + "#19",
+      );
+      expect(readers).toEqual([]);
+      const [wait] = await rowsOf(
+        group.stub,
+        "SELECT events FROM continuations WHERE status='waiting'",
+      );
+      expect(JSON.parse(wait.events).githubOperation).toMatchObject({
+        repo: PRIVATE,
+        repoId: repo.id,
+        number: 19,
+      });
+      if (mode === "replaced repository") repo.id++;
+      expect((await consent(linkOn(person.onlyIn(room)[0]), person.account)).status).toBe(200);
+      await group.settle();
+      expect(writes).toBe(0);
+      expect(readers.every((id) => id === person.account)).toBe(true);
+      const questions = await rowsOf(
+        group.stub,
+        "SELECT id FROM outbox WHERE ask IS NOT NULL AND status='sent'",
+      );
+      expect(questions).toHaveLength(close || mode === "review" ? 1 : 0);
+      if (close || mode === "review") expect(readers).not.toHaveLength(0);
+      else
+        expect(
+          await rowsOf(
+            group.stub,
+            "SELECT id FROM outbox WHERE idem LIKE 'settled:%' AND status='sent'",
+          ),
+        ).toHaveLength(1);
+    },
+  );
+  it.each([
+    "approve",
+    "DM fallback",
+    "other account",
+    "recalled",
+    "edited",
+    "different head",
+    "expired",
+  ])("%s", async (mode) => {
+    const person = someone(),
+      room = "oc_first_review_" + person.openId,
+      group = person.at(room);
+    const other = someone();
+    if (mode === "other account") await authorised(other);
+    const parent = "om_watch_review";
+    world.messages.set(parent, {
+      chat: room,
+      by: "ou_bot",
+      text: "PR updated https://github.com/" + PUBLIC + "/pull/19",
+    });
+    const repo = world.repos.get(PUBLIC)!;
+    repo.members.push(person.account);
+    const old = globalThis.fetch;
+    let current = head,
+      votes = 0;
+    const words = "Please document the timeout.";
+    vi.stubGlobal("fetch", async (input: any, init?: RequestInit) => {
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      const data = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      if (mode === "DM fallback" && u.pathname.endsWith("/ephemeral/v1/send"))
+        return Response.json({ code: 230099, msg: "private card unavailable" }, { status: 400 });
+      if (u.host === "model.test" && data?.text?.format?.name === "requested_github_operation")
+        return Response.json({
+          status: "completed",
+          output: [say(JSON.stringify({ requested: true }))],
+        });
+      if (u.host === "api.github.com" && u.pathname === "/repos/" + PUBLIC + "/pulls/19")
+        return Response.json({
+          id: 71,
+          number: 19,
+          state: "open",
+          merged: false,
+          base: { repo: { id: repo.id } },
+          head: { sha: current },
+          user: { id: 9527 },
+        });
+      if (
+        u.host === "api.github.com" &&
+        u.pathname.endsWith("/pulls/19/reviews") &&
+        init?.method === "POST"
+      ) {
+        const token = new Headers(init.headers).get("authorization")!.slice(7);
+        expect(world.tokens.get(token)?.account).toBe(person.account);
+        expect(data).toEqual({ event: "REQUEST_CHANGES", body: words, commit_id: head });
+        votes++;
+        return Response.json({
+          id: 123,
+          user: { id: person.account },
+          submitted_at: new Date().toISOString(),
+          state: "CHANGES_REQUESTED",
+          body: words,
+          commit_id: head,
+          pull_request_url: "https://api.github.com/repos/" + PUBLIC + "/pulls/19",
+        });
+      }
+      return old(input, init);
+    });
+    model.replies(
+      [
+        call("github_api", {
+          method: "POST",
+          repo: PUBLIC,
+          path: "/repos/" + PUBLIC + "/pulls/19/reviews",
+          body: JSON.stringify({ event: "REQUEST_CHANGES", body: words }),
+        }),
+      ],
+      [say("")],
+    );
+    const message = await group.saysViaFeishu(
+      "请对这条 PR 提交正式的 REQUEST_CHANGES：" + words,
+      parent,
+    );
+    const cards = mode === "DM fallback" ? person.directly("interactive") : person.onlyIn(room);
+    expect(cards).toHaveLength(1);
+    const link = linkOn(cards[0]);
+    const approval = () =>
+      rowsOf(
+        group.stub,
+        "SELECT idem,receipt FROM outbox WHERE idem LIKE 'gh-op:%' AND ask IS NOT NULL",
+      );
+    expect(await approval()).toHaveLength(0);
+    const [before] = await rowsOf(
+      group.stub,
+      "SELECT id,events FROM continuations WHERE status='waiting'",
+    );
+    expect(JSON.parse(before.events).githubOperation.target).toMatchObject({
+      head,
+      body: words,
+      verdict: "REQUEST_CHANGES",
+    });
+    expect(votes).toBe(0);
+    if (mode === "expired") {
+      await rowsOf(
+        group.stub,
+        "UPDATE continuations SET until=? WHERE id=?",
+        Date.now() - 1,
+        before.id,
+      );
+      await rest(group.stub);
+    }
+    if (mode === "recalled") {
+      await receiveFeishu(env as any, APP, {
+        schema: "2.0",
+        header: {
+          event_type: "im.message.recalled_v1",
+          tenant_key: ORG,
+          app_id: APP.app_id,
+          create_time: String(Date.now()),
+        },
+        event: {
+          message_id: message,
+          chat_id: room,
+          recall_time: String(Date.now()),
+          recall_type: "message_owner",
+        },
+      });
+    }
+    if (mode === "edited")
+      world.received.get(message)!.body.content = JSON.stringify({ text: "Please wait." });
+    if (mode === "different head") current = "b".repeat(40);
+    const result = await consent(link, mode === "other account" ? other.account : person.account);
+    if (mode !== "expired") expect(result.status).toBe(mode === "other account" ? 403 : 200);
+    await group.settle();
+    const repoBrain = (env as any).BRAIN.getByName(TENANT + ":repo:" + PUBLIC);
+    const questions = await approval();
+    expect(votes).toBe(0);
+    if (mode !== "approve" && mode !== "DM fallback") {
+      expect(questions).toHaveLength(0);
+      await wake(repoBrain);
+      expect(votes).toBe(0);
+      const notices = await rowsOf(
+        group.stub,
+        "SELECT idem,text FROM outbox WHERE (idem LIKE 'refused:%' OR idem LIKE 'settled:%' OR idem LIKE 'unverified_message:%' OR idem LIKE 'over:%' OR idem LIKE 'operation-stopped:%') AND status='sent'",
+      );
+      expect(notices).toHaveLength(mode === "expired" ? 0 : 1);
+      if (mode === "other account") expect(notices[0].text).toContain("GitHub 账号");
+      return;
+    }
+    expect(questions).toHaveLength(1);
+    const [{ idem: id, receipt }] = questions;
+    const event = {
+      header: { event_type: "card.action.trigger", event_id: "first-review", tenant_key: ORG },
+      event: {
+        operator: { tenant_key: ORG, open_id: person.openId },
+        action: { value: { aoa: "github_operation", decision: "approve", q: id, to: "chat" } },
+        context: {
+          open_chat_id: room,
+          open_message_id: JSON.parse(receipt).subject.slice("feishu:message:".length),
+        },
+      },
+    };
+    await receiveFeishu(env as any, APP, event);
+    await receiveFeishu(env as any, APP, event);
+    await wake(repoBrain);
+    await wake(repoBrain);
+    await rest(group.stub);
+    expect(votes).toBe(1);
   });
 });

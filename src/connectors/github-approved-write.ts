@@ -104,7 +104,7 @@ export async function freezeWrite(
   number: number,
   asked: RequestedWrite,
   reviewer?: number,
-  phase: "proposal" | "claim" = "proposal",
+  phase: "proposal" | "claim" | "before_authorisation" = "proposal",
 ): Promise<WriteDecision<GitHubOperation, string>> {
   const base = "/repos/" + repo;
   const repository = await objectAt(get, base);
@@ -139,8 +139,7 @@ export async function freezeWrite(
     return { not: "pull request belongs to another repository" };
   if (asked.kind === "review") {
     if (
-      !Number.isSafeInteger(reviewer) ||
-      !reviewer ||
+      (phase !== "before_authorisation" && (!Number.isSafeInteger(reviewer) || !reviewer)) ||
       !Number.isSafeInteger(item.user?.id) ||
       item.user.id === reviewer ||
       !isCommitId(item.head?.sha) ||

@@ -32,7 +32,7 @@ import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
 import { migrate } from "./schema";
-import { BrainStore, type InboxRow, type Row, type Wakes } from "./store";
+import { BrainStore, type RunRow, type InboxRow, type Row, type Wakes } from "./store";
 import { Outbox } from "./outbox";
 import { History } from "./history";
 import { Reminders } from "./reminders";
@@ -44,11 +44,11 @@ import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { keepCiControl, stopped } from "./ci-controls";
 import { OperationRunner, type HeldOperation } from "./github-operation-runner";
-import { operationPlaceStands } from "../connectors/github-propose-operation";
+import { operationInvitation, operationPlaceStands } from "../connectors/github-propose-operation";
 import type { OperationReceipt } from "../connectors/github-approved-write";
 import { GitHubOperations, type OperationAnswer } from "./github-operations";
 import { OperationChat, type VerifiedChatInput } from "./github-operation-chat";
-import type { OperationRequest, OperationDecision } from "../connectors/github-operation";
+import type { OperationAuth, OperationRequest, OperationDecision } from "../connectors/github-operation";
 import { CiPush } from "./ci-push";
 import type { CiTask, CiPatch, CiComment } from "../connectors/github-ci-approval";
 import { CiFollowup } from "./ci-followup";
@@ -363,10 +363,11 @@ export class BrainAgent extends DurableObject<Env> {
     }
   }
 
-  async githubPrepareOperation(r: OperationRequest) {
+  async githubPrepareOperation(r: OperationRequest, authUntil?: number) {
+    if (authUntil !== undefined && Date.now() >= authUntil) return false;
     if (!await this.#operations.open(r)) return false;
     const row = this.#operations.row(r.id);
-    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires)) return false;
+    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires,authUntil)) return false;
     this.#operationRunner.track(r);
     if (r.installation) await this.#operations.askGithub(r.id);
     await this.#wakeBy(Date.now());
@@ -432,6 +433,51 @@ export class BrainAgent extends DurableObject<Env> {
     };
   }
 
+  /** A sandbox has no Feishu address or OAuth card of its own. Keep the wait on its original human request. */
+  async githubWaitSigned(draft: OperationAuth): Promise<boolean> {
+    if (draft.asked.kind !== "signed" || !draft.origin.task || !draft.origin.run) return false;
+    const origin = await this.githubSignedOrigin(draft.origin.task);
+    if (!origin || JSON.stringify({ ...origin, call: draft.id }) !== JSON.stringify(draft.origin))
+      return false;
+    const existing = this.#requests.record(draft.id);
+    if (existing) return existing.status === "waiting" || existing.status === "resuming";
+    const run = this.#store.rows<RunRow>("SELECT * FROM runs WHERE id=?", origin.run)[0];
+    const basis = this.#requests.basis(origin.run);
+    const acting = this.#runner.actingFor(origin.run);
+    if (
+      !run ||
+      !acting ||
+      acting.connector !== "feishu" ||
+      acting.person !== origin.person ||
+      !basis.length
+    )
+      return false;
+    const invitation = await operationInvitation(
+      this.env,
+      this.#store.scope(),
+      draft,
+      acting.said.map((s) => s.text).join(" "),
+    );
+    if (!("waiting" in invitation)) return false;
+    if (!this.#requests.record(draft.id))
+      this.#requests.wait(
+        run,
+        {
+          connector: acting.connector,
+          origin: acting.origin,
+          person: acting.person,
+          events: { said: basis.map((i) => i.id), recent: [] },
+        },
+        draft.id,
+        "github_api",
+        invitation.waiting,
+        undefined,
+        basis,
+      );
+    await this.#wakeBy(Date.now());
+    return true;
+  }
+
   async githubSignedResult(id: string): Promise<OperationReceipt | null> {
     const job = this.#store.rows<{ result: string | null }>(
       "SELECT j.result FROM github_operation_jobs j JOIN github_operations o USING(id) WHERE j.id=? AND json_extract(o.proposal,'$.op.kind')='signed'",
@@ -460,8 +506,8 @@ export class BrainAgent extends DurableObject<Env> {
     await this.#wakeBy(Date.now());
   }
 
-  async githubShowOperation(r: OperationRequest, expires: number): Promise<boolean> {
-    if (!await this.githubBasisStands(r) || !await operationPlaceStands(this.env,r)) return false;
+  async githubShowOperation(r: OperationRequest, expires: number, authUntil?: number): Promise<boolean> {
+    if (!await this.githubBasisStands(r) || !await operationPlaceStands(this.env,r) || (authUntil !== undefined && Date.now() >= authUntil)) return false;
     this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",r.id,JSON.stringify(r),expires);
     const shown = !r.personal || this.#operationChat.register(r,expires);
     if (shown) await this.#wakeBy(Date.now());

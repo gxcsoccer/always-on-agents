@@ -1081,7 +1081,8 @@ export class RunTools {
           const writes = this.#s.meta(`writes:${run.id}`);
           return { said, recent, anchors, bound: [...[...named].map((index) => said[index]).filter((each) => each !== undefined), ...recent, ...anchors.map((each) => each.ref)], ...(writes !== undefined ? { writes: JSON.parse(writes) as unknown } : {}) };
         };
-        const notAfter = (carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS;
+        const githubOperation = carried?.tool === "github_api" && carried.events ? (JSON.parse(carried.events) as { githubOperation?: Waiting["waiting"]["githubOperation"] }).githubOperation : undefined;
+        const notAfter = Math.min((carried?.claimed_at ?? 0) + HANDLING_LIMIT_MS, githubOperation && carried ? carried.until : Infinity);
         if (carried && Date.now() > notAfter) {
           this.#b.requests.endRequest(carried.id, "void", "it was not finished in time");
           throw new Error("this request was not finished in time; nothing was read. The person can ask again");
@@ -1152,7 +1153,7 @@ export class RunTools {
               // (Noted with the firing's acting basis, as granted: what carries the proposal goes out only while it stands.)
               if (!("error" in made)) noteFiringItem(this.#s, `firing:${run.id}`, acting.delegated.timer, acting.delegated.made, firingItemOf(granted));
               return made;
-            } }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
+            } }), callId: key, sessionKey: String(session.session_key), run: run.id, waits: (interaction) => this.#b.requests.waitsOn(interaction), stillWaits: (request) => this.#b.requests.isWaiting(run.session_id, request), relied: (from, index) => void (from === "said" ? named : relied).add(index), identified: (request, identity, under) => void (identified = { request, identity, under }), outcome: (word) => void (outcome = word), ...(carried ? { resuming: { generation: carried.generation, notAfter, githubOperation } } : {}), ...(after ? { after: { work: after.task, until: after.until, ...(after.on ? { on: after.on } : {}), ...(after.seen ? { seen: after.seen } : {}), ...(after.conditions[name] ? { only_if: after.conditions[name] } : {}), ...(held?.result != null ? { done: true as const } : {}) } } : {}) }, given);
           } catch (err) {
             ended("exception");
             throw err;

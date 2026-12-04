@@ -2,7 +2,7 @@ import { signedInput, freezeSigned, type SignedInput } from "../../connectors/gi
 import { operationRoutes } from "../../connectors/github-propose-operation";
 import { getWith } from "../../connectors/github-reviewers";
 import { hex } from "../../connectors/github-grant";
-import type { OperationRequest } from "../../connectors/github-operation";
+import type { OperationAuth, OperationRequest, PersonalRoute } from "../../connectors/github-operation";
 import { parseScope } from "../../events";
 import { isCommitId, isGitObjectId, isZeroObjectId } from "../../git-object-id";
 import type { CiPatch, CiTask } from "../../connectors/github-ci-approval";
@@ -1255,6 +1255,16 @@ export class TaskSandbox extends DurableObject<Env> {
     )
       return { error: "cannot verify the original Feishu requester" };
     const number = s.pulls?.[repo]?.number ?? 0;
+    const repoBrain = scopeName({ tenant: scope.tenant, kind: "repo", id: repo });
+    // Address the unsigned input independently of credentials so retries around OAuth cannot open a second proposal.
+    const draftId = "gh-op:" + (await hex(JSON.stringify([brain, s.id, input])));
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS signed_input (id TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL DEFAULT 0)",
+    );
+    const held = this.ctx.storage.sql
+      .exec<{ ready: number }>("SELECT ready FROM signed_input WHERE id=?", "auth:" + draftId)
+      .toArray()[0];
+    if (held?.ready === 1) return { id: draftId, repoBrain };
     const routes = await operationRoutes(
       this.env,
       scope,
@@ -1266,27 +1276,37 @@ export class TaskSandbox extends DurableObject<Env> {
       number > 0,
       true,
     );
+    if (routes.needsGrant || held) {
+      if (!routes.needsGrant) return { error: "the original signed authorisation request changed" };
+      const target = await freezeSigned(getWith(token), routes.repoId, number, input);
+      if (!target) return { error: "the original work branch or its sources changed" };
+      const draft: OperationAuth = {
+        id: draftId,
+        origin: { ...origin, call: draftId },
+        repo,
+        repoId: routes.repoId,
+        number,
+        place: routes.place,
+        target,
+        asked: { kind: "signed" },
+      };
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO signed_input(id,payload) VALUES (?,?)",
+        "auth:" + draftId,
+        JSON.stringify(input),
+      );
+      if (!(await this.env.BRAIN.getByName(brain).githubWaitSigned(draft)))
+        return { error: "could not keep the original signed authorisation request" };
+      this.ctx.storage.sql.exec("UPDATE signed_input SET ready=1 WHERE id=?", "auth:" + draftId);
+      return { id: draftId, repoBrain };
+    }
     if ("error" in routes) return { error: routes.error! };
     const { repoId, place, personal, installation, login } = routes;
-    if (personal && login && /^[A-Za-z0-9-]{1,39}$/.test(login))
-      input.message.body = [
-        input.message.body,
-        "Co-authored-by: " +
-          login +
-          " <" +
-          personal.account +
-          "+" +
-          login +
-          "@users.noreply.github.com>",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-    const id = "gh-op:" + (await hex(JSON.stringify([brain, s.id, input]))),
-      repoBrain = scopeName({ tenant: scope.tenant, kind: "repo", id: repo });
-    this.ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS signed_input (id TEXT PRIMARY KEY, payload TEXT NOT NULL, ready INTEGER NOT NULL DEFAULT 0)",
-    );
-    const prev = [...this.ctx.storage.sql.exec("SELECT ready FROM signed_input WHERE id=?", id)][0];
+    if (personal) this.#signedAuthor(input, personal, login);
+    const id = "gh-op:" + (await hex(JSON.stringify([brain, s.id, input])));
+    const prev = this.ctx.storage.sql
+      .exec("SELECT ready FROM signed_input WHERE id=?", id)
+      .toArray()[0];
     if (prev?.ready === 1) return { id, repoBrain };
     const op = await freezeSigned(getWith(token), repoId, number, input);
     if (!op)
@@ -1315,6 +1335,47 @@ export class TaskSandbox extends DurableObject<Env> {
       return { error: "the frozen signed operation or its original request changed" };
     this.ctx.storage.sql.exec("UPDATE signed_input SET ready=1 WHERE id=?", id);
     return { id, repoBrain };
+  }
+
+  #signedAuthor(input: SignedInput, personal: PersonalRoute, login?: string) {
+    if (login && /^[A-Za-z0-9-]{1,39}$/.test(login))
+      input.message.body = [
+        input.message.body,
+        `Co-authored-by: ${login} <${personal.account}+${login}@users.noreply.github.com>`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+  }
+
+  /** Read the original bytes under the original task loan. The new grant only supplies the approving author. */
+  async resumeSignedOperation(draft: OperationAuth, personal: PersonalRoute, login?: string) {
+    if (draft.target?.kind !== "signed") return;
+    const context = await this.#signedContext(
+      draft.repo,
+      draft.target.ref.slice("refs/heads/".length),
+    );
+    if (
+      !context ||
+      context.s.id !== draft.origin.task ||
+      context.brain !== draft.origin.brain ||
+      context.s.requested_by !== draft.origin.person ||
+      (context.s.pulls?.[draft.repo]?.number ?? 0) !== draft.number
+    )
+      return;
+    const row = this.ctx.storage.sql
+      .exec<{ payload: string }>("SELECT payload FROM signed_input WHERE id=?", "auth:" + draft.id)
+      .toArray()[0];
+    if (!row) return;
+    const input: SignedInput = JSON.parse(row.payload);
+    const op = await freezeSigned(getWith(context.token), draft.repoId, draft.number, input);
+    if (!op || JSON.stringify(op) !== JSON.stringify(draft.target)) return;
+    this.#signedAuthor(input, personal, login);
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO signed_input(id,payload) VALUES (?,?)",
+      draft.id,
+      JSON.stringify(input),
+    );
+    return { ...op, message: input.message.body };
   }
 
   async noteSignedCommit(r: OperationRequest, oid: string) {

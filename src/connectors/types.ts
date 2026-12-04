@@ -23,6 +23,7 @@
  * that misstates where its events came from. Review a connector as you would any code that holds
  * the deployment's secrets.
  */
+import type { OperationAuth } from "./github-operation";
 import type { Env } from "../env";
 import type { InboundEvent, MessageSnapshot, Principal, Scope, Target } from "../events";
 
@@ -152,7 +153,7 @@ export interface Ended {
  * `refused`: with "gone", the person went the way they were shown and it did not go through, so
  * what they asked for was not done. They are told so, once for each way in.
  */
-export type Holds = { state: "holds"; since: number } | { state: "not_yet"; again_in_ms?: number } | { state: "gone"; refused?: true };
+export type Holds = { state: "holds"; since: number } | { state: "not_yet"; again_in_ms?: number } | { state: "gone"; refused?: true; anotherAccount?: true };
 
 /**
  * A few characters that stand for one way in: said where a person is told that it was sent to
@@ -225,6 +226,8 @@ export interface Waiting {
      * is certain that nothing was handed over yet.
      */
     handed?: true;
+    /** Connector-owned evidence, kept out of the model's tool arguments. */
+    githubOperation?: OperationAuth;
     request: Record<string, unknown>;
     /**
      * The way in is for the person alone. The tool only says so; where it goes is the Brain's, the
@@ -484,7 +487,7 @@ export interface ToolContext {
    * moved past that generation, or the time is up, the tool must do nothing and say so. It must
    * not start the request over under a newer generation.
    */
-  resuming?: { generation: number; notAfter: number };
+  resuming?: { generation: number; notAfter: number; githubOperation?: OperationAuth };
   /**
    * Set when the call is made after a piece of work the person's request handed over has ended
    * well, as that request said it might be: what it acts on may be what the work found, not only

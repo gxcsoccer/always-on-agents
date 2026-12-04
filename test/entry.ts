@@ -22,6 +22,9 @@ export class FakeTask extends DurableObject {
   async prepareSigned(envelope: unknown) {
     return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).prepareSigned(envelope);
   }
+  async resumeSignedOperation(...args: Parameters<import("../src/workers/sandbox/task").TaskSandbox["resumeSignedOperation"]>) {
+    return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).resumeSignedOperation(...args);
+  }
   async approvedSignedInput(r: import("../src/connectors/github-operation").OperationRequest) {
     return (this.env as any).GATE_TASKS.getByName(this.ctx.id.name).approvedSignedInput(r);
   }
