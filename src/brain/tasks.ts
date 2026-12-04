@@ -633,6 +633,8 @@ export class Tasks implements Wakes {
         if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的沙箱任务，只能指定一个仓库和一个 PR。");
         const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
         review = await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr));
+        if (pinBasis(this.#s, callId, repo, review.target.repoId) !== "ok")
+          throw new ReviewRefusal("这个仓库的身份已经变化，请重新确认要审阅的 PR 链接。");
         const original = actor!.said[0]!.text;
         if (!brief.includes(original)) brief = original + "\n\n" + brief;
       }
@@ -740,10 +742,14 @@ export class Tasks implements Wakes {
       options = own(offered, options);
       // (Only for something new: one already written was taken, and is not turned away by a check made again.)
       offered.accepts?.(options, scope);
-      // Several model calls can respond to the same human message. They share one frozen review and operation.
-      const reviewRequest = review && actor ? "pr_review_request:" + actor.said[0]!.ref : undefined;
-      if (reviewRequest) {
-        const existing = this.#s.meta(reviewRequest);
+      // A repeated selection reuses the same task. Each distinct pull selected in one message has its own operation.
+      const requestKey = review && actor ? "pr_review_request:" + actor.said[0]!.ref : undefined;
+      const reviewRequest = review && requestKey ? requestKey + ":" + review.target.repoId + ":" + review.target.pullId : undefined;
+      if (review && requestKey && reviewRequest) {
+        const legacy = this.#s.meta(requestKey);
+        const prior = legacy ? taskReview(this.#s, legacy)?.target : undefined;
+        const existing = this.#s.meta(reviewRequest) ?? (prior?.repoId === review.target.repoId && prior.pullId === review.target.pullId ? legacy : undefined);
+        if (legacy && !prior) throw new Error("The earlier review for this message could not be verified. Ask again to start a new review.");
         if (existing) {
           const previous = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ? AND session_key = ?", existing, sessionKey)[0];
           if (previous) return this.#told(previous);

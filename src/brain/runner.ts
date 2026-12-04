@@ -34,7 +34,8 @@ import { standingOfMark } from "./revisions";
 import { itemState } from "./reminder-confirm";
 import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import { workIs } from "./work";
-import { LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
+import { reviewEnabled } from "../connectors/github-review-access";
+import { FEISHU_REVIEW_GUIDANCE, RESOLVE_REVIEW_TARGETS, LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
 /** How often a run may be (re)entered before it is abandoned: crashes, deploys, model failures. */
@@ -1429,9 +1430,9 @@ export class Runner {
   #forgetRead(run: RunRow, ended = false): void {
     // Only a run that read it has anything to look for.
     if (this.#s.meta(`history:${run.id}`) === undefined) return;
-    if (ended) this.#s.sql.exec("DELETE FROM meta WHERE key = ?", `history:${run.id}`);
-    const items = this.#s.rows<{ seq: number; item: string }>("SELECT seq, item FROM items WHERE session_id = ? AND run_id = ? AND is_user = 0 AND (item LIKE '%read_history%' OR item LIKE '%function_call_output%')", run.session_id, run.id).map((each) => ({ seq: each.seq, item: JSON.parse(each.item) as Item }));
-    const calls = new Set(items.filter((each) => each.item.type === "function_call" && each.item.name === "read_history").map((each) => String(each.item.call_id)));
+    if (ended) this.#s.sql.exec("DELETE FROM meta WHERE key IN (?, ?)", `history:${run.id}`, `review_choices:${run.id}`);
+    const items = this.#s.rows<{ seq: number; item: string }>("SELECT seq, item FROM items WHERE session_id = ? AND run_id = ? AND is_user = 0 AND (item LIKE '%read_history%' OR item LIKE '%resolve_review_targets%' OR item LIKE '%function_call_output%')", run.session_id, run.id).map((each) => ({ seq: each.seq, item: JSON.parse(each.item) as Item }));
+    const calls = new Set(items.filter((each) => each.item.type === "function_call" && (each.item.name === "read_history" || each.item.name === "resolve_review_targets")).map((each) => String(each.item.call_id)));
     for (const each of items) {
       if (each.item.type !== "function_call_output" || !calls.has(String(each.item.call_id))) continue;
       // (A call of it that was refused, in a run that also read: what it was told holds nothing of the record.)
@@ -1836,7 +1837,8 @@ export class Runner {
     const scoping = this.#s.scope().kind === "chat" && this.#b.listening() && this.scopeAsker(runId) !== undefined ? [REPLY_SCOPE_SET] : [];
     // What a group watches, said by the system: in a group, for whoever asks there.
     const watching = this.#s.scope().kind === "chat" && acting ? [LIST_REPO_WATCHES] : [];
-    const own = [...TOOLS, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
+    const review = reviewEnabled(this.#b.env) && acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && workers.some(w => w.name === "sandbox") ? [RESOLVE_REVIEW_TARGETS] : [];
+    const own = [...TOOLS, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOn).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;
     // The run a task's result starts acts for nobody. Where the person's request said, when it
@@ -1928,6 +1930,7 @@ export class Runner {
     }
     // Where several people talk, a run that was given any of this is cleared when it ends as one that did something in the person's name is: kept to be found then.
     if (chat && theirs.length > 0) this.#s.setMeta(`personal:${runId}`, "1");
+    const offered = this.#toolsFor(runId);
     return buildInstructions({
       scope: this.#s.scope(),
       situation: waiting ? "conversation" : "background",
@@ -1935,7 +1938,7 @@ export class Runner {
       instructions: this.#s.rows<Row>("SELECT content FROM memory WHERE path = 'instructions.md'")[0]?.content,
       index: this.#s.rows<Row>("SELECT content FROM memory WHERE path = 'index.md'")[0]?.content,
       // Only where this very call to the model is given the tool to hand work over with: by the same word that decides its tools.
-      guidance: this.#toolsFor(runId).some((each) => each.name === "hand_over") ? this.#b.guidance() : undefined,
+      guidance: offered.some(t => t.name === "hand_over") ? [this.#b.guidance(), ...(offered.some(t => t.name === RESOLVE_REVIEW_TARGETS.name) ? [FEISHU_REVIEW_GUIDANCE] : [])].join("\n") : undefined,
       shows: this.#shows(runId, session?.id),
       work: [
         ...this.#s

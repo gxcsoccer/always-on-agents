@@ -6,7 +6,8 @@
  * is told about them and how a call is dispatched.
  */
 import { reviewRefusalKey, taskReview } from "./pr-review";
-import { ReviewRefusal, reviewStanding } from "../connectors/github-review-access";
+import { labelPull, pullMentions, selectReviewTargets, type PullMention } from "../connectors/github-review-targets";
+import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
@@ -32,7 +33,7 @@ import type { Worker } from "../workers";
 import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
-import type { Reminders } from "./reminders";
+import { placeOf, type Reminders } from "./reminders";
 import { MAX_LOADED_INDEX, MAX_LOADED_INSTRUCTIONS } from "./prompt";
 import { ItemPaused, NotKnownYet } from "./tasks";
 import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
@@ -97,7 +98,7 @@ export interface RunToolsHost {
   setterWatch(spec: import("../connectors/github-watch").SetterWatchSpec, version: string, basis: string, marks: Mark[]): boolean;
   cancelSetterWatch(setter: string, repoId: number): boolean;
   watchList(name: string, dest: { connector: string; app_id: string; chat: string }): void;
-  readonly history: Pick<History, "read">;
+  readonly history: Pick<History, "read" | "named">;
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed" | "asked">;
   readonly tasks: Pick<Tasks, "dispatch" | "status" | "answer" | "cancel" | "tell" | "withdrawThen" | "mayWithdrawThen" | "guardOf" | "guardsOf" | "stands">;
@@ -429,6 +430,74 @@ export class RunTools {
   /** The same, for a request looked at again (see the Brain's prepareAgain). */
   pointedOf(events: InboxRow[]): { text: string; from: number }[] {
     return this.#pointed(events);
+  }
+
+  /** Recent identifiers only, from the same places the requester may read. Never hand other people's words to a worker. */
+  #reviewSelection(runId: string, event: InboxRow, person: string, nearest?: number) {
+    const session = this.#s.rows<{ id: string }>("SELECT session_id AS id FROM runs WHERE id = ?", runId)[0];
+    const place = placeOf(event.reply_to);
+    if (!session || !place || event.source !== "feishu") return { targets: [] };
+    const own = pullMentions(event.text ?? "");
+    if (own.length && own.every(t => t.repo)) return { targets: own };
+    const group = this.#s.scope().kind === "chat";
+    const data = JSON.parse(event.data ?? "{}") as { written_at?: number; replies_to?: string; replied_directly?: boolean; quoted?: { text?: string }; quoted_mark?: Mark };
+    const askedAt = data.written_at ?? event.received_at;
+    const since = askedAt - 10 * 60_000;
+    const rows = this.#s.rows<{ id: number; written: number }>(
+      `SELECT id, COALESCE(json_extract(data, '$.written_at'), received_at) AS written FROM inbox
+       WHERE source = 'feishu' AND session_key = ? AND kind = 'message' AND id < ? AND received_at >= ? AND written BETWEEN ? AND ?
+       ORDER BY written DESC, id DESC LIMIT 12`, event.session_key, event.id, since, since, askedAt);
+    const named = this.#b.history.named(session.id, rows.map(r => "m" + r.id), { place, group });
+    const nearby = rows.flatMap(row => {
+      const message = named.get("m" + row.id);
+      return message ? [{ at: row.written, text: message.text }] : [];
+    });
+    const listening = group && this.#b.sideChat.listening() && this.#b.soleAsker(runId) === person;
+    if (listening) {
+      const heard = this.#b.sideChat.read(person, event.session_key, { before: new Date(event.received_at).toISOString(), limit: 12 });
+      nearby.push(...heard.messages.reverse().map(m => ({ at: Date.parse(m.at), text: m.text })).filter(m => m.at >= since && m.at <= askedAt));
+    }
+    const recent = nearby.sort((a, b) => b.at - a.at).slice(0, 12).map(m => pullMentions(m.text).filter(t => t.repo));
+    let parent: PullMention[] | undefined;
+    if (data.replied_directly && data.replies_to) {
+      parent = [];
+      const recalled = this.#s.rows("SELECT 1 FROM revisions WHERE subject = ? AND deleted = 1", data.replies_to).length;
+      if (!recalled) {
+        // The delivery ledger verifies the exact parent and audience, including the actual fallback address.
+        // For a restricted answer, only recognize identifiers independently visible in recent human messages.
+        const answer = this.#s.rows<{ text: string; restricted: number | null; target: string }>(
+          `SELECT raw.text, a.restricted, a.target FROM ${this.#s.answers} a JOIN said raw ON raw.outbox_id = a.outbox_id
+           WHERE a.session_id = ? AND a.receipt_subject = ? LIMIT 2`, session.id, data.replies_to);
+        if (answer.length === 1 && placeOf(answer[0]!.target) === place) {
+          const mentions = pullMentions(answer[0]!.text);
+          parent = answer[0]!.restricted !== 0 ? recent.flat().filter(t => mentions.some(m => m.number === t.number && (!m.repo || t.repo === m.repo))) : mentions;
+        } else if (!answer.length) {
+          if (typeof data.quoted?.text === "string") {
+            if (data.quoted_mark && standingOfMark(this.#s, data.quoted_mark) === "stands") parent = pullMentions(data.quoted.text);
+          } else {
+            const sourceId = data.replies_to.replace(/^feishu:message:/, "");
+            const record = this.#s.rows<{ id: number }>("SELECT id FROM inbox WHERE source = 'feishu' AND source_id = ? AND session_key = ? AND id < ?", sourceId, event.session_key, event.id)[0];
+            const ref = record && "m" + record.id;
+            const confirmed = ref && this.#b.history.named(session.id, [ref], { place, group }).get(ref);
+            if (confirmed) parent = pullMentions(confirmed.text);
+          }
+        }
+      }
+    }
+    const choice = selectReviewTargets(event.text ?? "", parent, recent, nearest);
+    // A lone older addressed PR may have been followed by links the app never received.
+    if (group && !listening && !own.length && parent === undefined && choice.targets.length === 1 && !choice.clarify)
+      return { targets: [], clarify: "我无法确认你指的是群里哪条 PR，请回复那条消息或发来 PR 编号或链接。" };
+    return choice;
+  }
+
+  /** Re-read the same visible evidence before handing over. A withdrawal cannot promote an older PR into the chosen set. */
+  #selectedReview(runId: string, event: InboxRow, person: string) {
+    const record = this.#s.meta("review_choices:" + runId);
+    if (!record) return this.#reviewSelection(runId, event, person);
+    const given = JSON.parse(record) as { nearest?: number; labels: string[] };
+    const current = this.#reviewSelection(runId, event, person, given.nearest);
+    return { ...current, targets: current.targets.filter(t => given.labels.includes(labelPull(t))) };
   }
 
   #pointed(events: InboxRow[]): { text: string; from: number }[] {
@@ -1210,6 +1279,17 @@ export class RunTools {
        * what it gave is not kept once the run is over. Decided where it is carried out, as for any
        * tool a run may not have.
        */
+      resolveReviewTargets: (nearest) => {
+        const acting = this.#b.actingFor(run.id);
+        const basis = this.#b.requests.basis(run.id);
+        if (!reviewEnabled(this.#b.env) || acting?.connector !== "feishu" || acting.delegated || basis.length !== 1 || !this.#b.workers().some(w => w.name === "sandbox"))
+          throw new Error('there is no tool "resolve_review_targets" in this run');
+        const choice = this.#reviewSelection(run.id, basis[0]!, acting.person, nearest);
+        const labels = choice.targets.map(labelPull);
+        this.#s.setMeta("review_choices:" + run.id, JSON.stringify({ nearest, labels }));
+        this.#s.setMeta("history:" + run.id, "1");
+        return { targets: labels, ...(choice.clarify ? { clarify: choice.clarify } : {}) };
+      },
       readSideChat: (callId, ask) => {
         const asker = this.#b.soleAsker(run.id);
         if (this.#s.scope().kind !== "chat" || !this.#b.sideChat.listening() || !asker) throw new Error('there is no tool "read_side_chat" in this run');
@@ -1440,6 +1520,7 @@ export class RunTools {
               said: acting.delegated ? [] : acting.said.flatMap((each, at) => (basis[at] ? [{ ref: basis[at].id, text: each.text }] : [])),
               // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
               recent: [],
+              ...(own.review_pr != null && !carried && !acting.delegated && basis.length === 1 ? { reviewSelection: this.#selectedReview(run.id, basis[0]!, acting.person) } : {}),
               ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
               ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}) } } : {}),
               // (The request's acting basis, by its id, and the repositories pinned in it: the work goes by the same.)

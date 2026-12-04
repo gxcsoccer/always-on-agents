@@ -41,6 +41,7 @@ export interface ToolHost {
   cancelRequest(callId: string, requestId: string, ask: string): unknown;
   /** What stands further back in this conversation than the run is shown: see History. */
   readHistory(ask: { query?: string; from?: string; before?: string; limit?: number }): unknown;
+  resolveReviewTargets(nearest?: number): unknown;
   readSideChat(callId: string, ask: { query?: string; before?: string; limit?: number }): unknown;
   /** The scope of proactive replies here, as the one who asked in this run would have it: see reply-scope.ts. */
   replyScopeSet(callId: string): Promise<unknown>;
@@ -100,6 +101,14 @@ export const REPLY_SCOPE_SET: ToolDefinition = tool(
   "Change when you speak up in this group without being mentioned (the scope of your proactive replies), as the person who mentioned you here asks: for example \"only chime in on deployment questions\", or \"go back to the default\". Call it only when what they asked of you is that. You give nothing: the system works out the new scope from their own words, changes it, and tells the group in its own words, so do not repeat it.",
   {},
 );
+
+export const RESOLVE_REVIEW_TARGETS: ToolDefinition = tool(
+  "resolve_review_targets",
+  "Find PR identifiers for a Feishu review in the requester's own words, exact reply parent or recent visible messages in this conversation. Returns only identifiers and any clarification needed. Does not publish. A reply to a message that names several PRs can select all of them.",
+  { nearest: { ...nullable("integer"), description: "Only for a definite selection by proximity, such as ‘the two above’ (2) or ‘the latest one’ (1). Null when no count is clear or the request or direct reply names the targets." } },
+);
+
+export const FEISHU_REVIEW_GUIDANCE = "In Feishu a request to review a PR (review 下, 仔细 review, 在 PR 里 comment) means hand it to the sandbox and post the review. For a context-dependent target or short follow-up to a review request, call resolve_review_targets first, even if an older PR is the only one visible in your transcript. The tool can check newer messages from this conversation. Use hand_over with worker sandbox, repository and review_pr once per selected PR. A github_api skim cannot complete the review. If the choice among nearby PRs is unclear ask which, and keep explicit private feedback in chat. Name each selected repo#number.";
 
 export const LIST_REPO_WATCHES: ToolDefinition = tool(
   "list_repo_watches",
@@ -363,6 +372,11 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
         ...(a.before == null || a.before === "" ? {} : { before: text(a.before, "before", 60) }),
         ...(a.limit == null ? {} : { limit: integer(a.limit, "limit") }),
       });
+    case "resolve_review_targets": {
+      const nearest = a.nearest == null ? undefined : integer(a.nearest, "nearest");
+      if (nearest !== undefined && (nearest < 1 || nearest > 12)) throw new Error("nearest must be between 1 and 12, or null");
+      return host.resolveReviewTargets(nearest);
+    }
     case "read_side_chat":
       return host.readSideChat(call.call_id, {
         ...(a.query == null || a.query === "" ? {} : { query: text(a.query, "query", 200) }),

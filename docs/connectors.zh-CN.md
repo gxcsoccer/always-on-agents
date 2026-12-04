@@ -111,6 +111,8 @@ curl -X POST $B/v1/admin/tenants/acme/identities -H "authorization: Bearer $ADMI
 
 ### review 一个 PR
 
+在飞书里，可以发 PR 链接、写已确认仓库里的 PR 编号，或直接回复一条列出 PR 的消息，包括机器人刚发的答复。同事在当前对话里刚贴了两条链接时，说「上面两个」会为每个 PR 各开一次沙箱审阅。如果机器人没收到所指的群消息，可以直接回复那条消息，或写出 PR 编号或链接。有多个候选又没说选哪个时，机器人会先问清楚。审阅完成后，GitHub App 在每个 PR 各发一条 COMMENT，飞书回执会注明仓库和编号。如果只想在聊天里看反馈，请在请求里说明。
+
 在 PR 的评论里提出：`@机器人 review 一下`。agent 把这件事交给沙箱里的 worker，worker 读完改动后汇报，agent 再发出一份 review。
 
 - review 的总评是正文，每条发现是挂在对应行上的评论。如果某条发现所在的行既不是这次 PR 改动的行、也不在 diff 显示的范围内，它会带着文件和行号留在正文里，因为 GitHub 只接受挂在 diff 行上的评论。

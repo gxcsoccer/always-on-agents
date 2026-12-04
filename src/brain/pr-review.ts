@@ -44,14 +44,15 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
   const standing = await reviewStanding(env, b).catch(() => "hidden" as const);
   if (standing === "hidden") return "已处理";
   const result: ReviewOutcome = JSON.parse(status);
+  const label = b.target.repo + "#" + b.target.number;
   const version = b.target.head.sha.slice(0, 12);
   if (result.state === "posted") {
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
-    return "已审阅提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
+    return "已审阅 " + label + " 的提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
-  if (result.state === "write_unavailable") return "未能取得这个仓库的 PR 写入凭证，这次审阅没有发表。";
-  if (result.state === "restricted") return "审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
-  if (result.state === "pending") return "提交 " + version + " 的审阅发布状态待核实。";
-  if (result.state === "moved" || standing === "moved") return "审阅基于提交 " + version + "。PR 已变化，本次未发表。";
-  return result.state === "incomplete" ? "未能核实对提交 " + version + " 的审阅已完成，本次未发表。" : "未能发表本次审阅，请检查请求和 GitHub App 的 PR 写入权限。";
+  if (result.state === "write_unavailable") return label + " 未能取得这个仓库的 PR 写入凭证，这次审阅没有发表。";
+  if (result.state === "restricted") return label + " 的审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
+  if (result.state === "pending") return label + " 提交 " + version + " 的审阅发布状态待核实。";
+  if (result.state === "moved" || standing === "moved") return label + " 的审阅基于提交 " + version + "。PR 已变化，本次未发表。";
+  return result.state === "incomplete" ? "未能核实对 " + label + " 提交 " + version + " 的审阅已完成，本次未发表。" : label + " 的审阅未能发表，请检查请求和 GitHub App 的 PR 写入权限。";
 }

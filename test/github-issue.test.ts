@@ -12650,9 +12650,16 @@ describe("a Feishu request to review a frozen PR", () => {
   const head = "2".repeat(40);
   useGithubInstallation(installation);
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
-  afterEach(() => { delete (env as any).GITHUB_FEISHU_PR_REVIEWS; delete (env as any).GITHUB_BOT_HANDLE; });
+  const fixtureTasks = new Set<string>();
+  afterEach(async () => {
+    // Some cases deliberately stop before the sandbox reports a terminal event.
+    for (const id of fixtureTasks) await registry().releaseTaskSlot(id);
+    fixtureTasks.clear();
+    delete (env as any).GITHUB_FEISHU_PR_REVIEWS;
+    delete (env as any).GITHUB_BOT_HANDLE;
+  });
 
-  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean } = {}) {
+  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -12664,19 +12671,24 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
     const number = options.number ?? 7;
-    const pull = "/repos/" + repo + "/pulls/" + number;
+    const pulls = "/repos/" + repo + "/pulls/";
     const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
     const writes: { method: string; path: string; body: any; token: string | null }[] = [];
     const reads: { path: string; token: string | null }[] = [];
     const issuance: any[] = [];
-    let review: any;
-    let comments: any[] = [];
+    const reviews = new Map<number, any>();
+    const allComments = new Map<number, any[]>();
+    const pinCall = options.pinFirst && call("hand_over", { worker: "sandbox", title: "Inspect repository", brief: "Inspect this repository locally.", repository: "https://github.com/" + repo });
     let inlineReads = 0;
     const user = { login: "test-app[bot]", type: "Bot" };
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = new URL(input instanceof Request ? input.url : String(input));
       const path = u.pathname;
       const token = new Headers(init?.headers).get("authorization");
+      if (options.replaceAfterPin && pinCall && u.host === "model.test" &&
+          JSON.parse(String(init?.body)).input?.some((item: any) => item.type === "function_call_output" && item.call_id === pinCall.call_id)) {
+        world.repos.get(repo)!.id = id + 1;
+      }
       if (u.host !== "api.github.com") return existing(input, init);
       if (path.endsWith("/access_tokens")) {
         const asked = JSON.parse(String(init?.body));
@@ -12685,10 +12697,14 @@ describe("a Feishu request to review a frozen PR", () => {
       }
       if (path === "/app/installations/" + installation) return Response.json({ events: ["pull_request"], permissions: { pull_requests: options.readOnlyInstallation ? "read" : "write" } });
       if (path.startsWith("/repos/" + repo)) reads.push({ path, token });
+      const selected = path.startsWith(pulls) ? Number(path.slice(pulls.length).split("/")[0]) : NaN;
+      const pull = pulls + selected;
+      const reviewId = selected === number ? 600 : 600 + selected;
+      const commentId = selected === number ? 610 : 1000 + selected * 10;
       if (path === pull) {
         if (!token && repo === PUBLIC) return Response.json({}, { status: 429 });
         const revision = (sha: string) => ({ sha, repo: { id, full_name: repo } });
-        return Response.json({ id: 900, number, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
+        return Response.json({ id: 900 + selected, number: selected, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
       }
       if (path === pull + "/files") {
         if (flags.moveAtFiles) flags.head = "3".repeat(40);
@@ -12697,21 +12713,24 @@ describe("a Feishu request to review a frozen PR", () => {
       if (path === pull + "/reviews" && init?.method === "POST") {
         const body = JSON.parse(String(init.body));
         writes.push({ method: "POST", path, body, token });
-        review = { id: 600, state: "COMMENTED", commit_id: body.commit_id, user, body: body.body, pull_request_url: "https://api.github.com" + pull };
-        comments = body.comments.map((c: any, i: number) => ({ id: 610 + i, original_commit_id: head, original_line: c.line, ...c, pull_request_review_id: 600, user }));
+        const review = { id: reviewId, state: "COMMENTED", commit_id: body.commit_id, user, body: body.body, pull_request_url: "https://api.github.com" + pull };
+        reviews.set(selected, review);
+        allComments.set(selected, body.comments.map((c: any, i: number) => ({ id: commentId + i, original_commit_id: head, original_line: c.line, ...c, pull_request_review_id: reviewId, user })));
         if (flags.loseResponse) throw new Error("response lost after commit");
         return Response.json(review, { status: 201 });
       }
+      const review = reviews.get(selected);
       if (path === pull + "/reviews") return Response.json(flags.hideReview || !review ? [] : [review]);
-      if (path === pull + "/reviews/600") return Response.json(review);
-      if (path === pull + "/reviews/600/comments") return Response.json(comments);
+      if (path === pull + "/reviews/" + reviewId) return Response.json(review);
+      if (path === pull + "/reviews/" + reviewId + "/comments") return Response.json(allComments.get(selected) ?? []);
       if (path.startsWith("/repos/" + repo + "/pulls/comments/")) {
         const cid = Number(path.split("/").at(-1));
+        const comments = allComments.get(number) ?? [];
         const found = comments.find((c) => c.id === cid);
         if (!found) return Response.json({}, { status: 404 });
         if (init?.method === "DELETE") {
           writes.push({ method: "DELETE", path, body: null, token });
-          comments = comments.filter((c) => c.id !== cid);
+          allComments.set(number, comments.filter((c) => c.id !== cid));
           if (flags.loseDelete) throw new Error("response lost after deletion");
           return new Response(null, { status: 204 });
         }
@@ -12724,21 +12743,120 @@ describe("a Feishu request to review a frozen PR", () => {
       model.replies([say("")]);
       await someone().at(chat).saysViaFeishu("帮我看看这个问题");
     }
-    const handOver = (publish = true) => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? number : null, attach: publish ? options.attach ?? null : null, then: null });
-    model.replies([handOver()], ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), [say("")]);
-    const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"));
-    const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id;
+    const parent = await options.beforeRequest?.(group, ann, chat);
+    const handOver = (publish = true, selected = number) => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? selected : null, attach: publish ? options.attach ?? null : null, then: null });
+    model.replies(...(pinCall ? [[pinCall]] : []), ...(options.resolveNearest === undefined ? [] : [[call("resolve_review_targets", { nearest: options.resolveNearest })]]), ...(options.selections ?? [number]).map(n => [handOver(true, n)]), ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), [say("")]);
+    const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"), parent || undefined);
+    const started = await rowsOf(group.stub, "SELECT id, op_id FROM tasks ORDER BY created_at DESC");
+    for (const row of started) fixtureTasks.add(row.id);
+    const task = started.find(row => row.op_id !== (pinCall ? pinCall.call_id : null))?.id;
     const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
       { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
-    async function finish(proof = true) {
-      expect(task, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
-      if (proof) await runInDurableObject((env as any).TASKS.getByName(task), (_, state) => { state.storage.kv.put("checked_review", { task, head, base, text, restricted: options.restricted === true }); });
-      await group.stub.taskEvent(task, 1, "result", { text });
+    async function finish(proof = true, taskId = task) {
+      expect(taskId, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
+      if (proof) await runInDurableObject((env as any).TASKS.getByName(taskId), (_, state) => { state.storage.kv.put("checked_review", { task: taskId, head, base, text, restricted: options.restricted === true }); });
+      await group.stub.taskEvent(taskId, 1, "result", { text });
       await rest(group.stub);
       return group.heard();
     }
-    return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => comments };
+    return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => allComments.get(number) ?? [] };
   }
+
+  it.each(["ambiguous", "above", "bot reply", "restricted bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
+    const repo = "acme/two-pulls";
+    world.repos.set(repo, { id: 65001, full_name: repo, installation, private: false, members: [] });
+    const reply = mode.endsWith("bot reply");
+    const ambiguous = mode === "ambiguous";
+    const wrong = mode === "unmentioned";
+    const s = await scenario(repo, {
+      linked: false, number: 65, resolveNearest: mode === "above" ? 2 : null, selections: ambiguous || wrong ? [61] : [65, 64, 65],
+      instruction: ambiguous ? "review 下" : reply ? "仔细 review，并在 github pr 里面 comment" : wrong ? "请 review #65" : "上面两个",
+      beforeRequest: async (group, ann, chat) => {
+        if (mode === "above") {
+          // Simulate a first target created under the old per-message key before the second hand-over runs.
+          await rowsOf(group.stub, `CREATE TRIGGER legacy_first_review AFTER INSERT ON meta
+            WHEN NEW.key GLOB 'pr_review_request:*:65001:965' BEGIN
+              UPDATE meta SET key = substr(NEW.key, 1, length(NEW.key) - length(':65001:965')) WHERE key = NEW.key;
+            END`);
+        }
+        const teammate = someone();
+        model.replies([say("")]);
+        const stale = await teammate.at(chat).saysViaFeishu("先看 https://github.com/" + repo + "/pull/61");
+        await rowsOf(group.stub, "UPDATE inbox SET received_at = received_at - 3600000 WHERE source_id = ?", stale);
+        await registry().setFeishuAmbient(CHAT_APP, true);
+        const on = await registry().enableChatAmbient(CHAT_APP, chat, "(operator)");
+        await group.stub.ambient({ on: true, gen: on.gen, retention_ms: 86_400_000 }, [ann.openId, teammate.openId]);
+        const hear = (n: number, session = "chat") => group.stub.hear({ source: "feishu", source_id: "om_shared_" + n, kind: "message", session_key: session,
+          principal: { kind: "human", id: teammate.openId, explicit: false }, text: "https://github.com/" + repo + "/pull/" + n,
+          data: { ambient: true, ambient_gen: on.gen, group: true, written_at: Date.now() } });
+        await hear(65);
+        await hear(64);
+        await hear(62, "thread:another-topic");
+        if (reply) {
+          model.replies([call("send_message", { text: "刚才提到的是 #65 和 #64。", notify: null })], [say("")]);
+          await ann.at(chat).saysViaFeishu("上面两个是哪两个？");
+          const row = (await rowsOf(group.stub, "SELECT outbox_id, receipt_subject FROM group_answers WHERE text LIKE '%#65%' ORDER BY outbox_id DESC LIMIT 1"))[0]!;
+          if (mode === "restricted bot reply") await rowsOf(group.stub, "UPDATE said SET restricted = 1, text = text || ' secret #63' WHERE outbox_id = ?", row.outbox_id);
+          return String(row.receipt_subject).replace("feishu:message:", "");
+        }
+      },
+    });
+    const instructions = modelCalls.at(-1)?.instructions ?? "";
+    expect(instructions).toContain("Use hand_over");
+    const looked = modelCalls.flatMap(req => toolOutputs(req)).find(value => Array.isArray(value.targets));
+    expect(looked?.targets).toContain(repo + "#65");
+    expect(looked?.targets).not.toContain(repo + "#61");
+    expect(looked?.targets).not.toContain(repo + "#62");
+    expect(JSON.stringify(looked)).not.toContain("secret");
+    expect(looked?.targets).not.toContain(repo + "#63");
+    expect(s.reads.some(read => read.path.includes("/pulls/61"))).toBe(false);
+    const tasks = await rowsOf(s.group.stub, "SELECT id FROM tasks");
+    if (ambiguous || wrong) {
+      expect(tasks).toHaveLength(0);
+      expect(s.group.heard().join(" ")).toContain(ambiguous ? "你要审阅哪个 PR" : "无法从你的消息");
+      expect(s.writes).toEqual([]);
+      return;
+    }
+    expect(tasks, JSON.stringify(modelCalls.slice(-4).flatMap(req => toolOutputs(req)))).toHaveLength(2);
+    for (const task of tasks) await s.finish(true, task.id);
+    expect(s.writes.map(w => [w.path, w.body.event]).sort()).toEqual([64,65].map(n => [`/repos/${repo}/pulls/${n}/reviews`, "COMMENT"]));
+    for (const n of [64, 65]) expect(s.group.heard().filter(m => m.includes("已审阅 " + repo + "#" + n))).toHaveLength(1);
+  });
+
+  it.each(["PR #47 review 一下", "请审阅 PR 47", "47"])("publishes a number in an independently pinned repository: %s", async instruction => {
+    const s = await scenario(PRIVATE, { number: 47, instruction, pinFirst: true });
+    await s.finish();
+    expect(s.writes.map(w => [w.path, w.body.event])).toEqual([[`/repos/${PRIVATE}/pulls/47/reviews`, "COMMENT"]]);
+  });
+
+  it("rejects a replaced repository before reading its PR by number", async () => {
+    const s = await scenario(PRIVATE, { number: 47, instruction: "PR #47 review 一下", pinFirst: true, replaceAfterPin: true });
+    expect(s.task).toBeUndefined();
+    expect(s.reads.some(r => r.path === `/repos/${PRIVATE}/pulls/47`)).toBe(false);
+    expect(s.writes).toEqual([]);
+    expect(s.group.heard().join(" ")).toContain("仓库编号");
+  });
+
+  it("asks when an unrecorded group's only known candidate is an earlier addressed PR", async () => {
+    const s = await scenario(PRIVATE, { number: 61, instruction: "review 下", beforeRequest: async (_, __, chat) => {
+      model.replies([say("")]);
+      await someone().at(chat).saysViaFeishu("上一次讨论的是 https://github.com/" + PRIVATE + "/pull/61");
+    } });
+    expect(s.task).toBeUndefined();
+    expect(s.reads.some(r => r.path.endsWith("/pulls/61"))).toBe(false);
+    expect(s.group.heard().join(" ")).toContain("请回复那条消息");
+  });
+
+  it("uses the exact human message replied to even when its PR is outside the recent window", async () => {
+    const s = await scenario(PRIVATE, { number: 65, instruction: "仔细 review", beforeRequest: async (group, _, chat) => {
+      model.replies([say("")]);
+      const source = await someone().at(chat).saysViaFeishu("https://github.com/" + PRIVATE + "/pull/65");
+      await rowsOf(group.stub, "UPDATE inbox SET received_at = received_at - 3600000 WHERE source_id = ?", source);
+      return source;
+    } });
+    await s.finish();
+    expect(s.writes.map(w => [w.path, w.body.event])).toEqual([[`/repos/${PRIVATE}/pulls/65/reviews`, "COMMENT"]]);
+  });
 
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
     const repo = "gxcsoccer/always-on-agents";
