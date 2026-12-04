@@ -5,7 +5,7 @@ import { reviewExecutorName, type PublishedReview } from "../connectors/github-r
 import { TERMINAL_TASK, type BrainStore } from "./store";
 import type { Outbox } from "./outbox";
 
-export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" | "expired" };
+export type ReviewOutcome = PublishedReview | { state: "incomplete"; reason?: string } | { state: "restricted" } | { state: "expired" };
 
 /** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
 export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
@@ -33,6 +33,18 @@ export function recordReviewItem(store: BrainStore, enqueue: Outbox["enqueue"], 
   });
 }
 
+/** Only as long as the receipt is a draft can a run still queue its first authored response. */
+export function reviewMessageRefusal(store: BrainStore, run: string, text: string): string | undefined {
+  const batch = store.rows<{ status: string }>("SELECT status FROM outbox WHERE idem=?", reviewBatchKey(run))[0];
+  if (!batch) return;
+  if (batch.status !== "draft") return "Message not queued. The review receipt has already been released or settled. Finish the turn.";
+  if (store.rows("SELECT 1 FROM outbox WHERE run_id=? AND authored=1 LIMIT 1", run).length)
+    return "Message not queued. A reply was already queued for this review request. Finish the turn.";
+  const items = reviewItems(store, run);
+  if (items.some(item => item.task) && items.some(item => item.reason && text.includes(item.reason)))
+    return "Message not queued. The combined receipt will include that refusal. Send only a brief start acknowledgement.";
+}
+
 export function releaseReviewReceipts(store: BrainStore) {
   const drafts = store.rows<{ idem: string; run_id: string }>(`SELECT o.idem, o.run_id FROM outbox o
     WHERE o.status='draft' AND o.idem GLOB 'pr_review_batch:*'
@@ -45,10 +57,9 @@ export function releaseReviewReceipts(store: BrainStore) {
       return task && !TERMINAL_TASK.has(task.status);
     });
     if (waiting) continue;
-    const replies = items.some(item => item.task) ? [] :
-      store.rows<{ status: string }>("SELECT status FROM outbox WHERE run_id=? AND authored=1", row.run_id);
+    const replies = store.rows<{ status: string }>("SELECT status FROM outbox WHERE run_id=? AND authored=1", row.run_id);
     if (replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
-    const answered = replies.some(reply => reply.status === "sent" || reply.status === "unverified");
+    const answered = !items.some(item => item.task) && replies.some(reply => reply.status === "sent" || reply.status === "unverified");
     store.sql.exec("UPDATE outbox SET status=?, next_at=? WHERE idem=? AND status='draft'", answered ? "void" : "pending", Date.now(), row.idem);
   }
 }
@@ -69,13 +80,16 @@ export function notSteered(store: BrainStore, task: string, binding: ReviewBindi
 
 export async function postCheckedReview(env: Env, task: string, b: ReviewBinding, text: unknown): Promise<ReviewOutcome> {
   const proof = await env.TASKS.getByName(task).checkedReview();
-  if (!proof || proof.task !== task || proof.base !== b.target.base.sha || proof.head !== b.target.head.sha || proof.text !== text) return { state: "incomplete" };
+  if (!proof) return { state: "incomplete", reason: "沙箱没有提供该任务的审阅记录" };
+  if (proof.task !== task) return { state: "incomplete", reason: "沙箱审阅记录属于另一个任务" };
+  if (proof.base !== b.target.base.sha || proof.head !== b.target.head.sha) return { state: "incomplete", reason: "沙箱审阅记录的 base 或 head 与冻结的提交不符" };
+  if (proof.text !== text) return { state: "incomplete", reason: "任务报告与沙箱保存的审阅内容不一致" };
   if (proof.restricted) return { state: "restricted" };
-  const findings = findingsOf(proof.text, b.target.head.sha);
-  if (!findings) return { state: "incomplete" };
+  const report = findingsOf(proof.text, b.target.head.sha);
+  if (report.error) return { state: "incomplete", reason: report.error === "wrong_head" ? "审阅报告中的提交与冻结的 head 不符" : "审阅报告的 JSON 格式或字段无效" };
   const executor = env.GITHUB_GRANTS.getByName(reviewExecutorName(b));
   try {
-    return await executor.postAppReview(b, task, findings);
+    return await executor.postAppReview(b, task, report.findings);
   } catch {
     return executor.checkAppReview(b, task).catch(() => ({ state: "pending" as const }));
   }
@@ -100,7 +114,7 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
   if (result.state === "posted") {
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
     const followUp = b.target.state === "merged" ? "（已合并，这些意见供后续跟进）" : b.target.state === "closed" ? "（已关闭未合并，这些意见供后续跟进）" : "";
-    return "已审阅 " + label + followUp + " 的提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
+    return "已审阅 " + label + followUp + " 的提交 " + version + (result.receipt.partial ? "（部分覆盖）" : "") + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
   if (result.state === "expired") return "发表审阅的等待已到期。";
   if (result.state === "waiting_setup" && standing === "same") return label + " 已完成提交 " + version + " 的审阅，发表权限待开通。";
@@ -109,5 +123,7 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
   if (result.state === "restricted") return label + " 的审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
   if (result.state === "pending") return label + " 提交 " + version + " 的审阅发布状态待核实。";
   if (result.state === "moved" || standing === "moved") return label + " 的审阅基于提交 " + version + "。PR 已变化，本次未发表。";
-  return result.state === "incomplete" ? "未能核实对 " + label + " 提交 " + version + " 的审阅已完成，本次未发表。" : label + " 的审阅未能发表，请检查请求和 GitHub App 的 PR 写入权限。";
+  if (result.state === "incomplete") return label + " 提交 " + version + "：" + (result.reason ?? "旧任务记录没有保存审阅失败的原因") + "，本次未发表。";
+  if (result.state === "conflict") return label + " 的任务已经绑定到另一份审阅记录，本次未发表。";
+  return label + " 提交 " + version + "：" + (result.reason ?? "发表流程已拒绝这次请求，记录中没有更具体的原因") + "，本次未发表。";
 }

@@ -5,7 +5,7 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
-import { recordReviewItem, reviewBatchKey, reviewItems, taskReview } from "./pr-review";
+import { recordReviewItem, reviewBatchKey, reviewItems, reviewMessageRefusal, taskReview } from "./pr-review";
 import { asksForReviewRepository, labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
 import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
@@ -39,7 +39,7 @@ import { ItemPaused, NotKnownYet } from "./tasks";
 import { type Acting, HAND_OVER, HANDLING_LIMIT_MS, type Requests, UNDER_WAY_NOTE, WAITING_NOTE } from "./requests";
 import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
 import type { Tasks } from "./tasks";
-import { MAX_MESSAGE_TEXT, type ToolHost } from "./tools";
+import { MAX_MESSAGE_TEXT, REVIEW_ACK_GUIDANCE, type ToolHost } from "./tools";
 
 const MAX_ACTIVE_TIMERS = 50;
 const MAX_MEMORY_FILES = 200;
@@ -1270,10 +1270,8 @@ export class RunTools {
         }
       },
       sendMessage: (callId, text, notify = [], proposal) => {
-        const reviews = reviewItems(this.#s, run.id);
-        if (reviews.some(item => item.task)) return { ok: true, note: "The system will deliver one receipt for the selected PRs. Finish the turn." };
-        if (reviews.length && this.#s.rows("SELECT 1 FROM outbox WHERE run_id=? AND authored=1 AND status NOT IN ('void','dead')", run.id).length)
-          return { ok: true, note: "The requester already has the reply. Finish the turn." };
+        const refusal = reviewMessageRefusal(this.#s, run.id, text);
+        if (refusal) return { ok: false, note: refusal };
         const discussion = discussionOf(this.#s, run.id);
         if (discussion) {
           this.#b.outbox.enqueue(`github-answer:${run.id}`, run.session_id, run.id, text, undefined, undefined, { authored: true, target: JSON.stringify(discussion) });
@@ -1664,7 +1662,10 @@ export class RunTools {
             const reason = verified && !review?.clarify && !why.includes(labelPull(verified)) ? labelPull(verified) + "：" + why : why;
             if (review?.needsRepo) this.#recordRepoQuestion(run, requestRows[0]!, review);
             else recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run, { repo, number: Number(own.review_pr), reason });
-            throw new Error(reason + " Tell the requester once why this PR could not be reviewed. A fixed notice is used if you stay silent. Do not silently retry with review_pr: null.");
+            const response = reviewItems(this.#s, run.id).some(item => item.task)
+              ? "The combined result receipt will explain this refusal. " + REVIEW_ACK_GUIDANCE
+              : "Finish any remaining handovers first. If none succeeded, explain the refusal once. A fixed notice is used if you stay silent.";
+            throw new Error(reason + " " + response + " Do not silently retry with review_pr: null.");
           }
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
           if (err instanceof ItemPaused && acting?.delegated) {
@@ -1709,7 +1710,8 @@ export class RunTools {
           this.#s.sql.exec("UPDATE runs SET closed = 'waited' WHERE id = ? AND closed IS NULL", run.id);
           return answer;
         }
-        return { work_id: started.task_id, status: started.status, ...(started.note ? { note: started.note } : {}), ...(started.attached ? { attached: started.attached } : {}) };
+        const note = review && own.review_pr != null ? [started.note, REVIEW_ACK_GUIDANCE].filter(Boolean).join(" ") : started.note;
+        return { work_id: started.task_id, status: started.status, ...(note ? { note } : {}), ...(started.attached ? { attached: started.attached } : {}) };
       },
       workStatus: async (callId, asked) => {
         const workId = started(asked);

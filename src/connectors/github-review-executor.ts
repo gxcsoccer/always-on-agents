@@ -6,8 +6,8 @@ import { headersFor } from "./github-grant";
 import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
 import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
 
-export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "waiting_setup" | "setup_ready" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
-type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
+export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "waiting_setup" | "setup_ready" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict"; reason?: string };
+type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; reason?: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
 
@@ -22,7 +22,8 @@ async function apiFor(env: Env, b: ReviewBinding, write: boolean): Promise<Revie
 export async function publishReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, findings: Findings, claim: InstallationClaim, resuming = false): Promise<PublishedReview> {
   const key = "review:" + task;
   const login = env.GITHUB_BOT_HANDLE && /^[a-zA-Z0-9-]+$/.test(env.GITHUB_BOT_HANDLE) ? env.GITHUB_BOT_HANDLE.toLowerCase() + "[bot]" : undefined;
-  if (!login || findings.commit !== b.target.head.sha) return { state: "refused" };
+  if (!login) return { state: "refused", reason: "没有配置有效的 GitHub App 发表身份" };
+  if (findings.commit !== b.target.head.sha) return { state: "refused", reason: "待发表的报告与冻结的 head 不符" };
   const record = await storage.transaction(async (txn) => {
     const saved = await txn.get<RecordOfReview>(key);
     if (saved) return saved;
@@ -31,41 +32,42 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     await txn.put(key, fresh);
     return fresh;
   });
-  if (!record) return { state: "refused" };
+  if (!record) return { state: "refused", reason: "GitHub 审阅发表功能已关闭" };
   if (JSON.stringify(record.binding) !== JSON.stringify(b) || JSON.stringify(record.findings) !== JSON.stringify(findings) || record.login !== login) return { state: "conflict" };
   if (record.receipt) return { state: "posted", receipt: record.receipt };
-  if (record.phase !== "planned" && record.phase !== "sending") return { state: record.phase };
+  if (record.phase !== "planned" && record.phase !== "sending") return { state: record.phase, reason: record.reason };
   const save = async (change: Partial<RecordOfReview>) => storage.transaction(async (txn) => {
     const current = await txn.get<RecordOfReview>(key);
     if (current) await txn.put(key, { ...current, ...change });
   });
-  const stopPlanned = (reason: "moved" | "refused" | "write_unavailable") => storage.transaction(async (txn): Promise<PublishedReview> => {
+  const stopPlanned = (phase: "moved" | "refused" | "write_unavailable", reason?: string) => storage.transaction(async (txn): Promise<PublishedReview> => {
     const current = await txn.get<RecordOfReview>(key);
     if (current?.receipt) return { state: "posted", receipt: current.receipt };
     if (current?.phase === "sending") return { state: "pending" };
-    if (current?.phase === "planned") await txn.put(key, { ...current, phase: reason });
-    return { state: current && current.phase !== "planned" ? current.phase : reason };
+    if (current && current.phase !== "planned") return { state: current.phase, reason: current.reason };
+    if (current) await txn.put(key, { ...current, phase, reason });
+    return { state: phase, reason };
   });
   const read = await apiFor(env, b, false);
-  if (!read) return stopPlanned("refused");
+  if (!read) return stopPlanned("refused", "未能取得读取该 PR 的安装凭证");
   let post = record.post;
   let id = record.responseId;
   if (record.phase === "planned") {
-    if (!reviewEnabled(env)) return stopPlanned("refused");
+    if (!reviewEnabled(env)) return stopPlanned("refused", "GitHub 审阅发表功能已关闭");
     const standing = await reviewStanding(env, b);
-    if (standing !== "same") return stopPlanned(standing === "moved" ? "moved" : "refused");
-    if (record.setupVersion && !guidanceEnabled(env)) return stopPlanned("refused");
+    if (standing !== "same") return stopPlanned(standing === "moved" ? "moved" : "refused", "发表前无法验证请求人仍能查看此 PR");
+    if (record.setupVersion && !guidanceEnabled(env)) return stopPlanned("refused", "原先等待的 GitHub App 权限配置流程已关闭");
     // A repeated worker report cannot claim a delayed publication before the Brain records the wait.
     if (record.setupVersion && !resuming) return { state: "waiting_setup" };
     let setupVersion = record.setupVersion;
     if (guidanceEnabled(env)) {
       const { tenant, repo, repoId, installation } = b.target;
       const version = await registry(env).githubSetupVersion(tenant,installation);
-      if (!version || (record.setupVersion && version !== record.setupVersion)) return stopPlanned("refused");
+      if (!version || (record.setupVersion && version !== record.setupVersion)) return stopPlanned("refused", "GitHub App 安装配置与原先记录的版本不符");
       setupVersion = version;
       const requester = resuming ? undefined : { scope: b.brain, person: b.who, app: b.app, org: b.org };
       const setup = await registry(env).githubSetupFor({tenant, repo, id:repoId, installation, version}, ["review"], requester);
-      if (!setup.review) return stopPlanned("refused");
+      if (!setup.review) return stopPlanned("refused", "当前安装配置没有可用的审阅发表权限");
       if (setup.review.state !== "ready") {
         if (!record.setupVersion) await save({setupVersion:version});
         return {state:"waiting_setup"};
@@ -74,7 +76,7 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     const files = findings.comments.length ? await reviewPages(read, pullPath(b.target) + "/files") : { rows: [], complete: true };
     post = reviewPost(findings, files.rows, files.complete, record.nonce);
     const mapped = await reviewStanding(env, b);
-    if (mapped !== "same") return stopPlanned(mapped === "moved" ? "moved" : "refused");
+    if (mapped !== "same") return stopPlanned(mapped === "moved" ? "moved" : "refused", "定位行内意见后无法验证请求人仍能查看此 PR");
     const write = await apiFor(env, b, true);
     if (!write) return stopPlanned("write_unavailable");
     let last: Awaited<ReturnType<typeof reviewStanding>> = "same";
@@ -90,12 +92,13 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     }, () => write(pullPath(b.target) + "/reviews", { method: "POST", body: JSON.stringify(post) }));
     if ("not" in result) {
       if (result.not === "not_yet" || result.not === "claimed") return reconcileAppReview(env, storage, b, task);
-      return stopPlanned(String(last) === "moved" ? "moved" : "refused");
+      return stopPlanned(String(last) === "moved" ? "moved" : "refused", "发表前的请求与权限校验未通过");
     }
     if (!result.sent.ok) {
       if ([400, 401, 403, 404, 422].includes(result.sent.status)) {
-        await save({ phase: "refused" });
-        return { state: "refused" };
+        const reason = `GitHub 拒绝发表这次审阅（HTTP ${result.sent.status}）`;
+        await save({ phase: "refused", reason });
+        return { state: "refused", reason };
       }
       return { state: "pending" };
     }
@@ -107,6 +110,7 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
   if (!post) return { state: "pending" };
   const receipt = await verifyReview(read, b.target, post, login, id);
   if (!receipt) return { state: "pending" };
+  if (record.findings.partialReason) receipt.partial = true;
   await save({ receipt });
   return { state: "posted", receipt };
 }
@@ -114,15 +118,16 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
 /** Reuse only the exact verified findings captured before the first attempt. */
 export async function resumeReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, claim: InstallationClaim) {
   const original = await storage.get<RecordOfReview>("review:" + task);
-  if (!guidanceEnabled(env) || !original || JSON.stringify(original.binding) !== JSON.stringify(b)) return {state:"refused" as const};
+  if (!guidanceEnabled(env)) return { state: "refused" as const, reason: "原先等待的 GitHub App 权限配置流程已关闭" };
+  if (!original || JSON.stringify(original.binding) !== JSON.stringify(b)) return { state: "refused" as const, reason: "没有与原请求匹配的审阅发表记录" };
   if (original.phase === "sending" || original.receipt) return reconcileAppReview(env, storage, b, task);
-  if (!original.setupVersion) return { state: "refused" as const };
+  if (!original.setupVersion) return { state: "refused" as const, reason: "没有保存等待发表时的 GitHub App 安装版本" };
   if (b.afterSetup !== "post") {
     const {tenant,repo,repoId,installation} = b.target;
     const standing = await reviewStanding(env,b);
-    if (standing !== "same") return {state:standing === "moved" ? "moved" as const : "refused" as const};
+    if (standing !== "same") return {state:standing === "moved" ? "moved" as const : "refused" as const, reason: "恢复发表前无法验证请求人仍能查看此 PR"};
     const setup = await registry(env).githubSetupFor({tenant,repo,id:repoId,installation,version:original.setupVersion},["review"]);
-    if (!setup.review) return {state:"refused" as const};
+    if (!setup.review) return {state:"refused" as const, reason: "当前安装配置没有可用的审阅发表权限"};
     return {state:setup.review?.state === "ready" ? "setup_ready" as const : "waiting_setup" as const};
   }
   return publishReview(env, storage, b, task, original.findings, claim, true);
@@ -132,13 +137,14 @@ export async function resumeReview(env: Env, storage: DurableObjectStorage, b: R
 export async function reconcileAppReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string): Promise<PublishedReview> {
   const key = "review:" + task;
   const op = await storage.get<RecordOfReview>(key);
-  if (!op || JSON.stringify(op.binding) !== JSON.stringify(b)) return { state: "refused" };
+  if (!op || JSON.stringify(op.binding) !== JSON.stringify(b)) return { state: "refused", reason: "没有与原请求匹配的审阅发表记录" };
   if (op.receipt) return { state: "posted", receipt: op.receipt };
-  if (op.phase !== "sending") return { state: op.phase === "planned" ? "retryable" : op.phase };
-  if (!op.post) return { state: "refused" };
+  if (op.phase !== "sending") return { state: op.phase === "planned" ? "retryable" : op.phase, reason: op.reason };
+  if (!op.post) return { state: "refused", reason: "发表记录缺少可供 GitHub 对账的原始审阅内容" };
   const read = await apiFor(env, b, false);
   const receipt = read && await verifyReview(read, b.target, op.post, op.login, op.responseId);
   if (!receipt) return { state: "pending" };
+  if (op.findings.partialReason) receipt.partial = true;
   await storage.transaction(async (txn) => {
     const fresh = await txn.get<RecordOfReview>(key);
     if (fresh) await txn.put(key, { ...fresh, receipt });
