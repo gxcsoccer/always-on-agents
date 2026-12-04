@@ -618,6 +618,19 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes).toEqual([]);
   });
 
+  it("reviews a merged PR in a SHA-256 repository at its complete frozen head", async () => {
+    const s = await scenario(PRIVATE, { objectIdWidth: 64, states: { 7: "merged" }, repeat: true });
+    const rows = await rowsOf(s.group.stub, "SELECT value FROM meta WHERE key=?", "pr_review:" + s.task);
+    const { target } = JSON.parse(rows[0]!.value);
+    expect(target).toMatchObject({ state: "merged", base: { sha: "1".repeat(64) }, head: { sha: "2".repeat(64) } });
+    await s.finish();
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+    expect(s.writes[0]).toMatchObject({ method: "POST", body: { event: "COMMENT", commit_id: target.head.sha } });
+    expect(s.writes[0]!.body.comments).toHaveLength(2);
+    expect(s.group.heard()).toEqual([expect.stringContaining("已合并")]);
+  });
+
   it.each([40, 64] as const)("posts one App COMMENT on a %i-digit commit with two actual inline IDs and one receipt", async width => {
     const s = await scenario(PRIVATE, { objectIdWidth: width });
     const heard = await s.finish();
