@@ -146,9 +146,12 @@ export interface OutboxHost {
  */
 const WIRE = 4;
 
+class GithubDeliveryChanged extends Error {}
+
 export class Outbox implements Wakes {
   readonly #s: BrainStore;
   readonly #b: OutboxHost;
+  readonly #githubDeliveries = new Map<number, Promise<boolean>>();
 
   constructor(store: BrainStore, host: OutboxHost) {
     this.#s = store;
@@ -452,6 +455,17 @@ export class Outbox implements Wakes {
 
   /** One attempt to deliver a row. Returns whether it was delivered. */
   async #attempt(row: Row, status: "pending" | "reconciling"): Promise<boolean> {
+    const target = JSON.parse(row.target) as Target;
+    if (target.connector !== "github") return this.#deliver(row, status, target);
+    // Concurrent flushes share the lookup, send and receipt for this row. After eviction the marker settles the outcome.
+    const existing = this.#githubDeliveries.get(row.id);
+    if (existing) return existing;
+    const attempt = this.#deliver(row, status, target).finally(() => this.#githubDeliveries.delete(row.id));
+    this.#githubDeliveries.set(row.id, attempt);
+    return attempt;
+  }
+
+  async #deliver(row: Row, status: "pending" | "reconciling", target: Target): Promise<boolean> {
     // Recorded before anything is sent: if this instance dies between the send and the receipt,
     // the row still says that an attempt was begun.
     // Likewise that its outcome is not known: it stays so unless the channel says, of this very
@@ -460,12 +474,31 @@ export class Outbox implements Wakes {
     // Its encoding is fixed now, before anything is sent: the current one for a first attempt, the
     // earlier one for a row whose sending began before there was a choice.
     const wire = typeof row.wire === "number" ? row.wire : row.started ? 0 : WIRE;
-    this.#s.sql.exec("UPDATE outbox SET started = 1, uncertain = 1, first_attempt_at = COALESCE(first_attempt_at, ?), wire = ? WHERE id = ?", Date.now(), wire, row.id);
+    let githubClaimed = false;
+    const markStarted = () => this.#s.rows(
+      `UPDATE outbox SET started=1, uncertain=1, first_attempt_at=COALESCE(first_attempt_at, ?), wire=?
+        WHERE id=? AND status=? AND closed IS ? AND target=? AND text=? AND attempts=? AND next_at=?
+          AND guard IS ? AND continuation IS ? AND interaction IS ? AND ask IS ? AND review IS ? RETURNING id`,
+      Date.now(), wire, row.id, status, row.closed, row.target, row.text, row.attempts, row.next_at,
+      row.guard, row.continuation, row.interaction, row.ask, row.review,
+    ).length > 0;
+    const claimGithubDelivery = async () => {
+      const gate = status === "reconciling"
+        ? (row.guard ? await this.#b.requests.gate({ ...row, continuation: null, interaction: null } as Row) : "send")
+        : await this.#b.requests.gate(row);
+      if (gate === "void") throw new DeliveryVoid("the GitHub outbox request no longer stands");
+      if (gate !== "send") throw new DeliveryDeferred("the GitHub outbox request is held", Date.now() + (gate === "hold" ? HELD_MS : HELD_LONG_MS), true);
+      const { subject, holder, revision } = target.address;
+      if (subject && standingOfMark(this.#s, { subject, holder, revision: Number(revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
+      if (status === "reconciling" && row.closed) throw new DeliveryVoid("the GitHub question has closed");
+      if (!markStarted()) throw new GithubDeliveryChanged();
+      githubClaimed = true;
+    };
+    if (target.connector !== "github") this.#s.sql.exec("UPDATE outbox SET started = 1, uncertain = 1, first_attempt_at = COALESCE(first_attempt_at, ?), wire = ? WHERE id = ?", Date.now(), wire, row.id);
     try {
       // The time it was written goes along, so a retry looks for an earlier attempt in the same place every time.
-      const target = JSON.parse(row.target) as Target;
       if (target.connector === "github" && target.address.subject && standingOfMark(this.#s, { subject: target.address.subject, holder: target.address.holder, revision: Number(target.address.revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
-      const receipt = await this.#b.deliver(target, { id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(row.review ? { review: JSON.parse(row.review) as CodeReview } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
+      const receipt = await this.#b.deliver(target, { ...(target.connector === "github" ? { claimGithubDelivery } : {}), id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(row.review ? { review: JSON.parse(row.review) as CodeReview } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {
@@ -510,6 +543,7 @@ export class Outbox implements Wakes {
       if (row.ask) this.#b.showClosed(row.idem);
       return true;
     } catch (err) {
+      if (err instanceof GithubDeliveryChanged) return false;
       // The connector found nothing left to send: nothing was posted, and it is not tried again.
       // That settles this attempt, not an earlier one whose outcome was never heard.
       if (err instanceof DeliveryVoid) {
@@ -520,7 +554,7 @@ export class Outbox implements Wakes {
       }
       // Whether this attempt can have reached anyone. Only the outside system saying no, or
       // saying not yet, settles that it did not.
-      const uncertain = Boolean(row.uncertain) || !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred);
+      const uncertain = Boolean(row.uncertain) || ((target.connector !== "github" || githubClaimed) && !(err instanceof DeliveryRejected || err instanceof DeliveryDeferred));
       // (A sending only put off, for something about it to be found out, is not a try that failed: not counted.)
       const attempts = err instanceof DeliveryDeferred && err.uncounted ? row.attempts : row.attempts + 1;
       // The outside system may have said not to try again before a certain time. That time is

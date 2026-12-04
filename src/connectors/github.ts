@@ -30,6 +30,7 @@ import { CHAT_LINK_PRESSED } from "../registry";
 import { githubApi, githubRead } from "./github-read";
 import { githubWatchRepo, materialGoneOf, openedOf, updateOf } from "./github-watch";
 import { authorisationRevoked, githubComment, githubCreateIssue, githubDisconnect, githubReadyPr, githubRequestReviewers, githubUndo, grantCallback, grantConfirm, grantHolds, grantInvitation, grantName, grantOffers, grantStillIs, grantWrites, memberKey } from "./github-grant";
+import { recheckAndClaim } from "./github-prewrite";
 import { type CodeReview, type Connector, DeliveryDeferred, DeliveryVoid, type OutboundMessage, type Receipt, type Standing } from "./types";
 
 /** Whether a pull request is looked at by itself, when it is opened or pushed to: only where the deployment says so. */
@@ -333,7 +334,7 @@ async function earlierComment(headers: Headers, comments: string, marker: string
  * A comment on a line the change neither touches nor shows is kept, in the body, with its file
  * and line: GitHub accepts comments only on lines of the diff.
  */
-async function postReview(headers: Headers, pull: string, head: string, review: CodeReview, marker: string): Promise<Receipt> {
+async function postReview(headers: Headers, pull: string, head: string, review: CodeReview, marker: string, claim: () => Promise<Headers>): Promise<Receipt> {
   // Which of the lines asked for can take a comment. Pages are read as they come and only the
   // files in question are looked at; a pull request can list up to 3,000 files.
   const wanted = new Set(review.comments.map((c) => c.path));
@@ -350,10 +351,10 @@ async function postReview(headers: Headers, pull: string, head: string, review: 
     const rest = review.comments.filter((c) => !attached.includes(c));
     return [inert(review.summary), `Reviewed at ${head.slice(0, 7)}.`, ...(rest.length > 0 ? ["Not on a line this pull request changes or shows:", ...rest.map(inWords)] : []), marker].join("\n\n");
   };
-  const post = (attached: typeof placed) =>
+  const post = async (attached: typeof placed) =>
     fetch(`${pull}/reviews`, {
       method: "POST",
-      headers,
+      headers: await claim(),
       // The commit is named, so the comments stay on the revision that was reviewed even if the
       // pull request moves between reading it and posting.
       body: JSON.stringify({ commit_id: head, event: "COMMENT", body: body(attached), comments: attached.map((c) => ({ path: c.path, line: c.line, side: "RIGHT", body: inert(c.body) })) }),
@@ -779,22 +780,36 @@ export async function verifySignature(secret: string, body: string, header: stri
 }
 
 /** A verified round speaks on its original PR using only its single-repository installation. */
-export async function deliverCiNotice(env:Env,tenant:string,repo:string,n:{id:number;epoch:string;number:number;head:string;version:number;state:string;created:number},current:()=>boolean) {
-  const token=await githubTokenFor(env,tenant,repo,"review",undefined,n.id);
-  if(!token?.installation)return false;
-  const headers={authorization:"Bearer "+token.token,accept:"application/vnd.github+json","content-type":"application/json","user-agent":"always-on-agent"};
-  const base="https://api.github.com/repos/"+repo;
-  const comments=base+"/issues/"+n.number+"/comments";
-  const marker="<!-- always-on-agent:ci-notice:"+[n.id,n.epoch,n.number,n.head,n.version].join(":")+" -->";
-  if(await earlierComment(headers,comments,marker,n.created-60_000,self(env)))return true;
-  const result=await githubFetch(base+"/pulls/"+n.number,{headers,redirect:"error",signal:AbortSignal.timeout(10_000)},{entry:"event",credential:"installation"});
-  if(result.status===404 || result.status===410)return true;
-  if(result.status!==200)return false;
-  const pr=ciPull(await result.json(),n.id);
-  if(pr?.number!==n.number || pr.head!==n.head || !current())return true;
-  const words=n.state==="failed" ? (ciRepairRollout(env,tenant,repo,n.id)?"CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。":"CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
-  const sent=await githubFetch(comments,{method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(10_000),body:JSON.stringify({body:words+"\n\nCommit: `"+n.head+"`\n\n"+marker})},{entry:"event",credential:"installation"});
-  return sent.status===201;
+export async function deliverCiNotice(
+  env: Env, tenant: string, repo: string,
+  notice: { id: number; epoch: string; number: number; head: string; version: number; state: string; created: number },
+  claim: () => boolean,
+) {
+  const token = await githubTokenFor(env, tenant, repo, "review", undefined, notice.id);
+  if (!token?.installation) return false;
+  const headers = { authorization: "Bearer " + token.token, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "always-on-agent" };
+  const base = "https://api.github.com/repos/" + repo;
+  const comments = base + "/issues/" + notice.number + "/comments";
+  const marker = "<!-- always-on-agent:ci-notice:" + [notice.id, notice.epoch, notice.number, notice.head, notice.version].join(":") + " -->";
+  if (await earlierComment(headers, comments, marker, notice.created - 60_000, self(env))) return true;
+
+  const ticket = await recheckAndClaim<Headers, Headers, boolean>({
+    recheck: async () => {
+      const fresh = await githubTokenFor(env, tenant, repo, "review", token.installation, notice.id);
+      if (!fresh?.token || !(fresh.expires_at > Date.now()) || fresh.installation !== token.installation) return { not: false };
+      const liveHeaders = { ...headers, authorization: "Bearer " + fresh.token };
+      const result = await githubFetch(base + "/pulls/" + notice.number, { headers: liveHeaders, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "event", credential: "installation" });
+      if (result.status === 404 || result.status === 410) return { not: true };
+      if (result.status !== 200) return { not: false };
+      const pr = ciPull(await result.json(), notice.id);
+      return pr?.number === notice.number && pr.head === notice.head ? { ok: liveHeaders } : { not: true };
+    },
+    claim: headers => claim() ? { ok: headers } : { not: false },
+  });
+  if ("not" in ticket) return ticket.not;
+  const words = notice.state === "failed" ? (ciRepairRollout(env, tenant, repo, notice.id) ? "CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。" : "CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
+  const sent = await githubFetch(comments, { method: "POST", headers: ticket.ok, redirect: "error", signal: AbortSignal.timeout(10_000), body: JSON.stringify({ body: words + "\n\nCommit: `" + notice.head + "`\n\n" + marker }) }, { entry: "event", credential: "installation" });
+  return sent.status === 201;
 }
 
 /**
@@ -866,15 +881,37 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
   // changed the comment, it must not pass for what the agent said.
   if (earlier) return { subject: `github:${receiptKind}:${earlier.id}`, holder: fingerprint(message.review ? (earlier.body ?? "") : posted), posted_at: Date.parse(earlier.created_at ?? "") || undefined };
 
-  // Only a review known to be of the pull request's current head is posted as a review, with its
-  // comments on the lines they are about. A line number means nothing against another revision.
-  if (message.review && head !== undefined && message.review.commit === head) return postReview(headers, pull, head, message.review, marker);
+  const claim = async (): Promise<Headers> => {
+    const result = await recheckAndClaim<Headers, Headers, Error>({
+      recheck: async () => {
+        // Re-acquire for the original installation. A different installation cannot finish this attempt.
+        const live = await githubTokenFor(env, scope.tenant, repo, subject ? "answer" : "write", issued.installation, repo_id ? Number(repo_id) : undefined);
+        if (!live?.token || !(live.expires_at > Date.now()) || live.installation !== issued.installation) return { not: new DeliveryDeferred("the GitHub write credential no longer stands", Date.now() + 60_000) };
+        const fresh = { ...headers, authorization: `Bearer ${live.token}` };
+        if (subject && !(await discussionStands(fresh, target.address, true))) {
+          return { not: thread ? new DeliveryDeferred("the original review thread or its permission could not be confirmed", Date.now() + 60_000)
+            : new DeliveryVoid("the original request or the requester's write permission no longer stands") };
+        }
+        if (message.review) {
+          const now = await githubFetch(pull, { headers: fresh }, { entry: "event" });
+          if (!now.ok && now.status !== 404) await refused(now, "reading the pull request");
+          const sha = now.ok ? ((await now.json()) as { head?: { sha?: string } }).head?.sha : undefined;
+          if ((now.ok && !sha) || sha !== head) return { not: new DeliveryDeferred("the pull request moved during delivery", Date.now() + 2_000) };
+        }
+        return { ok: fresh };
+      },
+      claim: async fresh => {
+        await message.claimGithubDelivery?.();
+        return { ok: fresh };
+      },
+    });
+    if ("not" in result) throw result.not;
+    return result.ok;
+  };
 
-  if (subject && !(await discussionStands(headers, target.address, true))) {
-    if (thread) throw new DeliveryDeferred("the original review thread or its permission could not be confirmed", Date.now() + 60_000);
-    throw new DeliveryVoid("the original request or the requester's write permission no longer stands");
-  }
-  const response = await githubFetch(thread ? `${comments}/${thread}/replies` : comments, { method: "POST", headers, body: JSON.stringify({ body: posted }) }, { entry: "event" });
+  // If GitHub definitively rejects a review line, the body-only fallback must get its own fresh permission.
+  if (message.review && head !== undefined && message.review.commit === head) return postReview(headers, pull, head, message.review, marker, claim);
+  const response = await githubFetch(thread ? `${comments}/${thread}/replies` : comments, { method: "POST", headers: await claim(), body: JSON.stringify({ body: posted }) }, { entry: "event" });
   if (!response.ok) await refused(response, "posting the comment");
   const created = (await response.json()) as { id: number };
   return { subject: `github:${receiptKind}:${created.id}`, holder: fingerprint(posted) };
