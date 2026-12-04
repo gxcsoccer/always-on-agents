@@ -7446,9 +7446,12 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await tick(1);
     expect(reads).toBe(before);
     await rowsOf(group.stub, "UPDATE timers SET delegation=? WHERE id=?", timer.delegation, timer.id);
+    await tick(1);
+    await tick(0);
     // The final firing always gets a normal turn, even with the same established observation.
     await rowsOf(group.stub, "UPDATE timers SET data=json_set(data,'$.until',?) WHERE id=?", Date.now()-1, timer.id);
     await tick(1);
+    expect(fingerprint().previous).toBe(fingerprint().current);
     expect((await rowsOf(group.stub, "SELECT status FROM timers WHERE id=?", timer.id))[0].status).toBe("done");
     expect(JSON.stringify(modelCalls)).not.toContain("never-in-probe");
   });
