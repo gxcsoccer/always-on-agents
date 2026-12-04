@@ -12917,6 +12917,23 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(yes.writes.map((r) => r.method)).toEqual(["POST"]);
   });
 
+  it("retries the same report when the Brain was unreachable before the claim", async () => {
+    const s = await scenario();
+    await runInDurableObject(s.group.stub, (brain: any) => {
+      vi.spyOn(Object.getPrototypeOf(brain), "aboutToSend").mockRejectedValueOnce(new Error("temporarily unreachable"));
+    });
+    try {
+      await expect(s.finish()).rejects.toThrow("Retry this report");
+    } finally {
+      await runInDurableObject(s.group.stub, (brain: any) => { vi.mocked(Object.getPrototypeOf(brain).aboutToSend).mockRestore(); });
+    }
+    expect(s.writes).toHaveLength(0);
+    expect(await rowsOf(s.group.stub, "SELECT 1 FROM task_events WHERE task_id=? AND seq=1", s.task)).toEqual([]);
+    expect((await s.finish()).join(" ")).toContain("2 条行内意见");
+    await s.finish();
+    expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
   it("reconciles a lost GitHub response using only reads; another result cannot cause another POST", async () => {
     const s = await scenario();
     s.flags.loseResponse = true;

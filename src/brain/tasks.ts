@@ -1936,6 +1936,8 @@ export class Tasks implements Wakes {
         reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
           ? await postCheckedReview(this.#b.env, taskId, review, body.text)
           : { state: "incomplete" };
+        // Leave the numbered report in the worker outbox until the unclaimed review can be checked again.
+        if (reviewOutcome.state === "retryable") throw new Error("Review was not claimed. Retry this report.");
       }
       // Raw findings are only for the authorized PR. The group's channel receives its independently guarded receipt.
       body = { ...(body.usage ? { usage: body.usage } : {}), text: "Review processing finished." };
