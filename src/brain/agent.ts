@@ -42,6 +42,9 @@ import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { keepCiControl, stopped } from "./ci-controls";
+import { OperationRunner, type HeldOperation } from "./github-operation-runner";
+import { operationPlaceStands } from "../connectors/github-propose-operation";
+import type { OperationReceipt } from "../connectors/github-approved-write";
 import { GitHubOperations, type OperationAnswer } from "./github-operations";
 import { OperationChat, type VerifiedChatInput } from "./github-operation-chat";
 import type { OperationRequest, OperationDecision } from "../connectors/github-operation";
@@ -103,6 +106,7 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #ci: CiFollowup;
   readonly #ciPush: CiPush;
   readonly #operations: GitHubOperations;
+  readonly #operationRunner: OperationRunner;
   readonly #operationChat: OperationChat;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
@@ -111,6 +115,7 @@ export class BrainAgent extends DurableObject<Env> {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
     this.#operations = new GitHubOperations(this.#store, env);
+    this.#operationRunner = new OperationRunner(this.#store,env,this.#operations);
     this.#operationChat = new OperationChat(this.#store, env);
     this.#ciPush = new CiPush(this.#store, env, task => this.delegationLive(task, undefined, true));
     this.#ci = new CiFollowup(this.#store, env);
@@ -264,6 +269,7 @@ export class BrainAgent extends DurableObject<Env> {
       actedFor: (runId) => this.#runner.actingFor(runId)?.person,
       showClosed: (ask) => this.#tasks.showClosed(ask),
       watchGate: (row, window) => this.#watch.gate(row, window),
+      githubOperationVisible: (id) => this.#operationVisible(id),
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
       noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
@@ -313,7 +319,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations, this.#operationRunner];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -358,8 +364,10 @@ export class BrainAgent extends DurableObject<Env> {
   async githubPrepareOperation(r: OperationRequest) {
     if (!await this.#operations.open(r)) return false;
     const row = this.#operations.row(r.id);
-    if (r.personal && !await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires)) return false;
+    if (!await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires)) return false;
+    this.#operationRunner.track(r);
     if (r.installation) await this.#operations.askGithub(r.id);
+    await this.#wakeBy(Date.now());
     return true;
   }
 
@@ -369,13 +377,43 @@ export class BrainAgent extends DurableObject<Env> {
     return row.expires <= Date.now() && ["pending","approved"].includes(row.phase) ? "expired" : row.phase;
   }
 
+  async githubWordsPending(id:string):Promise<boolean>{
+    return this.#store.rows("SELECT 1 FROM github_operation_word_delivery WHERE request=? AND unthreaded>=0 LIMIT 1",id).length>0;
+  }
+
   async githubBasisStands(r: OperationRequest, winner?: OperationDecision): Promise<boolean> {
     return this.#operationChat.stands(r,winner);
   }
 
+  async #operationVisible(id:string) {
+    const origin=this.#store.rows<{proposal:string;expires:number}>("SELECT proposal,expires FROM github_operation_origins WHERE id=?",id)[0];
+    return !!origin && origin.expires>Date.now() && await operationPlaceStands(this.env,JSON.parse(origin.proposal));
+  }
+
+  async githubRequestOrigin(run:string,session:string,person:string,app:string,org:string,ids:string[]) {
+    if(!ids.length || ids.length>50 || !this.#store.rows("SELECT 1 FROM runs r JOIN sessions s ON r.session_id=s.id WHERE r.id=? AND s.session_key=? AND r.status='running'",run,session).length)return null;
+    const rows=this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE run_id=? AND kind='message' ORDER BY id",run);
+    if(rows.some(i=>i.source!=="feishu" || JSON.parse(i.principal).id!==person))return null;
+    const source=ids.map(id=>rows.find(i=>i.source_id===id));
+    if(source.some(i=>!i?.reply_to || !i.data || JSON.parse(i.data).origin?.app_id!==app || JSON.parse(i.data).origin?.tenant_key!==org))return null;
+    return {target:JSON.parse(source.at(-1)!.reply_to!) as Target,basis:ids.map(id=>"feishu:message:"+id)};
+  }
+
+  async githubOperationHeld(id:string,nonce:string): Promise<HeldOperation|null> { return this.#operationRunner.held(id,nonce); }
+
+  async githubOperationOutcome(r:OperationRequest,result:OperationReceipt) {
+    if(r.origin.brain!==this.#store.scopeName())return;
+    const visible=await operationPlaceStands(this.env,r);
+    const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    this.#sayFixed(r.id+":result",r.origin.target,text);
+    await this.#wakeBy(Date.now());
+  }
+
   async githubShowOperation(r: OperationRequest, expires: number): Promise<boolean> {
-    if (!await this.#operationChat.stands(r)) return false;
-    const shown = this.#operationChat.register(r,expires);
+    if (!await this.#operationChat.stands(r) || !await operationPlaceStands(this.env,r)) return false;
+    this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",r.id,JSON.stringify(r),expires);
+    const shown = !r.personal || this.#operationChat.register(r,expires);
     if (shown) await this.#wakeBy(Date.now());
     return shown;
   }
@@ -399,6 +437,7 @@ export class BrainAgent extends DurableObject<Env> {
 
   async githubOperationComment(repo: number, number: number, installation: string, action: string, c: CiComment, author: boolean) {
     await this.#operations.comment(repo,number,installation,action,c,author);
+    if (this.#operationRunner.nextWakeAt() !== null) await this.#wakeBy(Date.now());
   }
 
   async ciEnabled(id:number) {
@@ -703,7 +742,8 @@ export class BrainAgent extends DurableObject<Env> {
       await this.#watch.updatesDue(Date.now());
       await this.#ci.settle(Date.now());
       await this.#operations.settleWords(Date.now());
-      await this.#operationChat.due(Date.now());
+      await this.#operationRunner.settle(Date.now());
+      await this.#operationChat.due(Date.now(),id=>this.#operationVisible(id));
       await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
@@ -794,6 +834,9 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
     this.#store.transaction(() => {
+      this.#store.sql.exec("DELETE FROM github_operation_origins WHERE expires<?",old);
+      this.#store.sql.exec("DELETE FROM github_operation_locks WHERE expires<=?",now);
+      this.#store.sql.exec("DELETE FROM github_operation_jobs WHERE id IN (SELECT id FROM github_operations WHERE expires<?)",old);
       this.#store.sql.exec("DELETE FROM github_operation_word_work WHERE request IN (SELECT id FROM github_operations WHERE expires<?)",old);
       this.#store.sql.exec("DELETE FROM github_operation_chat_closed WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);
       this.#store.sql.exec("DELETE FROM github_operation_word_delivery WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);

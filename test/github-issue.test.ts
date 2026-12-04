@@ -10787,9 +10787,9 @@ describe("github_api: low-impact writes through the one executor (RFC #257 step 
     expect(routeWrite("POST", PUBLIC, `/repos/${PUBLIC}/issues/5/assignees`, { assignees: ["bob"] })).toEqual({ kind: "assignees", args: { repo: PUBLIC, number: 5, verb: "add", items: ["bob"] } });
     // Removing every label at once replaces what others put there: not made here.
     expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/5/labels`, null)).toMatchObject({ error: expect.stringContaining("one at a time") });
-    // High-impact: waits for the approval of a later step; nothing is sent.
-    expect(routeWrite("PUT", PUBLIC, `/repos/${PUBLIC}/pulls/5/merge`, {})).toMatchObject({ error: expect.stringContaining("high-impact") });
-    expect(routeWrite("PATCH", PUBLIC, `/repos/${PUBLIC}/issues/5`, { state: "closed" })).toMatchObject({ error: expect.stringContaining("high-impact") });
+    // Supported high-impact effects produce a proposal. The route itself never sends.
+    expect(routeWrite("PUT", PUBLIC, `/repos/${PUBLIC}/pulls/5/merge`, {})).toMatchObject({ kind:"high", number:5, asked:{kind:"merge",method:"merge"} });
+    expect(routeWrite("PATCH", PUBLIC, `/repos/${PUBLIC}/issues/5`, { state: "closed" })).toMatchObject({ kind:"high", number:5, asked:{kind:"close",object:"issue"} });
     expect(routeWrite("DELETE", PUBLIC, `/repos/${PUBLIC}/issues/comments/9`, null)).toMatchObject({ error: expect.stringContaining("high-impact") });
     // Not classified, another repository, not a write, not a body.
     expect(routeWrite("PUT", PUBLIC, `/repos/${PUBLIC}/collaborators/x`, {})).toMatchObject({ error: expect.stringContaining("does not let") });
