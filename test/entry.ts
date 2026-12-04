@@ -295,7 +295,9 @@ export class FakeFeishu extends DurableObject {
     server.addEventListener("message", (event) => {
       this.#received.push([...new Uint8Array(event.data as ArrayBuffer)]);
     });
-    server.addEventListener("close", event => this.#closeCodes.push(event.code));
+    server.addEventListener("close", event => {
+      this.#closeCodes.push(event.code);
+    });
     this.#server = server;
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
