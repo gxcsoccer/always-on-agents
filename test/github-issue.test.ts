@@ -8126,10 +8126,16 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(pending).toMatchObject({ state: "asked", item: { repo: PRIVATE, repo_id: 999, basis: { kind: "personal", account: ann.account } }, delivered: { subject: expect.stringMatching(/^feishu:message:om_sent_/) } });
       const notices = () => group.heard().filter((each) => each.includes("编号 999"));
       expect(notices()).toHaveLength(1);
+      expect(notices()[0]).toContain(PRIVATE);
+      expect(notices()[0]).toContain("这个名字现在指向另一个仓库");
+      expect(notices()[0]).toContain("@" + loginOf(ann.account));
+      expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("Do not repeat the notice");
       // Firing again: still paused, not asked again.
       model.replies([reads({ repo: PRIVATE, what: "search", query: "第七" })], ...done("还是没读"));
       await fire(group.stub);
       expect(notices()).toHaveLength(1);
+      expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("already asked the setter to confirm");
+      expect(toolOutputs(modelCalls.at(-2))[0].error).toContain("If nothing was read, say nothing");
       // Someone else answers the notice: not theirs to confirm.
       const bea = someone();
       model.replies([call("confirm_reminder", {})], ...done("不行"));
@@ -8252,11 +8258,19 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       // (Said without details: kept as such, never as one to confirm.)
       expect(pending.state).toBe("redacted");
       expect(pending.delivered).toBeUndefined();
+      const plain = group.heard().find((line) => line.includes("需要设置人重新处理") || line.includes("needs whoever set it to look at it again"))!;
+      expect(plain).not.toContain(PRIVATE);
+      expect(plain).not.toMatch(/@|github_read|905/);
+      world.left.delete("oc_rem_gone");
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      expect(toolOutputs()[0].error).toContain("a notice that omits the details");
+      expect(toolOutputs()[0].error).toContain("Do not repeat the notice");
     });
 
     it("one set before items were kept: each repository on its own list asks once and is confirmed in turn; one off the list is never asked about", async () => {
-      const { group } = await member("oc_rem_legacy");
-      model.replies([sets("看两个", 86_400, [PRIVATE, VAULT])], [say("")]);
+      const { ann, group } = await member("oc_rem_legacy");
+      model.replies([sets("内部任务说明 github_read 检查两个仓库", 86_400, [PRIVATE, VAULT])], [say("")]);
       await group.says(`每天帮我盯着 ${PRIVATE} 和 ${VAULT}`);
       // As it was kept before items were: the names alone.
       await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.grants')");
@@ -8266,6 +8280,14 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       const asked = await pendingsOf(group.stub);
       expect(asked.map((each: any) => each.item.repo).sort()).toEqual([PRIVATE, VAULT].sort());
       const of = (repo: string) => asked.find((each: any) => each.item.repo === repo);
+      const notices = group.heard().filter((text) => text.includes("新规则上线前设的"));
+      expect(notices).toHaveLength(2);
+      for (const repo of [PRIVATE, VAULT]) {
+        const text = notices.find((line) => line.includes(repo))!;
+        expect(text).toContain("@" + loginOf(ann.account));
+        expect(text).not.toMatch(/内部任务说明|github_read|set before|编号|账号 [0-9]/);
+        expect(text).not.toContain(repo === PRIVATE ? VAULT : PRIVATE);
+      }
       // A first, then B.
       model.replies([call("confirm_reminder", {})], ...done("好的"));
       await group.replies(idOf(of(PRIVATE)), "好");
@@ -8293,6 +8315,70 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       model.replies([reads({ repo: PRIVATE, what: "search", query: "x" })], ...done("还是没读"));
       await fire(group.stub);
       expect(String(toolOutputs(modelCalls.at(-2))[0].error)).toContain("not reading this repository any more");
+    });
+
+    it("renders a notice queued before the wording update using the checked account", async () => {
+      const { ann, group } = await member("reminder-queued-upgrade");
+      model.replies([sets("内部说明 github_read")], [say("")]);
+      await group.says(`每天看看 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.grants')");
+      world.messagesHeld = true;
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      const [pending] = await pendingsOf(group.stub);
+      expect(pending.state).toBe("asked");
+      expect(pending.delivered).toBeUndefined();
+      expect(toolOutputs()[0].error).toContain("already queued");
+      // Previous versions queued the final text and did not keep the display login or the notice reason.
+      await rowsOf(group.stub, "UPDATE meta SET value = json_remove(value, '$.why', '$.item.basis.login') WHERE key LIKE 'reminder_confirm:%'");
+      await rowsOf(group.stub, "UPDATE outbox SET text = 'old internal note github_read', next_at = 0 WHERE idem LIKE 'reminder_confirm:%'");
+      world.messagesHeld = false;
+      await rest(group.stub);
+      const notice = group.heard().find((line) => line.includes("新规则上线前设的"));
+      expect(notice).toContain(PRIVATE);
+      expect(notice).toContain("@" + loginOf(ann.account));
+      expect(notice).not.toMatch(/old internal note|内部说明|github_read|编号/);
+    });
+
+    it("allows a neutral status when an old reminder pauses and no notice can be sent", async () => {
+      const { group } = await member("reminder-unavailable");
+      model.replies([sets()], [say("")]);
+      await group.says(`每天检查 ${PRIVATE} 的 issue`);
+      await rowsOf(group.stub, "UPDATE timers SET delegation = json_remove(delegation, '$.grants')");
+      world.repos.delete(PRIVATE);
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      expect(await pendingsOf(group.stub)).toEqual([]);
+      expect(await rowsOf(group.stub, "SELECT id FROM outbox WHERE idem LIKE 'reminder_confirm:%'")).toEqual([]);
+      const feedback = String(toolOutputs()[0].error);
+      expect(feedback).toContain("If nothing was read, say the scheduled check could not run");
+      expect(feedback).toContain("Omit repository and account details");
+      expect(feedback).not.toMatch(/already asked|already queued|say nothing/i);
+    });
+
+    it("names the account being confirmed when the setter connects a different GitHub account", async () => {
+      const { ann, group } = await member("reminder-account-change");
+      model.replies([sets("内部说明 github_read")], [say("")]);
+      await group.says(`每天帮我盯着 ${PRIVATE} 的 issue`);
+      const alone = ann.at();
+      model.replies([call("github_disconnect", {})], ...done("好的"));
+      await alone.says("取消我的 GitHub 授权");
+      const next = ann.account + 90_000;
+      renamed.set(next, "octo-reader");
+      world.repos.get(PRIVATE)!.members.push(next);
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await alone.says(`看一下 ${PRIVATE} 的第七个 issue`);
+      model.replies(...done("好的"));
+      expect((await consent(linkOn(alone.cards().at(-1)), next)).status).toBe(200);
+      await alone.settle();
+      model.replies([reads({ repo: PRIVATE, what: "issue", number: 7 })], [say("")]);
+      await fire(group.stub);
+      const notice = group.heard().find((text) => text.includes("和设置提醒时不同"));
+      expect(notice).toContain(PRIVATE);
+      expect(notice).toContain("@octo-reader");
+      expect(notice).not.toContain(String(next));
+      expect(notice).not.toMatch(/another account|内部说明|github_read|编号/);
+      expect((await pendingsOf(group.stub))[0].item.basis.account).toBe(next);
     });
 
     it("a reply to some other message answers no notice, even with one open", async () => {
@@ -8503,7 +8589,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await rest(group.stub);
       expect((await pendingsOf(group.stub)).map((each: any) => each.state).sort()).toEqual(["asked", "undelivered"]);
       // (Said as not verified, not as not having got there.)
-      expect(group.heard().some((each) => each.includes("could not be verified that its earlier notice got there"))).toBe(true);
+      const retry = group.heard().find((each) => each.includes("无法确认上次的通知是否送达"));
+      expect(retry).toContain("补读一次");
     });
 
     it("a reminder that fired once, its item still to be asked again, may still be called off: nothing more goes out", async () => {

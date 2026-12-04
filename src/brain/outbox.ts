@@ -115,11 +115,11 @@ export interface OutboxHost {
   /** A notice of the system's was sent (see reminder-confirm.ts): as delivered, with its own name. */
   noticeSent(idem: string, subject: string | undefined, at: number): void;
   /**
-   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): "send" where it may be
-   * shown as written (still open, the setter still there, the chat the organisation's own); "plain" where only the
+   * Just before each attempt at a reminder's notice that shows details (see reminder-confirm.ts): its text where it may be
+   * shown (still open, the setter still there, the chat the organisation's own); "plain" where only the
    * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
    */
-  confirmGate(idem: string): Promise<"send" | "plain" | "void">;
+  confirmGate(idem: string): Promise<{ text: string } | "plain" | "void">;
   /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
   noticeRedacted(idem: string): void;
   /**
@@ -376,11 +376,10 @@ export class Outbox implements Wakes {
           if (how === "plain") {
             // (Kept as such before anything is sent, whichever way this was decided: what goes now confirms nothing.)
             this.#b.noticeRedacted(String(row.idem));
-            // (Its name kept where an attempt was begun already: a repeat of it is still dropped as one.)
-            const text = this.notice("reminderNeedsSetter", String(row.session_id));
-            this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
-            row.text = text;
           }
+          const text = how === "plain" ? this.notice("reminderNeedsSetter", String(row.session_id)) : how.text;
+          this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+          row.text = text;
         }
         const window = row.ask ? undefined : dedupeWindow(JSON.parse(row.target) as Target);
         const stale = Boolean(row.uncertain) && window !== undefined && row.first_attempt_at != null && Date.now() - row.first_attempt_at >= window;

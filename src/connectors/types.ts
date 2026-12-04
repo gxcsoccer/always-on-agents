@@ -295,7 +295,7 @@ export function isWaiting(result: unknown): result is Waiting {
 export type GrantBasis =
   | { kind: "anonymous" }
   | { kind: "chat-bound"; under: string; installation: string }
-  | { kind: "personal"; account: number; generation: number; mark: string };
+  | { kind: "personal"; account: number; login?: string; generation: number; mark: string };
 export type ReminderGrant = { repo: string; repo_id: number; basis: GrantBasis; setter: string; place: string | null; actions: ["read"]; /** Made by a confirmation: that message's revision, a part of what it rests on. */ confirmed_by?: { subject: string; revision: number; holder: string }; /** That confirmation taken back or changed since (set as it is handed to a run). */ withdrawn?: true; /** Paused, until confirmed again (set as it is handed to a run). */ paused?: true };
 
 export type WriteTuple = { action: "request_reviewers"; repo: string; /** For a reminder's: the setter's own authorisation it is done with, as proved when it was set (RFC #257 §24.5); the account is what is compared. */ basis?: Extract<GrantBasis, { kind: "personal" }>; /** The repository's GitHub id, frozen where it is known (a proposal; a reminder set). */ repo_id?: number; prs: number[] | "all_open"; condition: "none" | "no_reviewer"; people: { users: string[]; teams: string[] } | null; per_pr_max: number; /** What the person excluded in so many words (RFC #257 §24.3 condition 4): never done on these pull requests, nor asked of these people. */ exclude?: { prs: number[]; users: string[]; teams: string[] }; /** A proposal accepted: exactly these people, no fewer; which proposal, and which item of it as it was shown. */ exact?: true; from?: string; item?: number };

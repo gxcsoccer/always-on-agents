@@ -2719,7 +2719,7 @@ export class GithubGrant extends DurableObject<Env> {
    * meant (by GitHub's number for it). Where they can: under which authorisation, for a record of
    * something lent on the strength of it. The token stays here.
    */
-  async sees(repo: string, repoId: number): Promise<{ account: number; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async sees(repo: string, repoId: number, includeLogin = false): Promise<{ account: number; login?: string; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     let seen: Response;
@@ -2744,7 +2744,7 @@ export class GithubGrant extends DurableObject<Env> {
       stored.grant.mark = random(16);
       await this.ctx.storage.put("grant", stored);
     }
-    return { account: stored.grant.account, generation: stored.generation, mark: stored.grant.mark, push };
+    return { account: stored.grant.account, ...(includeLogin ? { login: stored.grant.login } : {}), generation: stored.generation, mark: stored.grant.mark, push };
   }
 
   /**
