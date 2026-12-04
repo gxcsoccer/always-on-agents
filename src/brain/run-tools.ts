@@ -6,9 +6,11 @@
  * is told about them and how a call is dispatched.
  */
 import { recordReviewItem, reviewBatchKey, reviewItems, reviewMessageRefusal, taskReview } from "./pr-review";
-import { asksForReviewRepository, labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
+import { asksForReviewRepository, githubReplyIdentifiers, labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
 import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
+import { deliveredReplyText } from "../connectors/feishu";
+import { isWatchWords } from "./watch";
 import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
@@ -428,7 +430,7 @@ export class RunTools {
   }
 
   /** The same, for a request looked at again (see the Brain's prepareAgain). */
-  pointedOf(events: InboxRow[]): { text: string; from: number }[] {
+  pointedOf(events: InboxRow[]) {
     return this.#pointed(events);
   }
 
@@ -520,15 +522,9 @@ export class RunTools {
       parent = [];
       const recalled = this.#s.rows("SELECT 1 FROM revisions WHERE subject = ? AND deleted = 1", data.replies_to).length;
       if (!recalled) {
-        // The delivery ledger verifies the exact parent and audience, including the actual fallback address.
-        // For a restricted answer, only recognize identifiers independently visible in recent human messages.
-        const answer = this.#s.rows<{ text: string; restricted: number | null; target: string }>(
-          `SELECT raw.text, a.restricted, a.target FROM ${this.#s.answers} a JOIN said raw ON raw.outbox_id = a.outbox_id
-           WHERE a.session_id = ? AND a.receipt_subject = ? LIMIT 2`, session.id, data.replies_to);
-        if (answer.length === 1 && placeOf(answer[0]!.target) === place) {
-          const mentions = pullMentions(answer[0]!.text);
-          parent = answer[0]!.restricted !== 0 ? recent.flat().filter(t => mentions.some(m => m.number === t.number && (!m.repo || t.repo === m.repo))) : mentions;
-        } else if (!answer.length) {
+        const delivered = await this.#deliveredParent(event, data.replies_to);
+        if (delivered !== undefined) parent = delivered.pulls;
+        else {
           if (typeof data.quoted?.text === "string") {
             if (data.quoted_mark && standingOfMark(this.#s, data.quoted_mark) === "stands") parent = pullMentions(data.quoted.text);
           } else {
@@ -586,14 +582,45 @@ export class RunTools {
     return { ...current, targets: current.targets.filter(t => given.labels.includes(labelPull(t))) };
   }
 
-  #pointed(events: InboxRow[]): { text: string; from: number }[] {
+  /** An exact delivery is authoritative only for what this requester actually replied to.
+   * A known but ineligible receipt also ends the lookup, so quoted text cannot substitute for it. */
+  async #deliveredParent(event: InboxRow, subject: string) {
+    if (event.source !== "feishu") return;
+    const receipts = this.#s.rows<{ target: string | null; session_key: string | null; visible_text: string | null; idem: string | null }>(
+      `SELECT a.target, s.session_key, CASE WHEN a.restricted = 0 THEN a.text END AS visible_text, NULL AS idem FROM said a
+       LEFT JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ?1
+       UNION ALL
+       SELECT o.target, NULL, NULL, o.idem FROM outbox o
+       WHERE o.status = 'sent' AND json_extract(o.receipt, '$.subject') = ?1
+         AND NOT EXISTS (SELECT 1 FROM said a WHERE a.outbox_id = o.id AND a.receipt_subject = ?1)
+       LIMIT 2`, subject);
+    if (!receipts.length) return;
+    const empty = { pulls: [] as PullMention[], pointed: "" };
+    const [receipt] = receipts;
+    const place = placeOf(event.reply_to);
+    if (receipts.length !== 1 || !receipt || !place || placeOf(receipt.target) !== place ||
+        (receipt.idem === null ? receipt.session_key !== event.session_key : !isWatchWords(receipt.idem))) return empty;
+    const recalled = () => this.#s.rows("SELECT 1 FROM revisions WHERE subject=? AND deleted=1", subject).length > 0;
+    if (recalled()) return empty;
+    const text = await deliveredReplyText(this.#b.env, this.#s.scope(), { data: JSON.parse(event.data ?? "{}") }, subject, receipt.visible_text).catch(() => undefined);
+    if (!text || recalled()) return empty;
+    const pulls = pullMentions(text);
+    return { pulls, pointed: receipt.visible_text ?? githubReplyIdentifiers(text, pulls) };
+  }
+
+  async #pointed(events: InboxRow[]) {
     const words: { text: string; from: number }[] = [];
-    events.forEach((event, from) => {
+    for (const [from, event] of events.entries()) {
       const data = JSON.parse(event.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted?: { text?: unknown } };
-      if (typeof data.replies_to !== "string" || data.replied_directly !== true) return;
+      if (typeof data.replies_to !== "string" || data.replied_directly !== true) continue;
+      const delivered = await this.#deliveredParent(event, data.replies_to);
+      if (delivered !== undefined) {
+        if (delivered.pointed) words.push({ text: delivered.pointed, from });
+        continue;
+      }
       const answer = this.#s.rows<{ text: string | null }>(`SELECT a.text FROM ${this.#s.answers} a JOIN sessions s ON s.id = a.session_id WHERE a.receipt_subject = ? AND s.session_key = ? ORDER BY a.outbox_id DESC LIMIT 1`, data.replies_to, event.session_key)[0]?.text;
       for (const text of [answer, data.quoted?.text]) if (typeof text === "string" && text !== "") words.push({ text, from });
-    });
+    }
     return words;
   }
 
@@ -742,7 +769,7 @@ export class RunTools {
       const replied = direct ? ((JSON.parse(direct.data ?? "{}") as { replies_to: string }).replies_to) : undefined;
       // Of an ordinary message replied to, only the repositories it names: nothing else of it (an action, people) goes into
       // the judgement of what they asked (design §2 R2).
-      const parentRepos = direct ? reposIn(this.#pointed([direct])[0]?.text ?? "") : [];
+      const parentRepos = direct ? reposIn((await this.#pointed([direct]))[0]?.text ?? "") : [];
       const rows = replied ? this.#s.rows<ProposalRow>("SELECT * FROM proposals WHERE said_subject = ? AND session_id = ? AND person = ? ORDER BY seq", replied, run.session_id, acting.person) : [];
       const proposal = rows.length > 0 ? proposalItems(rows) : undefined;
       // (A reply to a proposal made to someone else (a reminder's, to whoever set it, say): an answer to that proposal,
@@ -1109,7 +1136,7 @@ export class RunTools {
                 cancel: (repoId) => this.#b.cancelSetterWatch(acting.person, repoId),
                 kinds: (repoId) => this.#b.setterWatchKinds(acting.person, repoId),
               } } : {}),
-              ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), ...(acting.delegated.legacy ? { legacy: true as const } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(carried || after ? {} : { proposeScope: (repo: string) => (acting.delegated && !grantedFor(acting, repo) ? OUT_OF_SCOPE : undefined), propose: async (item: Parameters<typeof proposeItem>[0]) => {
+              ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : await this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), ...(acting.delegated.legacy ? { legacy: true as const } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(carried || after ? {} : { proposeScope: (repo: string) => (acting.delegated && !grantedFor(acting, repo) ? OUT_OF_SCOPE : undefined), propose: async (item: Parameters<typeof proposeItem>[0]) => {
               if (!acting.delegated) return proposeItem(item, key);
               // (A reminder's: on the item it was granted, as it was granted, by its number: a name that has come to mean
               // another repository proposes nothing there, and the item is paused and its setter asked, as for a read.)
@@ -1622,7 +1649,7 @@ export class RunTools {
               // (Their earlier words are not read for repositories again: what they meant is in `anchors`.)
               recent: [],
               ...(review ? { reviewSelection: review } : {}),
-              ...(acting.delegated ? {} : { pointed: this.#pointed(basis).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
+              ...(acting.delegated ? {} : { pointed: (await this.#pointed(basis)).flatMap((each) => (basis[each.from] ? [{ ref: basis[each.from]!.id, text: each.text }] : [])), anchors: anchored }),
               ...(acting.delegated ? { delegated: { names: acting.delegated.names, timer: acting.delegated.timer, made: acting.delegated.made, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}) } } : {}),
               // (The request's acting basis, by its id, and the repositories pinned in it: the work goes by the same.)
               basis: key,

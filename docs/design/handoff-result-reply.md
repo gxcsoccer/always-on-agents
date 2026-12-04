@@ -6,6 +6,8 @@
 
 A person who requests a PR review in Feishu currently receives the reviewed commit and the number of inline comments. They still need to find the PR to learn what matters. We propose a short summary of the most important findings and a link to the verified review when the destination may receive that content.
 
+A direct reply such as “review this” can name a PR through a link in a delivered answer or watch update, including a restricted one. The Brain matches the delivery receipt to the same chat and topic, then verifies that the message still exists and is unedited. Only identifiers from a restricted reply reach target selection. The requester still needs access and must request the review.
+
 ## A single result turn
 
 The main assistant owns the reply to the original request. Each worker supplies a versioned reference to its report. The host separately supplies evidence of what actually happened, including status, commit, counts, coverage and any verified links. The result turn receives only facts and excerpts safe for its original destination. Additional sections are read on demand under the same authority and a total context budget. Reports are untrusted material. They cannot grant access, trigger a second action or set a preference.

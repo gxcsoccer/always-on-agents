@@ -51,6 +51,18 @@ export function pullMentions(text: string): PullMention[] {
   return unique(found.filter(t => Number.isSafeInteger(t.number) && (!t.repo || validReviewRepo(t.repo))));
 }
 
+/** Only item identifiers from a restricted delivery may reach another tool or a worker. */
+export function githubReplyIdentifiers(text: string, pulls: PullMention[]): string {
+  const identifiers = new Set(pulls.map(labelPull));
+  for (const [value] of text.matchAll(url)) {
+    const issue = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9]\d*)\/?(?:[?#].*)?$/i.exec(value.replace(/[.,!:;]+$/, ""));
+    if (issue && validReviewRepo(issue[1]!) && Number.isSafeInteger(Number(issue[2])))
+      identifiers.add("https://github.com/" + issue[1]!.toLowerCase() + "/issues/" + issue[2]);
+  }
+  for (const repo of reposIn(text)) if (validReviewRepo(repo)) identifiers.add(repo);
+  return [...identifiers].join(" ");
+}
+
 export function withoutPullReferences(text: string) {
   return text.replace(url, " ").replace(reference, " ").trim();
 }

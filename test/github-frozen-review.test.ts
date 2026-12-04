@@ -348,6 +348,12 @@ describe("a Feishu request to review a frozen PR", () => {
     const instructions = modelCalls.at(-1)?.instructions ?? "";
     expect(instructions).toContain("Use hand_over");
     const looked = modelCalls.flatMap(req => toolOutputs(req)).find(value => Array.isArray(value.targets));
+    if (mode === "updated bot reply") {
+      expect(looked?.targets).toEqual([]);
+      expect(s.task).toBeUndefined();
+      expect(s.writes).toEqual([]);
+      return;
+    }
     expect(looked?.targets).toContain(repo + "#65");
     expect(looked?.targets).not.toContain(repo + "#61");
     expect(looked?.targets).not.toContain(repo + "#62");
@@ -365,21 +371,59 @@ describe("a Feishu request to review a frozen PR", () => {
       expect(s.writes).toEqual([]);
       return;
     }
-    if (mode === "updated bot reply") {
-      // Delivered bot receipts have no original content digest. Its identifiers can be
-      // resolved, but an unverifiable revision must never authorize a GitHub write.
-      const id = String((await rowsOf(s.group.stub, "SELECT receipt_subject FROM group_answers WHERE text LIKE '%#65%' LIMIT 1"))[0].receipt_subject);
-      expect(await currentRevisionFeishu(env as any, { tenant: TENANT, kind: "chat", id: s.chat },
-        { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, id)).toBe("no baseline");
-      for (const task of tasks) await s.finish(true, task.id);
-      expect(s.writes).toEqual([]);
-      return;
-    }
     expect(tasks, JSON.stringify(modelCalls.slice(-4).flatMap(req => toolOutputs(req)))).toHaveLength(2);
     for (const task of tasks) await s.finish(true, task.id);
     expect(s.writes.map(w => [w.path, w.body.event]).sort(), JSON.stringify(s.group.heard())).toEqual([64,65].map(n => [`/repos/${repo}/pulls/${n}/reviews`, "COMMENT"]));
     for (const n of [64, 65]) expect(s.group.heard().filter(m => m.includes("已审阅 " + repo + "#" + n))).toHaveLength(1);
   });
+
+  it.each(["restricted answer", "system watch", "other chat", "other topic", "recalled", "removed on Feishu", "ambiguous number"] as const)(
+    "takes only PR identifiers from a directly replied-to watch update: %s", async mode => {
+      const repo = "acme/watch-target";
+      world.repos.set(repo, { id: 76001, full_name: repo, installation, private: false, members: [] });
+      const words = `private-watch-detail [aoa #76](https://github.com/${repo}/pull/76) is still open`;
+      const s = await scenario(repo, { linked: false, number: 76, resolveNearest: null, instruction: mode === "ambiguous number" ? "你来 review #76" : "你来review",
+        beforeRequest: async (group, ann, chat) => {
+          let id = "om_watch_parent";
+          if (mode === "restricted answer") {
+            model.replies([call("send_message", { text: words, notify: null })], [say("")]);
+            await ann.at(chat).saysViaFeishu("跟进一下");
+            const [delivery] = await rowsOf(group.stub, "SELECT outbox_id, receipt_subject FROM said ORDER BY outbox_id DESC LIMIT 1");
+            await rowsOf(group.stub, "UPDATE said SET restricted=1 WHERE outbox_id=?", delivery.outbox_id);
+            id = delivery.receipt_subject.slice("feishu:message:".length);
+          } else {
+            const target = { connector: "feishu", address: { app_id: CHAT_APP, chat_id: mode === "other chat" ? "oc_elsewhere" : chat,
+              ...(mode === "other topic" ? { thread: "1", thread_id: "another-topic" } : {}) } };
+            await rowsOf(group.stub, `INSERT INTO outbox(idem, target, text, private, status, created_at, next_at, sent_at, receipt)
+              VALUES (?1, ?2, '', 1, 'sent', ?3, ?3, ?3, ?4)`, "watch-update:" + chat + ":76001:76:test", JSON.stringify(target), Date.now(), JSON.stringify({ subject: "feishu:message:" + id }));
+          }
+          if (mode === "recalled") await rowsOf(group.stub, "INSERT INTO revisions(subject, revision, deleted, holder) VALUES (?, 1001, 1, '')", "feishu:message:" + id);
+          const message = { message_id: id, chat_id: chat, msg_type: "post", create_time: "1000", update_time: "1000", updated: false,
+            mentions: [], deleted: mode === "removed on Feishu",
+            sender: { sender_type: "app", id_type: "app_id", id: CHAT_APP, tenant_key: ORG },
+            body: { content: JSON.stringify({ zh_cn: { content: [[{ tag: "md", text: words + (mode === "ambiguous number" ? " https://github.com/other/project/pull/76" : "") }]] } }) } };
+          world.received.set(id, message);
+          return id;
+        } });
+      const resolution = modelCalls.flatMap(req => toolOutputs(req)).find(value => Array.isArray(value.targets));
+      expect(resolution).toBeDefined();
+      expect(JSON.stringify(resolution)).not.toContain("private-watch-detail");
+      if (mode === "system watch") expect(JSON.stringify(modelCalls)).not.toContain("private-watch-detail");
+      if (mode === "restricted answer" || mode === "system watch") {
+        expect(resolution!.targets).toEqual([repo + "#76"]);
+        expect(resolution!.clarify).toBeFalsy();
+        await s.finish();
+        expect(s.writes.map(w => w.path)).toEqual([`/repos/${repo}/pulls/76/reviews`]);
+      } else {
+        if (mode === "ambiguous number") {
+          expect(resolution!.targets).toEqual(expect.arrayContaining([repo + "#76", "other/project#76"]));
+          expect(resolution!.clarify).toContain("多个仓库");
+        }
+        else expect(resolution!.targets).toEqual([]);
+        expect(s.task).toBeUndefined();
+        expect(s.writes).toEqual([]);
+      }
+    });
 
   it.each(["PR #47 review 一下", "请审阅 PR 47", "47"])("publishes a number in an independently pinned repository: %s", async instruction => {
     const s = await scenario(PRIVATE, { number: 47, instruction, pinFirst: true });
