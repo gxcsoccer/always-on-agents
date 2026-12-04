@@ -16,6 +16,7 @@
  * Outbound: replies as the bot, using the app's tenant_access_token. An approval question goes out
  * as a card, and is replaced by a closed card once it is decided or withdrawn.
  */
+import { contentDigest } from "./feishu-content";
 import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
@@ -283,6 +284,13 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   if (happened !== undefined) return happened;
   const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
+  // An overheard reply can become an addressed message. Only its addressed form keeps this evidence.
+  const data = normalized.hear ? normalized.event.data?.if_addressed : normalized.event.data;
+  if (data && typeof data === "object") {
+    const message = body.event.message;
+    const digest = await contentDigest(app, message.message_type, message.content, message.mentions);
+    if (digest) (data as Record<string, unknown>).content_digest = digest;
+  }
   const brain = env.BRAIN.getByName(scopeName(normalized.scope));
   // Heard where listening is on: the chat's Brain keeps it apart, unless it replies to one of its own answers.
   if (normalized.hear) return { ...(await brain.hear(normalized.event)), scope: scopeName(normalized.scope) };
@@ -569,17 +577,7 @@ export function directFeishu(origin: Record<string, string>, person: string): Ta
   return ok(origin.app_id) && ok(person) ? { connector: "feishu", address: { app_id: origin.app_id, open_id: person } } : undefined;
 }
 
-/**
- * How long after a message is written Feishu's own updates to it (link previews, mentions) may land. An edit made within
- * this window is not told apart from them (RFC #257 §24.7): a request's waits are longer than this.
- */
-export const EDIT_GRACE_MS = 120_000;
-
-/**
- * How a message stands on Feishu now, asked as the app it came through (RFC #257 §24.4): taken back ("gone"), or
- * edited since it was written (Feishu says `updated`, with its update_time as the revision). Feishu sends no event for
- * an edit, so this is how one made while a request waited is found.
- */
+/** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */
 export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown"> {
   const origin = event.data?.origin as { app_id?: unknown } | undefined;
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(subject)?.[1];
@@ -603,15 +601,17 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
   if (!found) return "unknown";
   if (found.deleted === true) return "gone";
-  // (Only by its times: Feishu sets `updated` on messages nobody edited, as it fills in link previews and mentions just
-  // after they are sent, so that flag alone says nothing. An update well after the message was written is an edit;
-  // one within EDIT_GRACE_MS of it is Feishu's own. Without both times there is no answer, not "unedited".)
-  const updated = Number(found.update_time);
-  const created = Number(found.create_time);
-  const stated = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value)) || (typeof value === "number" && Number.isFinite(value));
-  if (!(stated(found.update_time) && stated(found.create_time))) return "unknown";
-  const edited = updated - created > EDIT_GRACE_MS;
-  return { edited, revision: updated };
+  const timestamp = (v: unknown) => (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) ? Number(v) : NaN;
+  const updated = timestamp(found.update_time);
+  const created = timestamp(found.create_time);
+  if (!Number.isSafeInteger(created) || created <= 0 || !Number.isSafeInteger(updated) || updated < created) return "unknown";
+  const original = event.data?.message_id === messageId ? event.data.content_digest : undefined;
+  if (typeof original !== "string") {
+    // Older inbox rows and unfetched reply anchors have no content baseline. Never adopt today's body as yesterday's.
+    return found.updated === false && updated === created ? { edited: false, revision: updated } : "unknown";
+  }
+  const current = await contentDigest(app, found.msg_type, found.body?.content, found.mentions);
+  return current === undefined ? "unknown" : { edited: original !== current, revision: updated };
 }
 
 /** How much of a quoted message is kept. */

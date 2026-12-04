@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { contentDigest } from "../src/connectors/feishu-content";
 import { approvalCard, chatFacts, decrypt, normalize, normalizeCardAction, picturesBy, quotedBy, sentAt, kindOfFeishu, settledFeishu, verifySignature } from "../src/connectors/feishu";
 import { privateSessionKey } from "../src/events";
 import type { FeishuApp } from "../src/registry";
@@ -11,6 +12,33 @@ async function sha256Hex(text: string) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+describe("held message content on Feishu", () => {
+  it("recognises link previews and mention identities across the event and messages.get", async () => {
+    const event = [{ key: "@_user_1", id: { open_id: "ou_bot" } }, { key: "@_user_2", id: { open_id: "ou_alice" } }];
+    const current = [{ key: "@_user_7", id: "ou_alice", name: "new name" }, { key: "@_user_8", id: "cli_test" }];
+    const digest = (text: string, mentions: unknown[], preview?: string) => contentDigest(app, "text", JSON.stringify({ text, preview }), mentions);
+    const original = await digest("@_user_1 send https://example.org to @_user_2", event);
+    expect(original).toMatch(/^[0-9a-f]{64}$/);
+    const fetched = "@_user_8 send https://example.org to @_user_7";
+    expect(await digest(fetched, current, "Example")).toBe(original);
+    expect(await digest(fetched, [{ ...current[0], id: "ou_bob" }, current[1]])).not.toBe(original);
+    expect(await digest(fetched, [])).toBeUndefined();
+  });
+
+  it("keeps the rich text link destination, style and attachment in the comparison", async () => {
+    const link = { tag: "a", text: "project", href: "https://example.org/a" };
+    const pic = { tag: "img", image_key: "img_1" };
+    const post = (body: unknown) => contentDigest(app, "post", JSON.stringify(body));
+    const original = await post({ title: "plan", content: [[link, pic]] });
+    expect(original).toBeDefined();
+    expect(await post({ en_us: { content: [[{ style: [], href: link.href, text: link.text, tag: "a" }, pic]], title: "plan" } })).toBe(original);
+    for (const line of [[{ ...link, href: "https://example.org/b" }, pic], [{ ...link, style: ["lineThrough"] }, pic], [link, { ...pic, image_key: "img_2" }]]) {
+      expect(await post({ title: "plan", content: [line] })).not.toBe(original);
+    }
+    expect(await post({ content: [[{ tag: "at", user_id: "@_user_1" }]] })).toBeUndefined();
+  });
+});
 
 describe("verifying that an event came from Feishu", () => {
   it("decrypts the test vector from Feishu's documentation", async () => {

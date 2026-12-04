@@ -2073,10 +2073,10 @@ const SHOWN_AROUND = 600;
 const MAX_LINKS_TEXT = 1_000;
 
 function sizeOf(event: InboxRow): number {
-  // (The revision kept beside what was quoted is never shown: not counted, so that a burst splits the same either way.)
+  // Revision evidence stays out of the prompt and its size budget.
   let data = event.data?.length ?? 0;
-  if (event.data?.includes('"quoted_mark"')) {
-    const { quoted_mark: _mark, ...shown } = JSON.parse(event.data) as Record<string, unknown>;
+  if (event.data && (event.data.includes('"quoted_mark"') || event.data.includes('"content_digest"'))) {
+    const { quoted_mark: _mark, content_digest: _digest, ...shown } = JSON.parse(event.data) as Record<string, unknown>;
     data = JSON.stringify(shown).length;
   }
   return (event.text?.length ?? 0) + data + 300;
