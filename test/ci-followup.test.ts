@@ -51,6 +51,20 @@ describe("CI readback", () => {
     );
     const verdict = (e: typeof current) => ciVerdict(e, first.failed, ["test"], [], 0, QUIET_MS);
     expect(verdict(current).recovered).toBe(true);
+    const bothAttempts = await readCiEvidence(
+      fixture([run(11, 2, "success"), run(11, 1, "failure")], [check(16, 222, "success")]),
+      repo,
+      17,
+      head,
+    );
+    expect(verdict(bothAttempts).recovered).toBe(true);
+    const conflicting = await readCiEvidence(
+      fixture([run(11, 2, "success"), run(11, 2, "failure")], [check(16, 222, "success")]),
+      repo,
+      17,
+      head,
+    );
+    expect(verdict(conflicting).recovered).toBe(false);
     const other = await readCiEvidence(
       fixture([run(11, 2, "success"), run(13, 1, "failure")], [check(16, 222, "success")]),
       repo,

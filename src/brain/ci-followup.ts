@@ -221,28 +221,6 @@ export class CiFollowup implements Wakes {
         }
         if (!before) continue;
         evidence ??= await readCiEvidence(get, this.db.scope().id, next.repo_id, next.head);
-        const after = await readPull();
-        if (after === "retry") {
-          retry = true;
-          continue;
-        }
-        if (!after || this.rollout(next.repo_id)?.epoch !== next.epoch) continue;
-        if (!this.db.rows("SELECT 1 FROM ci_reads WHERE repo_id=? AND head=? AND rev=?", next.repo_id, next.head, next.rev).length) return;
-        if (
-          signals.some(
-            (s) =>
-              (s.source === "workflow_run" && (evidence!.attempts[s.object] ?? 0) < s.attempt) ||
-              (s.source === "status" && (evidence!.statuses[s.context] ?? 0) < s.object),
-          )
-        )
-          evidence.complete = false;
-        const opened = signals.some(
-          (s) =>
-            ciFailure(s.state) &&
-            evidence!.failures.has(s.source + ":" + s.object) &&
-            (s.source !== "status" || evidence!.statuses[s.context] === s.object) &&
-            (s.source !== "workflow_run" || evidence!.attempts[s.object] === s.attempt),
-        );
         let handover: CiRoute | undefined;
         if (policy.handover) {
           for (const route of routes.filter((r) => r.number === number)) {
@@ -262,7 +240,28 @@ export class CiFollowup implements Wakes {
             }
           }
         }
+        const after = await readPull();
+        if (after === "retry") {
+          retry = true;
+          continue;
+        }
+        if (!after || stopped(this.db, next.repo_id, number) || this.rollout(next.repo_id)?.epoch !== next.epoch) continue;
         if (!this.db.rows("SELECT 1 FROM ci_reads WHERE repo_id=? AND head=? AND rev=?", next.repo_id, next.head, next.rev).length) return;
+        if (
+          signals.some(
+            (s) =>
+              (s.source === "workflow_run" && (evidence!.attempts[s.object] ?? 0) < s.attempt) ||
+              (s.source === "status" && (evidence!.statuses[s.context] ?? 0) < s.object),
+          )
+        )
+          evidence.complete = false;
+        const opened = signals.some(
+          (s) =>
+            ciFailure(s.state) &&
+            evidence!.failures.has(s.source + ":" + s.object) &&
+            (s.source !== "status" || evidence!.statuses[s.context] === s.object) &&
+            (s.source !== "workflow_run" || evidence!.attempts[s.object] === s.attempt),
+        );
         const automatic = after.automatic && policy.automatic && rules.auto;
         const observation = routes.some((r) => !r.number) && opened;
         const stays = this.transition(

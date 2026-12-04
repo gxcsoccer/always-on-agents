@@ -20,6 +20,7 @@ const head = pr.head.sha;
 const port = Number(process.env.WORKER_PORT ?? 8788);
 const origin = "http://127.0.0.1:" + port;
 const paths = new Set();
+let observedAttempt = 0;
 const bridge = createServer(async (req, res) => {
   try {
     assert.equal(req.method, "GET");
@@ -31,7 +32,12 @@ const bridge = createServer(async (req, res) => {
       got.status,
       Object.fromEntries(["content-type", "link"].filter((k) => got.headers.has(k)).map((k) => [k, got.headers.get(k)])),
     );
-    res.end(Buffer.from(await got.arrayBuffer()));
+    const bytes = Buffer.from(await got.arrayBuffer());
+    if (req.url.startsWith(root + "/actions/runs?") && got.ok) {
+      const record = JSON.parse(bytes).workflow_runs?.find((r) => r.id === 10988234);
+      if (record) observedAttempt = record.run_attempt;
+    }
+    res.end(bytes);
   } catch {
     res.writeHead(502);
     res.end();
@@ -122,26 +128,27 @@ try {
     pull_requests: [],
   };
   await twin.api("/_rystic/seed", { state_workflow_run: { [run.id]: run } });
+  async function deliver(type, data, duplicate) {
+    const body = JSON.stringify({ repository, ...data });
+    const r = await fetch(origin + "/v1/github/webhook", {
+      method: "POST",
+      body,
+      headers: {
+        "x-github-event": type,
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", binding.webhook_secret).update(body).digest("hex"),
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(r.status, 202);
+    assert.deepEqual((await r.json()).duplicate, duplicate, type + " redelivery");
+  }
   for (const [type, data] of [
     ["check_run", { action: "completed", check_run: { ...check, pull_requests: [] } }],
     ["check_suite", { action: "completed", check_suite: suite }],
     ["workflow_run", { action: "completed", workflow_run: run }],
     ["status", { id: created.id, context: created.context, state: created.state, sha: head }],
   ]) {
-    const body = JSON.stringify({ repository, ...data });
-    for (const duplicate of [false, true]) {
-      const r = await fetch(origin + "/v1/github/webhook", {
-        method: "POST",
-        body,
-        headers: {
-          "x-github-event": type,
-          "x-hub-signature-256": "sha256=" + createHmac("sha256", binding.webhook_secret).update(body).digest("hex"),
-        },
-        signal: AbortSignal.timeout(5000),
-      });
-      assert.equal(r.status, 202);
-      assert.deepEqual((await r.json()).duplicate, duplicate, type + " redelivery");
-    }
+    for (const duplicate of [false, true]) await deliver(type, data, duplicate);
   }
   for (let i = 0; i < 50; i++) {
     const scope = await api("/scopes/" + encodeURIComponent(tenant + ":repo:" + repo));
@@ -162,7 +169,22 @@ try {
   }
   for (const path of ["/pulls/" + pr.number, "/commits/" + head + "/statuses", "/commits/" + head + "/check-runs", "/actions/runs"])
     assert.ok(paths.has(root + path), path);
-  console.log("PASS: four signed CI sources and their replays joined one verified PR round.");
+  // A real external check remains red. A rerun and its late predecessor must not announce recovery.
+  const rerun = { ...run, run_attempt: 2, conclusion: "success" };
+  await twin.api("/_rystic/seed", { state_workflow_run: { [run.id]: rerun } });
+  await deliver("workflow_run", { action: "completed", workflow_run: rerun }, false);
+  await deliver("workflow_run", { action: "completed", workflow_run: run }, true);
+  for (let i = 0; i < 60 && observedAttempt !== 2; i++) await delay(500);
+  assert.equal(observedAttempt, 2, "the worker read the rerun from the simulator");
+  const final = await api("/scopes/" + encodeURIComponent(tenant + ":repo:" + repo));
+  assert.deepEqual(
+    final.ci_rounds.map((r) => [r.number, r.head, r.state]),
+    [[pr.number, head, "failed"]],
+  );
+  assert.equal(final.recent_events.filter((e) => e.kind === "github.ci_failed").length, 1);
+  console.log(
+    "PASS: four signed sources joined one round. A green rerun and its late red predecessor did not hide the other failing check.",
+  );
 } finally {
   if (child.exitCode === null) {
     try {

@@ -23,7 +23,8 @@ async function pages(get: Get, path: string, field?: string, limit = 10): Promis
     }
     items.push(...rows);
     if (!got.link?.includes('rel="next"')) {
-      return { items, whole: (total === undefined || total === items.length) && new Set(items.map((x) => x.id)).size === items.length };
+      const identities = items.map((x) => (field === "workflow_runs" ? JSON.stringify([x.id, x.run_attempt]) : x.id));
+      return { items, whole: (total === undefined || total === items.length) && new Set(identities).size === items.length };
     }
   }
   return { items, whole: false };
