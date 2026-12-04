@@ -250,7 +250,7 @@ describe("git over the proxy", () => {
       expect(forwarded.at(-1)!.headers.get("authorization"), path).toBe("Bearer token-for-infra");
     }
     const before = forwarded.length;
-    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/files", "actions/secrets"]) {
+    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/requested_reviewers", "actions/secrets"]) {
       const answered = await send(`https://api.github.com/repos/acme/infra${path ? `/${path}` : ""}`);
       expect(answered.status, path).toBe(403);
     }
@@ -258,6 +258,43 @@ describe("git over the proxy", () => {
     // (Git, what cloning needs, is as ever.)
     await send("https://github.com/acme/infra.git/info/refs?service=git-upload-pack");
     expect(forwarded.at(-1)!.headers.get("authorization")).toBe(`Basic ${btoa("x-access-token:token-for-infra")}`);
+  });
+
+  it("reads PR reviews and files with the person's token, with pagination confined to the assigned repository", async () => {
+    const { send, recorded } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    const pull = "https://api.github.com/repos/acme/infra/pulls/46";
+    for (const detail of ["reviews", "reviews/12", "reviews/12/comments", "comments", "files", "commits"]) {
+      const url = `${pull}/${detail}?per_page=20&page=2`;
+      const next = `<${pull}/${detail}?per_page=20&page=3>; rel="next"`;
+      answers.push(() => Response.json([{ id: 12 }], { headers: { link: next } }));
+      const response = await send(url);
+      expect(response.status, detail).toBe(200);
+      expect(await response.json()).toEqual([{ id: 12 }]);
+      expect(response.headers.get("link")).toBe(next);
+      expect(forwarded.at(-1)).toMatchObject({ method: "GET", url });
+      expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer infra-read");
+    }
+
+    const before = forwarded.length;
+    for (const [path, init] of [
+      ["reviews/12/events", {}],
+      ["files?custom=1", {}],
+      ["reviews", { headers: { accept: "text/html" } }],
+    ] as const) {
+      const response = await send(`${pull}/${path}`, init);
+      expect(response.status, path).toBe(403);
+      expect(await response.json()).toMatchObject({ message: expect.stringContaining("Sandbox egress refused this request before contacting GitHub") });
+      expect((await recorded("noteGithubRead")).at(-1)).toMatchObject({ kind: "other", rejected: true });
+    }
+    expect((await send(`${pull}/commits`, { method: "HEAD" })).status).toBe(403);
+    expect((await send("https://api.github.com/repos/acme/ungiven/pulls/46/files")).status).toBe(403);
+    expect(forwarded).toHaveLength(before);
+
+    answers.push(() => Response.json({ message: "Resource not accessible by integration" }, { status: 403 }));
+    const upstream = await send(`${pull}/files`);
+    expect(upstream.status).toBe(403);
+    expect(await upstream.json()).toEqual({ message: "Resource not accessible by integration" });
+    expect(forwarded).toHaveLength(before + 1);
   });
 
   it("reads nothing on the API with a person's credential that is no longer to be had: not as anyone, nor with the one that is allowed nothing", async () => {
@@ -684,7 +721,12 @@ describe("GitHub's API over the proxy", () => {
     // Only to the one endpoint, as it is: nothing added to its address.
     expect((await send("https://api.github.com/graphql?x=1", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
     const personal = await proxyFor({ repository: "acme/demo", personal: ["acme/demo"] } as any);
-    expect((await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) })).status).toBe(403);
+    const local = await personal.send("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query: "{ viewer { login } }" }) });
+    expect(local.status).toBe(403);
+    const error = await local.json() as { message: string };
+    expect(error.message).toContain("Sandbox egress refused this request before contacting GitHub");
+    expect(error.message).toContain("gh api repos/OWNER/REPO/pulls/N/reviews --paginate");
+    expect(error.message).toContain("gh api repos/OWNER/REPO/pulls/N/files --paginate");
     expect(forwarded.length).toBe(before);
   });
 
