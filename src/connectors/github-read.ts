@@ -16,7 +16,7 @@ import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
-import { publicContentPath, withoutIssueFields } from "./github-public";
+import { groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
 import { searchOf } from "./github-search";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
@@ -355,21 +355,22 @@ function installationJobs(env: Env, tenant: string, repo: string, only?: string)
   };
 }
 
-/** A signed-in request in the asker's DM can inspect an uninstalled name with their own grant.
- * Only positive proof of public visibility authorises content. Check again before returning it and at delivery. */
-async function readPublicInDM(context: ToolContext, repo: string, asked: ReadAsked) {
+/** An existing grant may read public content for its requester in their DM or an unbound internal group.
+ * Check the audience before using the credential and again before returning or delivering the result. */
+async function readPublicAsPerson(context: ToolContext, repo: string, asked: ReadAsked, expectedId?: number) {
   const { env, scope, origin } = context;
   const app = await registry(env).feishuApp(origin.app_id ?? "");
   if (!app || app.tenant !== scope.tenant || !origin.tenant_key || !context.unsteered) return;
+  if (await context.unsteered() !== true) return;
+  if (scope.kind === "chat" && await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key) !== "yes") return;
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
   const grant = env.GITHUB_GRANTS.getByName(name);
-  if (await context.unsteered() !== true) return;
   const found = await grant.publicRepository(repo).catch(() => "later" as const);
   if (found === "later") return later("repository");
   if (found === "unauthorised") return;
   if (found === "not_public") return refuse("not the organisation's");
   if ("limited" in found) return rateLimited(found, "public probe");
-  if (context.pin?.(repo, found.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
+  if ((expectedId !== undefined && expectedId !== found.id) || context.pin?.(repo, found.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
   const own = await context.unsteered();
   if (own === "later") return later("identity");
   if (own !== true) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
@@ -399,8 +400,15 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   // How it would be read here: as anyone, under this chat's link, or as the person (see readingIdentity).
   const publicContent = asked.what === "api" ? publicContentPath(asked.path) : ["file", "issue", "search"].includes(asked.what);
   const connected = await connectedRepository(env, scope.tenant, repo);
-  if (publicContent && connected === "not_connected" && scope.kind === "user" && scope.id === context.person && setUp(env)) {
-    const result = await readPublicInDM(context, repo, asked);
+  const mayBePublic = connected === "not_connected" || (typeof connected === "object" && !connected.private);
+  const link = publicContent && mayBePublic && scope.kind === "chat"
+    ? await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const)
+    : undefined;
+  // Only an absent link permits a personal read in a group. A stale or unverified link stays on the public path.
+  const ownDM = scope.kind === "user" && scope.id === context.person && connected === "not_connected";
+  const unbound = link === "none" && !(asked.what === "api" && inlineReviewComments(asked.path));
+  if (publicContent && (ownDM || unbound) && setUp(env)) {
+    const result = await readPublicAsPerson(context, repo, asked, typeof connected === "object" ? connected.id : undefined);
     if (result !== undefined) return result;
   }
   const identity = await readingIdentity(env, scope, repo, connected);
@@ -422,9 +430,6 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     const installed = typeof identity.repository === "object" ? identity.repository.installation : undefined;
     // An installation covering a repository does not connect it to every group in the tenant.
     // Use the current link only after the chat service and GitHub confirm its audience, number and installation.
-    const link = scope.kind === "chat" && installed && publicContent
-      ? await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const)
-      : undefined;
     const linked = typeof link === "object" && link.repo_id === pinId && link.installation === installed;
     const useInstallation = publicContent && installed && (dm || linked);
     const token = useInstallation ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
@@ -550,11 +555,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   return readAsPerson(context, name, repo, repository.id, asked);
 }
 
-async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicDM = false) {
+async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false) {
   const grant = context.env.GITHUB_GRANTS.getByName(name);
   const request = asked.what === "reviewers" || asked.what === "ci"
     ? grant.readPullFacts(repo, repoId, asked)
-    : grant.read(repo, repoId, asked, undefined, publicDM);
+    : grant.read(repo, repoId, asked, undefined, publicOnly);
   // The RPC stub loses the shape of the facts and answers returned by the grant.
   const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
@@ -563,15 +568,18 @@ async function readAsPerson(context: ToolContext, name: string, repo: string, re
     return { ...refuse(done), error: "Your GitHub authorisation is no longer active. Ask for this read again to receive an invitation to reconnect." };
   }
   if (done === "no_access" || done === "unauthorised" || done === "other_account") return refuse(done === "other_account" ? "unauthorised" : done);
-  if (publicDM && "answers" in done) {
+  if (publicOnly && "answers" in done) {
     const held = asked.what === "search" ? done.answers.find((each) => each.limited) : done.answers[0]?.limited ? done.answers[0] : undefined;
     if (held) return rateLimited(held, `answer ${held.status} person rate limited`);
   }
-  if (publicDM && "answers" in done && asked.what === "api") {
-    for (const answer of done.answers) answer.body = withoutIssueFields(answer.body);
+  if (publicOnly && "answers" in done && asked.what === "api") {
+    for (const answer of done.answers) {
+      if (context.scope.kind === "chat") answer.body = ok(answer.status) ? groupPublicBody(asked.path, answer.body) : null;
+      else if (ok(answer.status)) answer.body = withoutIssueFields(answer.body);
+    }
   }
-  const condition = readCondition(name, repo, repoId, done.account, done.mark, publicDM);
-  if (publicDM) {
+  const condition = readCondition(name, repo, repoId, done.account, done.mark, publicOnly, publicOnly && context.scope.kind === "chat" ? context.scope.id : undefined);
+  if (publicOnly) {
     const current = await grantHolds(context.env, context.scope, condition, done.generation).catch(() => undefined);
     if (!current) return later("public probe");
     if (current.state !== "holds") return refuse("no_access");
@@ -720,7 +728,7 @@ export const githubRead: ConnectorTool = {
   name: "github_read",
   outcomes: OUTCOMES,
   description:
-    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; complete_check_list covers check enumeration only. step_details_ref points to the earlier entry in checks that holds the same step details. A check with steps_retryable can be read again later for missing step details. An empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. Public content can be read without signing in. In a private chat the system uses the repository’s public installation credential or an existing authorisation of the requester when available. A rate limit does not require authorising again. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
+    "Reads a GitHub repository's issues, pull requests and files, as the asker: the way to read issues and pull requests (a list, or one), quicker than handing work over. `what` is `search` (issues and pull requests matching `query`, in that repository only), `issue` (one issue or pull request by `number`, with its comments), `file` (a file or directory at `path`, at `ref` if given), `ci` (CI checks on the current head of a pull request by `number`, including failed GitHub Actions jobs and step names when available; use this for CI diagnosis; only GitHub Check Runs are listed, excluding legacy Commit Statuses; complete_check_list covers check enumeration only. step_details_ref points to the earlier entry in checks that holds the same step details. A check with steps_retryable can be read again later for missing step details. An empty or partial list does not establish that CI passed), or `reviewers` (for a pull request by `number`: who owns its changed files by CODEOWNERS, who lately changed them, its author, who is already asked or has reviewed, and who may be asked; to choose reviewers from). `repo` is owner/name. Public content can be read without signing in. In a private chat the system uses the repository’s public installation credential or an existing authorisation of the requester when available. An unbound internal group can use its current requester’s existing grant for public content. A rate limit does not require authorising again. One that is not public is read where this conversation is set up for it, or else with the asker's own GitHub authorisation where it is theirs to name: written out in what they said, or in the message they replied to directly (whoever wrote it); or, where they leave it out (\"总结今天的 PR\"), one they wrote out here themselves lately that they plainly mean. Give the repository you take them to mean; where it cannot be taken as theirs you are told, and then ask them to write it out. They are asked to authorise first if they have not; the reading is then done by itself. What is read is said where it was asked. A search says `complete: true` only where every match was read: otherwise there may be more than is listed. Use this rather than handing work over to look at issues or a few files.",
   effect: "read",
   optional: true,
   // Also where several people talk: as the one who asked.

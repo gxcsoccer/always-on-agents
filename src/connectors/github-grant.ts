@@ -21,7 +21,7 @@ import type { Env } from "../env";
 import { type InboundEvent, type Scope, scopeName } from "../events";
 import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
-import { chatIs } from "./feishu-docs";
+import { chatIs, standsInChat } from "./feishu-docs";
 import { searchOf } from "./github-search";
 import { attributeMembers, editEventsSince, type EditKind, eventOf, labelPath, linkEvent, type MemberState, membersOf, normal, revertibleOne } from "./github-edits";
 import { WRITE_TIMEOUT_MS } from "./github-pulls";
@@ -4041,38 +4041,40 @@ export async function grantHolds(env: Env, scope: Scope, condition: string, gene
  * of the repository of that number as one of this organisation's, and, where several people talk, in a chat that is
  * the organisation's own with them still in it. Asked afresh each time. Throws where that cannot be found out.
  */
-export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string, publicDM = false): string {
-  return `github|${publicDM ? "public-read" : "read"}|${grant}|${repo}|${repoId}|${account}|${mark}`;
+export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string, publicOnly = false, chatId?: string): string {
+  const audience = publicOnly && chatId !== undefined ? `|${encodeURIComponent(chatId)}` : "";
+  return `github|${publicOnly ? "public-read" : "read"}|${grant}|${repo}|${repoId}|${account}|${mark}${audience}`;
 }
 
 async function readHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds> {
-  const found = /^github\|(?:public-read|read)\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)$/.exec(condition);
+  const found = /^github\|(?:public-read|read)\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)(?:\|([^|]+))?$/.exec(condition);
   if (!found || (scope.kind !== "user" && scope.kind !== "chat")) return { state: "gone" };
-  const [, name, repo, repoId, account, mark] = found;
+  const [, name, repo, repoId, account, mark, chat] = found;
+  const publicOnly = condition.startsWith("github|public-read|");
+  // Existing public conditions belong only to the requester's DM. Group conditions name their exact audience.
+  if (chat !== undefined && (!publicOnly || scope.kind !== "chat" || encodeURIComponent(scope.id) !== chat)) return { state: "gone" };
+  if (publicOnly && chat === undefined && scope.kind !== "user") return { state: "gone" };
   const grant = env.GITHUB_GRANTS.getByName(name);
   if (!(await grant.holds({ generation, mark, account: Number(account) }))) return { state: "gone" };
-  const publicDM = condition.startsWith("github|public-read|");
-  if (publicDM) {
+  if (publicOnly && scope.kind === "user") {
     const who = await grant.whose();
-    if (scope.kind !== "user" || who?.tenant !== scope.tenant || who.open_id !== scope.id) return { state: "gone" };
+    if (who?.tenant !== scope.tenant || who.open_id !== scope.id) return { state: "gone" };
   }
   // And they can still read it themselves: that the organisation may, and their authorisation stands, does not say so.
-  const sees = await grant.sees(repo, Number(repoId), false, publicDM);
+  const sees = await grant.sees(repo, Number(repoId), false, publicOnly);
   if (sees === "later" || sees === "unreachable") throw new Error("whether the person can still read that repository could not be found out just now");
   if (typeof sees !== "object" || sees.account !== Number(account) || sees.generation !== generation || sees.mark !== mark) return { state: "gone" };
-  if (publicDM) return { state: "holds", since: 0 };
-  const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
-  if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
-  if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
+  if (!publicOnly) {
+    const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
+    if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
+    if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
+  }
   if (scope.kind === "chat") {
     const who = await grant.whose();
-    if (!who) return { state: "gone" };
-    const is = chatIs(await chatFactsFor(env, who.chat_app_id, scope.id), who.tenant_key);
-    if (is === "unknown") throw new Error("whether this chat is still the organisation's own could not be found out just now");
-    if (is !== "internal") return { state: "gone" };
-    const there = await personInChat(env, who.chat_app_id, scope.id, who.open_id);
-    if (there === "unknown") throw new Error("whether the person is still in this chat could not be found out just now");
-    if (!there) return { state: "gone" };
+    if (who?.tenant !== scope.tenant) return { state: "gone" };
+    const membership = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
+    if (membership === "unknown") throw new Error("whether the requester is still in an internal chat could not be found out just now");
+    if (membership !== "yes") return { state: "gone" };
   }
   return { state: "holds", since: 0 };
 }
