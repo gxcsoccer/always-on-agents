@@ -2,7 +2,21 @@ import { reposIn } from "./repos-in";
 
 /** Identifiers alone may come from conversation context. Only the requester's message asks to publish. */
 export type PullMention = { repo?: string; number: number };
-export type ReviewSelection = { targets: PullMention[]; clarify?: string };
+export type ReviewSelection = { targets: PullMention[]; clarify?: string; needsRepo?: boolean; answered?: number; linkedId?: number };
+
+/** A repository supplied as the answer to a question, with no new operation or PR in it. */
+export function repositoryAnswer(words: string): string | undefined {
+  const match = /^(?:(?:仓库是|仓库为|就是|repo(?:sitory)?(?: is)?)\s*[:：]?\s*)?(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+)\/?[。.!！]?$/i.exec(words.trim());
+  const repo = match?.[1]?.replace(/\.+$/, "").toLowerCase();
+  return repo && validReviewRepo(repo) && reposIn(words).includes(repo) ? repo : undefined;
+}
+
+/** Authored wording may vary, but a declarative mention of a repository is not a question. */
+export function asksForReviewRepository(text: string): boolean {
+  const subject = /仓库|库名|完整.{0,4}(?:PR|链接)|\brepo(?:sitory)?\b|\bPR\s+(?:link|URL)\b/i;
+  const ask = /哪(?:个|一|家)|[?？]|请(?:问|.{0,6}(?:发|给|提供|说明|指明|告诉|确认))|\b(?:which|what|please (?:send|share|provide|specify)|could you|can you)\b/i;
+  return subject.test(text) && ask.test(text);
+}
 
 const url = /https?:\/\/[^\s<>"'，。！？、）)\]]+/gi;
 const pullUrl = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?(?:[?#][^\s]*)?$/i;

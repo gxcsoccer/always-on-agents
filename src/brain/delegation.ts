@@ -185,7 +185,12 @@ export function collectAnchors(store: BrainStore): void {
   // The group's receipt can outlive its task. Keep its disclosure basis until the outbox is done with it.
   store.sql.exec(`DELETE FROM meta WHERE (key GLOB 'pr_review:*' OR key GLOB 'pr_review_after:*' OR key GLOB 'pr_review_receipt:*')
     AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = substr(meta.key, instr(meta.key, ':') + 1))
-    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem = 'pr_review_receipt:' || substr(meta.key, instr(meta.key, ':') + 1) AND status IN ('pending','draft'))`);
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem = 'pr_review_receipt:' || substr(meta.key, instr(meta.key, ':') + 1) AND status IN ('pending','draft'))
+    AND NOT EXISTS (SELECT 1 FROM outbox o JOIN meta batch ON batch.key=o.idem, json_each(batch.value) i
+      WHERE o.idem GLOB 'pr_review_batch:*' AND o.status IN ('pending','draft')
+      AND json_extract(i.value,'$.task')=substr(meta.key, instr(meta.key, ':') + 1))`);
+  store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_batch:*'
+    AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.idem=meta.key AND (o.status IN ('pending','draft') OR o.created_at>?))`, Date.now() - 10 * 60_000);
   store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_request:*'
     AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = meta.value)
     AND NOT EXISTS (SELECT 1 FROM inbox WHERE id = CAST(substr(meta.key, instr(meta.key, ':') + 1) AS INTEGER))`);

@@ -98,7 +98,9 @@ jobs:
       - name: Verify a Feishu reply publishes one inline GitHub review
         env:
           RYSTIC_PORT: '8080'
-        run: node e2e/rystic-feishu-review.mjs
+        run: |
+          node e2e/rystic-feishu-review.mjs
+          node e2e/rystic-feishu-review.mjs --merged
 
       - name: Verify four discussion reply locations with the simulator
         env:

@@ -14,8 +14,19 @@ const actor = await api("/user");
 const [control] = await api(root + "/pulls?state=open");
 const branch = "feishu-review-" + randomUUID().slice(0, 8);
 await api(root + "/git/refs", { ref: "refs/heads/" + branch, sha: control.head.sha });
-const target = await api(root + "/pulls", { title: branch, head: branch, base: control.base.ref, body: "Feishu review contract" });
-const pull = root + "/pulls/" + target.number;
+const merged = process.argv.includes("--merged");
+const baseBranch = merged ? branch + "-base" : control.base.ref;
+if (merged) await api(root + "/git/refs", { ref: "refs/heads/" + baseBranch, sha: control.base.sha });
+const created = await api(root + "/pulls", { title: branch, head: branch, base: baseBranch, body: "Feishu review contract" });
+const pull = root + "/pulls/" + created.number;
+if (merged) {
+  const result = await request(pull + "/merge", "PUT", "ghp_tb_maintainer", JSON.stringify({ sha: created.head.sha, merge_method: "merge" }));
+  assert.equal(result.status, 200, "the simulator must merge the isolated PR");
+  assert.equal((await result.json()).merged, true);
+}
+const target = await api(pull);
+assert.equal(target.state, merged ? "closed" : "open");
+if (merged) assert.ok(target.merged === true || Date.parse(target.merged_at), "the simulator must report the merge on readback");
 const reviews = pull + "/reviews";
 const controlReviews = root + "/pulls/" + control.number + "/reviews";
 const untouched = await api(controlReviews);
@@ -73,7 +84,7 @@ const bridge = createServer(async (req, res) => {
 bridge.listen(0, "127.0.0.1");
 await once(bridge, "listening");
 try {
-  const fixture = { repo, repoId: repository.id, number: target.number, head: target.head.sha, base: target.base.sha,
+  const fixture = { repo, merged, repoId: repository.id, number: target.number, head: target.head.sha, base: target.base.sha,
     bridge: "http://127.0.0.1:" + bridge.address().port, comments };
   const child = spawn("pnpm", ["exec", "vitest", "run", "test/github-frozen-review.test.ts", "-t", "publishes one Rystic inline review"], {
     stdio: "inherit", env: { ...process.env, RYSTIC_REVIEW_FIXTURE: JSON.stringify(fixture) },

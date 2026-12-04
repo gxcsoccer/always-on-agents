@@ -2,12 +2,56 @@ import type { Env } from "../env";
 import { findingsOf } from "../connectors/github-pr-review";
 import { reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
 import { reviewExecutorName, type PublishedReview } from "../connectors/github-review-executor";
-import type { BrainStore } from "./store";
+import { TERMINAL_TASK, type BrainStore } from "./store";
+import type { Outbox } from "./outbox";
 
 export type ReviewOutcome = PublishedReview | { state: "incomplete" | "restricted" | "expired" };
 
 /** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
 export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
+
+type ReviewItem = { repo: string; number: number; task?: string; reason?: string; question?: number; answeredBy?: number };
+export const reviewBatchKey = (run: string) => "pr_review_batch:" + run;
+export function reviewItems(store: BrainStore, run: string): ReviewItem[] {
+  const raw = store.meta(reviewBatchKey(run));
+  return raw ? JSON.parse(raw) : [];
+}
+
+/** Capture the original Feishu destination once. The draft is released when planning and all tasks finish. */
+export function recordReviewItem(store: BrainStore, enqueue: Outbox["enqueue"], run: { id: string; session_id: string }, item: ReviewItem) {
+  const key = reviewBatchKey(run.id);
+  store.transaction(() => {
+    const items = reviewItems(store, run.id);
+    if (!items.length) {
+      enqueue(key, run.session_id, run.id, "已处理");
+      store.sql.exec("UPDATE outbox SET status='draft' WHERE idem=? AND status='pending' AND started=0", key);
+    }
+    const at = items.findIndex(other => other.repo === item.repo && other.number === item.number);
+    if (at < 0) items.push(item);
+    else if (!items[at]!.task) items[at] = item;
+    store.setMeta(key, JSON.stringify(items));
+  });
+}
+
+export function releaseReviewReceipts(store: BrainStore) {
+  const drafts = store.rows<{ idem: string; run_id: string }>(`SELECT o.idem, o.run_id FROM outbox o
+    WHERE o.status='draft' AND o.idem GLOB 'pr_review_batch:*'
+    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=o.run_id AND r.status='running')`);
+  for (const row of drafts) {
+    const items = reviewItems(store, row.run_id);
+    const waiting = items.some(item => {
+      if (!item.task || store.meta("pr_review_receipt:" + item.task)) return false;
+      const task = store.rows<{ status: string }>("SELECT status FROM tasks WHERE id=?", item.task)[0];
+      return task && !TERMINAL_TASK.has(task.status);
+    });
+    if (waiting) continue;
+    const replies = items.some(item => item.task) ? [] :
+      store.rows<{ status: string }>("SELECT status FROM outbox WHERE run_id=? AND authored=1", row.run_id);
+    if (replies.some(reply => ["pending", "draft", "reconciling"].includes(reply.status))) continue;
+    const answered = replies.some(reply => reply.status === "sent" || reply.status === "unverified");
+    store.sql.exec("UPDATE outbox SET status=?, next_at=? WHERE idem=? AND status='draft'", answered ? "void" : "pending", Date.now(), row.idem);
+  }
+}
 
 export function taskReview(store: BrainStore, task: string): ReviewBinding | undefined {
   const json = store.meta("pr_review:" + task);
@@ -38,6 +82,13 @@ export async function postCheckedReview(env: Env, task: string, b: ReviewBinding
 }
 
 export async function reviewReceiptText(env: Env, store: BrainStore, task: string): Promise<string> {
+  if (task.startsWith("pr_review_batch:")) {
+    const items = reviewItems(store, task.slice("pr_review_batch:".length));
+    const lines = await Promise.all(items.map(item => item.task
+      ? reviewReceiptText(env, store, item.task).catch(() => "已处理")
+      : item.reason ?? "已处理"));
+    return [...new Set(lines)].join("\n") || "已处理";
+  }
   const b = taskReview(store, task);
   const status = store.meta("pr_review_receipt:" + task);
   if (!b || !status) return "已处理";
@@ -48,7 +99,8 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
   const version = b.target.head.sha.slice(0, 12);
   if (result.state === "posted") {
     const old = standing === "moved" ? "。PR 已变化，本次审阅只覆盖该提交" : "";
-    return "已审阅 " + label + " 的提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
+    const followUp = b.target.state === "merged" ? "（已合并，这些意见供后续跟进）" : b.target.state === "closed" ? "（已关闭未合并，这些意见供后续跟进）" : "";
+    return "已审阅 " + label + followUp + " 的提交 " + version + "，" + result.receipt.inline.length + " 条行内意见已贴在 PR 上" + old + "。";
   }
   if (result.state === "expired") return "发表审阅的等待已到期。";
   if (result.state === "waiting_setup" && standing === "same") return label + " 已完成提交 " + version + " 的审阅，发表权限待开通。";

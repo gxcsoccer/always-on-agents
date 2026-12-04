@@ -11,7 +11,7 @@ import { ciRepairRollout } from "../connectors/github-ci-config";
 import type { CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
 import { reposOf } from "../connectors/github-lend";
-import { notSteered, postCheckedReview, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
+import { notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import { guidanceEnabled } from "../connectors/github-capabilities";
 import { freezeReview, ReviewRefusal, type ReviewBinding } from "../connectors/github-review-access";
@@ -546,6 +546,8 @@ export class Tasks implements Wakes {
     if (!task && offered?.name === "sandbox") {
       if (options.review_pr == null) {
         const repos = reposOf(options);
+        const refused = reviewItems(this.#s, run.id).find(item => item.reason && (!item.repo || !repos.length || repos.includes(item.repo)));
+        if (refused) throw new Error(refused.reason + " Do not silently retry this request with review_pr: null.");
         const notices = this.#s.rows<{ idem: string; text: string }>(
           "SELECT idem, text FROM outbox WHERE run_id = ? AND idem GLOB ?", run.id, reviewRefusalKey(run.id, "*"),
         );
@@ -634,9 +636,9 @@ export class Tasks implements Wakes {
       if (mine.review_pr != null) {
         if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的沙箱任务，只能指定一个仓库和一个 PR。");
         const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
-        review = await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr));
+        review = { ...await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr)), requestRun: run.id };
         if (pinBasis(this.#s, callId, repo, review.target.repoId) !== "ok")
-          throw new ReviewRefusal("这个仓库的身份已经变化，请重新确认要审阅的 PR 链接。");
+          throw new ReviewRefusal(repo + "#" + review.target.number + " 的仓库编号已变化，请重新确认要审阅的 PR 链接。");
         const original = actor!.said[0]!.text;
         if (!brief.includes(original)) brief = original + "\n\n" + brief;
       }
@@ -864,6 +866,7 @@ export class Tasks implements Wakes {
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
         }
         if (review && actor && reviewRequest) {
+          recordReviewItem(this.#s, (...args) => this.#b.enqueue(...args), run, { repo: review.target.repo, number: review.target.number, task: id });
           this.#s.setMeta(reviewRequest, id);
           const basis = resolveBasis(this.#s, review.basis);
           requireHeld(this.#s, basis);
@@ -2090,7 +2093,7 @@ export class Tasks implements Wakes {
         const session = this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0];
         this.#s.setMeta(`pr_review_receipt:${taskId}`, JSON.stringify(reviewOutcome));
         if (reviewOutcome.state === "waiting_setup") this.#s.sql.exec("INSERT OR IGNORE INTO review_setup_waits VALUES(?,?,?)",taskId,Date.now()+60_000,Number(task.created_at)+7*86_400_000);
-        if (where && session) this.#b.enqueue(`pr_review_receipt:${taskId}`, session.id, null, "已处理", undefined, undefined, { target: where });
+        if (!review?.requestRun && where && session) this.#b.enqueue(`pr_review_receipt:${taskId}`, session.id, null, "已处理", undefined, undefined, { target: where });
         return { known: true, wake: true, terminal: true, spent };
       }
       if (kind === "lost" || kind === "failed") this.#s.log(`task_${kind}`, { task: taskId, error: String(body.error ?? "").slice(0, 300) });
@@ -2229,7 +2232,8 @@ export class Tasks implements Wakes {
         if (!this.#s.sql.exec("DELETE FROM review_setup_waits WHERE task_id=?",id).rowsWritten) return;
         this.#s.setMeta("pr_review_receipt:"+id, JSON.stringify(result));
         // If the first notice has never been attempted it will render the final state on delivery.
-        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='pending' AND started IS NULL","pr_review_receipt:"+id).length) return;
+        const original = binding?.requestRun ? reviewBatchKey(binding.requestRun) : "pr_review_receipt:" + id;
+        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status IN ('draft','pending') AND started=0",original).length) return;
         const dest = this.#s.rows<{target:string;session:string}>("SELECT w.target,s.id AS session FROM task_where w JOIN tasks t ON t.id=w.task_id JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
         if (dest) this.#b.enqueue("pr_review_resumed:"+id,dest.session,null,"已处理",undefined,undefined,{target:dest.target});
       });

@@ -2,7 +2,7 @@
 import { isCommitId } from "../git-object-id";
 import { commentableLines, inert, literal } from "./github";
 
-export type ReviewTarget = { tenant: string; installation: string; repo: string; repoId: number; pullId: number; number: number; base: Revision; head: Revision };
+export type ReviewTarget = { state?: "open" | "merged" | "closed"; tenant: string; installation: string; repo: string; repoId: number; pullId: number; number: number; base: Revision; head: Revision };
 type Revision = { repo: string; id: number; sha: string };
 export type Finding = { path: string; line: number; side: "LEFT" | "RIGHT"; body: string };
 export type Findings = { commit: string; summary: string; comments: Finding[] };
@@ -20,13 +20,21 @@ function revision(value: any): Revision | undefined {
 export function targetOf(tenant: string, installation: string, repo: string, id: number, number: number, body: any): ReviewTarget | undefined {
   const base = revision(body?.base);
   const head = revision(body?.head);
-  if (!reviewNumber(id) || !reviewNumber(number) || !reviewNumber(body?.id) || body.number !== number || body.state !== "open" || base?.id !== id || base.repo !== repo.toLowerCase() || !head || head.sha.length !== base.sha.length) return;
-  return { tenant, installation, repo: base.repo, repoId: id, pullId: body.id, number, base, head };
+  const mergedAt = body?.merged_at;
+  if (mergedAt != null && (typeof mergedAt !== "string" || !Number.isFinite(Date.parse(mergedAt)))) return;
+  if (body?.merged !== undefined && typeof body.merged !== "boolean") return;
+  if (body?.merged === false && mergedAt != null) return;
+  const merged = body?.merged ?? (mergedAt === undefined ? undefined : mergedAt !== null);
+  const state = body?.state === "open" && !merged ? "open"
+    : body?.state === "closed" && merged !== undefined ? (merged ? "merged" : "closed") : undefined;
+  if (!state || !reviewNumber(id) || !reviewNumber(number) || !reviewNumber(body?.id) || body.number !== number || base?.id !== id || base.repo !== repo.toLowerCase() || !head || head.sha.length !== base.sha.length) return;
+  return { state, tenant, installation, repo: base.repo, repoId: id, pullId: body.id, number, base, head };
 }
 
 export function sameTarget(a: ReviewTarget, b: ReviewTarget | undefined): boolean {
-  return !!b && a.tenant === b.tenant && a.installation === b.installation && a.repoId === b.repoId && a.repo === b.repo && a.pullId === b.pullId && a.number === b.number &&
-    a.base.id === b.base.id && a.base.repo === b.base.repo && a.base.sha === b.base.sha && a.head.id === b.head.id && a.head.repo === b.head.repo && a.head.sha === b.head.sha;
+  // Targets saved before PR state was recorded were always open.
+  return !!b && (a.state ?? "open") === (b.state ?? "open") && a.tenant === b.tenant && a.installation === b.installation && a.repoId === b.repoId && a.repo === b.repo && a.pullId === b.pullId && a.number === b.number &&
+    a.base.id === b.base.id && a.base.repo === b.base.repo && (a.state === "merged" || a.base.sha === b.base.sha) && a.head.id === b.head.id && a.head.repo === b.head.repo && a.head.sha === b.head.sha;
 }
 
 /** Accept only the dedicated worker's complete structured result. A worker cannot choose the action or destination. */
