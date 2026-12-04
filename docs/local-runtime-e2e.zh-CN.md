@@ -96,3 +96,9 @@ RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
 3. **#144，接续任务首次启动。** 在本地同一项任务上控制绑定核验结果，先暂时不可用，再恢复有效；检查任务 ID 一致且只启动一次。另测绑定确已失效时停止。记录重试次数和实际启动次数。这项属于受控故障回归，可在没有测试应用时先做。[Issue #144](https://github.com/gxcsoccer/always-on-agents/issues/144)
 
 验收记录保留提交号、场景、哪些服务是真实的、断言和结果。公开结果使用代号；聊天应用名称、标识、成员和消息正文留在本地。等待平台配置的场景标为待验。
+
+## 跨系统契约测试
+
+`pnpm check` 检查 Brain 实际发给脚本模型的整张工具表，覆盖不同会话和功能开关。导出 `OPENAI_API_KEY` 后，运行 `node e2e/live-tool-contract.mjs` 可使用 `wrangler.jsonc` 配置的真实模型复验。脚本对每种工具表发送一次固定的合成请求，并确认当初触发 400 的开放对象会被拒绝。命令后可追加 Vitest 文件名或用例过滤条件。
+
+启动使用 `github-pulls_open_queue` 场景的 Rystic GitHub 模拟器后，运行 `RYSTIC_PORT=8080 node e2e/rystic-feishu-review.mjs`。飞书引用 PR 链接的「review 下」和沙盒结果由测试构造，Brain 负责发表。测试从模拟器读回 review 和行内评论，重复投递完成事件，并核对另一条 PR 的 review 列表。

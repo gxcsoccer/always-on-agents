@@ -6,6 +6,8 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { toolTableProblems } from "./strict-tool-schemas";
+import { pullMentions } from "../src/connectors/github-review-targets";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
@@ -22,6 +24,12 @@ import { sandboxWorker } from "../src/workers/sandbox/worker";
 import { privateSessionKey, scopeName } from "../src/events";
 import type { FeishuApp } from "../src/registry";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
+
+declare const __RYSTIC_REVIEW__: null | {
+  bridge: string; repo: string; repoId: number; number: number; head: string; base: string;
+  comments: { path: string; line: number; side: "RIGHT"; body: string }[];
+};
+const networkFetch = globalThis.fetch.bind(globalThis);
 
 const TENANT = "gh";
 const CHAT_APP = "cli_gh";
@@ -7083,6 +7091,26 @@ describe("public GitHub reads in a DM or group", () => {
   }
   const file = { repo: outside, what: "file", path: "README.md" };
 
+  it.each(["DM", "bound group", "unbound internal group", "public-only group"] as const)("sends the audience's credential on every public issue read: %s", async audience => {
+    const ann = someone();
+    await authorised(ann);
+    const chat = "oc_reader_" + ann.openId;
+    if (audience === "bound group") await registry().linkChatRepo(TENANT, chat, PUBLIC, { repo_id: 101, installation: "77", app_id: CHAT_APP, tenant_key: ORG });
+    if (audience === "public-only group") world.external.add(chat);
+    const ctx = dm(ann);
+    const scope = audience === "DM" ? ctx.scope : { tenant: TENANT, kind: "chat", id: chat };
+    reported(PUBLIC, 256, "public issue");
+    const seen = observe();
+    const result = await githubRead.run({ ...ctx, scope } as any, { repo: PUBLIC, what: "issue", number: 256 });
+    expect(result).toMatchObject({ title: "public issue" });
+    const reads = seen.filter(r => r.path === `/repos/${PUBLIC}/issues/256` || r.path === `/repos/${PUBLIC}/issues/256/comments`);
+    expect(new Set(reads.map(r => r.path))).toEqual(new Set([`/repos/${PUBLIC}/issues/256`, `/repos/${PUBLIC}/issues/256/comments`]));
+    for (const { token } of reads) {
+      if (audience === "unbound internal group") expect(world.tokens.get(token)).toMatchObject({ account: ann.account, good: true });
+      else expect(token).toBe(audience === "public-only group" ? "" : "ghs_77");
+    }
+  });
+
   it("reads an installed public issue and PR with the repository's metadata-only token", async () => {
     const ctx = dm(someone());
     reported(PUBLIC, 256, "public issue");
@@ -12779,15 +12807,44 @@ describe("a Feishu request to review a frozen PR", () => {
     const task = started.find(row => row.op_id !== (pinCall ? pinCall.call_id : null))?.id;
     const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
       { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
-    async function finish(proof = true, taskId = task) {
+    async function finish(proof = true, taskId = task, report = { head, base, text }) {
       expect(taskId, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
-      if (proof) await runInDurableObject((env as any).TASKS.getByName(taskId), (_, state) => { state.storage.kv.put("checked_review", { task: taskId, head, base, text, restricted: options.restricted === true }); });
-      await group.stub.taskEvent(taskId, 1, "result", { text });
+      if (proof) await runInDurableObject((env as any).TASKS.getByName(taskId), (_, state) => { state.storage.kv.put("checked_review", { task: taskId, ...report, restricted: options.restricted === true }); });
+      await group.stub.taskEvent(taskId, 1, "result", { text: report.text });
       await rest(group.stub);
       return group.heard();
     }
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => allComments.get(number) ?? [] };
   }
+
+  it.each(["DM", "group"] as const)("validates the live Responses tool table across feature switches in a Feishu %s", async place => {
+    const ann = someone();
+    const chat = "oc_tools_" + ann.openId;
+    const here = ann.at(place === "DM" ? undefined : chat);
+    for (const review of ["0", "1"]) for (const github of [true, false]) {
+      const saved = { reviews: (env as any).GITHUB_FEISHU_PR_REVIEWS, off: (env as any).CONNECTORS_OFF };
+      try {
+        Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: review, CONNECTORS_OFF: github ? "" : "github" });
+        model.replies([say("")]);
+        const start = modelCalls.length;
+        await here.saysViaFeishu("review 下 https://github.com/acme/site/pull/65");
+        const tables = modelCalls.slice(start).filter(req => req.tools).map(req => req.tools);
+        expect(tables.length).toBeGreaterThan(0);
+        for (const table of tables) {
+          expect(toolTableProblems(table)).toEqual([]);
+          const names = table.map((tool: any) => tool.name);
+          expect(names).toContain("hand_over");
+          expect(names.includes("resolve_review_targets"), "resolve_review_targets: " + names).toBe(review === "1" && (place === "DM" || github));
+          expect(names.includes("github_read"), "github_read: " + names).toBe(github);
+          expect(names.includes("list_repo_watches"), "list_repo_watches: " + names).toBe(place === "group" && github);
+        }
+      } finally {
+        (env as any).GITHUB_FEISHU_PR_REVIEWS = saved.reviews;
+        if (saved.off === undefined) delete (env as any).CONNECTORS_OFF;
+        else (env as any).CONNECTORS_OFF = saved.off;
+      }
+    }
+  });
 
   it.each(["ambiguous", "above", "bot reply", "restricted bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
     const repo = "acme/two-pulls";
@@ -12820,7 +12877,7 @@ describe("a Feishu request to review a frozen PR", () => {
         await hear(64);
         await hear(62, "thread:another-topic");
         if (reply) {
-          model.replies([call("send_message", { text: "刚才提到的是 #65 和 #64。", notify: null })], [say("")]);
+          model.replies([call("send_message", { text: `刚才提到的是 [aoa #65](https://github.com/${repo}/pull/65) 和 [aoa #64](https://github.com/${repo}/pull/64)。`, notify: null })], [say("")]);
           await ann.at(chat).saysViaFeishu("上面两个是哪两个？");
           const row = (await rowsOf(group.stub, "SELECT outbox_id, receipt_subject FROM group_answers WHERE text LIKE '%#65%' ORDER BY outbox_id DESC LIMIT 1"))[0]!;
           if (mode === "restricted bot reply") await rowsOf(group.stub, "UPDATE said SET restricted = 1, text = text || ' secret #63' WHERE outbox_id = ?", row.outbox_id);
@@ -12872,6 +12929,81 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.task).toBeUndefined();
     expect(s.reads.some(r => r.path.endsWith("/pulls/61"))).toBe(false);
     expect(s.group.heard().join(" ")).toContain("请回复那条消息");
+  });
+
+  it.skipIf(!__RYSTIC_REVIEW__)("publishes one Rystic inline review from a Feishu reply", async () => {
+    const fixture = __RYSTIC_REVIEW__!;
+    const { repo, repoId, number, head, base, comments, bridge } = fixture;
+    world.repos.set(repo, { id: repoId, full_name: repo, installation, private: false, members: [] });
+    const s = await scenario(repo, { number, instruction: "review 下", resolveNearest: null, repeat: true,
+      beforeRequest: async (_, __, chat) => {
+        const fallback = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.host === "api.github.com" && url.pathname.includes("/pulls/")) {
+            expect(init?.redirect).toBe("manual");
+            return networkFetch(bridge + url.pathname + url.search, init).catch(error => {
+              console.error("Rystic bridge", url.pathname, String(error));
+              throw error;
+            });
+          }
+          return fallback(input, init);
+        });
+        const id = "om_rystic_quoted_link";
+        world.messages.set(id, { chat, by: someone().openId, text: `https://github.com/${repo}/pull/${number}`, updated: true });
+        return id;
+      } });
+    const outcome = () => JSON.stringify({ messages: s.group.heard(), toolOutputs: modelCalls.flatMap(req => toolOutputs(req)) });
+    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks"), outcome()).toHaveLength(1);
+    const report = { head, base, text: JSON.stringify({ commit: head, summary: "Review of the Rystic fixture diff.", comments }) };
+    await s.finish(true, s.task, report);
+    await s.finish(true, s.task, report);
+    expect(s.group.heard().filter(text => text.includes(`已审阅 ${repo}#${number}`)), outcome()).toHaveLength(1);
+  });
+
+  it.each(["Feishu enrichment", "human edit"] as const)("checks the digest and PR target of a quoted rich post after %s", async variant => {
+    const repo = PRIVATE;
+    const original = "https://github.com/" + repo + "/pull/65";
+    const changed = "https://github.com/" + repo + "/pull/66";
+    const id = "om_contract_parent";
+    const parentPost = (href: string, user: string) => ({ title: "", content: [[{ tag: "at", user_id: user }, { tag: "text", text: " 看下 " }, { tag: "a", text: "PR", href }]] });
+    const s = await scenario(repo, { number: 65, instruction: "review 下", beforeRequest: async (group, _, chat) => {
+      const author = someone();
+      const time = String(Date.now());
+      const stored = {
+        message_id: id, chat_id: chat, msg_type: "post", create_time: time, update_time: String(Number(time) + 4000), updated: true,
+        sender: { sender_type: "user", id: author.openId, id_type: "open_id", tenant_key: ORG },
+        body: { content: JSON.stringify({ zh_cn: parentPost(original, "@_user_8") }) },
+        mentions: [{ key: "@_user_8", id: CHAT_APP, id_type: "app_id", name: "Agent" }],
+      };
+      world.received.set(id, stored);
+      const envelope = { schema: "2.0", header: { event_type: "im.message.receive_v1", app_id: CHAT_APP, tenant_key: ORG },
+        event: { sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: author.openId } },
+          message: { message_id: id, chat_id: chat, chat_type: "group", create_time: time, message_type: "post",
+            content: JSON.stringify(parentPost(original, "@_user_1")), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }] } } };
+      model.replies([say("")]);
+      await receiveFeishu(env as any, APP, envelope);
+      await rest(group.stub);
+      const [parent] = await rowsOf(group.stub, "SELECT data, text FROM inbox WHERE source_id = ?", id);
+      const data = JSON.parse(parent.data);
+      expect(data.content_digest).toMatch(/^[0-9a-f]{64}$/);
+      expect(pullMentions(parent.text)).toEqual([{ repo, number: 65 }]);
+      const scope = { tenant: TENANT, kind: "chat" as const, id: chat };
+      const check = () => currentRevisionFeishu(env as any, scope, { data }, "feishu:message:" + id);
+      expect(await check()).toEqual({ edited: false, revision: Number(stored.update_time) });
+      if (variant === "human edit") {
+        stored.body.content = JSON.stringify({ zh_cn: parentPost(changed, "@_user_8") });
+        expect(await check()).toEqual({ edited: true, revision: Number(stored.update_time) });
+      }
+      return id;
+    } });
+    if (variant === "human edit") {
+      expect(s.task).toBeUndefined();
+      expect(s.writes).toEqual([]);
+    } else {
+      await s.finish();
+      expect(s.writes.map(w => [w.path, w.body.event])).toEqual([[`/repos/${repo}/pulls/65/reviews`, "COMMENT"]]);
+    }
   });
 
   it("uses the exact human message replied to even when its PR is outside the recent window", async () => {

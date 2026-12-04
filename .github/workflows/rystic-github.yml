@@ -19,6 +19,17 @@ on:
       - 'src/index.ts'
       - 'src/events.ts'
       - 'src/registry.ts'
+      - 'src/connectors/feishu*.ts'
+      - 'src/connectors/markdown.ts'
+      - 'src/brain/runner.ts'
+      - 'src/brain/run-tools.ts'
+      - 'src/brain/tools.ts'
+      - 'src/brain/*review*.ts'
+      - 'src/workers/sandbox/**'
+      - 'test/github-issue.test.ts'
+      - 'test/helpers.ts'
+      - 'test/strict-tool-schemas.ts'
+      - 'vitest.config.ts'
       - 'src/brain/agent.ts'
       - 'src/brain/setter-watch.ts'
       - 'src/brain/watch.ts'
@@ -81,6 +92,11 @@ jobs:
           done
           node e2e/rystic-github.mjs
           node e2e/rystic-ci-events.mjs
+
+      - name: Verify a Feishu reply publishes one inline GitHub review
+        env:
+          RYSTIC_PORT: '8080'
+        run: node e2e/rystic-feishu-review.mjs
 
       - name: Verify four discussion reply locations with the simulator
         env:

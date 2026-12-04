@@ -89,7 +89,7 @@ async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who"
     const installationRead = visibility.kind === "linked" || (visibility.kind === "public" && visibility.installationRead);
     const token = installationRead ? await githubTokenFor(env, scope.tenant, repo, meta.private ? "pulls" : "public", meta.installation, meta.id) : undefined;
     if (installationRead && !token) return;
-    const got = await githubFetch("https://api.github.com" + path, { headers: token ? headersFor(token.token) : { "user-agent": "always-on-agent" }, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "brain", credential: token ? "installation" : "anonymous", context: audit });
+    const got = await githubFetch("https://api.github.com" + path, { headers: token ? headersFor(token.token) : { "user-agent": "always-on-agent" }, redirect: "manual", signal: AbortSignal.timeout(10_000) }, { entry: "brain", credential: token ? "installation" : "anonymous", context: audit });
     if (!got.ok) return;
     body = await got.json();
   }
