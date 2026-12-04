@@ -95,7 +95,11 @@ export class CiPush {
 
   async hold(task: string, held: string, target: CiTask, patch: CiPatch) {
     const { tenant, id: repo, kind } = this.db.scope();
-    const recorded = this.db.meta("ci_task:" + task);
+    const binding = () => this.db.rows<{ value: string }>(
+      `SELECT m.value FROM tasks t JOIN meta m ON m.key='ci_task:' || t.id
+       WHERE t.id=? AND t.status NOT IN ('succeeded','failed','lost','cancelled')`, task,
+    )[0]?.value;
+    const recorded = binding();
     if (
       kind !== "repo" ||
       repo !== target.repo ||
@@ -106,13 +110,14 @@ export class CiPush {
       return deny;
     const encoded = JSON.stringify(patch);
     const row = this.db.rows("SELECT * FROM ci_proposals WHERE task=? AND held=?", task, held)[0];
+    if (row && !["open", "asking"].includes(row.state)) return deny;
     if (row && row.patch !== encoded) {
       this.db.sql.exec("UPDATE ci_proposals SET state='void',rev=rev+1 WHERE id=? AND state IN ('open','asking')", row.id);
       return deny;
     }
-    if (row && !["open", "asking"].includes(row.state)) return deny;
     if (row && row.check_at > Date.now()) return wait;
     const current = () =>
+      binding() === recorded &&
       !stopped(this.db, target.repoId, target.number) &&
       this.db.rows(
         "SELECT 1 FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head=? AND state='failed'",

@@ -780,7 +780,6 @@ export class Tasks implements Wakes {
         if (!kept || kept.status !== "resuming" || kept.run_id !== run.id || kept.person !== asker) throw new Error("what this was waiting as has ended, or is no longer this run's to carry on; nothing was started");
       }
       const id = crypto.randomUUID();
-      if(ci)this.#s.setMeta("ci_task:"+id,JSON.stringify(ci));
       // What is attached, as it stands now that everyone has been asked: with nothing awaited from here to the task being written.
       const looked = attach.length > 0 ? this.#a.look(run, sessionKey, attach) : undefined;
       // The task and its row in the index of work exist together or not at all.
@@ -798,6 +797,7 @@ export class Tasks implements Wakes {
           now,
           now,
         );
+        if (ci) this.#s.setMeta("ci_task:" + id, JSON.stringify(ci));
         // Where it was asked for: the place of the run that hands it over (for one made again for a request that
         // waited, that is where the request came from). What comes of it is said there, wherever the conversation
         // has gone by then: its end, its questions, a word that it is overdue.

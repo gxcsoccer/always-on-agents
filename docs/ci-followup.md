@@ -25,3 +25,11 @@ Set `mode` to `on` to allow automatic diagnosis, or `off` for subscriptions and 
 With repair enabled, the service reads `.aoa/ci.md` from the default branch under an installation token with contents read access. The configuration supports `auto`, `wait_for`, `ignore`, `protected_paths` and `max_rounds`. A private DM handover requires GitHub sign-in and confirmation. The DM carries a generic progress link which checks repository access on each visit.
 
 To send a commit, the system needs pull request write access for the proposal and contents write access for the approved push. The proxy verifies the repository, branch, old and new commits, changed paths, live writer, unedited PR question and reply, and outstanding vetoes. A claim can send one pack. A reply to the delivered group card can veto. Changing the stage or epoch invalidates existing push authority.
+
+## How long CI records stay
+
+The service reads each signal for 24 hours and recognizes a repeat delivery for seven days from first receipt, including across restarts and activations. A repeat within that window does not queue another GitHub read.
+
+An open proposal keeps its patch, question and replies while its task can act. When it ends, the next cleanup removes those bodies. A small receipt prevents another question for the same task and request. It stays for at least seven days from cleanup and as long as the task exists. A consumed push also keeps its receipt while a CI round refers to that PR and commit, so another task cannot spend it again. The CI task binding stays with its task, including while a finished task can still be named for continuation.
+
+The Brain uses its existing alarm to collect expired records in pages. A backlog schedules the next page even after CI intake has been disabled.
