@@ -11,6 +11,8 @@
  * summary for each repository, however much arrives at once and however late.
  */
 import { type Mentioned, mentionLink, type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, linksTo, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
+import { SetterWatches } from "./setter-watch";
+import type { PlatformStanding } from "./basis";
 import type { Env } from "../env";
 import { structured } from "../model/openai";
 import { type BaseKind, type WatchAspect, type WatchKind, type WatchNotice, registry } from "../registry";
@@ -22,7 +24,7 @@ const HOUR = 3_600_000;
 const SESSION = "system:repo-watch";
 
 /** Whether an outbox row is one of these. */
-export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-mention|-list|-summary|-state|-update|-updates)?:/.test(idem);
+export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-setter-(?:stop|event|notice)|-mention|-list|-summary|-state|-update|-updates)?:/.test(idem);
 
 /** Updates (RFC #231): a thing's updates wait this long for more of the same before they are judged together. */
 export const WATCH_BATCH_MS = 60_000;
@@ -64,6 +66,8 @@ Answer: send (true or false); text: one or two short sentences in Chinese, sayin
 
 export interface WatchHost {
   readonly env: Env;
+  settle(): Promise<void>;
+  platform(bases: string[]): Promise<PlatformStanding>;
   /** Keeps words to be sent to this very place, under this name, once. */
   enqueue(idem: string, sessionId: string, text: string, target: string): void;
 }
@@ -75,9 +79,18 @@ export class Watch implements Wakes {
   readonly #s: BrainStore;
   readonly #b: WatchHost;
 
+  readonly setters: SetterWatches;
+
   constructor(store: BrainStore, host: WatchHost) {
     this.#s = store;
     this.#b = host;
+    this.setters = new SetterWatches(store, {
+      get env() { return host.env; }, settle: () => host.settle(), platform: (ids) => host.platform(ids), hours: () => registry(host.env).watchHours(store.scope().tenant), enqueue: (idem, kind, item, dest) => store.transaction(() => {
+        if (store.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length) return;
+        store.sql.exec("INSERT INTO watch_out (idem,kind,item,dest) VALUES (?,?,?,?)", idem,kind,JSON.stringify(item),JSON.stringify(dest));
+        host.enqueue(idem, this.#session(), "…", targetOf(dest));
+      }),
+    });
   }
 
   #session(): string {
@@ -212,6 +225,7 @@ export class Watch implements Wakes {
    */
   async updatesDue(now: number): Promise<void> {
     if (this.#s.scope().kind !== "chat") return;
+    await this.setters.due(now);
     // (A batch whose judging was interrupted, its lease run out: judged again, from the start, by the same rules.)
     this.#s.sql.exec("UPDATE watch_events SET status = 'pending', next_at = 0 WHERE status = 'judging' AND next_at <= ?", now);
     const waiting = this.#s.rows<{ repo_id: number; number: number; first: number; n: number }>("SELECT repo_id, number, MIN(received_at) AS first, COUNT(*) AS n FROM watch_events WHERE status = 'pending' AND next_at <= ? GROUP BY repo_id, number", now);
@@ -355,6 +369,7 @@ export class Watch implements Wakes {
   sent(row: Row, receipt: { subject?: string } | undefined): void {
     const out = this.#s.rows<{ kind: string; item: string }>("SELECT kind, item FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return;
+    if (out.kind === "setter-notice") this.setters.noticeResult(JSON.parse(out.item).version, !!receipt?.subject);
     const message = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt?.subject ?? "")?.[1];
     const item = JSON.parse(out.item) as { repo_id?: number; number?: number; updates?: Update[]; decision?: Decision; counted?: string[] };
     if ((out.kind === "one" || out.kind === "update") && message && item.repo_id !== undefined && item.number !== undefined) {
@@ -375,6 +390,7 @@ export class Watch implements Wakes {
     const out = this.#s.rows<{ kind: string; item: string; dest: string }>("SELECT kind, item, dest FROM watch_out WHERE idem = ?", row.idem)[0];
     if (!out) return;
     this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem);
+    if (out.kind === "setter-notice") this.setters.noticeResult(JSON.parse(out.item).version, false);
     const ref = how === "unverified" ? String(row.idem) : null;
     if (out.kind === "update-summary") {
       const summary = JSON.parse(out.item) as { items?: { key?: string }[]; counted?: string[] };
@@ -403,7 +419,7 @@ export class Watch implements Wakes {
     // (A batch being judged: woken when its lease runs out, whatever else is quiet.)
     const lease = this.#s.rows<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_events WHERE status = 'judging'")[0]?.at;
     const updates = [ready, aside == null ? null : endOfHour(aside)].filter((each): each is number => each != null).map((each) => (hours ? nextWithin(Math.max(each, now), hours) : Math.max(each, now)));
-    const all = [opened, lease ?? null, ...updates].filter((each): each is number => each != null);
+    const all = [this.setters.nextWake(), opened, lease ?? null, ...updates].filter((each): each is number => each != null);
     return all.length === 0 ? null : Math.min(...all);
   }
 
@@ -468,6 +484,7 @@ export class Watch implements Wakes {
     const drop = () => (this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem), "void" as const);
     // (One that may have reached the chat, once the chat service would no longer drop a repeat of it: not sent again.)
     const late = (now: number) => mayHaveArrived && window !== undefined && row.first_attempt_at != null && now - Number(row.first_attempt_at) >= window;
+    if (out.kind.startsWith("setter-")) return this.setters.gate(out.kind, JSON.parse(out.item), row, late);
     if (out.kind === "mention") {
       const { item, version } = JSON.parse(out.item) as { item: Mentioned; version: string };
       if (!stillDue(item) || late(Date.now())) return drop();
@@ -619,7 +636,7 @@ export class Watch implements Wakes {
         return "send" as const;
       });
     }
-    const notice = await watchListOf(this.#b.env, tenant, dest);
+    const notice = await watchListOf(this.#b.env, tenant, dest, await this.setters.listed());
     if ("hold" in notice) return { hold: null };
     if (!("say" in notice)) return drop();
     const words = notice.say;

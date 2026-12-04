@@ -35,6 +35,7 @@ export async function standins() {
     unstood: [],
     /** People of the organisation, by open_id, with their GitHub account number. */
     people: new Map(),
+    sourceMessages: new Map(),
     /** Repositories, by owner/name (lowercase). */
     repos: new Map(),
     issues: [],
@@ -116,7 +117,8 @@ export async function standins() {
     if (!host && url.pathname === "/fixture/responses" && bearer === "fixture-model") {
       const { input } = JSON.parse(raw_);
       const done = input.some(item => item.type === "function_call_output");
-      return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "reply_" + randomBytes(8).toString("hex"), name: "send_message", arguments: JSON.stringify({ text: "Received in this discussion." }) }], usage: { input_tokens: 1, output_tokens: 1 } });
+      const tool = state.fixtureTool?.(input) ?? { name: "send_message", args: { text: "Received in this discussion." } };
+      return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "fixture_" + randomBytes(8).toString("hex"), name: tool.name, arguments: JSON.stringify(tool.args) }], usage: { input_tokens: 1, output_tokens: 1 } });
     }
     if (host === "open.feishu.cn") {
       const path = url.pathname.replace(/^\/open-apis/, "");
@@ -127,6 +129,9 @@ export async function standins() {
       if ((m = /^\/im\/v1\/chats\/([^/]+)\/members$/.exec(path))) return json(res, { code: 0, data: { items: [...state.people.keys()].map((id) => ({ member_id: id, member_id_type: "open_id", tenant_key: ORG })), has_more: false } });
       if ((m = /^\/im\/v1\/chats\/([^/]+)$/.exec(path))) return json(res, { code: 0, data: { external: false, tenant_key: ORG, chat_mode: "group", chat_status: "normal" } });
       if (/\/reactions(\/|$)/.test(path)) return json(res, { code: 0, data: { reaction_id: `r_${randomBytes(4).toString("hex")}` } });
+      if (req.method === "GET" && (m = /^\/im\/v1\/messages\/([^/]+)$/.exec(path)) && state.sourceMessages.has(m[1])) {
+        return json(res, { code: 0, data: { items: [state.sourceMessages.get(m[1])] } });
+      }
       if (req.method === "POST" && path === "/im/v1/messages") {
         state.sent.push({ to: given.receive_id, type: given.msg_type, content: JSON.parse(given.content ?? "{}"), text: words(given.msg_type, JSON.parse(given.content ?? "{}")) });
         return json(res, { code: 0, data: { message_id: `om_sent_${state.sent.length}` } });
@@ -216,7 +221,7 @@ export async function standins() {
     if (world?.app && !(own[2] === "/issues" && credential.kind === "user" && reads(world, credential))) {
       if (credential.kind === "unknown") return json(res, { message: "Bad credentials" }, 401);
       if (!reads(world, credential)) return json(res, { message: "Not Found" }, 404);
-      if (!own[2]) return json(res, { id: world.id, private: world.private, full_name: world.full_name, permissions: { pull: true, push: false, admin: false } });
+      if (!own[2]) return json(res, { id: world.id, private: world.private, full_name: world.full_name, owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z", permissions: { pull: true, push: false, admin: false } });
       if (/^\/(issues|pulls)(\/\d+(\/comments)?)?$/.test(own[2])) return json(res, own[2].match(/\d+$/) ? { message: "Not Found" } : [], own[2].match(/\d+$/) ? 404 : 200);
       return json(res, { message: "Not Found" }, 404);
     }
@@ -231,8 +236,8 @@ export async function standins() {
     const byName = host === "api.github.com" && credential.kind === "none" ? /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname) : null;
     if (byId || byName) {
       const repo = byName ? state.repos.get(byName[1].toLowerCase()) : [...state.repos.values()].find((each) => each.id === Number(byId[1]));
-      if (!repo?.watched) return json(res, { message: "Not Found" }, 404);
-      if (!byId?.[2]) return json(res, { id: repo.id, full_name: repo.full_name, private: false, owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z" });
+      if (!repo?.watched || !reads(repo, credential)) return json(res, { message: "Not Found" }, 404);
+      if (!byId?.[2]) return json(res, { id: repo.id, full_name: repo.full_name, private: repo.private, owner: { id: 9001 }, created_at: "2020-01-01T00:00:00Z" });
       const item = state.opened.get(`${repo.id}#${byId[3]}`);
       return item ? json(res, item) : json(res, { message: "Not Found" }, 404);
     }

@@ -552,6 +552,9 @@ export const MIGRATIONS: string[] = [
   // reminder as a whole: never sent. One whose sending was begun keeps that it may have arrived (unverified); its words
   // are not kept. (Every attempt is also held to the same rule as it is made: see Requests.over.)
   `UPDATE outbox SET status = CASE WHEN started = 1 AND uncertain = 1 THEN 'unverified' ELSE 'void' END, text = '', review = NULL, error = NULL WHERE status IN ('pending', 'draft') AND guard LIKE '%"delegation|%' AND guard NOT LIKE '%"basis|%';`,
+  // Private watches own a copy of the request basis for as long as this subscription is live.
+  `CREATE TABLE IF NOT EXISTS setter_watches (version TEXT PRIMARY KEY, setter TEXT NOT NULL, repo_id INTEGER NOT NULL, spec TEXT NOT NULL, basis TEXT NOT NULL, created_at INTEGER NOT NULL, active_at INTEGER, ended INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL);
+   CREATE UNIQUE INDEX IF NOT EXISTS setter_watches_live ON setter_watches(setter,repo_id) WHERE ended = 0;`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

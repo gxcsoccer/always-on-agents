@@ -54,6 +54,8 @@ RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
 
 同一镜像的独立新实例还能运行 `RYSTIC_PORT=18880 pnpm e2e rystic-mentions`。它创建 issue、PR、普通评论和行内评论，重投每条签名事件，并分别读回原处的答复及群里的链接。CI 在这个场景使用固定模型答复。Rystic 0.0.32 的协作者权限接口返回 501，测试适配器为已知维护者提供权限响应。写权限被拒以及群可见性变更由 Workers 测试另行验证。单独运行 `pnpm e2e github-mention-ci` 使用真实模型和本地替身验证 CI 诊断。
 
+`RYSTIC_PORT=8080 E2E_SCRIPTED_MODEL=1 pnpm e2e rystic-setter-watch` 验证未绑定私库的个人关注。通过模拟飞书和 GitHub OAuth 为设置人授权，群收到披露提示后再在 Rystic 创建 PR。重复提交同一份签名事件，核对只发一条带标题和链接的摘要。适配器按设置人凭据限制 PR 的读取；撤权、退群、工作时间延迟及仓库 ID 被替换的验收由 Workers 测试覆盖。
+
 通过需要同时满足三项条件。Agent 从 Actions 读到失败 job 的步骤，以授权用户身份在失败 PR 发出恰好一条含正确检查名和步骤名的评论，成功 PR 的评论保持原样。脚本等待本轮对话、委派和发送结束，直接从模拟 GitHub 读回结果；缺少证据会以非零状态退出。此场景使用真实模型、无沙箱的聊天 Worker 和本地模拟 GitHub。PR 上的 `Rystic GitHub webhook` 检查另行验证签名、路由和重复投递，全程无需模型密钥。
 
 ### 群里交给沙箱、借用本人授权（#188）

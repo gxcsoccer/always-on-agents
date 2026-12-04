@@ -213,7 +213,8 @@ function requestGuardKeys(store: BrainStore): string[] {
  */
 export function requestsInUse(store: BrainStore): string[] {
   const keys = [...store.rows<{ key: string }>("SELECT m.key FROM meta m JOIN tasks t ON m.key = 'task_requests:' || t.id WHERE m.key LIKE 'task_requests:%'").map((row) => row.key), ...requestGuardKeys(store)];
-  return [...new Set(keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]))];
+  const watches = store.rows<{ basis: string }>("SELECT basis FROM setter_watches WHERE ended = 0").map((row) => row.basis);
+  return [...new Set([...keys.flatMap((key) => JSON.parse(store.meta(key) ?? "[]") as string[]), ...watches])];
 }
 
 /**
