@@ -6,6 +6,7 @@
  * Each task gets its own instance, told which task it serves through props. Nothing the guest says
  * about itself is used to decide whose task a request belongs to.
  */
+import { isCommitId, isGitObjectId, isZeroObjectId } from "../../git-object-id";
 import { githubFetch } from "../../connectors/github-call";
 import { classify, classifyGraphql } from "../../connectors/github-policy";
 import { OPEN_TO_ANYONE, withoutIssueFields } from "../../connectors/github-public";
@@ -24,7 +25,6 @@ const MAX_MODEL_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_PUSH_BYTES = 64 * 1024 * 1024;
 /** How large a request to open or change a pull request may be. */
 const MAX_PULL_REQUEST_BYTES = 64 * 1024;
-const ZERO = /^0+$/;
 /** Fields whose value the provider would fetch. */
 const REMOTE_KEYS = new Set(["image_url", "file_url", "server_url", "url", "file_id", "connector_id", "container"]);
 /** Input items a coding agent produces by itself: its messages, its reasoning, calls to its own tools. */
@@ -190,7 +190,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!refs) return this.#refuse(request, url, "could not read what this push would change");
     // Only to the work's own branch there (one, for the whole line of work), and it is not deleted.
     const branch = `refs/heads/${publishing.branch}`;
-    if (refs.length !== 1 || refs[0].ref !== branch || /^0+$/.test(refs[0].new)) return this.#refuse(request, url, `this task pushes only to its own branch, ${publishing.branch}, and does not delete it (not ${refs.map((each) => each.ref).join(", ") || "nothing"})`);
+    if (refs.length !== 1 || refs[0].ref !== branch || !isCommitId(refs[0].new, refs[0].old.length)) return this.#refuse(request, url, `this task pushes only to its own branch, ${publishing.branch}, and does not delete it (not ${refs.map((each) => each.ref).join(", ") || "nothing"})`);
     // Reading the body took time; the task may have ended since the check at the door.
     if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
     // Whatever is sent from here on goes out under a credential asked for at that moment: reading
@@ -683,6 +683,7 @@ export function classifyGit(url: URL, method: string): { repo: string; endpoint:
 export function parseReceivePack(body: Uint8Array): RefUpdate[] | undefined {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const updates: RefUpdate[] = [];
+  let width: number | undefined;
   let offset = 0;
   for (;;) {
     if (offset + 4 > body.length) return undefined;
@@ -697,13 +698,24 @@ export function parseReceivePack(body: Uint8Array): RefUpdate[] | undefined {
       return undefined;
     }
     offset += length;
-    const command = line.split("\0")[0].replace(/\n$/, "");
+    const [commandLine, advertised, extra] = line.split("\0");
+    if (extra !== undefined || (advertised !== undefined && updates.length)) return undefined;
+    const command = commandLine.replace(/\n$/, "");
     // A push from a shallow clone (ours are) lists its shallow boundary first. Those lines say which
     // history the sender lacks; they do not move any ref.
-    if (updates.length === 0 && /^shallow [0-9a-f]{40,64}$/.test(command)) continue;
+    if (command.startsWith("shallow ")) {
+      const id = command.slice("shallow ".length);
+      if (advertised !== undefined || updates.length || !isCommitId(id, width)) return undefined;
+      width = id.length;
+      continue;
+    }
     // Signed pushes wrap the commands in a certificate; they are not supported here.
-    const match = command.match(/^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) (refs\/[\x21-\x7e]+)$/);
-    if (!match) return undefined;
+    const match = command.match(/^(\S+) (\S+) (refs\/[\x21-\x7e]+)$/);
+    if (!match || !isGitObjectId(match[1], width) || !isGitObjectId(match[2], match[1].length)) return undefined;
+    width = match[1].length;
+    const capabilities = advertised?.trim().split(/ +/) ?? [];
+    const format = width === 64 ? "object-format=sha256" : "object-format=sha1";
+    if (capabilities.some(c => c.startsWith("object-format=") && c !== format)) return undefined;
     updates.push({ old: match[1], new: match[2], ref: match[3] });
   }
 }
@@ -714,8 +726,8 @@ export function describePush(repo: string, refs: RefUpdate[]): string {
   const short = (sha: string) => sha;
   const parts = refs.map((r) => {
     const name = r.ref.replace(/^refs\/heads\//, "branch ").replace(/^refs\/tags\//, "tag ");
-    if (ZERO.test(r.new)) return `delete ${name}`;
-    if (ZERO.test(r.old)) return `create ${name} at ${short(r.new)}`;
+    if (isZeroObjectId(r.new)) return `delete ${name}`;
+    if (isZeroObjectId(r.old)) return `create ${name} at ${short(r.new)}`;
     return `move ${name} from ${short(r.old)} to ${short(r.new)}`;
   });
   return `push to ${repo}: ${parts.join("; ")}`;

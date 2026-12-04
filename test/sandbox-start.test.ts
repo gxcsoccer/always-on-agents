@@ -1232,6 +1232,7 @@ describe("a sandbox task that publishes (docs/design/draft-prs.zh-CN.md)", () =>
     const branch = "bot-work/fixture-fix-the-flaky-clock-test";
     const first = await made.task.pushing("acme/core", "b".repeat(40));
     await made.task.pushed("acme/core", first, "ok");
+    await expect(made.task.pushing("acme/core", "b".repeat(64))).rejects.toThrow("object format");
     expect(made.records.get("state").published).toEqual({ "acme/core": { branch, sha: "b".repeat(40), sure: true } });
     // Sent, and never heard back from: on record as not known, the branch still where GitHub last said it was.
     const lost = await made.task.pushing("acme/core", "c".repeat(40));
@@ -1778,9 +1779,9 @@ describe("a sandbox task that was given messages of the conversation", () => {
 });
 
 describe("proof of the sandbox review", () => {
-  it.each(["checked", "head changed", "head unreadable", "no inspection", "truncated", "restricted read"])("certifies the actual checkout after the reviewer exits (%s)", async (mode) => {
+  it.each(["checked", "checked SHA-256", "head changed", "head unreadable", "no inspection", "truncated", "restricted read"])("certifies the actual checkout after the reviewer exits (%s)", async (mode) => {
     const { task, container, records } = fixture();
-    const revision = (char: string) => ({ repo: "acme/app", id: 11, sha: char.repeat(40) });
+    const revision = (char: string) => ({ repo: "acme/app", id: 11, sha: char.repeat(mode === "checked SHA-256" ? 64 : 40) });
     const review = { tenant: "acme", installation: "8", repo: "acme/app", repoId: 11, pullId: 101, number: 7, base: revision("a"), head: revision("b") };
     const text = mode === "truncated" ? "x".repeat(9000) : JSON.stringify({ commit: review.head.sha, summary: "looked", comments: [] });
     const events = [
@@ -1802,7 +1803,7 @@ describe("proof of the sandbox review", () => {
     records.set("state", state);
     await task.alarm();
     expect(commands.filter((argv) => argv.includes("HEAD^{commit}"))).toHaveLength(1);
-    expect(await task.checkedReview()).toEqual(mode === "checked" || mode === "restricted read" ? expected : null);
+    expect(await task.checkedReview()).toEqual(mode === "checked" || mode === "checked SHA-256" || mode === "restricted read" ? expected : null);
     expect(await task.snapshot()).toBeNull();
   });
 });

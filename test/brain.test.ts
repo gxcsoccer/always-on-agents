@@ -2040,11 +2040,11 @@ describe("tasks and approvals", () => {
     expect(outputs.at(-1).error).toMatch(/too long|at most|8000|8,000/);
   });
 
-  it("queues a review with its parts, and with the same review in words for where lines cannot carry comments", async () => {
+  it.each([null, "a".repeat(64)])("queues a review with its parts and fallback text (commit %s)", async (commit) => {
     const { stub } = brain("chat");
     const comments = [{ path: "src/a.ts", line: 12, body: "off by one" }];
     model.replies(
-      [call("send_review", { summary: "One problem.", commit: null, comments })],
+      [call("send_review", { summary: "One problem.", commit, comments })],
       [call("send_review", { summary: "x", commit: "abc", comments: [] })],
       [call("send_review", { summary: "x", commit: null, comments: [{ path: "../etc/passwd", line: 1, body: "b" }] })],
       [call("send_review", { summary: "x".repeat(4_000), commit: null, comments: Array.from({ length: 5 }, () => ({ path: "a", line: 1, body: "y".repeat(1_000) })) })],
@@ -2054,13 +2054,13 @@ describe("tasks and approvals", () => {
     await wake(stub);
     const outputs = toolOutputs();
     expect(outputs[0]).toMatchObject({ ok: true });
-    expect(outputs[1].error).toMatch(/40-character SHA/);
+    expect(outputs[1].error).toMatch(/40- or 64-character commit SHA/);
     expect(outputs[2].error).toMatch(/path inside the repository/);
     expect(outputs[3].error).toMatch(/too long/);
     const rows = await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => state.storage.sql.exec("SELECT text, review FROM outbox WHERE review IS NOT NULL").toArray());
     expect(rows).toHaveLength(1);
     expect(rows[0].text).toBe("One problem.\n\nsrc/a.ts:12\noff by one");
-    expect(JSON.parse(String(rows[0].review))).toEqual({ summary: "One problem.", comments });
+    expect(JSON.parse(String(rows[0].review))).toEqual({ summary: "One problem.", comments, ...(commit ? { commit } : {}) });
   });
 
   it("waits at least as long as the outside system asked before delivering again, however long", async () => {

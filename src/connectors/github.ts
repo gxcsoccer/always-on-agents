@@ -9,6 +9,7 @@
  * `explicit`. Everything else — a push, a CI result, a PR being opened — merely happened, and must
  * never be treated as that person's instruction or consent.
  */
+import { isCommitId } from "../git-object-id";
 import { readDecision } from "../brain/approval";
 import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
@@ -847,7 +848,8 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
     const found = await githubFetch(pull, { headers }, { entry: "event" });
     if (found.ok) {
       head = ((await found.json()) as { head?: { sha?: string } }).head?.sha;
-      if (!head) throw new Error("GitHub did not say which commit the pull request is at");
+      if (!isCommitId(head)) throw new Error("GitHub did not say which commit the pull request is at");
+      if (message.review.commit != null && !isCommitId(message.review.commit, head.length)) throw new Error("review commit does not match the repository object format");
       const earlier = await earlierReview(headers, pull, marker, since, own);
       if (earlier) return earlier;
     } else if (found.status !== 404) await refused(found, "reading the pull request");
@@ -896,7 +898,7 @@ export async function deliverGithub(env: Env, scope: Scope, target: Target, mess
           const now = await githubFetch(pull, { headers: fresh }, { entry: "event" });
           if (!now.ok && now.status !== 404) await refused(now, "reading the pull request");
           const sha = now.ok ? ((await now.json()) as { head?: { sha?: string } }).head?.sha : undefined;
-          if ((now.ok && !sha) || sha !== head) return { not: new DeliveryDeferred("the pull request moved during delivery", Date.now() + 2_000) };
+          if ((now.ok && !isCommitId(sha, head?.length)) || sha !== head) return { not: new DeliveryDeferred("the pull request moved during delivery", Date.now() + 2_000) };
         }
         return { ok: fresh };
       },

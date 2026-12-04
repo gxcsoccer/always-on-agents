@@ -109,6 +109,13 @@ describe("the one confirmation, for every way a step is looked at again", () => 
   const facts = (more: Partial<Pull> = {}) => factsOf(describedAs({ number: 41, title: "Fix login", body: bodyWith("Fixes it.", MARK), state: "open", merged: false, draft: true, user: ME, head: { ref: BRANCH, sha: A, repo: REPO }, base: "main", ...more }))!;
   const planned = stateOf(facts());
 
+  it("matches a draft receipt only to its full commit in one object format", () => {
+    const sha = "a".repeat(64);
+    const pull = facts({ head: { ref: BRANCH, sha, repo: REPO } });
+    expect(owned(pull, ours({ heads: [sha] }))).toBeUndefined();
+    expect(owned(pull, ours({ heads: [sha.slice(0, 40)] }))).toBe("moved");
+    expect(owned(pull, ours({ heads: [A, sha] }))).toBe("moved");
+  });
   it("is confirmed only where the whole of what was planned is so: title, text, draft, open or closed, base; at a head the work pushed", () => {
     expect(judge(facts(), ours(), planned, undefined, false)).toBe("confirmed");
     for (const more of [{ title: "Other" }, { body: bodyWith("Other.", MARK) }, { draft: false }, { state: "closed" as const }, { base: "release" }]) expect(judge(facts(more), ours(), planned, undefined, false)).toBe("differs");

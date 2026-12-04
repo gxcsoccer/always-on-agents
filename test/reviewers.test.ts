@@ -31,11 +31,13 @@ describe("who owns a file by CODEOWNERS, as GitHub reads it", () => {
 });
 
 describe("the facts a choice of reviewers is made from", () => {
+  const baseSha = "b".repeat(40);
+  const ownersPath = "/repos/acme/core/contents/.github/CODEOWNERS?ref=" + baseSha;
   const answers = (more: Record<string, unknown> = {}) => {
     const base: Record<string, unknown> = {
-      "/repos/acme/core/pulls/5": { number: 5, html_url: "https://github.com/acme/core/pull/5", node_id: "PR_5", state: "open", draft: true, user: { login: "Author", id: 1 }, base: { ref: "main", sha: "basesha" } },
+      "/repos/acme/core/pulls/5": { number: 5, html_url: "https://github.com/acme/core/pull/5", node_id: "PR_5", state: "open", draft: true, user: { login: "Author", id: 1 }, base: { ref: "main", sha: baseSha } },
       "/repos/acme/core/pulls/5/files?per_page=100": [{ filename: "src/a.ts", changes: 50 }, { filename: "docs/b.md", changes: 3 }],
-      "/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha": { content: btoa("*.ts @bob\n/docs/ @carol @author\n"), encoding: "base64" },
+      [ownersPath]: { content: btoa("*.ts @bob\n/docs/ @carol @author\n"), encoding: "base64" },
       "/repos/acme/core/pulls/5/requested_reviewers": { users: [{ login: "dave" }], teams: [] },
       "/repos/acme/core/pulls/5/reviews?per_page=100&page=1": [{ user: { login: "erin" }, state: "COMMENTED" }],
       ...more,
@@ -64,14 +66,14 @@ describe("the facts a choice of reviewers is made from", () => {
     expect(facts.recent).toEqual([{ login: "frank", commits: 2 }]);
     // The author is never asked about; whoever cannot be asked is said so.
     expect(facts.requestable).toEqual({ bob: true, carol: false, frank: true });
-    expect(asked).toContain("/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha");
+    expect(asked).toContain(ownersPath);
     expect(asked.some((each) => each.includes("/assignees/author"))).toBe(false);
   });
 
   it("asks of at most fifteen people, the rest said not asked", async () => {
     const asked: string[] = [];
     const files = Array.from({ length: 20 }, (_, i) => ({ filename: `src/f${i}.ts`, changes: 20 - i }));
-    serve(answers({ "/repos/acme/core/pulls/5/files?per_page=100": files, "/repos/acme/core/contents/.github/CODEOWNERS?ref=basesha": { content: btoa(files.map((each, i) => `${each.filename} @u${i}`).join("\n")) } }), asked);
+    serve(answers({ "/repos/acme/core/pulls/5/files?per_page=100": files, [ownersPath]: { content: btoa(files.map((each, i) => `${each.filename} @u${i}`).join("\n")) } }), asked);
     const { getWith } = await import("../src/connectors/github-reviewers");
     const facts = (await reviewerFacts(getWith("t"), "acme/core", 5)) as any;
     const values = Object.values(facts.requestable);

@@ -1,3 +1,4 @@
+import { isCommitId } from "../../git-object-id";
 import { ciRepairRollout } from "../../connectors/github-ci-config";
 /**
  * The sandbox worker: one Durable Object per task, owning a container that runs a coding agent (pi)
@@ -13,7 +14,7 @@ import { ciRepairRollout } from "../../connectors/github-ci-config";
  * What it does not guarantee: that the worker's own summary is true. Its reports are the guest's
  * word and are passed on as such.
  */
-import { reviewSha, type ReviewTarget } from "../../connectors/github-pr-review";
+import type { ReviewTarget } from "../../connectors/github-pr-review";
 import {
   DirectoryBackup,
   type DirectoryBackupGatewayBinding,
@@ -751,7 +752,7 @@ export class TaskSandbox extends DurableObject<Env> {
         }
       } else if (input.review) {
         const t = input.review;
-        if (input.seed || input.material || input.repositories?.length || repositoryNamed(input.repository) !== t.repo || !reviewSha(t.base.sha) || !reviewSha(t.head.sha) || !Number.isSafeInteger(t.number) || t.number < 1) throw new Error("invalid review checkout");
+        if (input.seed || input.material || input.repositories?.length || repositoryNamed(input.repository) !== t.repo || !isCommitId(t.base.sha) || !isCommitId(t.head.sha, t.base.sha.length) || !Number.isSafeInteger(t.number) || t.number < 1) throw new Error("invalid review checkout");
         const prepare = await this.#run(["sh", "/opt/agent/prepare-review.sh", input.repository!, t.base.sha, t.head.sha, String(t.number)], WORKSPACE_DIRECTORY, TRUST_ENV);
         if (prepare.exitCode !== 0) throw new Error("could not check out the requested PR head and base");
       } else if (input.repository) {
@@ -767,7 +768,7 @@ export class TaskSandbox extends DurableObject<Env> {
         if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.slice(-1_000)}`);
         if (input.ci) {
           const actual=await this.#run(["/usr/bin/git","rev-parse","--verify","HEAD^{commit}"],REPOSITORY_DIRECTORY,TRUST_ENV);
-          if(actual.exitCode!==0 || actual.stdout.trim()!==input.ci.head)throw new Error("The CI PR head changed before checkout.");
+          if(actual.exitCode!==0 || !isCommitId(input.ci.head) || actual.stdout.trim()!==input.ci.head)throw new Error("The CI PR head changed before checkout.");
         }
         // The others, each beside it (read with its own credential, through the same way out).
         for (const other of state.others ?? []) {
@@ -1332,6 +1333,8 @@ export class TaskSandbox extends DurableObject<Env> {
     const id = crypto.randomUUID();
     if (!state || !branch) return id;
     const was = state.published?.[repo];
+    const known = [...(was?.sha ? [was.sha] : []), ...(was?.unsettled ?? []), ...Object.values(was?.tries ?? {})];
+    if (!isCommitId(sha) || known.some(id => !isCommitId(id, sha.length))) throw new Error("push commit does not match the repository object format");
     state.published = { ...state.published, [repo]: { ...(was ?? { branch }), branch, tries: { ...was?.tries, [id]: sha } } };
     this.#save(state);
     return id;
@@ -1445,7 +1448,7 @@ export class TaskSandbox extends DurableObject<Env> {
       if (!live) return "no";
       const current = await this.#branchAt(repo, branch, { token: live, account: lend.account });
       if (current === undefined) return "later";
-      if (current !== head || (expectedSetup && expectedSetup.version !== await registry(this.env).githubSetupVersion(lend.tenant, lent.installation))) return "no";
+      if (!isCommitId(current, head.length) || current !== head || (expectedSetup && expectedSetup.version !== await registry(this.env).githubSetupVersion(lend.tenant, lent.installation))) return "no";
       if (!await this.#lentFor(repo, true)) return "no";
       const latest = this.#state();
       return this.#writeActive(latest) && latest.branches?.[repo] === branch ? "yes" : "no";
@@ -1506,7 +1509,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const was = state?.published?.[repo];
     if (!state || !was) return "moved";
     const known = [was.sha, ...(was.unsettled ?? []), ...Object.values(was.tries ?? {})].filter((each): each is string => typeof each === "string");
-    if (!known.includes(now)) return "moved";
+    if (!known.includes(now) || known.some(id => !isCommitId(id, now.length))) return "moved";
     if (was.sha !== now || !was.sure) {
       const unsettled = (was.unsettled ?? []).filter((each) => each !== now);
       state.published = { ...state.published, [repo]: { ...was, sha: now, sure: true, ...(unsettled.length > 0 ? { unsettled } : { unsettled: undefined }) } };
@@ -1765,8 +1768,8 @@ export class TaskSandbox extends DurableObject<Env> {
         refs.length !== 1 ||
         ref.ref !== "refs/heads/" + ci.ref ||
         ref.old !== ci.head ||
-        !/^[0-9a-f]{40}$/.test(ref.new) ||
-        /^0+$/.test(ref.new)
+        !isCommitId(ref.old) ||
+        !isCommitId(ref.new, ref.old.length)
       )
         return { state: "deny", reason: "This is not the proposed CI patch." };
       const key = "ci_patch:" + requestId;

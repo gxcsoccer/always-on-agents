@@ -49,6 +49,27 @@ describe("reading a push", () => {
     ]);
   });
 
+  it("reads SHA-256 create and delete packets using full-width zero IDs", () => {
+    const zero = "0".repeat(64), head = "a".repeat(64);
+    const refs = parseReceivePack(pushBody(`${zero} ${head} refs/heads/new`, `${head} ${zero} refs/heads/old`))!;
+    expect(refs).toEqual([{ old: zero, new: head, ref: "refs/heads/new" }, { old: head, new: zero, ref: "refs/heads/old" }]);
+    expect(describePush("acme/demo", refs)).toContain("create branch new");
+    expect(describePush("acme/demo", refs)).toContain("delete branch old");
+  });
+
+  it("checks both ends, every command, shallow boundary and advertised object format", () => {
+    const head = "a".repeat(64), next = "b".repeat(64);
+    for (const [from, to] of [[head, A], [A, head], [head, next.toUpperCase()], [head, next.slice(1)]]) {
+      expect(parseReceivePack(pushBody(`${from} ${to} refs/heads/main`))).toBeUndefined();
+    }
+    expect(parseReceivePack(pushBody(`${head} ${next} refs/heads/new`, `${A} ${B} refs/heads/old`))).toBeUndefined();
+    const wire = (boundary: string, format: string) => new TextEncoder().encode(pkt(`shallow ${boundary}\n`) +
+      pkt(`${head} ${next} refs/heads/main\0report-status object-format=${format}\n`) + "0000");
+    expect(parseReceivePack(wire(head, "sha256"))).toEqual([{ old: head, new: next, ref: "refs/heads/main" }]);
+    for (const boundary of [A, "0".repeat(64), head.slice(1)]) expect(parseReceivePack(wire(boundary, "sha256"))).toBeUndefined();
+    expect(parseReceivePack(wire(head, "sha1"))).toBeUndefined();
+  });
+
   it("reads a push from a shallow clone, which lists its shallow boundary first", () => {
     // Captured from `git push` in a --depth 1 clone (git 2.54).
     const body = new TextEncoder().encode(pkt(`shallow ${A}\n`) + pkt(`${A} ${B} refs/heads/main\0 report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.54.0\n`) + "0000PACK....");

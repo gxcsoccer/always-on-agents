@@ -1,4 +1,5 @@
 /** A review requested from Feishu names its PR and both sides before any worker sees them. */
+import { isCommitId } from "../git-object-id";
 import { commentableLines, inert, literal } from "./github";
 
 export type ReviewTarget = { tenant: string; installation: string; repo: string; repoId: number; pullId: number; number: number; base: Revision; head: Revision };
@@ -8,19 +9,18 @@ export type Findings = { commit: string; summary: string; comments: Finding[] };
 export type ReviewFile = { filename?: string; previous_filename?: string; status?: string; patch?: string };
 export type ReviewPost = { body: string; commit_id: string; event: "COMMENT"; comments: Finding[] };
 export type ReviewReceipt = { review: number; inline: number[] };
-export const reviewSha = (s: unknown): s is string => typeof s === "string" && /^[a-f0-9]{40}$/.test(s);
 export const reviewNumber = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
 function revision(value: any): Revision | undefined {
   const repo = value?.repo;
-  if (!reviewSha(value?.sha) || !reviewNumber(repo?.id) || typeof repo.full_name !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo.full_name) || repo.full_name.split("/").some((s: string) => s === "." || s === "..")) return;
+  if (!isCommitId(value?.sha) || !reviewNumber(repo?.id) || typeof repo.full_name !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo.full_name) || repo.full_name.split("/").some((s: string) => s === "." || s === "..")) return;
   return { repo: repo.full_name.toLowerCase(), id: repo.id, sha: value.sha };
 }
 
 export function targetOf(tenant: string, installation: string, repo: string, id: number, number: number, body: any): ReviewTarget | undefined {
   const base = revision(body?.base);
   const head = revision(body?.head);
-  if (!reviewNumber(id) || !reviewNumber(number) || !reviewNumber(body?.id) || body.number !== number || body.state !== "open" || base?.id !== id || base.repo !== repo.toLowerCase() || !head) return;
+  if (!reviewNumber(id) || !reviewNumber(number) || !reviewNumber(body?.id) || body.number !== number || body.state !== "open" || base?.id !== id || base.repo !== repo.toLowerCase() || !head || head.sha.length !== base.sha.length) return;
   return { tenant, installation, repo: base.repo, repoId: id, pullId: body.id, number, base, head };
 }
 
@@ -33,7 +33,7 @@ export function sameTarget(a: ReviewTarget, b: ReviewTarget | undefined): boolea
 export function findingsOf(text: string, head: string): Findings | undefined {
   let body;
   try { body = JSON.parse(text); } catch { return; }
-  if (body?.commit !== head || (body.complete !== undefined && body.complete !== true) || !reviewSha(head) || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return;
+  if (body?.commit !== head || (body.complete !== undefined && body.complete !== true) || !isCommitId(head) || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return;
   const comments: Finding[] = [];
   for (const item of body.comments) {
     if (typeof item?.path !== "string" || !item.path || item.path.length > 300 || /[\\\x00-\x1f]/.test(item.path) || item.path.split("/").some((p: string) => !p || p === ".." || p === ".") || !reviewNumber(item.line) || (item.side !== "LEFT" && item.side !== "RIGHT") || typeof item.body !== "string" || !item.body.trim() || item.body.length > 2_000) return;

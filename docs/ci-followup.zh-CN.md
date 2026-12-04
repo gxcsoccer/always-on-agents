@@ -2,6 +2,8 @@
 
 [English](ci-followup.md)
 
+CI 跟进在诊断、审批和推送时都核对完整提交号，支持 40 位 SHA-1 和 64 位 SHA-256。同一次分支更新的前后两个提交号必须使用相同格式。
+
 部署时用 `GITHUB_CI_FOLLOWUP` 选择接入签名 CI 事件的仓库，默认为空列表。每项填写已登记的租户、完整仓库名、GitHub 数字仓库 ID 和本次启用的 epoch。
 
 ```json

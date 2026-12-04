@@ -16,6 +16,7 @@
  * Outbound: replies as the bot, using the app's tenant_access_token. An approval question goes out
  * as a card, and is replaced by a closed card once it is decided or withdrawn.
  */
+import { isZeroObjectId } from "../git-object-id";
 import { contentDigest } from "./feishu-content";
 import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
@@ -1331,11 +1332,10 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
   });
   // First what would happen, in a sentence. Then the exact thing, in full, for anyone who wants
   // to check it: that is what the approval is for.
-  const zero = /^0+$/;
   const moves = (ask.refs ?? []).map((r) => {
     const name = r.ref.replace(/^refs\/heads\//, "分支 ").replace(/^refs\/tags\//, "标签 ");
-    if (zero.test(r.new)) return `删除${name}`;
-    if (zero.test(r.old)) return `新建${name}（${r.new.slice(0, 7)}）`;
+    if (isZeroObjectId(r.new)) return `删除${name}`;
+    if (isZeroObjectId(r.old)) return `新建${name}（${r.new.slice(0, 7)}）`;
     return `更新${name}（${r.old.slice(0, 7)} → ${r.new.slice(0, 7)}）`;
   });
   const summary = ask.kind === "push" ? `把代码推送到 ${ask.resource || "仓库"}${moves.length ? `：${moves.join("；")}` : ""}` : "在沙箱里执行一条命令";

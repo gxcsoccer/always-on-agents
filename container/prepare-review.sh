@@ -5,7 +5,14 @@ repository=$1
 base=$2
 head=$3
 pull=$4
-git init -q repo
+# The caller validates both frozen ids. Fetching into an empty SHA-1 worktree fails for a SHA-256 remote.
+case ${#head} in
+  40) format=sha1 ;;
+  64) format=sha256 ;;
+  *) exit 1 ;;
+esac
+test "${#base}" = "${#head}"
+git init -q --object-format="$format" repo
 git -C repo remote add origin "$repository"
 git -C repo fetch --quiet --no-tags origin "$base:refs/review/base" "refs/pull/$pull/head:refs/review/head"
 test "$(git -C repo rev-parse refs/review/base)" = "$base"
