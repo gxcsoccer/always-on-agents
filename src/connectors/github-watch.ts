@@ -11,6 +11,7 @@
  * what is said outright not to be so ends the watching (the chat, or the repository's being seen there) or drops the
  * one thing (it is no longer there).
  */
+import { WATCH_EVENTS as EVENT, guidanceEnabled, missing, readiness, watchRequirements } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { scopeName } from "../events";
@@ -733,20 +734,6 @@ async function numberOf(env: Env, tenant: string, name: string): Promise<{ id: n
   return unknown ? "unknown" : "none";
 }
 
-/** What GitHub's events of each kind are called, and the permission reading them needs. */
-const EVENT: Record<WatchKind, { event: string; permission: string; tick: string }> = {
-  issue: { event: "issues", permission: "issues", tick: "Issues" },
-  pr: { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  // Kinds of update (RFC #231 §5): each by the event that brings it, and the permission reading it needs.
-  "issue.comment": { event: "issue_comment", permission: "issues", tick: "Issue comment" },
-  "issue.state": { event: "issues", permission: "issues", tick: "Issues" },
-  "pr.comment": { event: "issue_comment", permission: "pull_requests", tick: "Issue comment" },
-  "pr.state": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  "pr.line": { event: "pull_request_review_comment", permission: "pull_requests", tick: "Pull request review comment" },
-  "pr.request": { event: "pull_request", permission: "pull_requests", tick: "Pull requests" },
-  "pr.review": { event: "pull_request_review", permission: "pull_requests", tick: "Pull request review" },
-};
-
 const TICKS: Record<string, string> = { issues: "Issues", pull_request: "Pull requests", issue_comment: "Issue comment", pull_request_review: "Pull request review", pull_request_review_comment: "Pull request review comment" };
 const ticks = (events: string[]) => [...new Set(events)].map((each) => TICKS[each] ?? each).join("、");
 
@@ -781,7 +768,21 @@ export async function kindState(env: Env, tenant: string, name: string, kind: Wa
   if (installation.state !== "ok") return { state: "unknown" };
   const event = installation.events.includes(EVENT[kind].event);
   const granted = grants(installation.permissions, kind);
-  const arrives = (event && granted) || (!installationOnly && hookTakes(await hookFor(env, tenant, name), kind));
+  const hook = async () => !installationOnly && hookTakes(await hookFor(env, tenant, name), kind);
+  let arrives = event && granted;
+  if (guidanceEnabled(env)) {
+    const needs = watchRequirements(kind, false, hidden);
+    const useHook = Boolean(missing(needs, installation)) && await hook();
+    const result = await readiness(useHook ? watchRequirements(kind, true, hidden) : needs, installation, app);
+    if (result.state === "unknown") return { state: "unknown" };
+    if (result.state !== "ready") {
+      // The #223 adapter preserves existing persisted event keys. The shared checker distinguishes propagation.
+      return { state: "missing", who: result.state === "operator" ? "operator" : "installation_owner", gap: [EVENT[kind].event] };
+    }
+    arrives = true;
+  } else {
+    arrives ||= await hook();
+  }
   if (arrives && (!hidden || granted)) {
     if (!hidden) return { state: "reaches" };
     // (Of one that is not public: a token for that kind is issued; refused or not answered, though granted, not known.)

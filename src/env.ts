@@ -35,6 +35,8 @@ export interface Env {
   GITHUB_WEBHOOK_SECRET?: string;
   /** Enables App COMMENT reviews requested from Feishu. */
   GITHUB_FEISHU_PR_REVIEWS?: string;
+  /** Enable self-service GitHub App capability guidance only on explicitly enabled deployments. */
+  GITHUB_CAPABILITY_GUIDANCE?: string;
   /** The GitHub App the agent acts as. With these set, tokens are issued per installation and per repository. */
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;

@@ -8,6 +8,8 @@
  * NOT YET VERIFIED AGAINST A REAL GITHUB APP. The JWT construction is tested (the signature
  * verifies against the public key); the token exchange follows GitHub's documented API.
  */
+import { TOKEN_PERMISSIONS, type TokenUse } from "./github-capabilities";
+export type { TokenUse } from "./github-capabilities";
 import { githubFetch } from "./github-call";
 import type { Env } from "../env";
 import { type ChatRepoLink, registry } from "../registry";
@@ -45,7 +47,7 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
       // Or "cover": the same as "public", for a repository of any kind, only ever to prove that the installation covers
       // it (which repository it is, by GitHub's number and name), never to read anything of it with.
       // Or "issues" / "pulls": to read only that kind of thing in it, and nothing else.
-      body: JSON.stringify({ repositories: [repo.split("/")[1]], permissions: PERMISSIONS[to] }),
+      body: JSON.stringify({ repositories: [repo.split("/")[1]], permissions: TOKEN_PERMISSIONS[to] }),
     });
     // 422 means this installation does not cover a repository of that name; another one might.
     if (response.status === 422 || response.status === 404) continue;
@@ -67,24 +69,6 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
   }
   return undefined;
 }
-
-/** What each use of an installation's token is allowed, and no more. */
-export type TokenUse = "write" | "read" | "public" | "cover" | "issues" | "pulls" | "ci" | "actions" | "review" | "followup" | "ci-repair-read" | "ci-push" | "answer";
-const PERMISSIONS: Record<TokenUse, Record<string, string>> = {
-  write: { contents: "write", pull_requests: "write", issues: "write" },
-  read: { contents: "read", pull_requests: "read", issues: "read" },
-  public: { metadata: "read" },
-  cover: { metadata: "read" },
-  issues: { issues: "read" },
-  pulls: { pull_requests: "read" },
-  review: { pull_requests: "write" },
-  answer: { issues: "write", pull_requests: "write" },
-  ci: { pull_requests: "read", checks: "read" },
-  actions: { actions: "read" },
-  "ci-push": {contents:"write"},
-  followup: { pull_requests: "read", checks: "read", statuses: "read", actions: "read" },
-  "ci-repair-read": { contents: "read", pull_requests: "read" },
-};
 
 /**
  * Whether one installation covers a repository now, and the name still means the repository it

@@ -165,6 +165,8 @@ In practice this route is not reliable for card callbacks: Feishu expects a butt
 
 An app is served through one transport only. Switching it re-registers the app with the other value and changes the subscription mode in the developer console.
 
+The optional `GITHUB_CAPABILITY_GUIDANCE=1` deployment setting enables the capability checks for GitHub App setup described in [step 6](design/github-integration.zh-CN.md). The setting defaults to off. Existing watch records retain their identifiers, deadlines and delivery receipts across the switch.
+
 ### Letting a group work on a repository
 
 Tasks started from a chat get no repository credential, because a chat can name any repository. An operator can link one group to one repository:
