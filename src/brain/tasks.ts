@@ -16,14 +16,12 @@ import { freezeReview, ReviewRefusal, type ReviewBinding } from "../connectors/g
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
-import { standingOfMark } from "./revisions";
 import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
 import type { registry } from "../registry";
-import type { RefUpdate } from "../workers/questions";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
 import type { Actor, Handed, Prepared } from "../workers/types";
@@ -1477,11 +1475,6 @@ export class Tasks implements Wakes {
    * The question being answered is recorded before the worker is called. If the call's outcome is
    * lost and this tool call is replayed, it answers that same question again, never a newer one.
    */
-  /** The repository a task works on, as it was written down when the task was (lower-case owner/name); "" where none was. */
-  #repositoryOf(taskId: string): string {
-    return (this.#s.rows<{ repository: string }>("SELECT repository FROM task_on WHERE task_id = ?", taskId)[0]?.repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
-  }
-
   async answer(run: RunRow, sessionKey: string, callId: string, taskId: string, decision: "allow" | "deny", reason: string): Promise<unknown> {
     let task = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ?", taskId)[0];
     if (!task) throw new Error(`no task ${taskId} in this conversation's scope`);
@@ -1692,7 +1685,6 @@ export class Tasks implements Wakes {
         });
       };
       const deciding = judge();
-      const asksAbout = pending as { source?: string; refs?: RefUpdate[]; resource?: string };
       // Whoever approved is known as a person only by an account they connected themselves: asked,
       // before their word decides anything, whether they are that person still, by the same
       // binding. One given up since, or bound anew, is not the one that was known then.

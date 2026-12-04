@@ -33,7 +33,6 @@ import { READ_OUTSIDE, type RunTools, eligibleSource, standingOf, thenable, tool
 import { standingOfMark } from "./revisions";
 import { itemState } from "./reminder-confirm";
 import { type BrainStore, type InboxRow, type Row, type RunRow, discussionOf } from "./store";
-import { workIs } from "./work";
 import { LIST_REPO_WATCHES, READ_HISTORY, READ_SIDE_CHAT, REPLY_SCOPE_SET, TOOLS, type ToolCall, describeTool, executeTool, workTools } from "./tools";
 
 // (How many times a run may ask the model is the tenant's limit: see ../limits.)
