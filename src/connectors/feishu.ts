@@ -660,8 +660,8 @@ export function directFeishu(origin: Record<string, string>, person: string): Ta
   return ok(origin.app_id) && ok(person) ? { connector: "feishu", address: { app_id: origin.app_id, open_id: person } } : undefined;
 }
 
-/** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */
-export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision> {
+/** Fetch the exact message through its original tenant and app, including on token renewal. */
+async function heldMessage(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string) {
   const origin = event.data?.origin as { app_id?: unknown } | undefined;
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(subject)?.[1];
   if (!messageId || typeof origin?.app_id !== "string") return "unknown";
@@ -684,10 +684,40 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
   if (!found) return "unknown";
   if (found.deleted === true) return "gone";
+  return { found, app, messageId };
+}
+
+function messageTimes(found: any) {
   const timestamp = (v: unknown) => (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) ? Number(v) : NaN;
   const updated = timestamp(found.update_time);
   const created = timestamp(found.create_time);
   const validTimes = Number.isSafeInteger(created) && created > 0 && Number.isSafeInteger(updated) && updated >= created;
+  return { updated, created, validTimes };
+}
+
+/** Only called for a confirmed delivery to the reply's exact place. The caller extracts
+ * identifiers from the actual text, including a watch message whose outbox body was scrubbed. */
+export async function deliveredReplyText(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string, visibleText: string | null) {
+  const got = await heldMessage(env, scope, event, subject);
+  if (typeof got === "string") return;
+  const { found } = got;
+  const { updated, created, validTimes } = messageTimes(found);
+  if (!validTimes || found.updated !== false || updated !== created) return;
+  if (scope.kind === "chat" && found.chat_id !== undefined && found.chat_id !== scope.id) return;
+  // An unchanged unrestricted delivery already has its exact visible text in the receipt ledger.
+  if (visibleText !== null) return visibleText;
+  if (scope.kind === "chat" && found.chat_id !== scope.id) return;
+  const content = JSON.parse(found.body?.content ?? "{}");
+  return found.msg_type === "text" && typeof content.text === "string" ? content.text as string
+    : found.msg_type === "post" ? flat(content) : undefined;
+}
+
+/** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */
+export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision> {
+  const got = await heldMessage(env, scope, event, subject);
+  if (typeof got === "string") return got;
+  const { found, app, messageId } = got;
+  const { updated, created, validTimes } = messageTimes(found);
   const original = event.data?.message_id === messageId ? event.data.content_digest : undefined;
   if (typeof original !== "string") {
     // Older inbox rows and unfetched reply anchors have no content baseline. Never adopt today's body as yesterday's.

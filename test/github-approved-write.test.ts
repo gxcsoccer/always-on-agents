@@ -197,11 +197,22 @@ describe("only a frozen close or merge can be sent", () => {
 
 describe("Feishu github_api to personal issue close", () => {
   beforeEach(setupGithubWorld);
-  it.each(["current","writer removed"])("checks the personal grant after the card and before send: %s", async (mode) => {
+  it.each(["current","writer removed","restricted reply"])("checks the personal grant after the card and before send: %s", async (mode) => {
     const person = someone();
     world.repos.get(PUBLIC)!.members.push(person.account);
     const alone = await authorised(person),
       old = globalThis.fetch;
+    let parent: string | undefined;
+    if (mode === "restricted reply") {
+      const words = "Private triage notes. https://github.com/" + PUBLIC + "/issues/41";
+      model.replies([call("send_message", { text: words, notify: null })], [say("")]);
+      await alone.saysViaFeishu("进展如何？");
+      const [answer] = await rowsOf(alone.stub, "SELECT outbox_id, receipt_subject FROM said ORDER BY outbox_id DESC LIMIT 1");
+      await rowsOf(alone.stub, "UPDATE said SET restricted=1 WHERE outbox_id=?", answer.outbox_id);
+      parent = String(answer.receipt_subject).slice("feishu:message:".length);
+      world.received.set(parent, { message_id: parent, msg_type: "text", create_time: "1000", update_time: "1000", updated: false,
+        mentions: [], body: { content: JSON.stringify({ text: words }) } });
+    }
     let closed = false,
       patches = 0,
       asked = 0;
@@ -211,6 +222,13 @@ describe("Feishu github_api to personal issue close", () => {
         body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       if (url.host === "model.test" && body?.text?.format?.name === "requested_github_operation") {
         asked++;
+        if (parent) {
+          const intent = JSON.parse(body.input[0].content);
+          expect(intent.current).toEqual(["请关闭这个 issue"]);
+          expect(intent.pointed).toHaveLength(1);
+          expect(intent.pointed[0]).toContain("https://github.com/" + PUBLIC + "/issues/41");
+          expect(intent.pointed[0]).not.toContain("Private triage notes");
+        }
         return Response.json({
           status: "completed",
           output: [say(JSON.stringify({ requested: true }))],
@@ -251,7 +269,7 @@ describe("Feishu github_api to personal issue close", () => {
       ],
       [say("")],
     );
-    await alone.saysViaFeishu("请关闭 " + PUBLIC + "#41 这个 issue");
+    await alone.saysViaFeishu(parent ? "请关闭这个 issue" : "请关闭 " + PUBLIC + "#41 这个 issue", parent);
     const originals = await rowsOf(
       alone.stub,
       "SELECT idem,receipt,ask,status FROM outbox WHERE idem LIKE 'gh-op:%' AND ask IS NOT NULL",
@@ -277,7 +295,7 @@ describe("Feishu github_api to personal issue close", () => {
     await wake(brain);
     await wake(brain);
     await rest(alone.stub);
-    expect(patches).toBe(mode==="current"?1:0);
+    expect(patches).toBe(mode!=="writer removed"?1:0);
     expect(
       (
         await rowsOf(
@@ -286,10 +304,10 @@ describe("Feishu github_api to personal issue close", () => {
           originals[0].idem,
         )
       )[0].result,
-    ).toContain(mode==="current"?'"state":"done"':'"state":"refused"');
+    ).toContain(mode!=="writer removed"?'"state":"done"':'"state":"refused"');
     await receiveFeishu(env as any, APP, action);
     await wake(brain);
-    expect(patches).toBe(mode==="current"?1:0);
+    expect(patches).toBe(mode!=="writer removed"?1:0);
   });
 });
 
