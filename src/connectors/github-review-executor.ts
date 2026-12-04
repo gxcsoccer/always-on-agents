@@ -140,9 +140,14 @@ export async function removeReviewComment(env: Env, storage: DurableObjectStorag
       await txn.put(key, { ...current, undo: { ...current.undo, [id]: "sending" } });
       return true;
     },
-  }, () => write(path, { method: "DELETE" }));
-  if ("not" in result) return result.not === "claimed" || result.not === "not_yet" ? "pending" : "refused";
-  if (result.sent.status !== 204) return "pending";
+  }, () => write(path, { method: "DELETE" })).catch(() => undefined);
+  if (result && "not" in result) return result.not === "claimed" || result.not === "not_yet" ? "pending" : "refused";
+  if (result?.sent.status !== 204) {
+    const saved = await storage.get<RecordOfReview>(key);
+    if (!saved?.undo?.[id]) return "refused";
+    // Also covers GitHub taking the deletion and the response getting lost.
+    return await owner().catch(() => undefined) === "gone" ? "gone" : "pending";
+  }
   await storage.transaction(async (txn) => {
     const current = await txn.get<RecordOfReview>(key);
     if (current) await txn.put(key, { ...current, undo: { ...current.undo, [id]: "removed" } });

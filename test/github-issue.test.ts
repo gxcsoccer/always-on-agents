@@ -12592,7 +12592,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
     const pull = "/repos/" + repo + "/pulls/7";
-    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false };
+    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
     const writes: { method: string; path: string; body: any; token: string | null }[] = [];
     const reads: { path: string; token: string | null }[] = [];
     const issuance: any[] = [];
@@ -12638,6 +12638,7 @@ describe("a Feishu request to review a frozen PR", () => {
         if (init?.method === "DELETE") {
           writes.push({ method: "DELETE", path, body: null, token });
           comments = comments.filter((c) => c.id !== cid);
+          if (flags.loseDelete) throw new Error("response lost after deletion");
           return new Response(null, { status: 204 });
         }
         if (++inlineReads === 2 && flags.editDuringUndo) found.body += " (edited during undo)";
@@ -12682,6 +12683,18 @@ describe("a Feishu request to review a frozen PR", () => {
     await remove(610, "删除评论 610");
     await remove(610, "删除评论 610");
     expect(s.writes.map((w) => [w.method, w.path])).toEqual([["POST", "/repos/acme/core/pulls/7/reviews"], ["DELETE", "/repos/acme/core/pulls/comments/610"]]);
+  });
+
+  it("reconciles a lost deletion response without deleting twice", async () => {
+    const s = await scenario();
+    await s.finish();
+    s.flags.loseDelete = true;
+    for (let i = 0; i < 2; i++) {
+      model.replies([call("send_review", { work_id: s.task, undo_inline: 610, commit: null, summary: "", comments: [] })], [say("")]);
+      await s.group.saysViaFeishu("删除评论 610");
+      expect(modelCalls.slice(-1).flatMap((r: any) => toolOutputs(r))).toContainEqual({ state: "gone" });
+    }
+    expect(s.writes.map((r) => r.method)).toEqual(["POST", "DELETE"]);
   });
 
   it("rechecks the inline body at the final delete claim", async () => {
@@ -12802,4 +12815,3 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes).toEqual([]);
   });
 });
-
