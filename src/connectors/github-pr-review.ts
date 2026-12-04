@@ -5,10 +5,10 @@ import { commentableLines, inert, literal } from "./github";
 export type ReviewTarget = { state?: "open" | "merged" | "closed"; tenant: string; installation: string; repo: string; repoId: number; pullId: number; number: number; base: Revision; head: Revision };
 type Revision = { repo: string; id: number; sha: string };
 export type Finding = { path: string; line: number; side: "LEFT" | "RIGHT"; body: string };
-export type Findings = { commit: string; summary: string; comments: Finding[] };
+export type Findings = { commit: string; summary: string; comments: Finding[]; partialReason?: string };
 export type ReviewFile = { filename?: string; previous_filename?: string; status?: string; patch?: string };
 export type ReviewPost = { body: string; commit_id: string; event: "COMMENT"; comments: Finding[] };
-export type ReviewReceipt = { review: number; inline: number[] };
+export type ReviewReceipt = { review: number; inline: number[]; partial?: true };
 export const reviewNumber = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
 function revision(value: any): Revision | undefined {
@@ -37,24 +37,34 @@ export function sameTarget(a: ReviewTarget, b: ReviewTarget | undefined): boolea
     a.base.id === b.base.id && a.base.repo === b.base.repo && (a.state === "merged" || a.base.sha === b.base.sha) && a.head.id === b.head.id && a.head.repo === b.head.repo && a.head.sha === b.head.sha;
 }
 
-/** Accept only the dedicated worker's complete structured result. A worker cannot choose the action or destination. */
-export function findingsOf(text: string, head: string): Findings | undefined {
+/** Coverage describes the frozen diff. The task, destination and commit still have to match. */
+export function findingsOf(text: string, head: string): { findings: Findings; error?: never } | { error: "malformed" | "wrong_head"; findings?: never } {
   let body;
-  try { body = JSON.parse(text); } catch { return; }
-  if (body?.commit !== head || (body.complete !== undefined && body.complete !== true) || !isCommitId(head) || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return;
+  try { body = JSON.parse(text); } catch { return { error: "malformed" }; }
+  if (!isCommitId(body?.commit) || (body.complete !== undefined && typeof body.complete !== "boolean") || typeof body.summary !== "string" || !body.summary.trim() || body.summary.length > 4_000 || !Array.isArray(body.comments) || body.comments.length > 20) return { error: "malformed" };
+  if (body.commit !== head) return { error: "wrong_head" };
+  // Reports already in flight put their coverage reason in the summary.
+  const reason = body.complete === false ? (body.coverage_reason ?? body.summary) : undefined;
+  if (reason !== undefined && (typeof reason !== "string" || !reason.trim() || reason.length > 4_000)) return { error: "malformed" };
   const comments: Finding[] = [];
   for (const item of body.comments) {
-    if (typeof item?.path !== "string" || !item.path || item.path.length > 300 || /[\\\x00-\x1f]/.test(item.path) || item.path.split("/").some((p: string) => !p || p === ".." || p === ".") || !reviewNumber(item.line) || (item.side !== "LEFT" && item.side !== "RIGHT") || typeof item.body !== "string" || !item.body.trim() || item.body.length > 2_000) return;
+    if (typeof item?.path !== "string" || !item.path || item.path.length > 300 || /[\\\x00-\x1f]/.test(item.path) || item.path.split("/").some((p: string) => !p || p === ".." || p === ".") || !reviewNumber(item.line) || (item.side !== "LEFT" && item.side !== "RIGHT") || typeof item.body !== "string" || !item.body.trim() || item.body.length > 2_000) return { error: "malformed" };
     comments.push({ path: item.path, line: item.line, side: item.side, body: item.body });
   }
-  return { commit: head, summary: body.summary, comments };
+  return { findings: { commit: head, summary: body.summary, comments, ...(reason ? { partialReason: reason } : {}) } };
 }
 
 export function reviewPost(found: Findings, files: ReviewFile[], complete: boolean, nonce: string): ReviewPost {
   const mappable = files.filter((f) => f.status !== "renamed" && !f.previous_filename);
   const right = commentableLines(mappable);
   const left = commentableLines(mappable, undefined, "LEFT");
-  const body = [inert(found.summary), "Reviewed commit " + literal(found.commit) + "."];
+  const body: string[] = [];
+  if (found.partialReason) {
+    const quoted = inert(found.partialReason).split(/\r\n|\r|\n/).map(line => "> " + line).join("\n");
+    body.push("**Partial coverage**\n\n" + quoted);
+  }
+  if (found.summary !== found.partialReason) body.push(inert(found.summary));
+  body.push("Reviewed commit " + literal(found.commit) + ".");
   const comments: Finding[] = [];
   for (const [i, c] of found.comments.entries()) {
     if ((c.side === "RIGHT" ? right : left).get(c.path)?.has(c.line)) {

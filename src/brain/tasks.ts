@@ -1948,7 +1948,7 @@ export class Tasks implements Wakes {
       if (!existing) {
         reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
           ? await postCheckedReview(this.#b.env, taskId, review, body.text)
-          : { state: "incomplete" };
+          : { state: "incomplete", reason: kind === "failed" ? "沙箱审阅任务执行失败" : kind === "lost" ? "沙箱审阅任务已失联" : gone ? "审阅请求或读取权限已失效" : "原请求后收到了新的指示" };
         // Leave the numbered report in the worker outbox until the unclaimed review can be checked again.
         if (reviewOutcome.state === "retryable") throw new Error("Review was not claimed. Retry this report.");
       }
@@ -2219,13 +2219,15 @@ export class Tasks implements Wakes {
       const binding = taskReview(this.#s,id);
       const waiting = this.#s.meta("pr_review_receipt:"+id);
       let result: ReviewOutcome;
-      if (!waiting || !binding || !guidanceEnabled(this.#b.env) || !notSteered(this.#s,id,binding)) result = {state:"refused"};
+      if (!waiting || !binding) result = { state: "refused", reason: "找不到原先等待发表的任务记录" };
+      else if (!guidanceEnabled(this.#b.env)) result = { state: "refused", reason: "原先等待的 GitHub App 权限配置流程已关闭" };
+      else if (!notSteered(this.#s,id,binding)) result = { state: "refused", reason: "原请求后收到了新的指示" };
       else if (Date.now() >= row.expires) result = {state:"expired"};
       else {
         this.#s.sql.exec("UPDATE review_setup_waits SET next_at=MIN(expires,?) WHERE task_id=?",Date.now()+5*60_000,id);
         const held = await this.requestsHoldNow(id);
         if (held === "later") continue;
-        result = held === "yes" ? await this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).resumeAppReview(binding,id) : {state:"refused"};
+        result = held === "yes" ? await this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).resumeAppReview(binding,id) : {state:"refused", reason: "原审阅请求或其授权已失效"};
         if (result.state === "waiting_setup" || result.state === "pending" || result.state === "retryable") continue;
       }
       this.#s.transaction(() => {

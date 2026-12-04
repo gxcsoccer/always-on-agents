@@ -2243,17 +2243,17 @@ export class GithubGrant extends DurableObject<Env> {
   }, send);
 
   async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
-    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const };
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
     return publishReview(this.env, this.ctx.storage, binding, task, findings, this.#claimReview);
   }
 
   async resumeAppReview(binding: ReviewBinding, task: string) {
-    if (this.ctx.id.name !== reviewExecutorName(binding)) return {state:"refused" as const};
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
     return resumeReview(this.env, this.ctx.storage, binding, task, this.#claimReview);
   }
 
   async checkAppReview(binding: ReviewBinding, task: string) {
-    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const };
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };
     return reconcileAppReview(this.env, this.ctx.storage, binding, task);
   }
 

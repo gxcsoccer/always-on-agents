@@ -336,21 +336,23 @@ describe("a frozen Feishu review", () => {
   });
 
   it("pins full identities and uses definite old-side deletions only, preserving unplaceable findings", () => {
-    const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments, event: "APPROVE", repo: "elsewhere/else" }), target.head.sha)!;
+    const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments, event: "APPROVE", repo: "elsewhere/else" }), target.head.sha).findings!;
     const post = reviewPost(found, patch, false, "once");
     expect(post).toMatchObject({ event: "COMMENT", commit_id: target.head.sha });
     expect(post.comments.map((c) => [c.path, c.line, c.side])).toEqual([["a", 2, "LEFT"], ["a", 2, "RIGHT"]]);
     for (const why of ["no such line on this side", "renamed file", "changed-file list incomplete"]) expect(post.body).toContain(why);
     expect(post.comments[1]!.body).toContain("`@friend`");
-    expect(findingsOf("truncated", target.head.sha)).toBeUndefined();
-    expect(findingsOf(JSON.stringify({ ...found, complete: false }), target.head.sha)).toBeUndefined();
-    expect(findingsOf(JSON.stringify(found), target.base.sha)).toBeUndefined();
+    expect(findingsOf("truncated", target.head.sha)).toEqual({ error: "malformed" });
+    expect(findingsOf(JSON.stringify({ ...found, complete: "false" }), target.head.sha)).toEqual({ error: "malformed" });
+    expect(findingsOf(JSON.stringify({ ...found, complete: false }), target.head.sha).findings?.partialReason).toBe(found.summary);
+    expect(findingsOf(JSON.stringify({ ...found, complete: true }), target.head.sha).findings).toEqual(found);
+    expect(findingsOf(JSON.stringify(found), target.base.sha)).toEqual({ error: "wrong_head" });
     expect(sameTarget(target, { ...target, head: { ...target.head, id: 999 } })).toBe(false);
   });
 
   it.each([40, 64])("proves the bot, destination, full %i-digit commit and each original inline ID", async (width) => {
     const pinned = { ...target, base: { ...target.base, sha: "a".repeat(width) }, head: { ...target.head, sha: "b".repeat(width) } };
-    const found = findingsOf(JSON.stringify({ commit: pinned.head.sha, summary: "review", comments: comments.slice(0, 1) }), pinned.head.sha)!;
+    const found = findingsOf(JSON.stringify({ commit: pinned.head.sha, summary: "review", comments: comments.slice(0, 1) }), pinned.head.sha).findings!;
     const post = reviewPost(found, patch, true, "once");
     const user = { login: "app[bot]", type: "Bot" };
     const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: pinned.head.sha, pull_request_url: "https://api.github.com/repos/Acme/Demo/pulls/8" };

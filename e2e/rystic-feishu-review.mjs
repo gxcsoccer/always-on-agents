@@ -102,6 +102,7 @@ try {
   assert.equal(review.state, "COMMENTED");
   assert.equal(review.commit_id, target.head.sha);
   assert.equal(review.body, post.body);
+  if (merged) assert.ok(review.body.startsWith("**Partial coverage**\n\n> A generated hunk was unreadable."));
   const listed = await api(reviews + "/" + review.id + "/comments");
   assert.equal(listed.length, comments.length);
   const actual = await Promise.all(listed.map(row => api(root + "/pulls/comments/" + row.id)));

@@ -53,7 +53,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
+  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number; reviewPostStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -112,6 +112,7 @@ describe("a Feishu request to review a frozen PR", () => {
       if (path === pull + "/reviews" && init?.method === "POST") {
         const body = JSON.parse(String(init.body));
         writes.push({ method: "POST", path, body, token });
+        if (options.reviewPostStatus) return Response.json({}, { status: options.reviewPostStatus });
         const review = { id: reviewId, state: "COMMENTED", commit_id: body.commit_id, user, body: body.body, pull_request_url: "https://api.github.com" + pull };
         reviews.set(selected, review);
         allComments.set(selected, body.comments.map((c: any, i: number) => ({ id: commentId + i, original_commit_id: head, original_line: c.line, ...c, pull_request_review_id: reviewId, user })));
@@ -149,7 +150,7 @@ describe("a Feishu request to review a frozen PR", () => {
     const started = await rowsOf(group.stub, "SELECT id, op_id FROM tasks ORDER BY created_at DESC");
     for (const row of started) fixtureTasks.add(row.id);
     const task = started.find(row => row.op_id !== (pinCall ? pinCall.call_id : null))?.id;
-    const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
+    const text = JSON.stringify({ commit: head, summary: "Review of the diff.", comments: [
       { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
     async function finish(proof = true, taskId = task, report = { head, base, text }) {
       expect(taskId, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
@@ -453,7 +454,8 @@ describe("a Feishu request to review a frozen PR", () => {
     const fixture = __RYSTIC_REVIEW__!;
     const { repo, repoId, number, head, base, comments, bridge } = fixture;
     world.repos.set(repo, { id: repoId, full_name: repo, installation, private: false, members: [] });
-    const s = await scenario(repo, { number, instruction: "review 下", resolveNearest: null, repeat: true,
+    const ack = "开始审阅这个 PR，完成后回这里。";
+    const s = await scenario(repo, { number, instruction: "review 下", resolveNearest: null, repeat: true, authored: [ack, "重复确认"],
       beforeRequest: async (_, __, chat) => {
         const fallback = globalThis.fetch;
         vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
@@ -473,12 +475,19 @@ describe("a Feishu request to review a frozen PR", () => {
       } });
     const outcome = () => JSON.stringify({ messages: s.group.heard(), toolOutputs: modelCalls.flatMap(req => toolOutputs(req)) });
     expect(await rowsOf(s.group.stub, "SELECT id FROM tasks"), outcome()).toHaveLength(1);
-    const report = { head, base, text: JSON.stringify({ commit: head, summary: "Review of the Rystic fixture diff.", comments }) };
+    expect(s.group.heard()).toEqual([ack]);
+    const report = { head, base, text: JSON.stringify({ commit: head, summary: "Review of the Rystic fixture diff.", comments,
+      ...(fixture.merged ? { complete: false, coverage_reason: "A generated hunk was unreadable." } : { complete: true }),
+    }) };
     await s.finish(true, s.task, report);
     await s.finish(true, s.task, report);
     const receipts = s.group.heard().filter(text => text.includes(`已审阅 ${repo}#${number}`));
     expect(receipts, outcome()).toHaveLength(1);
-    if (fixture.merged) expect(receipts[0]).toContain("已合并");
+    expect(s.group.heard(), outcome()).toEqual([ack, receipts[0]]);
+    if (fixture.merged) {
+      expect(receipts[0]).toContain("已合并");
+      expect(receipts[0]).toContain("部分覆盖");
+    }
   });
 
   it.each(["Feishu enrichment", "human edit"] as const)("checks the digest and PR target of a quoted rich post after %s", async variant => {
@@ -713,11 +722,51 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
   });
 
-  it.each(["incomplete", "restricted"])("keeps %s findings off the PR", async (kind) => {
-    const s = await scenario(PRIVATE, { incomplete: kind === "incomplete", restricted: kind === "restricted" });
-    const heard = await s.finish();
+  it("retains GitHub's refusal status for the receipt after a repeated result", async () => {
+    const s = await scenario(PRIVATE, { reviewPostStatus: 422 });
+    await s.finish();
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+    expect(s.group.heard()).toEqual([expect.stringContaining("GitHub 拒绝发表这次审阅（HTTP 422）")]);
+  });
+
+  it.each(["explicit reason", "older summary"] as const)("publishes a partial review once and quotes the reviewer's %s", async mode => {
+    const s = await scenario(PRIVATE, { objectIdWidth: 64 });
+    const reason = "Could not read the generated diff.\nAsked @maintainer for the text.";
+    const sha = "2".repeat(64);
+    const report = { head: sha, base: "1".repeat(64), text: JSON.stringify({
+      commit: sha, complete: false, summary: mode === "older summary" ? reason : "Reviewed the remaining files.",
+      ...(mode === "explicit reason" ? { coverage_reason: reason } : {}),
+      comments: [{ path: "a.ts", line: 1, side: "RIGHT", body: "Check the new value." }],
+    }) };
+    s.flags.loseResponse = true;
+    await s.finish(true, s.task, report);
+    await s.finish(true, s.task, report);
+    expect(s.writes).toHaveLength(1);
+    expect(s.writes[0]!.body).toMatchObject({ event: "COMMENT", commit_id: sha, comments: [expect.objectContaining({ path: "a.ts", line: 1 })] });
+    expect(s.writes[0]!.body.body.startsWith("**Partial coverage**\n\n> Could not read the generated diff.\n> Asked `@maintainer`")).toBe(true);
+    expect(s.group.heard()).toEqual([expect.stringContaining("部分覆盖")]);
+    expect(s.group.heard()[0]).not.toContain("generated diff");
+  });
+
+  it.each([
+    ["missing", "没有提供该任务的审阅记录"], ["task", "属于另一个任务"], ["head", "与冻结的提交不符"],
+    ["report head", "与冻结的 head 不符"], ["text", "保存的审阅内容不一致"],
+    ["malformed", "JSON 格式或字段无效"], ["restricted", "无法核实可向该 PR 读者披露"],
+  ])("gives a specific refusal for %s review evidence", async (kind, why) => {
+    const s = await scenario();
+    const report = { base: "1".repeat(40), head, text: kind === "malformed" ? "not JSON" : JSON.stringify({
+      commit: kind === "report head" ? "4".repeat(40) : head, complete: false, summary: "Private reason", comments: [],
+    }) };
+    if (kind !== "missing") {
+      const proof = { ...report, task: kind === "task" ? "other-task" : s.task, head: kind === "head" ? "3".repeat(40) : head,
+        text: kind === "text" ? "old report" : report.text, restricted: kind === "restricted" };
+      await runInDurableObject((env as any).TASKS.getByName(s.task), (_, state) => { state.storage.kv.put("checked_review", proof); });
+    }
+    const messages = await s.finish(false, s.task, report);
     expect(s.writes).toEqual([]);
-    expect(heard.join(" ")).toContain("本次未发表");
+    expect(messages).toEqual([expect.stringContaining(why)]);
+    expect(messages[0]).not.toContain("Private reason");
   });
 
   it("preserves the requester's focus and the hand-over brief ahead of the structured report format", async () => {
@@ -729,7 +778,9 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(started.prompt).toContain(instruction);
     expect(started.prompt).toContain("review");
     expect(started.prompt).toContain("run appropriate local checks");
-    expect(started.prompt).toContain("complete: false");
+    expect(started.prompt).toContain("complete: true when you have read every changed file and hunk");
+    expect(started.prompt).toContain("If tests, builds or integration checks could not run, describe that limitation in the summary; keep complete: true");
+    expect(started.prompt).toContain("complete: false only when some changed files or hunks were not read");
   });
 
   it("two distinct model hand-overs for one human request share one worker and one GitHub review", async () => {
