@@ -315,11 +315,17 @@ describe("a Feishu request to review a frozen PR", () => {
 
   it.each([["merged", "merged", "merged"], ["open", "merged", "closed"]] as const)("reviews %s, %s and %s with one combined receipt", async (a, b, c) => {
     const ns = [67, 68, 57];
-    const s = await scenario(PRIVATE, { instruction: "好好 review 下 " + ns.map(n => PRIVATE + "#" + n).join(" "), selections: ns, states: { 67: a, 68: b, 57: c } });
+    const s = await scenario(PRIVATE, { instruction: "好好 review 下", selections: ns, resolveNearest: null, states: { 67: a, 68: b, 57: c },
+      authored: "我收到了。",
+      beforeRequest: async (_, __, chat) => {
+        const id = "om_three_pull_links";
+        world.messages.set(id, { chat, by: someone().openId, text: ns.map(n => "https://github.com/" + PRIVATE + "/pull/" + n).join(" ") });
+        return id;
+      } });
     const tasks = await rowsOf(s.group.stub, "SELECT id FROM tasks ORDER BY created_at");
     expect(tasks).toHaveLength(3);
     for (const t of tasks) await s.finish(true, t.id);
-    const receipts = s.group.heard().filter(m => m.includes("已审阅"));
+    const receipts = s.group.heard();
     expect(receipts).toHaveLength(1);
     for (const [n, state] of [[67, a], [68, b], [57, c]] as const) {
       const line = receipts[0]!.split("\n").find(l => l.includes(PRIVATE + "#" + n));
@@ -349,27 +355,50 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes.map(w => w.path)).toEqual(["/repos/" + repo + "/pulls/63/reviews"]);
   });
 
-  it.each(["next", "reply", "wrong person", "intervening", "edit", "recall answer"] as const)("holds the original request and repository clarification together: %s", async variant => {
+  it.each(["requester", "teammate", "yesterday"] as const)("uses only recent visible evidence from the requester beyond the nearby window: %s", async mode => {
+    const repo = "acme/previous";
+    world.repos.set(repo, { id: 63003, full_name: repo, installation, private: false, members: [] });
+    const s = await scenario(repo, { linked: false, number: 63, instruction: "review 下 #63", resolveNearest: null,
+      beforeRequest: async (group, _, chat) => {
+        model.replies([say("")]);
+        const id = await (mode === "teammate" ? someone().at(chat) : group).saysViaFeishu("之前看的是 https://github.com/" + repo + "/issues/44");
+        const at = Date.now() - (mode === "yesterday" ? 25 : 2) * 3600_000;
+        await rowsOf(group.stub, "UPDATE inbox SET received_at=?, data=json_set(data,'$.written_at',?) WHERE source_id=?", at, at, id);
+      } });
+    if (mode === "requester") {
+      await s.finish();
+      expect(s.writes).toHaveLength(1);
+    } else {
+      expect(s.task).toBeUndefined();
+      expect(s.group.heard()).toHaveLength(1);
+      expect(s.writes).toEqual([]);
+    }
+  });
+
+  it.each(["next", "reply", "silent", "declarative", "expired", "wrong person", "intervening", "edit", "recall answer"] as const)("holds the original request and repository clarification together: %s", async variant => {
     const repo = "acme/clarified";
     world.repos.set(repo, { id: 63002, full_name: repo, installation, private: false, members: [] });
     const s = await scenario(repo, { linked: false, number: 63, instruction: "review 下 #63", resolveNearest: null, fallback: true,
-      authored: "请问 #63 是哪个仓库的？",
+      authored: variant === "silent" ? undefined : variant === "declarative" ? "这个仓库当前无法访问。" : "请问 #63 是哪个仓库的？",
       beforeRequest: async (_, __, chat) => {
         model.replies([say("")]);
         await someone().at(chat).saysViaFeishu("候选 acme/one 或 acme/two");
       } });
     expect(s.task).toBeUndefined();
-    expect(s.group.heard()).toEqual(["请问 #63 是哪个仓库的？"]);
-    const receipt = (await rowsOf(s.group.stub, "SELECT receipt_subject FROM group_answers ORDER BY outbox_id DESC LIMIT 1"))[0]!.receipt_subject.replace("feishu:message:", "");
+    expect(s.group.heard()).toHaveLength(1);
+    expect(s.group.heard()[0]).toContain(variant === "silent" ? "所属的 GitHub 仓库" : variant === "declarative" ? "无法访问" : "哪个仓库");
+    if (variant === "expired") await rowsOf(s.group.stub,
+      "UPDATE inbox SET data=json_set(data,'$.written_at',received_at-660000) WHERE source_id=?", s.msg);
+    const receipt = (await rowsOf(s.group.stub, "SELECT json_extract(receipt,'$.subject') subject FROM outbox WHERE status='sent' AND receipt IS NOT NULL ORDER BY id DESC LIMIT 1"))[0]!.subject.replace("feishu:message:", "");
     if (variant === "intervening" || variant === "reply") {
       model.replies([say("")]);
       await someone().at(s.chat).saysViaFeishu("另一个话题");
     }
-    model.replies([call("resolve_review_targets", { nearest: null })], [s.handOver()], [say("")]);
+    model.replies([call("resolve_review_targets", { nearest: null })], ...(variant === "next" ? [[s.handOver(false)]] : []), [s.handOver()], [say("")]);
     const author = variant === "wrong person" ? someone().at(s.chat) : s.group;
     const answer = await author.saysViaFeishu(repo, variant === "reply" || variant === "wrong person" ? receipt : undefined);
     const tasks = await rowsOf(s.group.stub, "SELECT id, op_id FROM tasks");
-    if (variant === "wrong person" || variant === "intervening") {
+    if (["wrong person", "intervening", "declarative", "expired"].includes(variant)) {
       expect(tasks).toEqual([]);
       return;
     }

@@ -6,7 +6,7 @@
  * is told about them and how a call is dispatched.
  */
 import { recordReviewItem, reviewBatchKey, reviewItems, taskReview } from "./pr-review";
-import { labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
+import { asksForReviewRepository, labelPull, pullMentions, repositoryAnswer, selectReviewTargets, type PullMention, type ReviewSelection } from "../connectors/github-review-targets";
 import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { SideChat } from "./side-chat";
@@ -434,9 +434,10 @@ export class RunTools {
 
   #recordRepoQuestion(run: RunRow, event: InboxRow, choice: ReviewSelection) {
     if (!choice.needsRepo || !choice.clarify) return;
+    const requested = /(?:review|审阅|审查|评审|审一下)/i.test(event.text ?? "");
     for (const target of pullMentions(event.text ?? "").filter(t => !t.repo)) {
       recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run,
-        { repo: "", number: target.number, question: event.id, reason: choice.clarify });
+        { repo: "", number: target.number, ...(requested ? { question: event.id } : {}), reason: choice.clarify });
     }
   }
 
@@ -445,18 +446,21 @@ export class RunTools {
     const data = JSON.parse(event.data ?? "{}");
     const since = event.received_at - 10 * 60_000;
     const replies = this.#s.rows<{ run_id: string; subject: string; target: string; text: string }>(
-      `SELECT o.run_id, a.receipt_subject AS subject, a.target, raw.text FROM ${this.#s.answers} a
-       JOIN said raw ON raw.outbox_id=a.outbox_id JOIN outbox o ON o.id=a.outbox_id
-       WHERE a.session_id=? AND a.sent_at BETWEEN ? AND ? AND (o.authored=1 OR o.idem GLOB 'pr_review_batch:*')
-       AND (? IS NULL OR a.receipt_subject=?) ORDER BY a.outbox_id DESC LIMIT 1`,
-      session, since, event.received_at, data.replied_directly ? data.replies_to ?? "" : null, data.replies_to ?? null);
+      `SELECT run_id, subject, target, text FROM (
+         SELECT a.run_id, a.receipt_subject AS subject, a.target, raw.text, a.sent_at, a.outbox_id AS id
+         FROM ${this.#s.answers} a JOIN said raw ON raw.outbox_id=a.outbox_id WHERE a.session_id=?1
+         UNION ALL
+         SELECT o.run_id, json_extract(o.receipt,'$.subject'), o.target, o.text, o.sent_at, o.id FROM outbox o
+         JOIN runs r ON r.id=o.run_id WHERE r.session_id=?1 AND o.idem GLOB 'pr_review_batch:*' AND o.status='sent'
+       ) WHERE sent_at BETWEEN ?2 AND ?3 AND (?4 IS NULL OR subject=?4) ORDER BY id DESC LIMIT 1`,
+      session, since, event.received_at, data.replied_directly ? data.replies_to ?? "" : null);
     const reply = replies[0];
     if (!reply || placeOf(reply.target) !== place || !reply.subject ||
         this.#s.rows("SELECT 1 FROM revisions WHERE subject=? AND deleted=1", reply.subject).length) return;
     const items = reviewItems(this.#s, reply.run_id);
     const question = items.find(i => i.question);
     if (!question || items.some(i => i.task || (i.answeredBy && i.answeredBy !== event.id))) return;
-    if (reply.text !== question.reason && !/(?:仓库|repo(?:sitory)?|PR\s*链接)/i.test(reply.text)) return;
+    if (reply.text !== question.reason && !asksForReviewRepository(reply.text)) return;
     const original = this.#s.rows<InboxRow>(
       `SELECT * FROM inbox WHERE id=? AND id<? AND run_id=? AND source='feishu' AND kind='message'
        AND session_key=? AND received_at BETWEEN ? AND ? AND json_extract(principal,'$.id')=?
@@ -464,6 +468,11 @@ export class RunTools {
       question.question!, event.id, reply.run_id, event.session_key, since, event.received_at, person,
       data.origin?.app_id ?? "", data.origin?.tenant_key ?? "")[0];
     if (!original || placeOf(original.reply_to) !== place) return;
+    const originalTime = JSON.parse(original.data ?? "{}").written_at ?? original.received_at;
+    const answerTime = data.written_at ?? event.received_at;
+    if (answerTime < originalTime || answerTime - originalTime > 10 * 60_000) return;
+    if (this.#s.rows(`SELECT 1 FROM inbox WHERE session_key=? AND kind='message' AND id>? AND id<?
+        AND json_extract(principal,'$.id')=? LIMIT 1`, event.session_key, original.id, event.id, person).length) return;
     const visible = this.#b.history.named(session, ["m" + original.id], { place, group: this.#s.scope().kind === "chat" }).get("m" + original.id);
     if (!visible || visible.text !== original.text) return;
     if (!data.replied_directly && (this.#s.rows("SELECT 1 FROM inbox WHERE session_key=? AND kind='message' AND id>? AND id<? LIMIT 1", event.session_key, original.id, event.id).length ||
@@ -1559,8 +1568,14 @@ export class RunTools {
         // look (stillWaited), at every start, at every use of what is lent, and before what it comes to is said. (Only for
         // work its worker looks at before it is written and that is on a repository: no other is lent anyone's own.)
         const requestRows = this.#b.requests.basis(run.id);
-        const review = name === "sandbox" && own.review_pr != null && !carried && acting?.connector === "feishu" && !acting.delegated && requestRows.length === 1
+        const reviewCall = name === "sandbox" && !carried && acting?.connector === "feishu" && !acting.delegated && requestRows.length === 1;
+        const review = reviewCall && (own.review_pr != null || repositoryAnswer(requestRows[0]!.text ?? ""))
           ? await this.#selectedReview(run.id, requestRows[0]!, acting.person) : undefined;
+        if (review?.answered && own.review_pr == null) {
+          for (const target of review.targets) recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run,
+            { repo: target.repo!, number: target.number, reason: labelPull(target) + " 的审阅尚未发表。" });
+          throw new Error("The repository completes the request to publish. Use hand_over with review_pr for each resolved target.");
+        }
         const reviewRows = review?.answered ? [...this.#s.rows<InboxRow>("SELECT * FROM inbox WHERE id=?", review.answered), ...requestRows] : requestRows;
         if (acting && !acting.delegated && worker.prepareStart !== undefined && (reposOf(own).length > 0 || continueFrom !== null)) {
           const own = await unsteeredFor(acting, resolveBasis(this.#s, key), carried ? undefined : reviewRows, new Set())();
@@ -1643,8 +1658,10 @@ export class RunTools {
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
           if (own.review_pr != null && name === "sandbox" && acting?.connector === "feishu" && !carried && !acting.delegated) {
-            const reason = err instanceof ReviewRefusal ? err.message : "暂时无法启动这个 PR 的审阅，这次没有发表。";
             const repo = reposOf(own)[0] ?? "";
+            const verified = review?.targets.find(t => t.repo === repo && t.number === Number(own.review_pr));
+            const why = err instanceof ReviewRefusal ? err.message : "暂时无法启动这次审阅，这次没有发表。";
+            const reason = verified && !review?.clarify && !why.includes(labelPull(verified)) ? labelPull(verified) + "：" + why : why;
             if (review?.needsRepo) this.#recordRepoQuestion(run, requestRows[0]!, review);
             else recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run, { repo, number: Number(own.review_pr), reason });
             throw new Error(reason + " Tell the requester once why this PR could not be reviewed. A fixed notice is used if you stay silent. Do not silently retry with review_pr: null.");

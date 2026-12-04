@@ -546,7 +546,7 @@ export class Tasks implements Wakes {
     if (!task && offered?.name === "sandbox") {
       if (options.review_pr == null) {
         const repos = reposOf(options);
-        const refused = reviewItems(this.#s, run.id).find(item => item.reason && (item.question || !repos.length || repos.includes(item.repo)));
+        const refused = reviewItems(this.#s, run.id).find(item => item.reason && (!item.repo || !repos.length || repos.includes(item.repo)));
         if (refused) throw new Error(refused.reason + " Do not silently retry this request with review_pr: null.");
         const notices = this.#s.rows<{ idem: string; text: string }>(
           "SELECT idem, text FROM outbox WHERE run_id = ? AND idem GLOB ?", run.id, reviewRefusalKey(run.id, "*"),

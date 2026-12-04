@@ -2238,7 +2238,7 @@ export class GithubGrant extends DurableObject<Env> {
   /** App reviews use an object named for their tenant, installation and repo. The claim compares the frozen record in its transaction. */
   readonly #claimReview: InstallationClaim = (step, send) => this.#claimAndSend({
     recheck: null, of: { installationCheck: step.check, executor: step.grant },
-    deadline: { none: "the review is pinned to an open PR and both unchanged commits" },
+    deadline: { none: "the review is pinned to the verified PR state and reviewed head" },
     brain: { name: step.brain, call: step.call }, claim: step.claim,
   }, send);
 
