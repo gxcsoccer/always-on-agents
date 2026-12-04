@@ -571,6 +571,12 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 
+  if (installation && type === "issue_comment" && typeof repoName === "string" && /^[\w.-]+\/[\w.-]+$/.test(repoName) &&
+      Number.isSafeInteger(payload.repository.id) && Number.isSafeInteger(payload.issue?.number) && ["created","edited","deleted"].includes(payload.action)) {
+    const comment = ciComment(payload.comment);
+    if (comment) await env.BRAIN.getByName(scopeName({tenant,kind:"repo",id:repoName.toLowerCase()})).githubOperationComment(
+      payload.repository.id,payload.issue.number,installation,payload.action,comment,payload.sender?.id === comment.account && payload.sender?.type === "User");
+  }
   if (typeof repoName === "string" && ciRollout(env, tenant, repoName, payload.repository.id)) {
     const scope = scopeName({tenant,kind:"repo",id:repoName.toLowerCase()});
     const brain = env.BRAIN.getByName(scope);

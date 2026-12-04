@@ -20,6 +20,34 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE INDEX IF NOT EXISTS inbox_status ON inbox (status, id);
 
+-- The repository owns the immutable proposal and the single execution claim.
+CREATE TABLE IF NOT EXISTS github_operations (
+  id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, proposal TEXT NOT NULL,
+  phase TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+  winner TEXT, github_question TEXT, question_started INTEGER NOT NULL DEFAULT 0, result TEXT
+);
+CREATE INDEX IF NOT EXISTS github_operations_place ON github_operations(repo_id, number, phase, expires);
+CREATE TABLE IF NOT EXISTS github_operation_inputs (
+  request TEXT NOT NULL, event TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, PRIMARY KEY(request, event)
+);
+-- A filed text is interpreted after its connector ACK. A crash retries from the original evidence.
+CREATE TABLE IF NOT EXISTS github_operation_word_work (
+  request TEXT NOT NULL, event TEXT NOT NULL, due INTEGER NOT NULL, result TEXT, PRIMARY KEY(request,event)
+);
+CREATE INDEX IF NOT EXISTS github_word_due ON github_operation_word_work(due);
+CREATE TABLE IF NOT EXISTS github_operation_chat_closed (request TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS github_operation_word_delivery (
+  request TEXT NOT NULL, event TEXT NOT NULL, unthreaded INTEGER NOT NULL, ordinary TEXT, PRIMARY KEY(request,event)
+);
+-- Only the originating conversation owns the address and outbox receipt of its card.
+CREATE TABLE IF NOT EXISTS github_operation_words (
+  request TEXT NOT NULL, event TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(request,event)
+);
+CREATE TABLE IF NOT EXISTS github_operation_chats (
+  id TEXT PRIMARY KEY, repo_brain TEXT NOT NULL, session TEXT NOT NULL, person TEXT NOT NULL,
+  app TEXT NOT NULL, org TEXT NOT NULL, expires INTEGER NOT NULL, reminded INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   session_key TEXT NOT NULL UNIQUE,

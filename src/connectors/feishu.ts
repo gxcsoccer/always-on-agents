@@ -255,6 +255,26 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
       if (toast === "slow") defer?.(deciding);
       return { toast: toast === "slow" ? { type: "warning", content: "正在处理你的选择。如果一直没有回应，请再点一次；卡片上有链接的，也可以改用链接" } : toast };
     }
+    if (body.event?.action?.value?.aoa === "github_operation") {
+      const { operator, action, context } = body.event;
+      const value = action.value;
+      if (!operator?.tenant_key || operator.tenant_key !== body.header.tenant_key ||
+          !/^[\w-]{1,100}$/.test(operator.open_id ?? "") || !/^[\w-]{1,100}$/.test(context?.open_chat_id ?? "") ||
+          !/^[\w-]{1,100}$/.test(context.open_message_id ?? "") || !/^[\w-]{1,120}$/.test(body.header.event_id ?? "") ||
+          !/^gh-op:[a-f0-9]{64}$/.test(value.q ?? "") || !["approve","deny"].includes(value.decision) || !["chat","user"].includes(value.to))
+        return {toast:{type:"error",content:"无法核对这次操作"}};
+      const scope = {tenant:app.tenant, kind:value.to as "chat" | "user", id:value.to === "chat" ? context.open_chat_id : operator.open_id};
+      const filing = env.BRAIN.getByName(scopeName(scope)).githubChatInput({
+        id:value.q, event:"card:" + body.header.event_id, parent:"feishu:message:" + context.open_message_id, chat:context.open_chat_id,
+        app:app.app_id,org:operator.tenant_key,person:operator.open_id,button:value.decision,
+      }).then(answer => {
+        const content = answer === "approved" ? "已记录同意" : answer === "refused" ? "已记录拒绝" : answer === "late" ? "操作已被认领，这次决定来晚了" : "这次决定没有生效";
+        return {type:"info",content};
+      }, () => ({type:"warning",content:"没能确认你的选择，请再点一次"}));
+      const toast = defer ? await Promise.race([filing, new Promise<"slow">(resolve => setTimeout(() => resolve("slow"), PRESS_FILING_BUDGET_MS))]) : await filing;
+      if (toast === "slow") defer?.(filing);
+      return {toast:toast === "slow" ? {type:"warning",content:"正在记录你的选择。若一直没有回复，请再点一次"} : toast};
+    }
     const pressed = normalizeCardAction(app, body);
     if (!pressed) return { toast: { type: "error", content: "这个操作无法处理" } };
     // The press is filed before the person is told it was received: a refusal that was shown as
@@ -323,6 +343,25 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
             throw new Error("CI veto accepted; receipt delivery is pending.");
           return { accepted: true };
         }
+      }
+    }
+  }
+  if (body.header?.event_type === "im.message.receive_v1") {
+    const msg = body.event?.message, sender = body.event?.sender, person = sender?.sender_id?.open_id, org = sender?.tenant_key;
+    const kind = msg?.chat_type === "p2p" ? "user" : msg?.chat_type === "group" ? "chat" : undefined;
+    if (kind && msg.message_type === "text" && sender?.sender_type === "user" && !!org && org === body.header.tenant_key &&
+        /^[\w-]{1,100}$/.test(person ?? "") && /^[\w-]{1,100}$/.test(msg.chat_id ?? "") && /^[\w-]{1,100}$/.test(msg.message_id ?? "") &&
+        (kind === "user" || msg.parent_id || msg.mentions?.some((m: any) => m.id?.open_id === app.bot_open_id))) {
+      const brain = env.BRAIN.getByName(scopeName({tenant:app.tenant,kind,id:kind === "chat" ? msg.chat_id : person}));
+      const session = kind === "user" ? privateSessionKey("feishu",{app_id:app.app_id,tenant_key:org}) : msg.thread_id ? "thread:" + msg.thread_id : "chat";
+      // No names supplied by other people are ever interpreted as the speaker's own assent.
+      let words: unknown;
+      try { words = JSON.parse(msg.content).text; } catch {}
+      if (typeof words === "string" && (msg.mentions ?? []).every((m: any) => m.id?.open_id === app.bot_open_id)) {
+        const result = await brain.githubChatInput({event:msg.message_id, person,org,app:app.app_id,session,chat:msg.chat_id,
+          parent:msg.parent_id ? "feishu:message:" + msg.parent_id : undefined,words,at:Number(msg.create_time),
+          digest:await contentDigest(app,"text",msg.content,msg.mentions),ordinary:msg.parent_id ? undefined : normalize(app,body)?.event});
+        if (result !== "unrelated") return {accepted:true, decision:result};
       }
     }
   }
@@ -1302,7 +1341,7 @@ export async function closeInvitationFeishu(env: Env, target: Target, receipt: R
 }
 
 /** Replaces a question's card with one that says how it ended and has no buttons. */
-export async function amendFeishu(env: Env, target: Target, receipt: Receipt, ask: ApprovalQuestion, outcome: Outcome): Promise<void> {
+export async function amendFeishu(env: Env, target: Target, receipt: Receipt, ask: ApprovalQuestion, outcome?: Outcome, to: "chat" | "user" = "chat"): Promise<void> {
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(receipt.subject)?.[1];
   const appId = target.address.app_id;
   if (!messageId || !appId) return;
@@ -1310,7 +1349,7 @@ export async function amendFeishu(env: Env, target: Target, receipt: Receipt, as
   const response = await fetch(`${API}/im/v1/messages/${encodeURIComponent(messageId)}`, {
     method: "PATCH",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ content: JSON.stringify(approvalCard(ask, "chat", outcome)) }),
+    body: JSON.stringify({ content: JSON.stringify(approvalCard(ask, to, outcome)) }),
   });
   const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string };
   if (!response.ok || result.code !== 0) throw new Error(`Feishu returned ${response.status} code ${result.code}: ${String(result.msg).slice(0, 200)}`);
@@ -1330,7 +1369,7 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
     // happened to get the same code cannot answer a later one.
     // (Shown somewhere else than it was asked, its own chat and conversation go with it: a press is the asker's answer
     // there, whoever's chat it is pressed in.)
-    value: { aoa: "answer", decision, code: ask.code, q: ask.id, to, ...(ask.home ? { home: ask.home } : {}) },
+    value: { aoa: ask.kind === "github" ? "github_operation" : "answer", decision, code: ask.code, q: ask.id, to, ...(ask.home ? { home: ask.home } : {}) },
   });
   // First what would happen, in a sentence. Then the exact thing, in full, for anyone who wants
   // to check it: that is what the approval is for.
@@ -1341,7 +1380,10 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
     return `更新${name}（${r.old.slice(0, 7)} → ${r.new.slice(0, 7)}）`;
   });
   const summary = ask.kind === "push" ? `把代码推送到 ${ask.resource || "仓库"}${moves.length ? `：${moves.join("；")}` : ""}` : "在沙箱里执行一条命令";
-  const about = [
+  const about = ask.kind === "github" ? [
+    { tag: "div", text: plain(ask.detail) },
+    ...(ask.reminder ? [{ tag: "note", elements: [plain(ask.reminder)] }] : []),
+  ] : [
     { tag: "div", text: plain(`任务“${ask.title}”想要${summary}。`) },
     { tag: "note", elements: [plain(ask.kind === "push" ? `完整内容：${ask.detail}` : `命令：${ask.detail}`)] },
   ];
@@ -1369,7 +1411,7 @@ export function approvalCard(ask: NonNullable<OutboundMessage["ask"]>, to: "chat
       ...(ask.can_approve && ask.standing_offered ? [{ tag: "note", elements: [plain("“这个任务不再问”：这个任务之后再推送这些分支时不再询问，包括可能改写分支历史的推送；删除分支、其他分支和标签仍会询问。")] }] : []),
       // The words that always work, wherever in the chat they are typed. In a group the bot only
       // hears what mentions it, so the card says so.
-      { tag: "note", elements: [plain(`${to === "chat" ? "也可以先 @我，再输入" : "也可以输入"}${ask.can_approve ? `「批准 ${ask.code}」或` : ""}「拒绝 ${ask.code}」`)] },
+      { tag: "note", elements: [plain(ask.kind === "github" ? "也可以直接回复这张卡片，说同意或拒绝。" : `${to === "chat" ? "也可以先 @我，再输入" : "也可以输入"}${ask.can_approve ? `「批准 ${ask.code}」或` : ""}「拒绝 ${ask.code}」`)] },
     ],
   };
 }
