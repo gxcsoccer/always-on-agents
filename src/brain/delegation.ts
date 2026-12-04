@@ -14,7 +14,7 @@ import { reposIn } from "../connectors/repos-in";
 import type { MessageSnapshot, ReminderGrant, WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
-export type Mark = { subject: string; revision: number; holder: string; snapshot?: MessageSnapshot };
+export type Mark = { subject: string; revision: number; holder: string; snapshot?: MessageSnapshot; inboxRow?: number };
 
 export interface Delegation {
   connector: string;

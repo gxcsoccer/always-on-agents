@@ -12,6 +12,7 @@
  * The request's id: the call that first acted (a call that waits keeps that id as its request); what follows work
  * refers to the hand-over call's id (`then_basis:<request>`). Every last boundary asks `basisHolds`.
  */
+import { immutableInbox } from "../connectors";
 import { AS_HEARD, type Mark, followsLive, heldNow, markNow, markNowOf, requestsInUse, syncing, toSync } from "./delegation";
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
@@ -61,6 +62,7 @@ export function missingBaseline(store: BrainStore, id: string, now: number): "la
 /** Keep the connector's observation with the mark, even if the inbox row later ages out. */
 function receivedMark(store: BrainStore, row: InboxRow): Mark | undefined {
   const mark = markNow(store, row);
+  if (mark && immutableInbox(row.source)) return { ...mark, inboxRow: row.id };
   const data = JSON.parse(row.data ?? "{}");
   if (!mark || data.message_id !== row.source_id || !data.origin || typeof data.content_digest !== "string") return mark;
   return { ...mark, snapshot: { message_id: row.source_id, origin: data.origin, content_digest: data.content_digest } };

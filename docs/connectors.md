@@ -6,6 +6,17 @@ A connector joins the agent to one outside system. It does three things: verifie
 
 All examples assume `B` is the base URL of your deployment and `ADMIN_KEY` is the admin key. The admin API is described in [Operations](operations.md).
 
+## Checking a request after it has waited
+
+| Original channel | Evidence checked before a delayed write |
+| --- | --- |
+| Feishu | Rereads the original message through its app and compares the content and edit evidence with the saved snapshot. |
+| GitHub discussions | Rereads the issue comment, inline PR comment, issue body or PR body in the original repository. The revision timestamp and body fingerprint must still match. |
+| Console HTTP | Reads the original row in the conversation's append-only inbox. Reposting the same external ID leaves that row intact. A later row reusing a purged ID cannot authorise the earlier request. |
+| Doubao Work | Runs work requested through another channel. The original channel supplies the evidence for that request. |
+
+When the original version can no longer be verified, the person is asked to send the request again in the original conversation.
+
 ## Console
 
 A plain HTTP channel with no chat product behind it. It exists so that everything can be exercised end to end, and it is what the checks in this repository use.

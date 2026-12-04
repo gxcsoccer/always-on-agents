@@ -696,7 +696,7 @@ export interface Channel {
    * written, with the platform's revision; "no baseline": the message was found but there is no original to compare;
    * "unknown": could not be checked just now. A deferred write requires comparable evidence from the platform.
    */
-  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision>;
+  currentRevision?: "immutable-inbox" | ((env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string) => Promise<CurrentRevision>);
   /**
    * Fetches pictures people sent, by the names this connector itself put in a message's
    * `data.pictures` (or a quoted message's `pictures`). `event` is the message the run acts on:

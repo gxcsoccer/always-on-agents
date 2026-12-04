@@ -23,6 +23,8 @@ export const consoleConnector: Connector = {
     return handleConsole(request, env, tenant, path);
   },
   channel: {
+    // POST inserts a unique message and a repeated external ID cannot edit it.
+    currentRevision: "immutable-inbox",
     // Pull-based: the client reads the outbox through the API, so writing the row was the delivery.
     async deliver() {},
   },

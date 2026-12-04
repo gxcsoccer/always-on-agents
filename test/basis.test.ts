@@ -1,7 +1,9 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { githubConnector } from "../src/connectors/github";
+import type { InboundEvent } from "../src/events";
 import { basisHolds, basisOf, collectBases, freeze, referThen, requireHeld } from "../src/brain/basis";
 import { anchorsInUse } from "../src/brain/delegation";
 import { BrainStore, type InboxRow } from "../src/brain/store";
@@ -22,6 +24,48 @@ function said(store: BrainStore): InboxRow {
 }
 
 describe("a request's one acting basis", () => {
+  it.each(["console", "github:comment", "github:inline"] as const)("allows an unchanged held request from %s and stops a replaced or edited original", async (origin) => {
+    const consoleMessage = origin === "console";
+    const stub = env.BRAIN.getByName(consoleMessage ? "acme:user:held-console" : `acme:repo:acme/held-${origin.split(":")[1]}`);
+    const subject = consoleMessage ? "console:message:held" : `${origin}:7`;
+    const event: InboundEvent = {
+      source: consoleMessage ? "console" : "github", source_id: "held", kind: "message", session_key: "chat",
+      principal: { kind: "human", id: "ann", explicit: true }, text: "original request",
+      ...(consoleMessage ? {} : { data: { subject, revision: 100, holder: "body" } }),
+    };
+    const mutate = (fn: (store: BrainStore) => void) => runInDurableObject(stub, (_brain, state) => fn(new BrainStore(state)));
+    await mutate(store => {
+      store.insertEvent(event);
+      const [row] = store.rows<InboxRow>("SELECT * FROM inbox WHERE source_id = 'held'");
+      freeze(store, "held-call", [row]);
+      requireHeld(store, "held-call");
+      // The registry has acknowledged the hold. Exercise the final platform check.
+      store.setMeta("holders_sync", "{}");
+      store.setMeta(`held:${subject}`, "1");
+      if (consoleMessage) expect(store.insertEvent({ ...event, text: "attempted replacement" })).toBe(false);
+    });
+    const observed = { revision: 100, holder: "body", edited: false, deleted: false };
+    const reading = consoleMessage ? undefined : vi.spyOn(githubConnector.channel!, "standing").mockImplementation(async (_env, _scope, name) => {
+      expect(name).toBe(subject);
+      return observed;
+    });
+    try {
+      expect(await stub.aboutToSend("held-call")).toBe("go");
+      if (consoleMessage) {
+        await mutate(store => {
+          store.sql.exec("DELETE FROM inbox WHERE source_id = 'held'");
+          store.insertEvent({ ...event, text: "reused id" });
+        });
+      } else {
+        observed.revision++;
+        observed.edited = true;
+      }
+      expect(await stub.aboutToSend("held-call")).toBe("withdrawn");
+    } finally {
+      reading?.mockRestore();
+    }
+  });
+
   it("is read afresh after the registry has answered: an edit that came meanwhile is seen", async () => {
     await on(async (store) => {
       freeze(store, "c1", [said(store)]);

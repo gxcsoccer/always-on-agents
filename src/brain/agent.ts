@@ -19,7 +19,7 @@ import { notSteered, reviewReceiptText, taskReview } from "./pr-review";
 import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
-import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
+import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
@@ -863,7 +863,7 @@ export class BrainAgent extends DurableObject<Env> {
       if (basis.unverifiable) return "unverifiable";
       if (!basis.held && !includeImmediate) continue;
       for (const mark of basis.marks ?? []) {
-        const key = JSON.stringify([mark.subject, mark.revision, mark.holder, mark.snapshot]);
+        const key = JSON.stringify([mark.subject, mark.revision, mark.holder, mark.snapshot, mark.inboxRow]);
         const existing = observations.get(key);
         if (existing) existing.bases.push(id);
         else observations.set(key, { mark, bases: [id] });
@@ -893,11 +893,18 @@ export class BrainAgent extends DurableObject<Env> {
       let data: Record<string, unknown>;
       if (snapshot) {
         data = { ...snapshot };
+      } else if (immutableInbox(named[1])) {
+        data = {};
       } else {
         const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
         data = { origin: JSON.parse(row?.data ?? "{}").origin };
       }
-      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject);
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject, () => {
+        if (mark.inboxRow === undefined) return "no baseline";
+        const row = this.#store.rows<{ id: number }>("SELECT id FROM inbox WHERE source = ? AND source_id = ? AND kind = 'message' AND text IS NOT NULL", named[1], named[2])[0];
+        if (!row) return "no baseline";
+        return { edited: row.id !== mark.inboxRow, revision: row.id };
+      });
       if (now === "unsupported") return "unverifiable";
       if (now === "no baseline") {
         for (const owner of owners) {
