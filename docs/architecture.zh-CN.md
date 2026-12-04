@@ -69,6 +69,10 @@ run 只在 `alarm()` 里执行。alarm 不会重入，所以一个作用域同�
 
 **为什么不用 Cloudflare Workflows。** Brain 的 run 很短，耗时的活都派出去了。用 Workflow 会多出第二份持久状态，需要和 Durable Object 里的那份保持一致，而“同时只有一个 run”这个保证恰恰会在两者交接的地方被打破。
 
+## 只读代码审阅
+
+收到从飞书发起的 GitHub PR 审阅请求时，GitHub 连接器先确定仓库、PR、base 和 head。Brain 可以把任务交给能固定这两个版本、约束材料外发、并从宿主独立读取审阅记录的执行器。执行器收到固定的资源和读取方式。发表前，Brain 找到任务创建时登记的执行器，核对任务 ID、两个版本和报告原文。记录缺失或材料披露范围不明时，审阅无法发表。GitHub 连接器负责核对目的地和执行写入。沙箱通过既有的检出和出口检查实现这个契约。[Worker 契约](../src/workers/types.ts)
+
 ## 沙箱 worker
 
 每个任务有一个 `TaskSandbox` Durable Object 和一个容器。容器里以无界面模式运行一个 coding agent（[pi](https://pi.dev)）。

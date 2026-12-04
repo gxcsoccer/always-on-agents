@@ -1,7 +1,7 @@
+import { pinnedReview, type Worker } from "../workers/types";
 import type { Env } from "../env";
-import { findingsOf } from "../connectors/github-pr-review";
 import { reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
-import { reviewExecutorName, type PublishedReview } from "../connectors/github-review-executor";
+import { publishReviewReport, type PublishedReview } from "../connectors/github-review-executor";
 import { TERMINAL_TASK, type BrainStore } from "./store";
 import type { Outbox } from "./outbox";
 
@@ -78,21 +78,14 @@ export function notSteered(store: BrainStore, task: string, binding: ReviewBindi
     AND (json_extract(i.principal, '$.id') = ? OR i.run_id = r.run_id) LIMIT 1`, task, since, binding.who).length;
 }
 
-export async function postCheckedReview(env: Env, task: string, b: ReviewBinding, text: unknown): Promise<ReviewOutcome> {
-  const proof = await env.TASKS.getByName(task).checkedReview();
-  if (!proof) return { state: "incomplete", reason: "沙箱没有提供该任务的审阅记录" };
-  if (proof.task !== task) return { state: "incomplete", reason: "沙箱审阅记录属于另一个任务" };
-  if (proof.base !== b.target.base.sha || proof.head !== b.target.head.sha) return { state: "incomplete", reason: "沙箱审阅记录的 base 或 head 与冻结的提交不符" };
-  if (proof.text !== text) return { state: "incomplete", reason: "任务报告与沙箱保存的审阅内容不一致" };
-  if (proof.restricted) return { state: "restricted" };
-  const report = findingsOf(proof.text, b.target.head.sha);
-  if (report.error) return { state: "incomplete", reason: report.error === "wrong_head" ? "审阅报告中的提交与冻结的 head 不符" : "审阅报告的 JSON 格式或字段无效" };
-  const executor = env.GITHUB_GRANTS.getByName(reviewExecutorName(b));
-  try {
-    return await executor.postAppReview(b, task, report.findings);
-  } catch {
-    return executor.checkAppReview(b, task).catch(() => ({ state: "pending" as const }));
-  }
+export async function postCheckedReview(env: Env, worker: Worker | undefined, task: string, b: ReviewBinding, text: unknown): Promise<ReviewOutcome> {
+  const proof = await pinnedReview(worker)?.readEvidence(env, task);
+  if (!proof) return { state: "incomplete", reason: "执行器没有提供该任务的审阅记录" };
+  if (proof.task !== task) return { state: "incomplete", reason: "审阅记录属于另一个任务" };
+  if (proof.base !== b.target.base.sha || proof.head !== b.target.head.sha) return { state: "incomplete", reason: "审阅记录的 base 或 head 与冻结的提交不符" };
+  if (proof.text !== text) return { state: "incomplete", reason: "任务报告与执行器保存的审阅内容不一致" };
+  if (proof.restricted !== false) return { state: "restricted" };
+  return publishReviewReport(env, b, task, proof.text);
 }
 
 export async function reviewReceiptText(env: Env, store: BrainStore, task: string): Promise<string> {

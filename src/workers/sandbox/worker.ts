@@ -1,4 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
+import { githubReviewOptions } from "../../connectors/github-pr-review";
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
 import { publicNumber, strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
@@ -17,9 +18,13 @@ export const sandboxWorker: Worker = {
   description:
     "A coding agent that runs in its own sandbox: it runs shell commands, reads and changes code, runs what is already there, and uses git on the repository you gave it (or on several, where one piece of work needs them together: give the first as repository and the rest as repositories, one task for all of them). It can also read those repositories on GitHub (their issues, pull requests and comments; searching their issues), and no other. It cannot open links that need a login, message anyone, post a comment, open an issue or a pull request, and it cannot download packages from registries such as npm: never ask it to. For a day after a piece of its work ended well it can go on from it (continue_from): the files as it left them and what it did are there again in a new sandbox; nothing that was approved then is. Going on keeps every repository the earlier piece was on, and adds any you give. Alone with one person, or in a group chat of the organisation's own (no setting up of the chat needed), on repositories of the organisation's that are not public and that the person who asked named themselves, it reads them with that person's own GitHub authorisation (they are asked to authorise first if they have not): no copy is kept of the files of such work (its result is told as ever), so going on from it, or adding such a repository to work you go on from, starts anew in an empty sandbox on all the repositories (you are told so; put what it needs to know from before in the brief), and if its sandbox is lost it ends and has to be handed over anew (say so to them when you hand it over); nothing can be named to follow it. Ask for what you need in its final answer; you are the one who tells people. When you pass a result on, say what was found, and leave out what it could not do only because of how you briefed it.",
   acts_as: "agent",
+  revisionReview: {
+    pinsRevisions: true,
+    confinesMaterial: true,
+    readEvidence: (env, id) => env.TASKS.getByName(id).checkedReview(),
+  },
   options: {
-    review_pr: { type: ["integer", "null"], description: "When a person in Feishu explicitly asks for a review to be posted on a specific PR, give that PR number to freeze its commits and post one GitHub App COMMENT. A Feishu request such as review 下 asks to post a review. Resolve targets from their words, exact reply or the recent PRs they refer to. Hand over once per selected PR. For ambiguous targets ask which ones before starting. Use null for private feedback or other non-publishing work. Use only repository with it. The requester’s own message refs are redundant. Other people’s attachments, follow-up and publishing branches are incompatible. If posting is refused, explain why. Never silently retry with review_pr null." },
-    repository: { type: ["string", "null"], description: "An https://github.com/... URL to clone first (it is where the work runs), or null." },
+    ...githubReviewOptions,
     repositories: { type: ["array", "null"], items: { type: "string" }, description: "More https://github.com/... URLs the same work needs too, each cloned beside the first (under /workspace/job/<owner>__<name>), or null. Where the person named several repositories for one piece of work (checking or comparing them, say), hand them to one task this way rather than one task each." },
     publish: { type: ["array", "null"], items: { type: "string" }, description: "Of repository and repositories, the ones the person asked to have changed (pushed to, on a branch of the work's own, for a draft pull request): each push is put to them to approve. Null where nothing is to be changed." },
     link_chat: { type: ["boolean", "null"], description: "Only where the person asked for this group chat to be set up lastingly for the repository (so that anyone here may have work done on it): true. Otherwise null: the person's own authorisation is used for what they named." },
@@ -55,6 +60,10 @@ export const sandboxWorker: Worker = {
   // Whether it is lent anything for the repository is the GitHub connector's to say.
   // (With what it is on, and on whose message each was lent the asker's, kept by the Brain for work that goes on from it.)
   prepareStart: async (env, about) => {
+    if (about.review?.publicCheckout) {
+      const target = about.review.target;
+      return { kind: "ordinary", pins: { [target.repo]: target.repoId } };
+    }
     const prepared = await lendForStart(env, about);
     return prepared.kind === "ordinary" || prepared.kind === "bound" ? { ...prepared, handed: handedOf(about, prepared) } : prepared;
   },
@@ -240,7 +249,7 @@ export const sandboxWorker: Worker = {
       "Return only JSON with commit (the exact reviewed head), summary, and comments [{path, line, side (RIGHT or LEFT), body}]. Set complete: true when you have read every changed file and hunk in the frozen diff. If tests, builds or integration checks could not run, describe that limitation in the summary; keep complete: true if all changes were read. Use complete: false only when some changed files or hunks were not read. In that case include coverage_reason naming what you could not read and why. Include only findings appropriate for this PR's audience.",
       ].join("\n\n");
     }
-    const started = await child.start({ id: work.id, ...(work.ci ? {ci:work.ci,ref:work.ci.ref,branches:{[work.ci.repo]:work.ci.ref}} : {}), ...(work.review ? { review: work.review.target, ...(work.review.visibility.kind === "public" && work.review.visibility.installationRead ? { publicReviewCheckout: true } : {}) } : {}), prompt, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(!work.review && work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
+    const started = await child.start({ id: work.id, ...(work.ci ? {ci:work.ci,ref:work.ci.ref,branches:{[work.ci.repo]:work.ci.ref}} : {}), ...(work.review ? { review: work.review.target, ...(work.review.publicCheckout ? { publicReviewCheckout: true } : {}) } : {}), prompt, repository: seed ? undefined : repos[0], ...(others.length > 0 ? { repositories: others } : {}), plan, brain: work.brain, ...(prefix ? { branch_prefix: prefix } : {}), ...(author ? { author } : {}), ...(!seed && published ? { published } : {}), ...(!seed && branches ? { branches } : {}), ...(!seed && pulls ? { pulls } : {}), ...(!work.review && work.title ? { title: work.title } : {}), ...(work.by ? { requested_by: work.by } : {}), ...(work.lend !== undefined && !seed ? { lend: work.lend } : {}), ...(work.accept_by !== undefined ? { accept_by: work.accept_by } : {}), ...(work.bounds ? { bounds: work.bounds } : {}), ...(seed ? { seed: seed as never } : {}), ...(work.material !== undefined ? { material: work.material } : {}) });
     return told(started);
   },
   tell: (env, id, note) => env.TASKS.getByName(id).tell(note),

@@ -9,6 +9,12 @@ export type Findings = { commit: string; summary: string; comments: Finding[]; p
 export type ReviewFile = { filename?: string; previous_filename?: string; status?: string; patch?: string };
 export type ReviewPost = { body: string; commit_id: string; event: "COMMENT"; comments: Finding[] };
 export type ReviewReceipt = { review: number; inline: number[]; partial?: true };
+/** Shared hand-over fields for adapters that accept a frozen GitHub PR. */
+export const githubReviewOptions = {
+  review_pr: { type: ["integer", "null"], description: "When a person in Feishu explicitly asks for a review to be posted on a specific PR, give that PR number to freeze its commits and post one GitHub App COMMENT. A Feishu request such as review 下 asks to post a review. Resolve targets from their words, exact reply or the recent PRs they refer to. Hand over once per selected PR. For ambiguous targets ask which ones before starting. Use null for private feedback or other non-publishing work. Use only repository with it. The requester’s own message refs are redundant. Other people’s attachments, follow-up and publishing branches are incompatible. If posting is refused, explain why. Never silently retry with review_pr null." },
+  repository: { type: ["string", "null"], description: "An https://github.com/... repository URL for the work, or null." },
+} as const;
+
 export const reviewNumber = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
 function revision(value: any): Revision | undefined {

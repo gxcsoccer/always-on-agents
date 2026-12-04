@@ -4,9 +4,22 @@ import { guidanceEnabled } from "./github-capabilities";
 import { registry } from "../registry";
 import { headersFor } from "./github-grant";
 import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
-import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
+import { createdReview, findingsOf, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
 
 export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "waiting_setup" | "setup_ready" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict"; reason?: string };
+
+/** Interpret the verified report against the frozen GitHub target and reconcile an uncertain write. */
+export async function publishReviewReport(env: Env, b: ReviewBinding, task: string, text: string): Promise<PublishedReview | { state: "incomplete"; reason: string }> {
+  const report = findingsOf(text, b.target.head.sha);
+  if (report.error) return { state: "incomplete", reason: report.error === "wrong_head" ? "审阅报告中的提交与冻结的 head 不符" : "审阅报告的 JSON 格式或字段无效" };
+  const executor = env.GITHUB_GRANTS.getByName(reviewExecutorName(b));
+  try {
+    return await executor.postAppReview(b, task, report.findings);
+  } catch {
+    return executor.checkAppReview(b, task).catch(() => ({ state: "pending" as const }));
+  }
+}
+
 type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; reason?: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
