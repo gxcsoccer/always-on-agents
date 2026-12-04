@@ -90,6 +90,7 @@ async function phase(name, dir, test) {
 const sent = (words) => stood.state.sent.filter((m) => m.to === scope && m.text.includes(words));
 const row = (state, idem) => state.brain.out.find((row) => row.idem === idem);
 const findings = [];
+const noticeCounts = new Map();
 let before, upgraded;
 function checkOld(state) {
   assert.deepEqual(state.grant, { generation: 1, authorised: true });
@@ -162,8 +163,12 @@ try {
     assert.deepEqual(settled.summaries, opened.summaries);
     for (const group of ["oc_unsent", "oc_uncertain"]) {
       const replies = stood.state.sent.filter((m) => m.to === group);
+      noticeCounts.set(group, replies.length);
       if (!replies.length) findings.push(group + ": no explanation reached the original chat for its withheld one-shot answer");
-      else assert.equal(replies.length, 1, group + ": duplicate explanations");
+      else {
+        assert.equal(replies.length, 1, group + ": duplicate explanations");
+        assert.equal(replies[0].text, group === "oc_unsent" ? "这次提醒的答复已被拦下。" : "无法确认这次提醒的答复是否送达。如仍需要，请再问一次。");
+      }
     }
     checkOld(upgraded);
   });
@@ -192,6 +197,10 @@ try {
     assert.equal(sent("已开始关注").length, 1);
     assert.equal(sent("缺少 Issues 事件").length, 1);
     assert.equal(stood.state.issues.length, 1);
+    for (const group of ["oc_unsent", "oc_uncertain"]) {
+      const count = stood.state.sent.filter((m) => m.to === group).length;
+      assert.equal(count, noticeCounts.get(group), group + ": notice count changed after rollback");
+    }
     assert.ok(stood.state.sent.every((m) => !m.text.includes("private legacy summary")));
   });
   console.log("Rollback read, new write, and replay checks passed.");

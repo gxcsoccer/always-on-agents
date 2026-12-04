@@ -18,6 +18,51 @@ function within<T>(use: (store: BrainStore, state: DurableObjectState) => T | Pr
 afterEach(() => vi.restoreAllMocks());
 
 describe("the steps a Brain's database is brought up to date by", () => {
+  it("tells the original thread once when an upgrade withholds a finished reminder's answer", async () => {
+    await within((store, state) => {
+      const sql = store.sql;
+      const original = JSON.stringify({ connector: "feishu", address: { app_id: "app", chat_id: "room", thread: "1", thread_id: "thread", message_id: "root" } });
+      const elsewhere = JSON.stringify({ connector: "feishu", address: { app_id: "app", chat_id: "other" } });
+      const guard = (timer: string) => JSON.stringify([{ connector: "brain", condition: `delegation|${timer}|123`, generation: 0 }]);
+      const seed = (id: string, repeat: number | null, key = "thread:thread") => {
+        sql.exec("INSERT INTO timers(id,due_at,every_s,session_key,note,status,created_at,delegation) VALUES (?,456,?,?,'Check the confidential project','done',124,?)", id, repeat, key, JSON.stringify({ created_at: 123 }));
+        sql.exec("INSERT INTO timer_where(timer_id,target) VALUES (?,?)", id, original);
+        sql.exec("INSERT INTO inbox(source,source_id,kind,session_key,principal,status,run_id,received_at) VALUES ('timer',?,'timer',?,?,'done',?,456)", id + ":456", key, JSON.stringify({ kind: "timer", id, explicit: false }), id);
+      };
+      const answer = (id: string, timer: string, status: string, attempted = 0, target = original, held = guard(timer)) =>
+        sql.exec("INSERT INTO outbox(idem,run_id,target,text,guard,status,started,uncertain,next_at,created_at) VALUES (?,?,?,'confidential text',?,?,?,?,0,456)", id, timer, target, held, status, attempted, attempted);
+      seed("one", null);
+      seed("many", 86400);
+      seed("private", null, "private:feishu:app");
+      seed("historical", null);
+      seed("misrouted", null);
+      seed("current", null);
+      seed("late", null);
+      sql.exec("DROP TRIGGER withheld_one_shot_notice");
+      store.setMeta("schema_version", "59");
+      answer("one-draft", "one", "draft");
+      answer("one-uncertain", "one", "pending", 1);
+      answer("repeating", "many", "pending");
+      answer("private", "private", "pending");
+      answer("old-terminal", "historical", "void");
+      answer("already-sent", "historical", "sent");
+      answer("other-target", "misrouted", "pending", 0, elsewhere);
+      const currentGuards = [...JSON.parse(guard("current")), { connector: "brain", condition: "basis|firing:current" }];
+      answer("item-guard", "current", "pending", 0, original, JSON.stringify(currentGuards));
+      migrate(state.storage);
+      migrate(state.storage);
+      const notices = () => store.rows("SELECT idem,target,text FROM outbox WHERE idem LIKE 'withheld:%' ORDER BY idem");
+      expect(notices()).toEqual([{ idem: "withheld:one", target: original, text: "Delivery of this reminder’s answer could not be confirmed. Please ask again if needed." }]);
+      expect(store.rows("SELECT text,status FROM outbox WHERE idem LIKE 'one-%' ORDER BY idem")).toEqual([{ text: "", status: "void" }, { text: "", status: "unverified" }]);
+      expect(store.rows("SELECT status FROM outbox WHERE idem='item-guard'")).toEqual([{ status: "pending" }]);
+      // An old Worker can leave another old-format row after rollback. Its actual redaction gets one notice too.
+      answer("late-write", "late", "pending");
+      sql.exec("UPDATE outbox SET status='void',text='' WHERE idem='late-write'");
+      expect(notices()).toHaveLength(2);
+      expect(notices()[0]).toEqual({ idem: "withheld:late", target: original, text: "This reminder’s answer was withheld." });
+    }, "acme:chat:room");
+  });
+
   it.each(["without the columns", "with a view made without one of them", "with the mark of earlier deliveries missing", "as it should be"])("make sure of what is kept beside what was said, in a database that ran that step in an earlier form: %s", async (how) => {
     await within((store, state) => {
       const target = JSON.stringify({ connector: "feishu", address: { chat_id: "room", message_id: "om_root" } });

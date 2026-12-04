@@ -108,6 +108,44 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox (status, next_at);
 `;
 
+// Install before step 60 erases the old answer, and on stores already past that step in case a
+// rolled-back Worker leaves another old-format answer. Only a new transition earns a notice.
+const legacyReminderNotice = `
+CREATE TRIGGER IF NOT EXISTS withheld_one_shot_notice AFTER UPDATE OF status ON outbox
+WHEN OLD.status IN ('draft','pending') AND NEW.status IN ('void','unverified') AND NEW.text = ''
+  AND OLD.guard LIKE '%"delegation|%' AND OLD.guard NOT LIKE '%"basis|%'
+  AND OLD.run_id IS NOT NULL AND OLD.ask IS NULL AND OLD.review IS NULL AND OLD.interaction IS NULL
+BEGIN
+  INSERT INTO outbox(idem, target, text, next_at, created_at)
+  SELECT 'withheld:' || OLD.run_id, place.target,
+    CASE WHEN timer.note GLOB '*[一-鿿]*' THEN
+      CASE NEW.status WHEN 'unverified' THEN '无法确认这次提醒的答复是否送达。如仍需要，请再问一次。'
+        ELSE '这次提醒的答复已被拦下。' END
+    ELSE
+      CASE NEW.status WHEN 'unverified' THEN 'Delivery of this reminder’s answer could not be confirmed. Please ask again if needed.'
+        ELSE 'This reminder’s answer was withheld.' END
+    END, 0, unixepoch() * 1000
+  FROM inbox AS firing
+  JOIN timers AS timer ON timer.id = json_extract(CASE WHEN json_valid(firing.principal) THEN firing.principal END, '$.id')
+    AND firing.source_id = timer.id || ':' || timer.due_at AND firing.session_key = timer.session_key
+  JOIN timer_where AS place ON place.timer_id = timer.id AND place.target = OLD.target
+  WHERE firing.run_id = OLD.run_id AND firing.source = 'timer' AND firing.kind = 'timer'
+    AND timer.status = 'done' AND timer.every_s IS NULL
+    AND (timer.session_key = 'chat' OR timer.session_key GLOB 'thread:?*')
+    AND CASE WHEN json_valid(place.target) THEN
+      json_extract(place.target, '$.connector') = 'feishu' AND json_type(place.target, '$.address.app_id') = 'text'
+      AND json_type(place.target, '$.address.chat_id') = 'text' AND json_extract(place.target, '$.address.open_id') IS NULL
+      AND json_extract(place.target, '$.address.visible_to') IS NULL END
+    AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(OLD.guard) THEN OLD.guard END) AS g
+      WHERE g.type = 'object' AND json_extract(g.value, '$.connector') = 'brain'
+        AND json_extract(g.value, '$.condition') = 'delegation|' || timer.id || '|' ||
+          json_extract(CASE WHEN json_valid(timer.delegation) THEN timer.delegation END, '$.created_at'))
+  -- A firing can have more than one outbox row. One uncertain attempt takes precedence over
+  -- a definite non-delivery, while it is still possible to change the pending notice.
+  ON CONFLICT(idem) DO UPDATE SET text = excluded.text
+    WHERE NEW.status = 'unverified' AND outbox.status = 'pending' AND outbox.started = 0 AND outbox.target = excluded.target;
+END;`;
+
 /**
  * Later changes, applied in order and recorded, so a Brain created by an older deploy catches up
  * the first time it wakes. Never edit an entry that has shipped; add a new one.
@@ -575,6 +613,7 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE IF NOT EXISTS ci_stops(repo_id INTEGER NOT NULL, number INTEGER NOT NULL, stopped INTEGER NOT NULL, comment_id INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
    CREATE TABLE IF NOT EXISTS ci_control_words(key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL,action TEXT NOT NULL,word TEXT NOT NULL,due INTEGER);
    CREATE INDEX IF NOT EXISTS ci_control_due ON ci_control_words(due);`,
+  legacyReminderNotice,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -638,7 +677,7 @@ function timerDelegation(sql: SqlStorage): void {
   if (!has.has("delegation")) sql.exec("ALTER TABLE timers ADD COLUMN delegation TEXT");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation };
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); } };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

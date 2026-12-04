@@ -28,7 +28,7 @@ git fetch origin main github-integration
 node e2e/upgrade-drill.mjs origin/main origin/github-integration
 ```
 
-The drill boots the old Worker, the candidate and the old Worker again over the same temporary SQLite storage. Pass two commit SHAs to repeat a particular comparison. All three processes use this checkout’s Wrangler and dependencies. Feishu, GitHub and the model run as local stand-ins. The fixture seeds legacy reminder and task records in SQL and drives the production alarm handlers at each cutover. It checks delivery counts, receipts, outstanding work and a fresh write after rollback. A missing explanation for a withheld answer prints `FINDING` and exits 1 after the rollback checks. Other failed assertions stop the run at the affected step.
+The drill boots the old Worker, the candidate and the old Worker again over the same temporary SQLite storage. Pass two commit SHAs to repeat a particular comparison. All three processes use this checkout’s Wrangler and dependencies. Feishu, GitHub and the model run as local stand-ins. The fixture seeds legacy reminder and task records in SQL and drives the production alarm handlers at each cutover. It checks delivery counts, receipts, outstanding work and a fresh write after rollback. When an upgrade suppresses the old answer to a finished one-shot reminder, the original group should receive one short explanation. If delivery was already attempted and the outcome is unknown, the notice says so and invites the group to ask again. A missing explanation for a withheld answer prints `FINDING` and exits 1 after the rollback checks. Other failed assertions stop the run at the affected step.
 
 ## Before you open a pull request
 
