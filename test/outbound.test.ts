@@ -250,7 +250,7 @@ describe("git over the proxy", () => {
       expect(forwarded.at(-1)!.headers.get("authorization"), path).toBe("Bearer token-for-infra");
     }
     const before = forwarded.length;
-    for (const path of ["contents/README.md", "collaborators", "", "commits", "issues/7/timeline", "pulls/3/requested_reviewers", "actions/secrets"]) {
+    for (const path of ["contents/README.md", "collaborators", "", "commits/main/status", "issues/7/timeline", "pulls/3/requested_reviewers", "actions/secrets"]) {
       const answered = await send(`https://api.github.com/repos/acme/infra${path ? `/${path}` : ""}`);
       expect(answered.status, path).toBe(403);
     }
@@ -295,6 +295,44 @@ describe("git over the proxy", () => {
     expect(upstream.status).toBe(403);
     expect(await upstream.json()).toEqual({ message: "Resource not accessible by integration" });
     expect(forwarded).toHaveLength(before + 1);
+  });
+
+  it("forwards personal commit reads as JSON for the repository lent to the task", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    for (const path of [
+      `commits/${A}`, `commits/${"f".repeat(64)}`, "commits/v1.2.0?page=2",
+      "commits", "commits?sha=fix%2Fone&path=src%2Findex.ts&since=2026-01-01&until=2026-02-01&per_page=10&page=2",
+      "compare/main...fix/one?per_page=5&page=2", "pulls/46/commits",
+    ]) {
+      const url = `https://api.github.com/repos/acme/infra/${path}`;
+      const body = path.startsWith("commits?") || path === "commits" || path.startsWith("pulls/") ? [{ sha: A }] : { sha: A };
+      answers.push(() => Response.json(body));
+      const response = await send(url, { headers: { accept: "application/vnd.github+json" } });
+      expect(response.status, path).toBe(200);
+      expect(await response.json()).toEqual(body);
+      expect(forwarded.at(-1)).toMatchObject({ method: "GET", url });
+      expect(forwarded.at(-1)!.headers.get("authorization")).toBe("Bearer infra-read");
+    }
+  });
+
+  it("refuses personal commit reads locally outside the JSON routes and their supported filters", async () => {
+    const { send } = await proxyFor({ repository: "acme/demo", others: ["acme/infra"], otherTokens: { "acme/infra": "infra-read" }, personal: ["acme/infra"] });
+    const repo = "https://api.github.com/repos/acme/infra";
+    for (const [path, init] of [
+      ["commits/main", { headers: { accept: "application/vnd.github.diff" } }],
+      ["compare/main...topic", { headers: { accept: "application/json, application/vnd.github.patch" } }],
+      ["commits", { headers: { accept: "application/vnd.github.diff+json" } }],
+      ["commits?author=someone", {}], ["commits/main?path=src", {}],
+      ["compare/main...topic?sha=other", {}], ["commits/main/status", {}], ["commits/main/pulls", {}],
+      ["compare/main", {}], ["compare/main...other...third", {}], ["compare/main...someone:topic", {}],
+    ] as const) {
+      const response = await send(`${repo}/${path}`, init);
+      expect(response.status, path).toBe(403);
+      expect(await response.json()).toMatchObject({ message: expect.stringContaining("Sandbox egress refused this request before contacting GitHub.") });
+    }
+    expect((await send(`${repo}/commits`, { method: "HEAD" })).status).toBe(403);
+    expect((await send("https://api.github.com/repos/acme/ungiven/commits/main")).status).toBe(403);
+    expect(forwarded).toHaveLength(0);
   });
 
   it("reads nothing on the API with a person's credential that is no longer to be had: not as anyone, nor with the one that is allowed nothing", async () => {
@@ -518,7 +556,7 @@ describe("GitHub's API over the proxy", () => {
     expect(await read("https://api.github.com/search/issues?q=dst")).toBe("Bearer test-public-token");
     for (const path of ["issues?state=all", "issues/7", "issues/7/comments", "issues/comments", "issues/comments/55", "pulls", "pulls/3", "pulls/3/comments", "pulls/comments", "Issues/7"]) expect(await read(`https://api.github.com/repos/acme/demo/${path}`), path).toBe("Bearer test-public-token");
     // Its files, who works on it, what it is: only by right. As anyone would see them.
-    for (const path of ["contents/README.md", "collaborators", "", "commits", "issuesx", "pulls-and-more"]) expect(await read(`https://api.github.com/repos/acme/demo${path ? `/${path}` : ""}`), path).toBeNull();
+    for (const path of ["contents/README.md", "collaborators", "", "commits", "commits/main", "compare/main...topic", "issuesx", "pulls-and-more"]) expect(await read(`https://api.github.com/repos/acme/demo${path ? `/${path}` : ""}`), path).toBeNull();
     // Nor anything else under them: only what is named. Nor a listing narrowed by anything but the plain ways.
     for (const path of ["issues/7/timeline", "issues/7/events", "issues/events", "issues/7/issue-field-values", "issues/7/labels", "issues/7/reactions", "issues/7/comments/9", "pulls/3/files", "pulls/3/reviews", "pulls/3/commits", "issues/x", "issues?state=open&field=priority", "pulls?custom=1"]) expect(await read(`https://api.github.com/repos/acme/demo/${path}`), path).toBeNull();
     answers.push(() => Response.json({ total_count: 0, incomplete_results: false, items: [] }));

@@ -295,7 +295,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // no words to tell why, so that is asked as a stranger from the start.)
       // (And asked for as a description, not in another form of it: a pull request as its diff
       // is not something that can be gone through here, and is read as a stranger would.)
-      const described = (request.headers.get("accept") ?? "").split(",").map((each) => each.split(";")[0].trim().toLowerCase()).filter(Boolean).every((type) => /^(?:\*\/\*|application\/json|application\/vnd\.github(?:\.[\w.-]+)?\+json)$/.test(type));
+      const media = (request.headers.get("accept") ?? "").split(",").map((each) => each.split(";")[0].trim().toLowerCase()).filter(Boolean);
+      const described = media.every((type) => /^(?:\*\/\*|application\/json|application\/vnd\.github(?:\.[\w.-]+)?\+json)$/.test(type));
       const jsonRead = request.method === "GET" && described;
       const params = [...url.searchParams.keys()];
       const open = jsonRead && ("search" in api || OPEN_TO_ANYONE.test(url.pathname)) && params.every((name) => plain.has(name));
@@ -307,10 +308,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
         return new Response(`${SEARCH_BY_KIND}\n`, { status: 400 });
       }
       if (lentToPerson && !open) {
-        const review = jsonRead && PERSON_PR_DETAILS.test(url.pathname) && params.every((name) => name === "page" || name === "per_page");
+        const review = jsonRead && personReviewRead(url, params, media);
         if (!review) {
           await note(403, { rejected: true });
-          return this.#refuse(request, url, "the person's credential is limited to issue and pull request reads for this repository. For PR reviews and changed files, " + PR_REST_READS);
+          return this.#refuse(request, url, "the person's credential allows issue, pull request and commit reads for this repository as JSON. For PR reviews and changed files, " + PR_REST_READS);
         }
       }
       const lent = await this.#task.githubReadToken(own);
@@ -567,8 +568,26 @@ function passed(answer: Response, body: BodyInit | null): Response {
   return new Response(body, { status: answer.status, headers });
 }
 
-/** Additional REST reads under a person's grant for one pull request. The public credential keeps its own set above. */
 const PERSON_PR_DETAILS = /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/(?:reviews(?:\/\d+(?:\/comments)?)?|files|commits)$/i;
+const COMMIT_LIST_PARAMS = new Set(["sha", "path", "since", "until", "per_page", "page"]);
+const JSON_MEDIA = new Set(["*/*", "application/json", "application/vnd.github+json", "application/vnd.github.v3+json"]);
+
+/** Extra reads for reviews of the assigned repository, after classifyApi has checked the repository and path. */
+function personReviewRead(url: URL, params: string[], media: string[]): boolean {
+  const paged = params.every((name) => name === "page" || name === "per_page");
+  if (PERSON_PR_DETAILS.test(url.pathname)) return paged;
+  if (!media.every((type) => JSON_MEDIA.has(type))) return false;
+
+  const route = url.pathname.split("/").slice(4);
+  if (route[0] === "commits" && route.length === 1) return params.every((name) => COMMIT_LIST_PARAMS.has(name));
+  if (!paged) return false;
+  // Keep commit subresources distinct from refs. A branch with slashes can be resolved with commits?sha=BRANCH.
+  const refPart = /^[\w+-]+(?:\.[\w+-]+)*$/;
+  if (route[0] === "commits") return route.length === 2 && refPart.test(route[1]!);
+  if (route[0] !== "compare") return false;
+  const refs = route.slice(1).join("/").split("...");
+  return refs.length === 2 && refs.every((ref) => ref.split("/").every((part) => refPart.test(part)));
+}
 
 /** The ways of listing issues and pull requests, and of searching them, that are the same whoever asks. */
 const LISTED_BY = new Set(["state", "labels", "sort", "direction", "since", "per_page", "page", "milestone", "assignee", "creator", "mentioned", "head", "base"]);
