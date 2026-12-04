@@ -19,22 +19,21 @@ export async function mentionLocations(base, chat, stood, adminKey, guidance = f
   let oldMention;
   const registered = stood.watchedRepo(repo, { installation });
   registered.id = repository.id;
-  if (guidance) {
-    stood.state.app.events = ["check_run","issue_comment","pull_request"];
-    stood.accept(installation,stood.state.app.events);
-  }
-  await chat.installed(installation);
-  const group = await verifiedGroup(base, chat, adminKey, repo, repository.id, installation);
-
   // Seeded time is February 2026. New fixtures must be younger than the watch delivery deadline.
   await api("/_rystic/clock", { time: new Date().toISOString() });
-  if (guidance) {
-    const operator = chat.someone("operator");
-    const configured = await fetch(base+"/v1/admin/operator-contacts",{
-      method:"PUT",headers:{authorization:"Bearer "+adminKey,"content-type":"application/json"},
-      body:JSON.stringify({contacts:[{connector:"feishu",app_id:chat.app,open_id:operator.openId}]})
+  const operator = guidance ? chat.someone("operator") : undefined;
+  if (operator) {
+    stood.state.app.events = ["check_run", "issue_comment", "pull_request"];
+    stood.accept(installation, stood.state.app.events);
+    const configured = await fetch(base + "/v1/admin/operator-contacts", {
+      method: "PUT",
+      headers: { authorization: "Bearer " + adminKey, "content-type": "application/json" },
+      body: JSON.stringify({ contacts: [{ connector: "feishu", app_id: chat.app, open_id: operator.openId }] }),
     });
-    assert.equal(configured.status,200);
+    assert.equal(configured.status, 200);
+  }
+  await chat.installed(installation);
+  if (operator) {
     oldMention = await api(root+"/issues",{title:"old-mention-"+key,body});
     // The unregistered Issues subscription never delivers this event. The install/cron must suffice.
     const card = await chat.sent(m=>m.type==="interactive" && m.to===operator.openId && JSON.stringify(m.content).includes("Subscribe to events → Issues"),150_000);
@@ -49,10 +48,15 @@ export async function mentionLocations(base, chat, stood, adminKey, guidance = f
     const resolved = () => stood.state.cardEdits.some(edit => edit.id === receipt && JSON.stringify(edit.content).includes("本次待办已结束"));
     const deadline = Date.now() + 180_000;
     while (!resolved() && Date.now() < deadline) await wait(500);
-    assert.ok(resolved(), "the background check resolves the original card without a webhook");
+    assert.ok(resolved(), JSON.stringify({
+      expected: "a background edit to the original card without a webhook", receipt,
+      firstCard: card.text, edits: stood.state.cardEdits.map(edit => edit.id),
+      installationReads: stood.state.github.filter(call => call.path === "/app/installations/" + installation).length,
+    }));
     assert.equal(stood.state.sent.filter(m => m.type === "interactive" && m.to === operator.openId).length, 1);
     assert.deepEqual(await api(root+"/issues/"+oldMention.number+"/comments"),[],"old mention has no reply after silent activation");
   }
+  const group = await verifiedGroup(base, chat, adminKey, repo, repository.id, installation);
   const [example] = await api(root + "/pulls?state=open");
   const branch = "mention-" + key;
   await api(root + "/git/refs", { ref: "refs/heads/" + branch, sha: example.head.sha });
