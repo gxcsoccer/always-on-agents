@@ -1,7 +1,7 @@
 import type { Env } from "../env";
 import { scopeName } from "../events";
 import { structured } from "../model/openai";
-import { reviewEnabled, reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
+import { reviewEnabled, reviewNumberVisible, reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { Findings } from "../connectors/github-pr-review";
 import { reviewLayout, type ReviewLayout, reviewFactText, reviewItems, taskReview, type ReviewOutcome } from "./pr-review";
@@ -123,12 +123,18 @@ export async function reviewResult(env: Env, store: BrainStore, run: string, svc
     if (draft) store.setMeta(key, JSON.stringify(draft));
   }
   if (!reviewEnabled(env)) draft = null;
+  // A refusal without a task has no publication binding. Verify the specific PR under the
+  // original reader before including its reason alongside a protected result.
+  const refusals = await Promise.all(items.filter(i => !i.task && i.reason).map(async i => {
+    if (!items.some(item => item.task)) return { reason: i.reason }; // Original planner clarification/refusal.
+    const sibling = bound.find(b => b.binding.target.repo === i.repo);
+    return sibling && await svc.request(sibling.task) === "yes" && await reviewNumberVisible(env, sibling.binding, i.number).catch(() => false)
+      ? { reason: i.reason, task: sibling.task } : undefined;
+  }));
   const visible = await snapshot(b => draft?.layout.mode === "verbatim" || !!draft?.picks.some(p => p.task === b.task));
   if (!visible.length && bound.length && (await Promise.all(bound.map(b => svc.request(b.task).catch(() => "later")))).every(s => s === "no")) return null;
   const facts = visible.map(m => m.fact);
-  // A planning refusal is about the original request. When combined with protected results, only
-  // name repositories whose disclosure was independently established for this delivery.
-  for (const item of items) if (!item.task && item.reason && (!items.some(i => i.task) || visible.some(m => m.binding.target.repo === item.repo))) facts.push(item.reason);
+  for (const r of refusals) if (r?.reason && (!r.task || visible.some(m => m.task === r.task))) facts.push(r.reason);
   const body: string[] = [];
   const add = (item: Material, text: string) => body.push((visible.length > 1 ? item.binding.target.repo + "#" + item.binding.target.number + "\n" : "") + text);
   if (draft?.layout.mode === "verbatim") {

@@ -158,6 +158,13 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
     ...(guidanceEnabled(env) ? {afterSetup: publish ? "post" as const : "notify" as const} : {}) };
 }
 
+/** A sibling's repository access alone cannot make a refused PR visible in a mixed batch. */
+export async function reviewNumberVisible(env: Env, b: ReviewBinding, number: number) {
+  const read = await readPull(env, parseScope(b.brain), b, b.target.repo, number, { pinned: b.target.repoId, frozen: b.visibility });
+  return !!read && typeof read === "object" && !!read.target && read.installation === b.target.installation &&
+    JSON.stringify(read.visibility) === JSON.stringify(b.visibility);
+}
+
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {
   const read = await readPull(env, parseScope(b.brain), b, b.target.repo, b.target.number, { pinned: b.target.repoId, frozen: b.visibility });
   if (!read || typeof read === "string" || !read.target || read.target.pullId !== b.target.pullId || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
