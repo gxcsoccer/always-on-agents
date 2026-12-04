@@ -3,11 +3,15 @@ import { parseScope, scopeName, type Scope } from "../events";
 import { registry } from "../registry";
 import type { Actor } from "../workers/types";
 import { standsInChat } from "./feishu-docs";
-import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
+import { githubTokenFor, installationAllows } from "./github-app";
 import { type GithubGrant, grantName, headersFor, repositoryOf } from "./github-grant";
+import { readingIdentity } from "./github-read";
+import { publicReader } from "./github-read-identity";
+import { githubFetch, type CallMeta } from "./github-call";
 import { sameTarget, targetOf, type ReviewTarget } from "./github-pr-review";
 
-type Visibility = { kind: "public"; installationRead: boolean } | { kind: "linked"; under: string } | { kind: "personal"; generation: number; account: number; mark: string };
+type GrantIdentity = { generation: number; account: number; mark: string };
+type Visibility = { kind: "public"; installationRead: boolean; personal?: GrantIdentity } | { kind: "linked"; under: string } | { kind: "personal"; generation: number; account: number; mark: string };
 export type ReviewBinding = { brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget };
 
 export function reviewEnabled(env: Env) { return env.GITHUB_FEISHU_PR_REVIEWS === "1"; }
@@ -35,36 +39,52 @@ function checkReviewRequest(actor: Actor, repo: string, number: number) {
     throw new ReviewRefusal("你问的是 PR 状态，本次不会发表审阅。");
 }
 
-async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who" | "app" | "org">, repo: string, number: number) {
+async function readPull(env: Env, scope: Scope, actor: Pick<ReviewBinding, "who" | "app" | "org">, repo: string, number: number, frozen?: Visibility) {
   if (scope.kind === "repo" || (scope.kind === "user" && scope.id !== actor.who)) return;
   if ((await registry(env).feishuApp(actor.app))?.tenant !== scope.tenant) return;
   if (scope.kind === "chat" && await standsInChat(env, actor.app, scope.id, actor.who, actor.org) !== "yes") return;
   const meta = await repositoryOf(env, scope.tenant, repo, "cover");
   if (typeof meta !== "object" || !meta.installation) return;
   const path = "/repos/" + repo + "/pulls/" + number;
-  const link = scope.kind === "chat" ? await linkedNow(env, scopeName(scope), repo) : undefined;
-  if (link === "unknown") return;
-  const linked = typeof link === "object" && link.repo_id === meta.id && link.installation === meta.installation;
-  const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: actor.app, tenant_key: actor.org, open_id: actor.who }));
-  let visibility: Visibility;
+  let visibility: Visibility | undefined;
+  let audit: CallMeta["context"];
+  let name: string | undefined;
+  if (meta.private) {
+    const reader = await readingIdentity(env, scope, repo, meta);
+    if (reader.kind === "chat-bound") {
+      if (reader.link.repo_id !== meta.id || reader.link.installation !== meta.installation) return;
+      visibility = { kind: "linked", under: reader.link.under };
+    } else if (reader.kind === "personal") {
+      name = await grantName({ tenant: scope.tenant, chat_app_id: actor.app, tenant_key: actor.org, open_id: actor.who });
+    } else return;
+  } else {
+    // A frozen anonymous review never acquires a new personal grant on replay. Older public bindings
+    // recorded only installationRead and must remain usable with that identity.
+    const reader = await publicReader(env, scope, repo, meta, {
+      person: actor.who, origin: { app_id: actor.app, tenant_key: actor.org }, unsteered: async () => true,
+    }, !frozen || (frozen.kind === "public" && !!frozen.personal));
+    if ("problem" in reader) return;
+    audit = reader.audit;
+    if (reader.use === "personal") name = reader.name;
+    else visibility = { kind: "public", installationRead: reader.use === "installation" };
+  }
   let body: unknown;
-  if (meta.private && !linked) {
-    const read = await grant.read(repo, meta.id, { what: "api", path }) as Awaited<ReturnType<GithubGrant["read"]>>;
+  if (name) {
+    const grant = env.GITHUB_GRANTS.getByName(name);
+    const expected = frozen?.kind === "personal" ? frozen : frozen?.kind === "public" ? frozen.personal : undefined;
+    const read = await grant.read(repo, meta.id, { what: "api", path }, expected && { account: expected.account, giving: { generation: expected.generation, mark: expected.mark } }, !meta.private, audit) as Awaited<ReturnType<GithubGrant["read"]>>;
     if (typeof read !== "object" || read.answers[0]?.status !== 200) return;
-    visibility = { kind: "personal", generation: read.generation, mark: read.mark, account: read.account };
+    const personal = { generation: read.generation, mark: read.mark, account: read.account };
+    visibility = meta.private ? { kind: "personal", ...personal } : { kind: "public", installationRead: false, personal };
     body = read.answers[0].body;
   } else {
-    const installationRead = linked || scope.kind === "user";
-    visibility = meta.private && linked ? { kind: "linked", under: link.under } : { kind: "public", installationRead };
+    if (!visibility) return;
+    const installationRead = visibility.kind === "linked" || (visibility.kind === "public" && visibility.installationRead);
     const token = installationRead ? await githubTokenFor(env, scope.tenant, repo, meta.private ? "pulls" : "public", meta.installation, meta.id) : undefined;
     if (installationRead && !token) return;
-    const got = await fetch("https://api.github.com" + path, { headers: token ? headersFor(token.token) : { "user-agent": "always-on-agent" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (got.ok) body = await got.json();
-    else if (!installationRead && (got.status === 429 || (got.status === 403 && (got.headers.has("retry-after") || got.headers.get("x-ratelimit-remaining") === "0")))) {
-      const read = await grant.read(repo, meta.id, { what: "api", path }, undefined, true) as Awaited<ReturnType<GithubGrant["read"]>>;
-      if (typeof read !== "object" || read.answers[0]?.status !== 200) return;
-      body = read.answers[0].body;
-    } else return;
+    const got = await githubFetch("https://api.github.com" + path, { headers: token ? headersFor(token.token) : { "user-agent": "always-on-agent" }, redirect: "error", signal: AbortSignal.timeout(10_000) }, { entry: "brain", credential: token ? "installation" : "anonymous", context: audit });
+    if (!got.ok) return;
+    body = await got.json();
   }
   const target = targetOf(scope.tenant, meta.installation, repo, meta.id, number, body);
   return { target, visibility, id: meta.id, installation: meta.installation };
@@ -86,7 +106,7 @@ export async function freezeReview(env: Env, scope: Scope, actor: Actor | undefi
 }
 
 export async function reviewStanding(env: Env, b: ReviewBinding): Promise<"same" | "moved" | "hidden"> {
-  const read = await readPull(env, parseScope(b.brain), b, b.target.repo, b.target.number);
+  const read = await readPull(env, parseScope(b.brain), b, b.target.repo, b.target.number, b.visibility);
   if (!read || read.id !== b.target.repoId || read.installation !== b.target.installation || JSON.stringify(read.visibility) !== JSON.stringify(b.visibility)) return "hidden";
   return sameTarget(b.target, read.target) ? "same" : "moved";
 }

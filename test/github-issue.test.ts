@@ -12740,6 +12740,36 @@ describe("a Feishu request to review a frozen PR", () => {
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => comments };
   }
 
+  it.each([
+    ["unbound with a grant", false, false, true, "personal"],
+    ["unbound without a grant", false, false, false, "anonymous"],
+    ["bound group", true, false, true, "installation"],
+    ["installed in DM", false, true, true, "installation"],
+  ] as const)("reads the same public PR with the same identity for the tool and review: %s", async (_place, linked, dm, personal, expected) => {
+    const repo = "acme/public-pull";
+    const path = "/repos/" + repo + "/pulls/7";
+    world.repos.set(repo, { id: 177, full_name: repo, installation, private: false, members: [] });
+    const s = await scenario(repo, { linked, dm, personal });
+    const requests = () => s.reads.filter(r => r.path === path).map(({ token }) => {
+      if (!token) return "anonymous";
+      if (token === "Bearer ghs_" + installation) return "installation";
+      return world.tokens.get(token.replace(/^Bearer /, ""))?.account === s.ann.account ? "personal" : "unexpected";
+    });
+    expect(requests()).toEqual([expected]);
+    expect(s.task).toBeTruthy();
+    const binding = JSON.parse((await rowsOf(s.group.stub, "SELECT value FROM meta WHERE key=?", "pr_review:" + s.task))[0]!.value);
+    expect(binding.visibility.installationRead).toBe(expected === "installation");
+    expect(binding.visibility.personal?.account).toBe(expected === "personal" ? s.ann.account : undefined);
+    s.reads.length = 0;
+    const ctx = { env, scope: dm ? { tenant: TENANT, kind: "user", id: s.ann.openId } : { tenant: TENANT, kind: "chat", id: s.chat },
+      origin: { app_id: CHAT_APP, tenant_key: ORG }, person: s.ann.openId, said: [{ text: repo, data: {} }],
+      callId: "read-public-pull", recent: [], identified: vi.fn(), outcome: vi.fn(), unsteered: vi.fn(async () => true) };
+    expect(await githubApi.run(ctx as any, { method: "GET", repo, path })).toMatchObject({ by: expected === "personal" ? "person" : expected });
+    expect(requests()).toEqual([expected]);
+    await s.finish();
+    expect(s.writes.map(w => w.body.event)).toEqual(["COMMENT"]);
+  });
+
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
     const repo = "gxcsoccer/always-on-agents";
     world.repos.set(repo, { id: 27501, full_name: repo, installation, private: false, members: [] });

@@ -15,7 +15,7 @@
 import { publishReview, reconcileAppReview, removeReviewComment, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
 import type { ReviewBinding } from "./github-review-access";
 import type { Findings } from "./github-pr-review";
-import { githubFetch } from "./github-call";
+import { githubFetch, type CallMeta } from "./github-call";
 import { DurableObject } from "cloudflare:workers";
 
 import { within } from "../brain/repo-intent";
@@ -469,7 +469,7 @@ const same = (a: Who, b: Who) => a.tenant === b.tenant && a.chat_app_id === b.ch
 export const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28" });
 /** One call to GitHub's API. A redirect is not followed: the token goes to the address asked and no other. */
 /** (Used with a person's token and with installation tokens alike: the kind is not said here, so the log says "token".) */
-export const github = (token: string, path: string, init: RequestInit = {}) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant" });
+export const github = (token: string, path: string, init: RequestInit = {}, audit?: CallMeta["context"]) => githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { ...headersFor(token), ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(20_000) }, { entry: "grant", ...(audit ? { credential: "personal", context: audit } : {}) });
 
 function tokensOf(issued: Issued, now: number) {
   // An App whose tokens do not run out gives no lifetime and nothing to renew with.
@@ -2799,7 +2799,7 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number; giving?: { generation: number; mark: string } }, publicOnly = false, audit?: CallMeta["context"]): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
     const giving = expect?.giving && { account: expect.account, ...expect.giving };
     if (giving && !await this.#standsNow(giving)) return "other_account";
     const sees = await this.sees(repo, repoId, false, publicOnly);
@@ -2817,7 +2817,7 @@ export class GithubGrant extends DurableObject<Env> {
     for (const path of readPaths(repo, asked, { person: true })) {
       let answer: Response;
       try {
-        answer = await github(held.token, path);
+        answer = await github(held.token, path, {}, audit);
       } catch {
         return "unreachable";
       }
