@@ -322,7 +322,7 @@ writes?: { action: "request_reviewers"; repo: string; prs: number[] | "all_open"
 
 ### 4.3 设置时说清楚
 
-`timerReads` 这条通知扩展一句，只写写操作的版本也要有：
+设置成功后，工具把使用谁的授权、读哪些仓库或向哪些 PR 请求 review 交给助手，在同一条确认里说清楚。本轮结束后，如果原处没有收到助手的回复，发件箱补发一次。回复仍在投递时等它有结果。
 
 > 提醒已设：到点用设置人的 GitHub 授权读 owner/repo；并在 owner/repo 上为没有 reviewer 的 PR 请求 review。
 

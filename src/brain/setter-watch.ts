@@ -168,7 +168,17 @@ export class SetterWatches {
         await registry(this.host.env).removeSetterRoute(tenant, spec.dest.chat, row.version);
         return "void";
       }
-      return this.#local(row) === "yes" && !expired() ? send(["此仓库的更新摘要将对本群所有成员可见", ...(spec.missing?.length ? [(spec.requested ? "等待开通：" : "当前安装收不到这些事件，本次未订阅：") + spec.missing.join("、")] : [])].join("\n")) : hold();
+      // The setup message names a private repository. Recheck the audience after the route registration RPC.
+      const standing = await this.#check(row);
+      if (standing !== "yes" || expired()) return standing === "later" && !expired() ? hold() : "void";
+      const requested = spec.requested ?? spec.kinds;
+      const pulls = requested.length > 0 && requested.every(k => k === "pr" || k.startsWith("pr."));
+      const issues = requested.length > 0 && requested.every(k => k === "issue" || k.startsWith("issue."));
+      const link = `https://github.com/${spec.repo}${pulls ? "/pulls" : issues ? "/issues" : ""}`;
+      const watched = spec.kinds.length ? `关注 ${kindWords(spec.kinds)}` : "等待开通关注";
+      const missing = spec.missing?.length ? `（${spec.requested ? "等待开通" : "本次未订阅"}：${spec.missing.join("、")}）` : "";
+      const cadence = [spec.kinds.some(k => k === "pr" || k === "issue") && "新建时通知", spec.kinds.some(k => k.includes(".")) && "后续更新在工作时间推送"].filter(Boolean).join("，");
+      return send(`使用设置人的 GitHub 授权${watched}${missing}。 ${link}\n${cadence && cadence + "。"}此仓库的更新摘要将对本群所有成员可见。取消关注或授权失效后停止。`);
     }
     if (!this.#eligible(row, event) || expired()) return "void";
     if (hours && !withinHours(Date.now(), hours)) return { hold: Math.min(deadline, nextWithin(Date.now(), hours)) };

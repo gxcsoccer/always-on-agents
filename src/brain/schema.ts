@@ -654,6 +654,7 @@ export const MIGRATIONS: string[] = [
    CREATE INDEX IF NOT EXISTS ci_round_claim_head ON ci_rounds(repo_id,number,head);`,
   // 68: receipt order across side_chat and inbox. Existing messages have no known position.
   `CREATE INDEX IF NOT EXISTS side_chat_by_written ON side_chat (session_key, written_at);`,
+  `CREATE TABLE IF NOT EXISTS setup_disclosures (idem TEXT PRIMARY KEY, run_id TEXT NOT NULL, target TEXT, text TEXT NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

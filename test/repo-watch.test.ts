@@ -699,6 +699,30 @@ describe("private watches authorised by their setter", () => {
     } finally {delete (env as any).GITHUB_CAPABILITY_GUIDANCE;}
   });
 
+  it("confirms private PR watch setup with one group notice", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id, "watch", ["pr"]);
+    expect(JSON.stringify(modelCalls.at(-1)?.input)).toContain("Do not send a second confirmation");
+    expect(textsTo(chat)).toHaveLength(1);
+    const [notice] = textsTo(chat);
+    for (const fact of [`https://github.com/${repo}/pulls`, "新建", "设置人的 GitHub 授权", audience, "取消关注"]) expect(notice).toContain(fact);
+    expect((await rows(chat, "SELECT active_at FROM setter_watches"))[0].active_at).toEqual(expect.any(Number));
+  });
+
+  it("keeps the private setup link out of the group if the setter leaves before delivery", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    world.busy = true;
+    await request(chat, setter.id);
+    world.people.delete(setter.id);
+    world.busy = false;
+    await rows(chat, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await settle(chat);
+    expect(textsTo(chat).join(" ")).not.toContain(repo);
+    expect(await rows(chat, "SELECT 1 FROM setter_watches WHERE active_at IS NOT NULL")).toEqual([]);
+  });
+
   it("activates only on the group's disclosure receipt, skips earlier events and explicitly reports missing Issues events", async () => {
     const chat = newChat(), setter = person();
     await authorise(setter);
@@ -732,6 +756,7 @@ describe("private watches authorised by their setter", () => {
     const chat = newChat(), setter = person();
     const grant = await authorise(setter);
     const source = await request(chat,setter.id);
+    const afterSetup = textsTo(chat).length;
     const event = await queue(chat);
     if (change === "leave") world.people.delete(setter.id);
     if (change === "external") world.external.add(chat);
@@ -739,7 +764,7 @@ describe("private watches authorised by their setter", () => {
     if (change === "reused name") world.repos.get(repo)!.id++;
     if (change === "source recalled") world.sourceMessages.get(source)!.deleted = true;
     await settle(chat);
-    const sent = textsTo(chat);
+    const sent = textsTo(chat).slice(afterSetup);
     expect(sent.filter(text => text.includes("关注已停止"))).toHaveLength(1);
     expect(sent.join(" ")).not.toContain(event.item.title);
     expect(sent.join(" ")).not.toContain(repo);
@@ -846,6 +871,7 @@ describe("private watches authorised by their setter", () => {
   it("drops an unreadable item permanently and never substitutes installation content", async () => {
     const chat = newChat(), setter = person();
     await authorise(setter); await request(chat,setter.id);
+    const afterSetup = textsTo(chat).length;
     world.deniedItems.add(setter.token);
     const event = newest();
     await signed(event.event,event.payload); await settle(chat);
@@ -853,7 +879,7 @@ describe("private watches authorised by their setter", () => {
     await signed(event.event,event.payload); await settle(chat);
     expect(world.personalReads).toContain(setter.token);
     expect(textsTo(chat).join(" ")).not.toContain(event.item.title);
-    expect(textsTo(chat).join(" ")).not.toContain(repo);
+    expect(textsTo(chat).slice(afterSetup)).toEqual([]);
   });
 
   it("keeps different setters independent and never transfers a queued notification", async () => {
