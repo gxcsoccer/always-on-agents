@@ -53,7 +53,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number; reviewPostStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
+  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number | Record<number, number>; reviewPostStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -101,7 +101,8 @@ describe("a Feishu request to review a frozen PR", () => {
       if (path === pull) {
         if (!token && repo === PUBLIC) return Response.json({}, { status: 429 });
         const revision = (sha: string) => ({ sha, repo: { id, full_name: repo } });
-        if (options.readStatus) return Response.json({}, { status: options.readStatus });
+        const readStatus = typeof options.readStatus === "number" ? options.readStatus : options.readStatus?.[selected];
+        if (readStatus) return Response.json({}, { status: readStatus });
         const state = flags.closed ? "closed" : options.states?.[selected] ?? "open";
         return Response.json({ id: 900 + selected, number: selected, state: state === "open" ? "open" : "closed", merged: state === "merged", base: revision(base), head: revision(flags.head) });
       }
@@ -372,6 +373,19 @@ describe("a Feishu request to review a frozen PR", () => {
     await rowsOf(s.group.stub, "UPDATE outbox SET next_at=0 WHERE authored=1 AND status='pending'");
     await rest(s.group.stub);
     expect(s.group.heard()).toEqual([ack, expect.stringContaining("已审阅")]);
+  });
+
+  it("leaves a refused PR in the combined receipt and acknowledges the dispatched PR once", async () => {
+    const reason = "读取 " + PRIVATE + "#8 失败，暂时无法确认 PR 状态和提交，请稍后重试。";
+    const ack = "开始审阅 #7，稍后汇总。";
+    const s = await scenario(PRIVATE, { instruction: "review " + PRIVATE + "#7 和 #8", selections: [7, 8],
+      readStatus: { 8: 503 }, authored: [reason, ack] });
+    expect(s.group.heard()).toEqual([ack]);
+    expect(modelCalls.flatMap(req => toolOutputs(req))).toContainEqual({ ok: false, note: expect.stringContaining("combined receipt will include that refusal") });
+    await s.finish();
+    expect(s.group.heard()).toEqual([ack, expect.stringContaining(reason)]);
+    expect(s.group.heard()[1]).toContain("已审阅 " + PRIVATE + "#7");
+    expect(s.writes).toHaveLength(1);
   });
 
   it.each([undefined, "刚才读取 acme/core#7 失败，请稍后再试。"])("delivers exactly one response for a read failure (authored=%s)", async authored => {

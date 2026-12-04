@@ -1662,7 +1662,10 @@ export class RunTools {
             const reason = verified && !review?.clarify && !why.includes(labelPull(verified)) ? labelPull(verified) + "：" + why : why;
             if (review?.needsRepo) this.#recordRepoQuestion(run, requestRows[0]!, review);
             else recordReviewItem(this.#s, this.#b.outbox.enqueue.bind(this.#b.outbox), run, { repo, number: Number(own.review_pr), reason });
-            throw new Error(reason + " Tell the requester once why this PR could not be reviewed. A fixed notice is used if you stay silent. Do not silently retry with review_pr: null.");
+            const response = reviewItems(this.#s, run.id).some(item => item.task)
+              ? "The combined result receipt will explain this refusal. " + REVIEW_ACK_GUIDANCE
+              : "Finish any remaining handovers first. If none succeeded, explain the refusal once. A fixed notice is used if you stay silent.";
+            throw new Error(reason + " " + response + " Do not silently retry with review_pr: null.");
           }
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
           if (err instanceof ItemPaused && acting?.delegated) {
