@@ -8259,7 +8259,7 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
     });
 
-    it("a queued reminder pauses only the item that changed when its turn came", { timeout: 30_000 }, async () => {
+    it("a queued reminder pauses only the item that changed when its turn came", async () => {
       const { group } = await member("oc_rem_late_queue");
       world.repos.set(VAULT, { ...world.repos.get(VAULT)!, private: false });
       model.replies([sets("看", 86_400, [VAULT, PUBLIC])], [say("")]);
@@ -8269,7 +8269,9 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       await fire(group.stub);
       const [first] = await rowsOf(group.stub, "SELECT id FROM tasks WHERE status = 'running'");
       model.replies([handover(PUBLIC, first.id)], [say("")]);
-      await fire(group.stub);
+      // The predecessor also has an overdue timer. Only the recurring reminder is due on this tick.
+      await rowsOf(group.stub, "UPDATE timers SET due_at = ? WHERE id IN (SELECT timer_id FROM task_delegation WHERE task_id = ?)", Date.now() - 1, first.id);
+      await rest(group.stub);
       const [queued] = await rowsOf(group.stub, "SELECT id FROM tasks WHERE status = 'queued'");
       expect(queued).toBeDefined();
       const start = sandboxWorker.start;
