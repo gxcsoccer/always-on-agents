@@ -619,6 +619,8 @@ export const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS ci_signal_age ON ci_signals(received_at);
    CREATE INDEX IF NOT EXISTS ci_signal_body_age ON ci_signals(received_at) WHERE signal!='{}';
    CREATE INDEX IF NOT EXISTS ci_round_claim_head ON ci_rounds(repo_id,number,head);`,
+  // 68: receipt order across side_chat and inbox. Existing messages have no known position.
+  `CREATE INDEX IF NOT EXISTS side_chat_by_written ON side_chat (session_key, written_at);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */
@@ -682,7 +684,12 @@ function timerDelegation(sql: SqlStorage): void {
   if (!has.has("delegation")) sql.exec("ALTER TABLE timers ADD COLUMN delegation TEXT");
 }
 
-const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); } };
+function sideChatReceiptOrder(sql: SqlStorage): void {
+  if (!sql.exec("SELECT 1 FROM pragma_table_info('side_chat') WHERE name = 'after_inbox'").toArray().length)
+    sql.exec("ALTER TABLE side_chat ADD COLUMN after_inbox INTEGER");
+}
+
+const BEFORE: Record<number, (sql: SqlStorage) => void> = { 48: repairAnswers, 51: memberLeftAt, 52: memberLeftAt, 56: timerDelegation, 59: (sql) => { sql.exec(legacyReminderNotice); }, 67: sideChatReceiptOrder };
 
 export function migrate(storage: DurableObjectStorage): void {
   const sql = storage.sql;

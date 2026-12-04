@@ -8,6 +8,9 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { migrate, MIGRATIONS } from "../src/brain/schema";
+import { BrainStore, type InboxRow } from "../src/brain/store";
+import { SideChat } from "../src/brain/side-chat";
 import type { InboundEvent, Target } from "../src/events";
 import { AMBIENT_RETENTION_MS } from "../src/registry";
 import { call, installFakeModel, message, model, modelCalls, say, wake } from "./helpers";
@@ -67,6 +70,33 @@ describe("listening in a group, in the chat's Brain", () => {
     expect(modelCalls).toHaveLength(0);
     expect(await rows(stub, "SELECT * FROM inbox")).toEqual([]);
     expect((await stub.inspect()).heard).toEqual({ heard: 1, with_words: 1 });
+  });
+
+  it("keeps the original review boundary on retry, including for messages stored before receipt order was recorded", async () => {
+    const { stub, gen } = await listening();
+    await runInDurableObject(stub, (_, state) => {
+      const store = new BrainStore(state);
+      const side = new SideChat(store);
+      const at = Date.now();
+      const keep = (id: string) => side.keep(heard(id, id, gen, { data: { written_at: at } }), gen, at);
+      keep("older");
+      keep("legacy-tie");
+      store.sql.exec("ALTER TABLE side_chat DROP COLUMN after_inbox");
+      store.setMeta("schema_version", String(MIGRATIONS.findIndex(step => step.includes("side_chat_by_written"))));
+      migrate(state.storage);
+      keep("before");
+      store.insertEvent(message("review", { session_key: "chat" }));
+      const request = store.rows<InboxRow>("SELECT * FROM inbox ORDER BY id DESC LIMIT 1")[0]!;
+      store.sql.exec("UPDATE side_chat SET received_at = ? WHERE source_id = 'older'", request.received_at - 1);
+      store.sql.exec("UPDATE side_chat SET received_at = ? WHERE source_id = 'legacy-tie'", request.received_at);
+      const candidates = () => side.beforeRequest("ou_ann", request, at - 60_000, at, 12).map(m => m.text);
+      expect(candidates()).toEqual(["before", "older"]);
+      keep("after");
+      store.sql.exec("UPDATE side_chat SET received_at = ? WHERE source_id IN ('before', 'after')", request.received_at);
+      expect(candidates()).toEqual(["before", "older"]);
+      side.recalled("console", "before");
+      expect(candidates()).toEqual(["older"]);
+    });
   });
 
   it("takes nothing heard under another generation, nor anything while it is off", async () => {

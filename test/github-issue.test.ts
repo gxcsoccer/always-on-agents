@@ -12846,11 +12846,11 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  it.each(["ambiguous", "above", "bot reply", "restricted bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
+  it.each(["ambiguous", "tied order", "above", "bot reply", "restricted bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
     const repo = "acme/two-pulls";
     world.repos.set(repo, { id: 65001, full_name: repo, installation, private: false, members: [] });
     const reply = mode.endsWith("bot reply");
-    const ambiguous = mode === "ambiguous";
+    const ambiguous = mode === "ambiguous" || mode === "tied order";
     const wrong = mode === "unmentioned";
     const s = await scenario(repo, {
       linked: false, number: 65, resolveNearest: mode === "above" ? 2 : null, selections: ambiguous || wrong ? [61] : [65, 64, 65],
@@ -12874,8 +12874,20 @@ describe("a Feishu request to review a frozen PR", () => {
           principal: { kind: "human", id: teammate.openId, explicit: false }, text: "https://github.com/" + repo + "/pull/" + n,
           data: { ambient: true, ambient_gen: on.gen, group: true, written_at: Date.now() } });
         await hear(65);
+        if (mode === "tied order") {
+          model.replies([say("")]);
+          await teammate.at(chat).saysViaFeishu("再看 https://github.com/" + repo + "/pull/66");
+        }
         await hear(64);
         await hear(62, "thread:another-topic");
+        if (ambiguous) {
+          // The second link was already heard when the request arrived, but their receipt times tie.
+          await rowsOf(group.stub, `CREATE TRIGGER tie_second_link AFTER INSERT ON inbox WHEN NEW.text = 'review 下' BEGIN
+            UPDATE side_chat SET written_at = json_extract(NEW.data, '$.written_at') WHERE source_id IN ('om_shared_64', 'om_shared_65');
+            UPDATE side_chat SET received_at = NEW.received_at WHERE source_id = 'om_shared_64';
+            UPDATE inbox SET data = json_set(data, '$.written_at', json_extract(NEW.data, '$.written_at')) WHERE text LIKE '%/pull/66';
+          END`);
+        }
         if (reply) {
           model.replies([call("send_message", { text: `刚才提到的是 [aoa #65](https://github.com/${repo}/pull/65) 和 [aoa #64](https://github.com/${repo}/pull/64)。`, notify: null })], [say("")]);
           await ann.at(chat).saysViaFeishu("上面两个是哪两个？");
@@ -12898,6 +12910,10 @@ describe("a Feishu request to review a frozen PR", () => {
     if (ambiguous || wrong) {
       expect(tasks).toHaveLength(0);
       expect(s.group.heard().join(" ")).toContain(ambiguous ? "你要审阅哪个 PR" : "无法从你的消息");
+      if (ambiguous) {
+        const order = mode === "tied order" ? [64, 66, 65] : [64, 65];
+        expect(looked?.targets).toEqual(order.map(n => repo + "#" + n));
+      }
       expect(s.writes).toEqual([]);
       return;
     }

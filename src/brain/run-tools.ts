@@ -80,7 +80,7 @@ export interface RunToolsHost {
   /** One call of the model apart from the run's own steps, within the same allowance: see Runner.charged. */
   charged<T>(call: () => Promise<{ value: T; tokens: number }>): Promise<T | "spent">;
   /** What was heard here where listening is on. */
-  readonly sideChat: Pick<SideChat, "listening" | "read">;
+  readonly sideChat: Pick<SideChat, "listening" | "read" | "beforeRequest">;
   /** A connector's tools. */
   toolsOf(connector: string): ConnectorTool[];
   /** The tools of a connector that are on now, as the deployment has it (see Env.CONNECTORS_OFF): what may be offered and taken up, asked afresh each time. */
@@ -450,14 +450,13 @@ export class RunTools {
     const named = this.#b.history.named(session.id, rows.map(r => "m" + r.id), { place, group });
     const nearby = rows.flatMap(row => {
       const message = named.get("m" + row.id);
-      return message ? [{ at: row.written, text: message.text }] : [];
+      return message ? [{ at: row.written, inbox: row.id, heard: 0, text: message.text }] : [];
     });
     const listening = group && this.#b.sideChat.listening() && this.#b.soleAsker(runId) === person;
-    if (listening) {
-      const heard = this.#b.sideChat.read(person, event.session_key, { before: new Date(event.received_at).toISOString(), limit: 12 });
-      nearby.push(...heard.messages.reverse().map(m => ({ at: Date.parse(m.at), text: m.text })).filter(m => m.at >= since && m.at <= askedAt));
-    }
-    const recent = nearby.sort((a, b) => b.at - a.at).slice(0, 12).map(m => pullMentions(m.text).filter(t => t.repo));
+    if (listening) nearby.push(...this.#b.sideChat.beforeRequest(person, event, since, askedAt, 12));
+    // For equal platform times, interleave addressed and overheard messages in durable receipt order.
+    const recent = nearby.sort((a, b) => b.at - a.at || b.inbox - a.inbox || b.heard - a.heard)
+      .slice(0, 12).map(m => pullMentions(m.text).filter(t => t.repo));
     let parent: PullMention[] | undefined;
     if (data.replied_directly && data.replies_to) {
       parent = [];

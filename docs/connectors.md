@@ -104,7 +104,7 @@ An unlinked account is still identified, but is not a member of the scope: it ca
 
 ### Reviewing a pull request
 
-In Feishu, ask for a review with a PR link, a PR number in a known repository, or a direct reply to a message naming the PRs. This includes a reply to the agent’s own answer. If two teammates just shared PR links in the same conversation, “review both” starts a sandbox review for each. If the app did not receive the referenced group messages, reply to the relevant message or supply its PR number or link. When several targets fit and your choice is unclear, the agent asks which you mean. Each completed review posts one GitHub App COMMENT and names the PR in its Feishu receipt. For private feedback, say so in your request.
+In Feishu, ask for a review with a PR link, a PR number in a known repository, or a direct reply to a message naming the PRs. This includes a reply to the agent’s own answer. If two teammates just shared PR links in the same conversation, “review both” starts a sandbox review for each. If the app did not receive the referenced group messages, reply to the relevant message or supply its PR number or link. When looking through recent chat history, the agent considers links it had already received when you asked. For messages timestamped in the same millisecond, receipt order breaks the tie. When several targets fit and your choice is unclear, the agent asks which you mean. Each completed review posts one GitHub App COMMENT and names the PR in its Feishu receipt. For private feedback, say so in your request.
 
 Ask in a comment on the pull request: `@your-bot-handle review this`. The agent gives the work to a sandboxed worker, which reads the change and reports back; the agent then posts one review.
 
