@@ -2,7 +2,8 @@ import type { Env } from "../env";
 import { scopeName } from "../events";
 import { structured } from "../model/openai";
 import { reviewEnabled, reviewNumberVisible, reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
-import { reviewExecutorName } from "../connectors/github-review-executor";
+import { pinnedReview, type Worker } from "../workers/types";
+import { readPublishedReport } from "../connectors/github-review-executor";
 import type { Findings } from "../connectors/github-pr-review";
 import { reviewLayout, type ReviewLayout, reviewFactText, reviewItems, taskReview, type ReviewOutcome } from "./pr-review";
 import type { BrainStore } from "./store";
@@ -12,6 +13,7 @@ type Bound = { task: string; binding: ReviewBinding; outcome: ReviewOutcome };
 type Material = Bound & { fact: string; report?: Findings };
 type Services = {
   charged: Runner["charged"];
+  worker: (name: string) => Worker | undefined;
   request: (task: string) => Promise<string>;
 };
 
@@ -45,9 +47,12 @@ function tableFinding(text: string, location: string, fields: string[]) {
 
 async function readReport(env: Env, store: BrainStore, item: Bound, svc: Services): Promise<Findings | undefined> {
   const { binding, outcome, task } = item;
-  if (outcome.state !== "posted" || !reviewEnabled(env) ||
-      !store.rows("SELECT 1 FROM tasks WHERE id=? AND status='succeeded'", task).length || await svc.request(task) !== "yes") return;
-  return env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).readPublishedReview(binding, task, outcome.receipt);
+  if (outcome.state !== "posted" || !reviewEnabled(env) || await svc.request(task) !== "yes" || await reviewStanding(env, binding) === "hidden") return;
+  const row = store.rows<{ worker: string }>("SELECT worker FROM tasks WHERE id=? AND status='succeeded'", task)[0];
+  const adapter = row && pinnedReview(svc.worker(row.worker));
+  const proof = await adapter?.readEvidence(env, task);
+  if (!proof || proof.restricted !== false || proof.task !== task || proof.base !== binding.target.base.sha || proof.head !== binding.target.head.sha) return;
+  return readPublishedReport(env, binding, task, outcome.receipt, proof.text);
 }
 
 function candidates(items: Material[]) {

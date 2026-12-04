@@ -20,6 +20,15 @@ export async function publishReviewReport(env: Env, b: ReviewBinding, task: stri
   }
 }
 
+/** Compare the registered adapter's current evidence to the immutable GitHub publication.
+ * The connector alone interprets the report format and owns all GitHub readback. */
+export async function readPublishedReport(env: Env, binding: ReviewBinding, task: string, receipt: ReviewReceipt, text: string) {
+  const expected = findingsOf(text, binding.target.head.sha);
+  if (!expected.findings) return;
+  const saved = await env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).readPublishedReview(binding, task, receipt);
+  if (saved && JSON.stringify(saved) === JSON.stringify(expected.findings)) return saved;
+}
+
 type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; reason?: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;

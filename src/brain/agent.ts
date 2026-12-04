@@ -262,7 +262,7 @@ export class BrainAgent extends DurableObject<Env> {
       confirmGate: (idem) => this.#confirmGate(idem),
       reviewReceipt: (key) => key.startsWith("pr_review_batch:")
         ? import("./review-result").then(({ reviewResult }) => reviewResult(this.env, this.#store, key.slice("pr_review_batch:".length), {
-            charged: call => this.#runner.charged(call), request: task => this.#tasks.requestsHoldNow(task),
+            charged: call => this.#runner.charged(call), request: task => this.#tasks.requestsHoldNow(task), worker: workerKnown,
           }))
         : reviewReceiptText(this.env, this.#store, key),
       noticeRedacted: (idem) => confirmRedact(this.#store, idem),

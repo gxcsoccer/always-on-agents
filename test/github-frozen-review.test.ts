@@ -165,7 +165,7 @@ describe("a Feishu request to review a frozen PR", () => {
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, handOver, comments: () => allComments.get(number) ?? [] };
   }
 
-  it.each(["verified", "guest only", "restricted", "unpinned", "unconfined", "capability withdrawn", "needs input"] as const)("uses a second review adapter's host record: %s", async mode => {
+  it.each(["verified", "expires after drafting", "guest only", "restricted", "unpinned", "unconfined", "capability withdrawn", "needs input"] as const)("uses a second review adapter's host record: %s", async mode => {
     const starts: Work[] = [];
     const records = new Map<string, ReviewEvidence>();
     const cancelled: string[] = [];
@@ -215,9 +215,18 @@ describe("a Feishu request to review a frozen PR", () => {
       if (mode === "capability withdrawn") alternate.revisionReview!.confinesMaterial = false;
       const text = JSON.stringify({ commit: head, complete: true, summary: "Read this change", comments: [] });
       if (mode !== "guest only") records.set(work.id, { task: work.id, base: work.review!.target.base.sha, head, text, restricted: mode === "restricted" });
-      // Even a matching sandbox record cannot certify a task assigned to another adapter.
-      await s.finish(true, work.id, { base: "1".repeat(40), head, text });
-      expect(s.writes.filter(w => w.method === "POST")).toHaveLength(mode === "verified" ? 1 : 0);
+      const published = mode === "verified" || mode === "expires after drafting";
+      const inputs = resultModel({ findings: [0] }, () => { if (mode === "expires after drafting") records.delete(work.id); });
+      // For successful alternate workers there is no sandbox evidence to read. Conversely a
+      // matching sandbox record cannot certify a task assigned to a different adapter.
+      await s.finish(!published, work.id, { base: "1".repeat(40), head, text });
+      expect(s.writes.filter(w => w.method === "POST")).toHaveLength(published ? 1 : 0);
+      expect(inputs).toHaveLength(published ? 1 : 0);
+      if (published) {
+        expect(s.group.heard()).toHaveLength(1);
+        expect(s.group.heard()[0]).toContain("#pullrequestreview-600");
+        expect(s.group.heard()[0]!.includes("Read this change")).toBe(mode === "verified");
+      }
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
