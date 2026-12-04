@@ -551,7 +551,7 @@ export class Runner {
         // with that revision, and the request rests on it (RFC #257 §24.4).)
         const mark = level === 1 && own ? markNowOf(this.#s, { subject, revision: 0, holder: AS_HEARD }) : undefined;
         if (level === 1) quoted = { ...kept, ...(own && others ? { other: true } : {}), ...(own && next ? { replies_to: next } : {}) };
-        if (level === 1 && mark) quotedMark = mark;
+        if (level === 1 && mark) quotedMark = found.snapshot ? { ...mark, snapshot: found.snapshot } : mark;
         else chain.push({ subject, ...(own ? kept : { hidden: true }) });
       }
       subject = next;

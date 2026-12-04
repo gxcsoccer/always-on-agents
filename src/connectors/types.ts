@@ -885,7 +885,15 @@ export interface Picture {
  * person's own, or another member's of the same organisation (`other`); empty when there was one
  * that is not shown.
  */
+/** Evidence captured with the original words, so a later check can use the same connector identity. */
+export interface MessageSnapshot {
+  message_id: string;
+  origin: Record<string, string>;
+  content_digest: string;
+}
+
 export interface Quoted {
+  snapshot?: MessageSnapshot;
   text?: string;
   /**
    * Set where the words are not the person's own but another member's, of the same organisation,

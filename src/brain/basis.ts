@@ -32,6 +32,14 @@ function write(store: BrainStore, id: string, change: (now: Basis) => Basis): Ba
   return next;
 }
 
+/** Keep the connector's observation with the mark, even if the inbox row later ages out. */
+function receivedMark(store: BrainStore, row: InboxRow): Mark | undefined {
+  const mark = markNow(store, row);
+  const data = JSON.parse(row.data ?? "{}");
+  if (!mark || data.message_id !== row.source_id || !data.origin || typeof data.content_digest !== "string") return mark;
+  return { ...mark, snapshot: { message_id: row.source_id, origin: data.origin, content_digest: data.content_digest } };
+}
+
 /** Freezes the revisions of the request's own messages, the first time only (a second wait keeps the first snapshot). */
 export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
   return write(store, resolveBasis(store, id), (now) => {
@@ -40,17 +48,17 @@ export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
     // named there), so it is part of what the request rests on, its revision held as theirs are.)
     // (Paired with the words it was read by: the revision kept with them as they were had; one on record here, as it
     // reached here; otherwise as it stands now.)
-    const parents = new Map<string, Mark | undefined>();
+    const parents: (Mark | undefined)[] = [];
     for (const each of own) {
       const data = JSON.parse(each.data ?? "{}") as { replies_to?: unknown; replied_directly?: unknown; quoted_mark?: Mark };
-      if (data.replied_directly !== true || typeof data.replies_to !== "string" || parents.has(data.replies_to)) continue;
+      if (data.replied_directly !== true || typeof data.replies_to !== "string") continue;
       const subject = data.replies_to;
       const kept = data.quoted_mark;
       const prefix = `${each.source}:message:`;
       const arrived = subject.startsWith(prefix) ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", each.source, subject.slice(prefix.length))[0] : undefined;
-      parents.set(subject, kept && kept.subject === subject ? (standingOfMark(store, kept) === "stands" ? kept : undefined) : arrived ? markNow(store, arrived) : markNowOf(store, { subject, revision: 0, holder: AS_HEARD }));
+      parents.push(kept && kept.subject === subject ? (standingOfMark(store, kept) === "stands" ? kept : undefined) : arrived ? receivedMark(store, arrived) : markNowOf(store, { subject, revision: 0, holder: AS_HEARD }));
     }
-    const marks = [...own.map((each) => markNow(store, each)), ...parents.values()];
+    const marks = [...own.map((each) => receivedMark(store, each)), ...parents];
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
     const kept = marks.filter((each): each is Mark => each !== undefined);
     return { ...now, marks: kept, ...(kept.length < marks.length || own.length === 0 ? { gone: true as const } : {}) };

@@ -43,7 +43,7 @@ const world = {
   /** Files in repositories, by "owner/name:path". */
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
-  messages: new Map<string, { chat: string; by: string; text: string }>(),
+  messages: new Map<string, { chat: string; by: string; text: string; updated?: boolean }>(),
   /** messages.get responses for requests whose original body went through the Feishu connector. */
   received: new Map<string, { message_id: string; msg_type: string; create_time: string; update_time: string; updated: boolean; body: { content: string }; mentions: unknown[] }>(),
   /** Every search query asked of GitHub. */
@@ -310,7 +310,7 @@ function installWorld() {
         if (!kept && asked[1].startsWith("om_bare_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1] }] } });
         if (!kept && asked[1].startsWith("om_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: "1000", updated: false }] } });
         if (!kept) return Response.json({ code: 230011, msg: "not found" });
-        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG }, create_time: "1000", update_time: "1000", updated: false }] } });
+        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG }, create_time: "1000", update_time: kept.updated ? "5000" : "1000", updated: !!kept.updated }] } });
       }
       // Who is in a chat: everyone the test has not had leave it, on as many pages as the test says.
       const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
@@ -695,8 +695,8 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     });
     const event = (...args: Parameters<typeof envelope>) => normalize(app, envelope(...args))!.event;
     // Same server metadata for a link preview and a human edit; the latter changes the returned body.
-    const saysViaFeishu = async (text: string) => {
-      const body = envelope(text);
+    const saysViaFeishu = async (text: string, parent?: string) => {
+      const body = envelope(text, [], undefined, parent);
       const m = body.event.message;
       world.received.set(m.message_id, {
         message_id: m.message_id, msg_type: m.message_type, body: { content: m.content },
@@ -12114,6 +12114,32 @@ describe("one acting basis per request, every path through the same scenarios (R
     expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_bare_1")).toBe("unknown");
     expect(await currentRevisionFeishu(env as any, scope, { data: {} }, "feishu:message:om_plain_1")).toBe("unknown");
     expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_plain_1")).toMatchObject({ edited: false });
+  });
+
+  it("rechecks the quoted parent with a link after OAuth, even when it was never delivered to the inbox", async () => {
+    for (const edited of [false, true]) {
+      const ann = someone();
+      const chat = `oc_held_parent_${edited}`;
+      const group = ann.at(chat);
+      const parent = `om_link_${edited}`;
+      const original = { chat, by: ann.openId, text: `https://github.com/${PUBLIC}/pull/7`, updated: true };
+      world.messages.set(parent, original);
+      const title = `跟进引用的 PR ${edited}`;
+      model.replies([opens(PUBLIC, title)], [say("")]);
+      await group.saysViaFeishu(`在这个仓库提个 issue：${title}`, parent);
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      expect(await rowsOf(group.stub, "SELECT id FROM inbox WHERE source_id = ?", parent)).toHaveLength(0);
+      const request = (await rowsOf(group.stub, "SELECT id FROM continuations LIMIT 1"))[0].id;
+      expect((await basisAt(group.stub, request)).marks).toEqual(expect.arrayContaining([expect.objectContaining({
+        subject: `feishu:message:${parent}`, snapshot: { origin: { app_id: CHAT_APP, tenant_key: ORG }, message_id: parent, content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      })]));
+      if (edited) world.messages.set(parent, { ...original, text: "先等等" });
+      model.replies(...done("好"));
+      expect((await consent(linkOn(ann.onlyIn(chat)[0]), ann.account)).status).toBe(200);
+      await group.settle();
+      expect(world.writes.filter((write) => write.body?.title === title)).toHaveLength(edited ? 0 : 1);
+      if (edited) expect(outputs() + JSON.stringify(group.heard())).toMatch(/taken back or changed/);
+    }
   });
 
   it("compares messages with identical timestamps and defers an updated message without comparable content", async () => {

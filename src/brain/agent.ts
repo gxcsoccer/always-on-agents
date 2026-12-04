@@ -799,24 +799,30 @@ export class BrainAgent extends DurableObject<Env> {
    * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
    */
   // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
-  readonly #platformSeen = new Map<string, number>();
+  readonly #platformSeen = new Map<string, { key: string; at: number }>();
 
   async #platformStands(ids: string[], cacheMs = 0): Promise<"yes" | "no" | "later"> {
-    const subjects = new Set<string>();
+    const observations = new Map<string, Mark>();
     for (const id of ids) {
       const basis = basisOf(this.#store, resolveBasis(this.#store, id));
       if (!basis.held) continue;
-      for (const mark of basis.marks ?? []) subjects.add(mark.subject);
+      for (const mark of basis.marks ?? []) observations.set(JSON.stringify([mark.subject, mark.snapshot]), mark);
     }
     let later = false;
-    for (const subject of subjects) {
+    for (const [key, { subject, snapshot }] of observations) {
       const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
       if (!named) continue;
-      if (cacheMs > 0 && Date.now() - (this.#platformSeen.get(subject) ?? 0) < cacheMs) continue;
-      // (Asked through the conversation it came through: its own record, or the latest message of that connector here.
-      // None to ask through: the connector is asked with nothing, and one that can say answers that it cannot now.)
-      const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
-      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data: JSON.parse(row?.data ?? "{}") as Record<string, unknown> }, subject);
+      const seen = this.#platformSeen.get(subject);
+      if (cacheMs > 0 && seen?.key === key && Date.now() - seen.at < cacheMs) continue;
+      // Without a frozen snapshot, an inbox row can route the check, but cannot supply an earlier version.
+      let data: Record<string, unknown>;
+      if (snapshot) {
+        data = { ...snapshot };
+      } else {
+        const row = this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", named[1], named[2])[0] ?? this.#store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? ORDER BY id DESC LIMIT 1", named[1])[0];
+        data = { origin: JSON.parse(row?.data ?? "{}").origin };
+      }
+      const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject);
       if (now === "unsupported") continue;
       if (now === "unknown") {
         later = true;
@@ -830,7 +836,7 @@ export class BrainAgent extends DurableObject<Env> {
         this.#revisions.revise(subject, Math.max(1, now.revision), false, `edited:${now.revision}`);
         return "no";
       }
-      this.#platformSeen.set(subject, Date.now());
+      this.#platformSeen.set(subject, { key, at: Date.now() });
     }
     return later ? "later" : "yes";
   }

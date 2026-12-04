@@ -316,12 +316,12 @@ describe("fetching the message a group message was written in reply to", () => {
     // A colleague, in the same organisation: what the person points at by replying. Its words and what it links, marked as not theirs.
     const pointedAt = () => quotedBy("t-app", app, "oc_chat", "om_parent", alice, undefined, true);
     feishu(item({ sender: { id: "ou_bob", sender_type: "user", tenant_key: "t" } }));
-    expect(await pointedAt()).toEqual({ text: "the notes https://x.feishu.cn/docx/Doc1", other: true });
+    expect(await pointedAt()).toEqual({ snapshot: expect.objectContaining({ message_id: "om_parent", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "the notes https://x.feishu.cn/docx/Doc1", other: true });
     // Only where the event said it is the very message replied to: named only as where the exchange began, nothing of it.
     expect(await look()).toEqual({});
     feishu(item({ sender: { id: "ou_bob", sender_type: "user", tenant_key: "t" }, msg_type: "image", body: { content: JSON.stringify({ image_key: "k" }) } }));
     // A picture of theirs is named too: what the person points at.
-    expect(await pointedAt()).toEqual({ text: "[picture]", other: true, pictures: [{ message: "om_parent", key: "k" }] });
+    expect(await pointedAt()).toEqual({ snapshot: expect.objectContaining({ message_id: "om_parent", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "[picture]", other: true, pictures: [{ message: "om_parent", key: "k" }] });
     expect(await look()).toEqual({});
     for (const sender of [
       { id: "cli_other", id_type: "app_id", sender_type: "app", tenant_key: "t" },
@@ -421,7 +421,7 @@ describe("which documents a fetched message links", () => {
     expect(await fetched({ root_id: "om_root" })).toEqual({ text: "说了啥？" });
     expect(await fetched({ parent_id: "om_answer", root_id: "om_root" })).toEqual({ text: "说了啥？", replies_to: "feishu:message:om_answer" });
     // A colleague's message: its words and what it links, marked as another member's, and what it was written in reply to.
-    expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" }, body: { content: JSON.stringify({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001" }) } }, true)).toEqual({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001", other: true, documents: [expect.objectContaining({ token: "BobsDoc0000000001" })], replies_to: "feishu:message:om_answer" });
+    expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" }, body: { content: JSON.stringify({ text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001" }) } }, true)).toEqual({ snapshot: expect.objectContaining({ message_id: "om_p", content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) }), text: "bob's words https://x.feishu.cn/docx/BobsDoc0000000001", other: true, documents: [expect.objectContaining({ token: "BobsDoc0000000001" })], replies_to: "feishu:message:om_answer" });
     // Not known to be the very message replied to: only where it points, as before.
     expect(await fetched({ parent_id: "om_answer", sender: { sender_type: "user", id: "ou_bob", tenant_key: "t" } })).toEqual({ replies_to: "feishu:message:om_answer" });
     // The app's own, or someone's from another organisation: nothing of what it says or links, only what it was written in reply to, so the chain can be followed past it.
