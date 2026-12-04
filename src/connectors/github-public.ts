@@ -43,12 +43,23 @@ function nonPublic(value: unknown): boolean {
   return repo?.private === true || repo?.visibility === "private" || repo?.visibility === "internal";
 }
 
-function publicFields(value: unknown, group: boolean): unknown {
-  if (Array.isArray(value)) return value.map((item) => publicFields(item, group));
+/** A reader of the target can see its own private base/head. An authenticated PR response can
+ * also include a different private fork and viewer-only metadata. Strip those before review. */
+export function reviewReaderBody(value: unknown, repo: string): unknown {
+  return publicFields(value, true, repo);
+}
+
+function publicFields(value: unknown, group: boolean, repo?: string): unknown {
+  if (Array.isArray(value)) return value.map((item) => publicFields(item, group, repo));
   if (!value || typeof value !== "object") return value;
   const row = value as Record<string, unknown>;
   // A PR head includes its fork's label and branch alongside the repository object.
-  if (group && (nonPublic(row) || nonPublic(row.repo))) return null;
-  const entries = Object.entries(row).filter(([key]) => !/^issue_field/i.test(key) && !(group && ["permissions", "download_url", "temp_clone_token"].includes(key)));
-  return Object.fromEntries(entries.map(([key, field]) => [key, publicFields(field, group)]));
+  const hidden = (v: unknown) => {
+    if (!nonPublic(v)) return false;
+    const name = (v as { full_name?: unknown }).full_name;
+    return !repo || typeof name !== "string" || name.toLowerCase() !== repo;
+  };
+  if (group && (hidden(row) || hidden(row.repo))) return null;
+  const entries = Object.entries(row).filter(([key]) => !/^issue_field/i.test(key) && !(group && (["permissions", "download_url", "temp_clone_token"].includes(key) || (repo && key === "security_and_analysis"))));
+  return Object.fromEntries(entries.map(([key, field]) => [key, publicFields(field, group, repo)]));
 }

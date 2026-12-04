@@ -10,6 +10,7 @@ import { toolTableProblems } from "./strict-tool-schemas";
 import { githubReviewOptions, pullMentions } from "../src/connectors/github-review-targets";
 import { currentRevisionFeishu, quotedBy, receiveFeishu } from "../src/connectors/feishu";
 import { githubApi } from "../src/connectors/github-read";
+import { restrictedSource } from "../src/workers/sandbox/review-source";
 import { call, model, modelCalls, say } from "./helpers";
 import {
   TENANT, CHAT_APP, ORG, APP, PUBLIC, PRIVATE, world, rowsOf, registry,
@@ -827,6 +828,7 @@ describe("a Feishu request to review a frozen PR", () => {
     ["missing", "没有提供该任务的审阅记录"], ["task", "属于另一个任务"], ["head", "与冻结的提交不符"],
     ["report head", "与冻结的 head 不符"], ["text", "保存的审阅内容不一致"],
     ["malformed", "JSON 格式或字段无效"], ["restricted", "无法核实可向该 PR 读者披露"],
+    ["advisory", "安全公告"], ["draft_release", "草稿"], ["other_repo", "另一个仓库"],
   ])("gives a specific refusal for %s review evidence", async (kind, why) => {
     const s = await scenario();
     const report = { base: "1".repeat(40), head, text: kind === "malformed" ? "not JSON" : JSON.stringify({
@@ -834,13 +836,26 @@ describe("a Feishu request to review a frozen PR", () => {
     }) };
     if (kind !== "missing") {
       const proof = { ...report, task: kind === "task" ? "other-task" : s.task, head: kind === "head" ? "3".repeat(40) : head,
-        text: kind === "text" ? "old report" : report.text, restricted: kind === "restricted" };
+        text: kind === "text" ? "old report" : report.text, restricted: ["restricted","advisory","draft_release","other_repo"].includes(kind), source: kind === "restricted" ? "Private reason" : kind };
       await runInDurableObject((env as any).TASKS.getByName(s.task), (_, state) => { state.storage.kv.put("checked_review", proof); });
     }
     const messages = await s.finish(false, s.task, report);
     expect(s.writes).toEqual([]);
     expect(messages).toEqual([expect.stringContaining(why)]);
     expect(messages[0]).not.toContain("Private reason");
+  });
+
+  it.each(["issues/68", "pulls/10", "commits/main/check-runs", "actions/jobs/7/logs", "public dependency"])("posts the checked review after a reader-visible source: %s", async route => {
+    const s = await scenario();
+    const repo = route === "public dependency" ? "public/code" : PRIVATE;
+    const path = "/repos/" + repo + "/" + (route === "public dependency" ? "contents/README" : route);
+    const source = restrictedSource(PRIVATE, path, { repo, anonymous: repo !== PRIVATE });
+    const report = { head, base: "1".repeat(40), text: JSON.stringify({ commit: head, summary: "A review based on shared evidence.", comments: [] }) };
+    await runInDurableObject((env as any).TASKS.getByName(s.task), (_, state) => {
+      state.storage.kv.put("checked_review", { task: s.task, ...report, restricted: !!source, source });
+    });
+    expect(await s.finish(false, s.task, report)).toEqual([expect.stringContaining("0 条行内意见")]);
+    expect(s.writes).toHaveLength(1);
   });
 
   it("preserves the requester's focus and the hand-over brief ahead of the structured report format", async () => {

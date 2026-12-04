@@ -1836,13 +1836,16 @@ describe("proof of the sandbox review", () => {
       { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } },
       { type: "agent_settled" },
     ];
-    const expected = { task: "fixture", base: review.base.sha, head: review.head.sha, text, restricted: mode === "restricted read" };
+    const expected = { task: "fixture", base: review.base.sha, head: review.head.sha, text, restricted: mode === "restricted read",
+      ...(mode === "restricted read" ? { source: "advisory" } : {}) };
     const commands = ended(container, { code: "0", events, head: mode === "head unreadable" ? undefined : mode === "head changed" ? review.base.sha : review.head.sha });
     await task.start({ id: "fixture", prompt: "review", brain: "acme:chat:c", repository: "https://github.com/acme/app", review });
     expect(commands.some((argv) => argv.includes("/opt/agent/prepare-review.sh") && argv.includes(review.base.sha) && argv.includes(review.head.sha))).toBe(true);
     expect(await task.outboundMode()).toBe("review");
     await task.noteReviewSource("/repos/acme/app/contents/test");
-    if (mode === "restricted read") await task.noteReviewSource("/repos/acme/app/actions/jobs/42/logs");
+    if (mode === "restricted read") await task.noteReviewSource("/repos/acme/app/security-advisories");
+    for (const source of ["issues/3", "pulls/12", "commits/abc/check-runs", "actions/jobs/42/logs"]) await task.noteReviewSource("/repos/acme/app/" + source);
+    await task.noteReviewSource("/repos/open/code/contents/README.md", { repo: "open/code", anonymous: true });
     expect(await task.checkedReview()).toBeNull();
     const state = records.get("state");
     expect(state.cwd).toBe("/workspace/job/repo");

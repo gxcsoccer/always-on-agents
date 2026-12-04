@@ -1,6 +1,7 @@
 // First: it adds a connector to the configuration, which the modules below read as they load.
 import "./notes";
 import { withPlan } from "./plan-input";
+import { restrictedSource, type ReviewRead } from "../src/workers/sandbox/review-source";
 import { TaskSandbox } from "../src/workers/sandbox/task";
 import { DurableObject } from "cloudflare:workers";
 
@@ -115,7 +116,10 @@ export class FakeTask extends DurableObject {
     if (!await this.isActive()) return false;
     return (this.#policy() as { review?: boolean }).review ? "review" : "work";
   }
-  async noteReviewSource(path: string) { this.#record("review_source", path); }
+  async noteReviewSource(path: string, proof?: ReviewRead) {
+    this.#record("review_source", path);
+    this.#record("audience", restrictedSource(this.#policy().repository ?? "", path, proof) ?? "shared");
+  }
   async isActive() {
     return this.#policy().ended !== true;
   }

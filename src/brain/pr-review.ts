@@ -1,11 +1,12 @@
 import { pinnedReview, type Worker } from "../workers/types";
+import { RESTRICTED_SOURCE, sourceCategory, type RestrictedSource } from "../workers/sandbox/review-source";
 import type { Env } from "../env";
 import { reviewStanding, type ReviewBinding } from "../connectors/github-review-access";
 import { publishReviewReport, type PublishedReview } from "../connectors/github-review-executor";
 import { TERMINAL_TASK, type BrainStore } from "./store";
 import type { Outbox } from "./outbox";
 
-export type ReviewOutcome = PublishedReview | { state: "incomplete"; reason?: string } | { state: "restricted" } | { state: "expired" };
+export type ReviewOutcome = PublishedReview | { state: "incomplete"; reason?: string } | { state: "restricted"; source?: RestrictedSource } | { state: "expired" };
 
 /** One fixed notice per run and repository, also consulted before an unpublished fallback starts. */
 export const reviewRefusalKey = (run: string, repo: string) => "pr_review_refused:" + run + ":" + repo;
@@ -84,7 +85,7 @@ export async function postCheckedReview(env: Env, worker: Worker | undefined, ta
   if (proof.task !== task) return { state: "incomplete", reason: "审阅记录属于另一个任务" };
   if (proof.base !== b.target.base.sha || proof.head !== b.target.head.sha) return { state: "incomplete", reason: "审阅记录的 base 或 head 与冻结的提交不符" };
   if (proof.text !== text) return { state: "incomplete", reason: "任务报告与执行器保存的审阅内容不一致" };
-  if (proof.restricted !== false) return { state: "restricted" };
+  if (proof.restricted !== false) return { state: "restricted", source: sourceCategory(proof.source) };
   return publishReviewReport(env, b, task, proof.text);
 }
 
@@ -113,7 +114,7 @@ export async function reviewReceiptText(env: Env, store: BrainStore, task: strin
   if (result.state === "waiting_setup" && standing === "same") return label + " 已完成提交 " + version + " 的审阅，发表权限待开通。";
   if (result.state === "setup_ready" && standing === "same") return label + " 现在可以在 PR 上发表审阅了。";
   if (result.state === "write_unavailable") return label + " 未能取得这个仓库的 PR 写入凭证，这次审阅没有发表。";
-  if (result.state === "restricted") return label + " 的审阅读取了无法核实可向该 PR 读者披露的资料，本次未发表。";
+  if (result.state === "restricted") return label + " 的审阅读取了" + RESTRICTED_SOURCE[sourceCategory(result.source)] + "，本次未发表。";
   if (result.state === "pending") return label + " 提交 " + version + " 的审阅发布状态待核实。";
   if (result.state === "moved" || standing === "moved") return label + " 的审阅基于提交 " + version + "。PR 已变化，本次未发表。";
   if (result.state === "incomplete") return label + " 提交 " + version + "：" + (result.reason ?? "旧任务记录没有保存审阅失败的原因") + "，本次未发表。";

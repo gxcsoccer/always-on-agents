@@ -27,6 +27,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../env";
 import { fromTheirs, githubTokenFor, knownStill, lendsTo, lentUnder, repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { type PersonLend, lentRepos, lentToken, readChatLend, readLend } from "../../connectors/github-lend";
+import { restrictedSource, sourceCategory, type ReviewRead } from "./review-source";
 import { pullWhy, repositoryOf } from "../../connectors/github-grant";
 import { guidanceEnabled } from "../../connectors/github-capabilities";
 import type { RepoSetup } from "../../connectors/github-guidance";
@@ -958,7 +959,9 @@ export class TaskSandbox extends DurableObject<Env> {
     const run = state?.runs.at(-1);
     if (!state?.review || state.phase !== "succeeded" || run?.exit_code !== 0 || !run.result?.text || run.result.reviewed_head !== state.review.head.sha ||
         run.result.review_truncated || !run.result.tool_calls || !state.model_calls) return null;
-    return { task: state.id, base: state.review.base.sha, head: run.result.reviewed_head, text: run.result.text, restricted: Boolean(this.ctx.storage.kv.get("review_restricted_source")) };
+    const source = this.ctx.storage.kv.get("review_restricted_source");
+    return { task: state.id, base: state.review.base.sha, head: run.result.reviewed_head, text: run.result.text, restricted: Boolean(source),
+      ...(source ? { source: sourceCategory(source) } : {}) };
   }
 
   async status(): Promise<TaskState | { error: string }> {
@@ -1182,18 +1185,11 @@ export class TaskSandbox extends DurableObject<Env> {
     return state?.review ? "review" : "work";
   }
 
-  async noteReviewSource(observedApiPath: string): Promise<void> {
-    const state = this.#state();
-    if (state?.review && observedApiPath) {
-      const target = state.review;
-      const prefix = "/repos/" + target.repo + "/";
-      const route = observedApiPath.toLowerCase().startsWith(prefix) ? observedApiPath.slice(prefix.length) : "";
-      // Code, commits, history and the named PR are shared with the PR audience. Other
-      // successful API reads still reach the worker, but require separate disclosure authority.
-      const code = /^(?:contents(?:\/.*)?|git\/(?:blobs|trees|commits|ref|refs)\/.+|commits(?:\/[\w.-]+)?|compare\/.+|(?:branches|tags)(?:\/.+)?)$/.test(route);
-      const pull = route === "pulls/" + target.number || ["files", "commits", "reviews", "comments"].some((suffix) => route === "pulls/" + target.number + "/" + suffix);
-      if (!code && !pull) this.ctx.storage.kv.put("review_restricted_source", true);
-    }
+  async noteReviewSource(path: string, proof?: ReviewRead): Promise<void> {
+    const target = this.#state()?.review?.repo;
+    if (!target || this.ctx.storage.kv.get("review_restricted_source")) return;
+    const reason = restrictedSource(target, path, proof);
+    if (reason) this.ctx.storage.kv.put("review_restricted_source", reason);
   }
 
   async isActive(): Promise<boolean> {

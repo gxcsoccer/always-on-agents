@@ -155,6 +155,10 @@ GitHub 的每一项能力只走四个共用核心：**认仓库、选凭据、�
 - 对能看到仓库的请求人说真实原因，对其他人才含糊（修掉"稍后再试"）。
 - 用户已定的"内部群里用本人授权读取并分享"（#170）不变。
 
+**向 PR 发表沙箱审阅。** 同一仓库内，普通读者可见的代码、议题、评论、已提交的 PR 审阅、检查结果、Actions 运行与作业日志，可以作为审阅依据。搜索按代理实际限定的仓库判断。若一次读取包含未发表的 release、待提交审阅，或无法核实所属审阅的行内意见，整份报告暂缓发表。安全公告、环境与部署配置、密钥、变量以及未识别的接口也按受限来源处理。跨仓库仅认实际匿名取得的内容，回执只写来源类别。Actions 下载链接仍按现有代理规则处理。[Actions 日志](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs) · [Release 可见性](https://docs.github.com/en/rest/releases/releases#list-releases) · [仓库安全公告](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories) · [待提交的审阅](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
+
+**Review publication.** Classify successful reads against the frozen PR's reader audience. The proxy verifies publication state for releases and reviews, attributes search after filtering by repository, and uses the actual anonymous response for cross-repository public evidence. Ordinary Actions job logs differ from environment configuration and deployment records, which the publication policy withholds. Legacy restricted records retain their generic refusal. [Repository roles](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/repository-roles-for-an-organization) · [Environments](https://docs.github.com/en/rest/deployments/environments) · [Actions secrets](https://docs.github.com/en/rest/actions/secrets) · [Actions variables](https://docs.github.com/en/rest/actions/variables)
+
 ## 5. 核心四：写操作执行器
 
 所有写操作，不论来自专门工具还是主程序的通用通道，都进同一个执行器；沙箱不直接做写操作（推送与签名提交除外，见 §8.2），所以没有绕开执行器的写路径。#235/#247 的机制（先认领再发送、每条记录最多一次外部写入、超时只读对账、回执唯一、每个状态有终点）全部沿用，但**按操作类别**定义下面五项，不再统一套用"只认 201"和"每个 PR 一把锁"：
