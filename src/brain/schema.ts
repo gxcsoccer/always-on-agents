@@ -616,6 +616,9 @@ export const MIGRATIONS: string[] = [
   legacyReminderNotice,
   `CREATE TABLE IF NOT EXISTS review_setup_waits (task_id TEXT PRIMARY KEY, next_at INTEGER NOT NULL, expires INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS setter_setup_kinds (version TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER, notice TEXT, PRIMARY KEY(version,kind));`,
+  `CREATE INDEX IF NOT EXISTS ci_signal_age ON ci_signals(received_at);
+   CREATE INDEX IF NOT EXISTS ci_signal_body_age ON ci_signals(received_at) WHERE signal!='{}';
+   CREATE INDEX IF NOT EXISTS ci_round_claim_head ON ci_rounds(repo_id,number,head);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

@@ -157,6 +157,7 @@ describe("claiming one CI patch", () => {
       await runInDurableObject(brain, async (_i: unknown, s: DurableObjectState) => {
         const db = new BrainStore(s),
           gate = new CiPush(db, withApp);
+        db.sql.exec("INSERT INTO tasks(id,op_id,worker,title,brief,session_key,status,created_at,updated_at) VALUES('t','op','sandbox','CI','','pr:1','running',0,0)");
         db.setMeta("ci_task:t", JSON.stringify(boundTarget));
         db.sql.exec("INSERT INTO ci_rounds VALUES(55,'one',1,?,'failed','[]','[]',0,0,0,1)", head);
         async function answer(held: string, ref: RefUpdate) {

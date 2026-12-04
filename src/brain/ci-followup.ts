@@ -10,6 +10,7 @@ import { ciRepairRollout, defaultCiRules, readCiRules, type CiRules } from "../c
 import { readCiEvidence, ciVerdict, originalOnNewHead, type CiEvidence } from "../connectors/github-ci-evidence";
 import { getWith, type Get } from "../connectors/github-reviewers";
 import { githubTokenFor } from "../connectors/github-app";
+import { CI_EVIDENCE_MS, CI_RECOVERY_MS, ciRetentionWake, collectCiState } from "./ci-retention";
 
 const DAY = 86_400_000;
 const MINUTE = 60_000;
@@ -97,11 +98,12 @@ export class CiFollowup implements Wakes {
   }
 
   nextWakeAt(): number | null {
-    return (
-      this.db.rows(
-        "SELECT min(at) n FROM (SELECT min(due) at FROM ci_reads UNION ALL SELECT min(scan_at) FROM ci_sites UNION ALL SELECT min(due) FROM ci_cards UNION ALL SELECT min(due) FROM ci_control_words UNION ALL SELECT min(due) FROM ci_pr_notices)",
-      )[0]?.n ?? null
-    );
+    const due = this.db.rows(
+      "SELECT min(at) n FROM (SELECT min(due) at FROM ci_reads UNION ALL SELECT min(scan_at) FROM ci_sites UNION ALL SELECT min(due) FROM ci_cards UNION ALL SELECT min(due) FROM ci_control_words UNION ALL SELECT min(due) FROM ci_pr_notices)",
+    )[0]?.n;
+    const cleanup = ciRetentionWake(this.db);
+    if (due == null) return cleanup;
+    return cleanup == null ? due : Math.min(due, cleanup);
   }
 
   private async backfill(get: Get, site: Site, now: number) {
@@ -123,7 +125,7 @@ export class CiFollowup implements Wakes {
               site.repo_id,
               site.epoch,
               p.head,
-              now - DAY,
+              now - CI_EVIDENCE_MS,
             ).length
           )
             this.queue(site.repo_id, p.head, now);
@@ -150,6 +152,7 @@ export class CiFollowup implements Wakes {
   }
 
   async settle(now: number) {
+    collectCiState(this.db, now);
     await settleCiControls(this.db, this.env, now);
     await flushCiCard(this.db, this.env, now);
     await flushCiPrNotice(this.db, this.env, now);
@@ -162,7 +165,6 @@ export class CiFollowup implements Wakes {
         this.db.sql.exec("UPDATE ci_sites SET scan_at=? WHERE repo_id=?", now + 5 * MINUTE, site.repo_id);
         await this.backfill(await this.reader(site.repo_id), site, now);
       }
-      this.db.sql.exec("UPDATE ci_signals SET signal=\x27{}\x27 WHERE signal!=\x27{}\x27 AND received_at<?", now - DAY);
     }
     const next = this.db.rows(
       "SELECT r.*,s.epoch FROM ci_reads r JOIN ci_sites s USING(repo_id) WHERE due<=? ORDER BY due LIMIT 1",
@@ -184,7 +186,7 @@ export class CiFollowup implements Wakes {
         next.repo_id,
         next.epoch,
         next.head,
-        now - DAY,
+        now - CI_EVIDENCE_MS,
       )
       .map((r) => JSON.parse(r.signal) as CiSignal);
     const nums = this.db
@@ -327,7 +329,7 @@ export class CiFollowup implements Wakes {
           )[0];
       const original: string[] = round ? JSON.parse(round.original) : earlier ? originalOnNewHead(JSON.parse(earlier.original)) : [];
       const verdict = ciVerdict(evidence, original, rules.wait_for, rules.ignore, round?.quiet_since ?? now, now);
-      if (!mode.active || (round && now - round.started > 7 * DAY)) return false;
+      if (!mode.active || (round && now - round.started > CI_RECOVERY_MS)) return false;
       if (!round && !earlier && (!mode.mayStart || !verdict.failed.length)) return false;
       if (
         !round &&
@@ -336,7 +338,7 @@ export class CiFollowup implements Wakes {
           id,
           epoch,
           number,
-          now - 7 * DAY,
+          now - CI_RECOVERY_MS,
         )[0].n >= rules.max_rounds
       )
         return false;
