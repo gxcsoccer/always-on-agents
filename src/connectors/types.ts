@@ -770,6 +770,8 @@ export class DeliveryVoid extends Error {
 export type Standing = { revision: number; holder: string; deleted: boolean; edited: boolean };
 
 export interface OutboundMessage {
+  /** A GitHub outbox delivery calls this after its network checks, immediately before each accepted send attempt. */
+  claimGithubDelivery?: () => Promise<void>;
   id: number;
   /** Stable across retries, so a connector can avoid sending the same message twice. */
   idem: string;

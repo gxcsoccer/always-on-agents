@@ -1305,6 +1305,10 @@ export class TaskSandbox extends DurableObject<Env> {
     return by === "person" ? this.#lentFor(repo, true) : undefined;
   }
 
+  #writeActive(state: TaskState | undefined): state is TaskState {
+    return !!state && ACTIVE.has(state.phase) && Date.now() - state.created_at <= lifetimeOf(state);
+  }
+
   /** Whether one of its repositories may be pushed to at all (see pushToken), and the one branch there: the work's own. */
   async publishing(repo: string): Promise<{ branch: string } | undefined> {
     const may = !this.#state()?.brain ? repo === (await this.repository()) : publishes(this.#plan(), repo) !== undefined;
@@ -1434,6 +1438,18 @@ export class TaskSandbox extends DurableObject<Env> {
     const grant = this.env.GITHUB_GRANTS.getByName(lend.grant);
     const pulled = state.pulls?.[repo];
     let answer: import("../../connectors/github-grant").PullAnswer;
+    let expectedSetup: RepoSetup | undefined;
+    // Executed by the grant after its plan, immediately before its durable write claim.
+    const recheck = async (): Promise<"yes" | "no" | "later"> => {
+      const live = await this.#lentFor(repo, true);
+      if (!live) return "no";
+      const current = await this.#branchAt(repo, branch, { token: live, account: lend.account });
+      if (current === undefined) return "later";
+      if (current !== head || (expectedSetup && expectedSetup.version !== await registry(this.env).githubSetupVersion(lend.tenant, lent.installation))) return "no";
+      if (!await this.#lentFor(repo, true)) return "no";
+      const latest = this.#state();
+      return this.#writeActive(latest) && latest.branches?.[repo] === branch ? "yes" : "no";
+    };
     if (asked.act === "open") {
       const named = typeof body.head === "string" ? body.head.trim() : "";
       const owner = repo.split("/")[0];
@@ -1445,13 +1461,10 @@ export class TaskSandbox extends DurableObject<Env> {
         const setup = await this.awaitPublishSetup(repo,"draft");
         if (!setup.ready || (setup.target && (setup.target.id !== lent.repo_id || setup.target.installation !== lent.installation)))
           return no(409,"草稿 PR 的权限暂不可用或等待已到期。");
-        const current = await this.#lentFor(repo,true);
-        if (!current || await this.#branchAt(repo,branch,{token:current,account:lend.account}) !== head ||
-            (setup.target && setup.target.version !== await registry(this.env).githubSetupVersion(lend.tenant,lent.installation)) || !(await this.isActive()))
-          return no(409,"工作分支或原请求的授权已变化，请重新确认。");
+        expectedSetup = setup.target;
       }
       const call = `pull:${repo}:${branch}`;
-      answer = await grant.pullOpen(of, call, { repo, repo_id: lent.repo_id, branch, base, title, text, head, ...where });
+      answer = await grant.pullOpen(of, call, { repo, repo_id: lent.repo_id, branch, base, title, text, head, ...where }, recheck);
       if (answer.state === "done") {
         const now = this.#state();
         if (now) {
@@ -1463,7 +1476,7 @@ export class TaskSandbox extends DurableObject<Env> {
       if (!pulled || pulled.number !== asked.number) return no(403, pulled ? `only the pull request this work opened, ${pulled.url}, can be changed from here` : "only a pull request this work opened can be changed from here, and it opened none");
       await this.#notePushed(repo, head);
       // (This one asking's own: the same words asked for again later are asked again, not taken for this.)
-      answer = await grant.pullEdit(of, `edit:${state.id}:${crypto.randomUUID()}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where });
+      answer = await grant.pullEdit(of, `edit:${state.id}:${crypto.randomUUID()}`, { repo, repo_id: lent.repo_id, number: asked.number, title, text, ...where }, recheck);
     }
     if (answer.state === "done") {
       const read = answer.check === "differs" ? ` GitHub took it, but read back just after, its ${answer.differs?.join(" and ") || "state"} was not as written (someone changed it just then): say so; it is not something to take back from here.` : answer.check === "unconfirmed" ? " GitHub took it, but it could not be read back just after: say that it is not confirmed yet." : "";
@@ -1473,6 +1486,7 @@ export class TaskSandbox extends DurableObject<Env> {
     if (answer.state === "refused") return no(answer.why === "not_accepted" ? 422 : 409, `${pullWhy(answer.why, answer.detail)}${answer.url ? ` (${answer.url})` : ""}; nothing was done`);
     if (answer.state === "abandoned") return no(409, "it was never done (it could not be gone on with at the time); nothing was changed. Ask again if it is still wanted");
     if (answer.state === "presumed_unwritten") return no(409, "it was never confirmed, and long after it was sent the pull request was still as before, so it is taken as not done (GitHub cannot be asked about one write; one landing very late is not ruled out); nothing more is done for it. Ask again if it is still wanted");
+    if (answer.state === "not_yet") return no(503, "Cannot verify the original request or work branch just now. Nothing was sent.");
     if (answer.state === "unknown" || answer.state === "later") return no(503, "it could not be confirmed just now whether it was done (GitHub did not answer whole); it is looked for, and never done twice, if you ask again in a little while");
     if (answer.state === "no_access") return no(403, `the person who asked cannot write to ${repo} any more; nothing was done`);
     if (answer.state === "full") return no(429, "too much is kept for the person who asked just now; nothing was done");

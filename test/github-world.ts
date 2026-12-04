@@ -103,6 +103,7 @@ export const world = {
   duringWrite: undefined as undefined | (() => unknown),
   /** Something that happens while GitHub is asked about a repository. */
   duringRepo: undefined as undefined | (() => unknown),
+  duringBranchRead: undefined as undefined | (() => unknown),
   renewals: 0,
   /** How long an access token lasts, in seconds. */
   lasts: 28_800,
@@ -223,6 +224,7 @@ export function installWorld() {
   world.renewalsDown = false;
   world.duringWrite = undefined;
   world.duringRepo = undefined;
+  world.duringBranchRead = undefined;
   world.renewals = 0;
   world.lasts = 28_800;
   world.external.clear();
@@ -571,6 +573,7 @@ export function installWorld() {
       const repo = world.repos.get(name);
       if (!repo || (repo.private && !tenant && world.hiddenFrom.has(`${name}:${user!.account}`))) return Response.json({ message: "Not Found" }, { status: 404 });
       if (pulled![3]) {
+        await world.duringBranchRead?.();
         const sha = world.branches.get(`${name}:${decodeURIComponent(pulled![3])}`);
         return sha ? Response.json({ ref: `refs/heads/${decodeURIComponent(pulled![3])}`, object: { sha } }) : Response.json({ message: "Not Found" }, { status: 404 });
       }

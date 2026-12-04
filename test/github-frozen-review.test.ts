@@ -630,6 +630,27 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(yes.writes.map((r) => r.method)).toEqual(["POST"]);
   });
 
+  it("checks task liveness after the App's last target read", async () => {
+    const s = await scenario();
+    const brainId = s.group.stub.id.toString();
+    const original = globalThis.fetch;
+    let planning = false, checked = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path.endsWith("/pulls/7/files")) planning = true;
+      if (planning && path.endsWith("/pulls/7") && ++checked === 2)
+        await rowsOf((env as any).BRAIN.get((env as any).BRAIN.idFromString(brainId)), "UPDATE tasks SET status='cancelled' WHERE id=?", s.task);
+      return original(input, init);
+    });
+    try {
+      await s.finish();
+      expect(checked).toBeGreaterThanOrEqual(2);
+      expect(s.writes).toEqual([]);
+    } finally {
+      vi.stubGlobal("fetch", original);
+    }
+  });
+
   it("retries the same report when the Brain was unreachable before the claim", async () => {
     const s = await scenario();
     await runInDurableObject(s.group.stub, (brain: any) => {
