@@ -843,7 +843,9 @@ export interface ApprovalQuestion {
   code: string;
   /** The task's title. */
   title: string;
-  kind: "command" | "push";
+  kind: "command" | "push" | "github";
+  /** When the same open GitHub approval is shown again. */
+  reminder?: string;
   /** The command, or what would be pushed where. Shown literally. */
   detail: string;
   /** False when the action is too long to show in full: it can then only be refused. */

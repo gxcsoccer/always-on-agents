@@ -42,6 +42,9 @@ import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { keepCiControl, stopped } from "./ci-controls";
+import { GitHubOperations, type OperationAnswer } from "./github-operations";
+import { OperationChat, type VerifiedChatInput } from "./github-operation-chat";
+import type { OperationRequest, OperationDecision } from "../connectors/github-operation";
 import { CiPush } from "./ci-push";
 import type { CiTask, CiPatch, CiComment } from "../connectors/github-ci-approval";
 import { CiFollowup } from "./ci-followup";
@@ -99,12 +102,16 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #watch: Watch;
   readonly #ci: CiFollowup;
   readonly #ciPush: CiPush;
+  readonly #operations: GitHubOperations;
+  readonly #operationChat: OperationChat;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
+    this.#operations = new GitHubOperations(this.#store, env);
+    this.#operationChat = new OperationChat(this.#store, env);
     this.#ciPush = new CiPush(this.#store, env, task => this.delegationLive(task, undefined, true));
     this.#ci = new CiFollowup(this.#store, env);
     this.#side = new SideChat(this.#store);
@@ -302,7 +309,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -342,6 +349,47 @@ export class BrainAgent extends DurableObject<Env> {
     } catch {
       // Not told this time.
     }
+  }
+
+  async githubPrepareOperation(r: OperationRequest) {
+    if (!await this.#operations.open(r)) return false;
+    const row = this.#operations.row(r.id);
+    if (r.personal && !await this.env.BRAIN.getByName(r.origin.brain).githubShowOperation(r,row.expires)) return false;
+    if (r.installation) await this.#operations.askGithub(r.id);
+    return true;
+  }
+
+  async githubOperationPhase(id: string): Promise<string> {
+    const row = this.#operations.row(id);
+    if (!row) return "unknown";
+    return row.expires <= Date.now() && ["pending","approved"].includes(row.phase) ? "expired" : row.phase;
+  }
+
+  async githubBasisStands(r: OperationRequest, winner?: OperationDecision): Promise<boolean> {
+    return this.#operationChat.stands(r,winner);
+  }
+
+  async githubShowOperation(r: OperationRequest, expires: number): Promise<boolean> {
+    if (!await this.#operationChat.stands(r)) return false;
+    const shown = this.#operationChat.register(r,expires);
+    if (shown) await this.#wakeBy(Date.now());
+    return shown;
+  }
+
+  async githubChatInput(input: VerifiedChatInput): Promise<string> {
+    const result = await this.#operationChat.input(input);
+    if (result !== "unrelated") await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async githubOperationDecision(input: OperationAnswer): Promise<string> {
+    const result = await this.#operations.chat(input);
+    if (result === "approved") await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async githubOperationComment(repo: number, number: number, installation: string, action: string, c: CiComment, author: boolean) {
+    await this.#operations.comment(repo,number,installation,action,c,author);
   }
 
   async ciEnabled(id:number) {
@@ -645,6 +693,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#watch.due(Date.now());
       await this.#watch.updatesDue(Date.now());
       await this.#ci.settle(Date.now());
+      await this.#operationChat.due(Date.now());
       await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
@@ -735,6 +784,10 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
     this.#store.transaction(() => {
+      this.#store.sql.exec("DELETE FROM github_operation_inputs WHERE request IN (SELECT id FROM github_operations WHERE expires<?)", old);
+      this.#store.sql.exec("DELETE FROM github_operations WHERE expires<?", old);
+      this.#store.sql.exec("DELETE FROM github_operation_words WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)", old);
+      this.#store.sql.exec("DELETE FROM github_operation_chats WHERE expires<?", old);
       // Old events lose their content but keep their identity for a year: the (source, source_id)
       // pair is what makes a replayed webhook a duplicate, and a signed webhook never expires.
       // (What the registry has it that this conversation holds by repositories taken as someone's is settled again once a
