@@ -192,6 +192,7 @@ export class Registry extends DurableObject<Env> {
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS api_keys (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS budget_waiters (tenant TEXT NOT NULL, scope TEXT NOT NULL, stamp TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(tenant,scope));
       CREATE TABLE IF NOT EXISTS tenant_limits (tenant TEXT PRIMARY KEY, limits TEXT NOT NULL, updated_at INTEGER NOT NULL);
       -- What the branches sandbox work pushes to begin with, where a tenant says other than the default.
       CREATE TABLE IF NOT EXISTS tenant_branch_prefix (tenant TEXT PRIMARY KEY, prefix TEXT NOT NULL);
@@ -1772,8 +1773,8 @@ export class Registry extends DurableObject<Env> {
    * Takes a chat's watching of a repository away, every kind of it, by GitHub's number for it alone: a name kept here
    * may be one it no longer goes by, and another repository may go by it now. Says how many kinds there were.
    */
-  async unwatchRepo(tenant: string, chat: string, repoId: number): Promise<number> {
-    const gone = this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, repoId, () => this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? RETURNING kind", tenant, chat, repoId).toArray().length));
+  async unwatchRepo(tenant: string, chat: string, repoId: number, expected?: string[]): Promise<number> {
+    const gone = this.ctx.storage.transactionSync(() => this.#rowsChange(tenant, chat, repoId, () => this.ctx.storage.sql.exec("DELETE FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? AND (?4 IS NULL OR watch_id IN (SELECT value FROM json_each(?4))) RETURNING kind", tenant, chat, repoId, expected ? JSON.stringify(expected) : null).toArray().length));
     // (What the operator's cards say may have changed with it: seen to at once.)
     await this.#seeTo(Date.now());
     return gone;
@@ -2291,7 +2292,37 @@ export class Registry extends DurableObject<Env> {
     }
     if (Object.keys(next).length === 0) sql.exec("DELETE FROM tenant_limits WHERE tenant = ?", tenant);
     else sql.exec("INSERT INTO tenant_limits (tenant, limits, updated_at) VALUES (?, ?, ?) ON CONFLICT(tenant) DO UPDATE SET limits = excluded.limits, updated_at = excluded.updated_at", tenant, JSON.stringify(next), Date.now());
-    return { limits: this.#limits(tenant), overrides: next };
+    const before = limitsFrom(kept), limits = this.#limits(tenant);
+    if (this.#raised(before, limits)) await this.#wakeBudgetWaiters(tenant);
+    return { limits, overrides: next };
+  }
+
+  #raised(previous: Limits, current: Limits): boolean {
+    return current.scope_daily_tokens > previous.scope_daily_tokens || current.tenant_daily_tokens > previous.tenant_daily_tokens ||
+      current.scope_control_daily_tokens > previous.scope_control_daily_tokens;
+  }
+
+  /** Register only parked scopes. Comparing the observed limits also covers a raise racing registration. */
+  async budgetWait(tenant: string, scope: string, observed: Limits): Promise<boolean> {
+    if (!scope.startsWith(tenant + ":")) return false;
+    if (this.#raised(observed, this.#limits(tenant))) return true;
+    const day = new Date().toISOString().slice(0, 10);
+    this.ctx.storage.sql.exec("DELETE FROM budget_waiters WHERE tenant=? AND day<?", tenant, day);
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO budget_waiters(tenant,scope,stamp,day) VALUES (?,?,?,?)", tenant, scope, crypto.randomUUID(), day);
+    return false;
+  }
+
+  async #wakeBudgetWaiters(tenant: string): Promise<void> {
+    let after = "";
+    for (;;) {
+      const page = this.ctx.storage.sql.exec<{scope:string;stamp:string}>("SELECT scope,stamp FROM budget_waiters WHERE tenant=? AND scope>? ORDER BY scope LIMIT 16", tenant, after).toArray();
+      if (!page.length) return;
+      await Promise.allSettled(page.map(async row => {
+        await this.env.BRAIN.getByName(row.scope).budgetChanged();
+        this.ctx.storage.sql.exec("DELETE FROM budget_waiters WHERE tenant=? AND scope=? AND stamp=?", tenant, row.scope, row.stamp);
+      }));
+      after = page[page.length-1].scope;
+    }
   }
 
   #kept(tenant: string): unknown {

@@ -9,6 +9,7 @@
  * `explicit`. Everything else — a push, a CI result, a PR being opened — merely happened, and must
  * never be treated as that person's instruction or consent.
  */
+import { githubProbe } from "./github-probe";
 import { isCommitId } from "../git-object-id";
 import { readDecision } from "../brain/approval";
 import { githubFetch } from "./github-call";
@@ -38,6 +39,7 @@ import { type CodeReview, type Connector, DeliveryDeferred, DeliveryVoid, type O
 const reviewsByItself = (env: Env) => env.GITHUB_AUTO_REVIEW === "on";
 
 export const githubConnector: Connector = {
+  get timerProbe() { return githubProbe; },
   name: "github",
   scheduled: async env => {
     if (guidanceEnabled(env)) await registry(env).scheduleGithubSetup();

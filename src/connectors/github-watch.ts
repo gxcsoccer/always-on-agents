@@ -1124,6 +1124,14 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
 
 /** The repository a watch call names, as owner/name in lower case: its GitHub address, a trailing .git and slashes taken off. */
 export const watchedName = (repository: unknown): string => String(repository ?? "").replace(/^https:\/\/github\.com\//i, "").replace(/(\.git|\/)+$/i, "").toLowerCase();
+/** Recheck current chat membership and repository identity before a control turn removes a subscription. */
+export async function mayStopWatch(env: Env, tenant: string, dest: Dest, org: string, person: string, repo: string, id: number, own: boolean) {
+  if (await present(env, tenant, dest, org) !== "yes" || await standsInChat(env, dest.app_id, dest.chat, person, org) !== "yes") return false;
+  const current = await numberOf(env, tenant, repo);
+  if (!current || typeof current !== "object" || current.id !== id) return false;
+  return own || (await standing(env, tenant, dest, id, repo, org, true))?.state === "open";
+}
+
 /**
  * Asked for in a group chat, outright, by someone there: that the chat watch a repository for new issues and pull
  * requests, or stop. An act: not where the run has read outside text. The repository is the one the person named

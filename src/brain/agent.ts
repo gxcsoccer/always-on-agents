@@ -22,7 +22,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, immutableInbox, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
 import type { Env } from "../env";
-import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
+import { type InboundEvent, type Principal, scopeName, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
 import { showableReminderGrant } from "../connectors/github-read";
@@ -56,6 +56,7 @@ import type { CiSignal } from "../connectors/github-ci-events";
 import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
+import { BudgetControl } from "./budget-control";
 import { RunTools, unheard } from "./run-tools";
 import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
@@ -186,6 +187,11 @@ export class BrainAgent extends DurableObject<Env> {
       spend: (tokens) => this.#runner.spend(tokens),
     });
     this.#runner = new Runner(this.#store, {
+      control: new BudgetControl(this.#store, {
+        env: this.env, stands: e => this.#revisions.stillStands(e), watches: e => this.#watch.controls(e),
+        cancelTask: (s, id) => this.#tasks.cancel(s, id),
+      }),
+      budgetWait: limits => registry(this.env).budgetWait(this.#store.scope().tenant, scopeName(this.#store.scope()), limits),
       // Read each time: not the value at construction.
       get env() {
         return brain.env;
@@ -671,6 +677,10 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
 
+  async budgetChanged(): Promise<void> {
+    if (this.#runner.unparkForBudget()) await this.#wakeBy(Date.now());
+  }
+
   // ------------------------------------------------------------------ listening in a group
 
   /**
@@ -1026,6 +1036,7 @@ export class BrainAgent extends DurableObject<Env> {
       // The index of work is kept as long as what it points at: work that has ended, for the same time.
       this.#store.sql.exec("DELETE FROM work WHERE state != 'open' AND updated_at < ?", old);
       this.#store.sql.exec("DELETE FROM audit WHERE at < ?", now - RETAIN_AUDIT_MS);
+      this.#store.sql.exec("DELETE FROM meta WHERE key GLOB 'control_tokens:*' AND key < ?", "control_tokens:" + new Date(old).toISOString().slice(0, 10));
       this.#store.sql.exec("DELETE FROM meta WHERE key LIKE 'tokens:%' AND key < ?", `tokens:${new Date(old).toISOString().slice(0, 10)}`);
       // Old transcript, beyond what any future run would be shown. The cut lands on a user turn, as
       // the window does, so a kept transcript never opens mid-exchange.
@@ -1671,6 +1682,7 @@ export class BrainAgent extends DurableObject<Env> {
         }
       })(),
       tokens_today: this.#runner.tokensToday(),
+      control_tokens_today: Number(this.#store.meta("control_tokens:" + new Date().toISOString().slice(0,10)) ?? 0),
       health: {
         oldest_pending_age_ms: (() => {
           const oldest = this.#store.rows<{ at: number }>("SELECT MIN(received_at) AS at FROM inbox WHERE status IN ('pending', 'claimed')")[0]?.at;

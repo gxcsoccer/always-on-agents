@@ -75,6 +75,9 @@ const NOTICES = {
   confirmUnknown: { en: "I need you to confirm this before I go on. I cannot tell whether the card I sent you in a direct message arrived; please look there first.", zh: "需要你先确认，我才会继续。我无法确认确认卡片是否送达，请先看看和我的私聊。" },
   externalChat: { en: "This chat includes people from outside the organisation, so I do not answer about documents here. Message me directly with the link.", zh: "这是外部群，文档内容不在这里回复，请私聊我发链接。" },
   chatUnknown: { en: "I cannot confirm right now whether document contents may be answered in this chat. Please try again later, or message me directly.", zh: "现在无法确认这个群能不能回复文档内容，请稍后再试，或私聊我。" },
+  controlStopped: { en: "Stopped the selected item.", zh: "已停止这项任务或追踪。" },
+  controlClarify: { en: "Which timer, task or watch should I stop? Give its name or the repository.", zh: "你要停止哪个定时器、任务或订阅？请告诉我名称或仓库。" },
+  controlUnavailable: { en: "That item is no longer available to stop here.", zh: "现在无法在这里停止这项任务或追踪。" },
   tomorrow: { en: "I have reached today's usage limit here and will pick this up tomorrow.", zh: "我今天的用量已经用完，明天接着处理。" },
   failed: { en: "Something went wrong on my side and I could not finish handling that. Please try again.", zh: "我这边出了问题，没能处理完。请再试一次。" },
   // What a timer could not do as whoever set it, and why: once for each timer and reason (see delegation.ts).
@@ -154,6 +157,10 @@ export interface OutboxHost {
 const WIRE = 4;
 
 class GithubDeliveryChanged extends Error {}
+
+export function noticeFor(which: NoticeKey, words: string) {
+  return NOTICES[which][/[\u4e00-\u9fff]/.test(words) ? "zh" : "en"];
+}
 
 export class Outbox implements Wakes {
   readonly #s: BrainStore;
@@ -256,7 +263,7 @@ export class Outbox implements Wakes {
   /** One of the system's fixed notices, in the language the person last wrote in in this conversation. */
   notice(which: keyof typeof NOTICES, sessionId: string): string {
     const last = this.#s.rows<{ text: string | null }>("SELECT text FROM inbox WHERE kind = 'message' AND text IS NOT NULL AND session_key = (SELECT session_key FROM sessions WHERE id = ?) ORDER BY id DESC LIMIT 1", sessionId)[0]?.text ?? "";
-    return NOTICES[which][/[\u4e00-\u9fff]/.test(last) ? "zh" : "en"];
+    return noticeFor(which, last);
   }
 
   /**

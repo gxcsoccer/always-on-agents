@@ -7393,6 +7393,89 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
     await rowsOf(stub, "UPDATE timers SET due_at = ? WHERE status = 'active'", Date.now() - 1);
     await rest(stub);
   };
+  it("runs a change probe through its timer grant and skips only verified unchanged firings", async () => {
+    const ann = someone(), group = ann.at("oc_change_probe"), old = globalThis.fetch;
+    let review = 1, failed = false, reads = 0;
+    const path = "/repos/" + PUBLIC + "/pulls/76";
+    vi.stubGlobal("fetch", async (input: any, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host !== "api.github.com" || ![path, path + "/reviews"].includes(url.pathname)) return old(input, init);
+      reads++;
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+      if (failed) return Response.json({}, { status: 503 });
+      if (url.pathname === path) return Response.json({ state: "open", head: { sha: "a".repeat(40) }, body: "never-in-probe" });
+      expect(url.searchParams.get("per_page")).toBe("1");
+      const page = '<https://api.github.com' + path + '/reviews?per_page=1&page=2>';
+      if (!url.searchParams.has("page")) return Response.json([{ id: 1, state: "COMMENTED" }], { headers: { Link: page + '; rel="next", ' + page + '; rel="last"' } });
+      return Response.json([{ id: review, state: review === 1 ? "COMMENTED" : "APPROVED" }]);
+    });
+    const probe = { connector: "github", repository: PUBLIC, resources: [
+      { path, fields: ["state", "head.sha"], last: false }, { path: path + "/reviews", fields: ["id", "state"], last: true },
+    ] };
+    const set = (repository: string) => call("set_timer", { delay_seconds: 60, note: "Check review status", repeat_every_seconds: 600, reads: [PUBLIC], acts: [], probe: { ...probe, repository } });
+    model.replies([set(PRIVATE)], [set(PUBLIC)], [say("")]);
+    await group.says("Track the review of " + PUBLIC + "#76 every ten minutes.");
+    const [timer] = await rowsOf(group.stub, "SELECT t.id,p.resource AS probe,t.delegation FROM timers t JOIN timer_probes p ON p.timer=t.id");
+    expect(JSON.parse(timer.probe)).toEqual(probe);
+    const tick = async (calls: number) => {
+      const before = modelCalls.length, messages = world.sent.length;
+      if (calls) model.replies([say("")]);
+      await fire(group.stub);
+      expect(modelCalls.length - before).toBe(calls);
+      if (calls === 0) expect(world.sent).toHaveLength(messages);
+    };
+    const fingerprint = () => JSON.parse(modelCalls.at(-1).input.at(-1).content.replace("Timer change probe fingerprints ", ""));
+    await tick(1);
+    const initial = fingerprint();
+    expect(initial).toEqual({ previous: null, current: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    for (let i = 0; i < 3; i++) await tick(0);
+    review++;
+    await tick(1);
+    expect(fingerprint().previous).toBe(initial.current);
+    expect(fingerprint().current).not.toBe(initial.current);
+    for (let i = 0; i < 6; i++) await tick(0);
+    await tick(1);
+    expect(fingerprint().previous).toBe(fingerprint().current);
+    failed = true;
+    await tick(1);
+    failed = false;
+    await tick(1);
+    expect(fingerprint().previous).toBeNull();
+    const before = reads;
+    await rowsOf(group.stub, "UPDATE timers SET delegation=? WHERE id=?", JSON.stringify({ ...JSON.parse(timer.delegation), grants: [] }), timer.id);
+    await tick(1);
+    expect(reads).toBe(before);
+    await rowsOf(group.stub, "UPDATE timers SET delegation=? WHERE id=?", timer.delegation, timer.id);
+    // The final firing always gets a normal turn, even with the same established observation.
+    await rowsOf(group.stub, "UPDATE timers SET data=json_set(data,'$.until',?) WHERE id=?", Date.now()-1, timer.id);
+    await tick(1);
+    expect((await rowsOf(group.stub, "SELECT status FROM timers WHERE id=?", timer.id))[0].status).toBe("done");
+    expect(JSON.stringify(modelCalls)).not.toContain("never-in-probe");
+  });
+
+  it("stops only the requesting member's repository subscription when ordinary work is parked", async () => {
+    const chat = "oc_watch_control", ann = someone(), bob = someone(), group = ann.at(chat);
+    const reg = registry();
+    const publicRepo = world.repos.get(PUBLIC)!;
+    world.readHook = path => path === "/repos/" + PUBLIC || path === "/repositories/" + publicRepo.id
+      ? Response.json({ ...publicRepo, owner: { id: 42 } }) : undefined;
+    const dest = { connector: "feishu", app_id: CHAT_APP, tenant_key: ORG };
+    for (const [repo, by] of [[PUBLIC, ann.openId], [PRIVATE, bob.openId]]) {
+      await reg.watchRepo(TENANT, chat, dest, { id: world.repos.get(repo)!.id, name: repo }, { pr: { ok: true } }, by);
+    }
+    await rowsOf(group.stub, "INSERT OR REPLACE INTO meta(key,value) VALUES (?, '99999999')", "tokens:" + new Date().toISOString().slice(0,10));
+    const before = modelCalls.length;
+    const other = someone();
+    await other.at(chat).saysViaFeishu("Stop tracking " + PUBLIC);
+    expect(modelCalls.length).toBe(before);
+    expect(await reg.repoWatches(TENANT, chat)).toHaveLength(2);
+    model.replies([call("stop", { target: "1" })]);
+    await group.saysViaFeishu("Stop tracking " + PUBLIC);
+    expect(modelCalls.length - before).toBe(1);
+    expect(JSON.parse(modelCalls.at(-1).input[0].content).targets).toEqual([{ target: "1", kind: "watch", label: PUBLIC }]);
+    expect((await reg.repoWatches(TENANT, chat)).map((w: {repo: string}) => w.repo)).toEqual([PRIVATE]);
+  });
+
   const delegationOf = async (stub: any) => (await rowsOf(stub, "SELECT delegation FROM timers ORDER BY created_at DESC LIMIT 1"))[0]?.delegation;
   /** Someone who may read both private repositories, authorised, in a group of the organisation's own. */
   const member = async (chat: string) => {

@@ -26,7 +26,7 @@ import { publicReader } from "./github-read-identity";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
 import { type GithubGrant, type ReadAnswer, grantHolds, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
-import type { ConnectorTool, GrantBasis, ReminderGrant, ToolContext } from "./types";
+import type { ConnectorTool, GrantBasis, ProbeContext, ReminderGrant, ToolContext } from "./types";
 
 const API = "https://api.github.com";
 const LATER = "GitHub could not be asked just now; nothing was read. The person can ask again in a little while";
@@ -628,13 +628,22 @@ export const PAUSED = "This reminder is not reading this repository any more for
 /** A repository a reminder was not set to read. */
 export const NOT_GRANTED = "This reminder reads only the repositories confirmed when it was set, each in the one way it was set with, and this is not one of them; nothing was read. The system has said so where it was set: do not repeat it, and do not read it another way.";
 
+/** Read a declarative probe with the timer's own repository identity and policy. */
+export async function probeRead(context: ProbeContext, repo: string, path: string, project: (answer: ReadAnswer) => unknown) {
+  const asked = apiAsked(repo, path);
+  if (typeof asked === "string" || asked.what !== "api" || !context.delegated?.stands()) return;
+  return readForReminder(context, repo, asked, [asked.path], () => !context.delegated!.stands(), project);
+}
+
 /**
  * A reminder's reading of one repository (RFC #257 §24.5): only one of the items it was given, and only with that
  * item's own identity, checked now against how it was bound. One set before items were kept (no list) is paused as a
  * whole for each repository, to be confirmed. What cannot be found out just now is skipped this time (never asked to be
  * confirmed again for that); what no longer holds as bound is paused.
  */
-async function readForReminder(context: ToolContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean): Promise<unknown> {
+async function readForReminder(context: ProbeContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean, project?: (answer: ReadAnswer) => unknown): Promise<unknown> {
+  const result = (answers: ReadAnswer[], by: "anonymous" | "installation" | "person") =>
+    project ? project(answers[0]) : bounded(shaped(repo, asked, answers, by));
   const { env, scope, origin } = context;
   const paused = (why: string, item?: ReminderGrant, source?: AuthoritySource) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why, ...(source ? { source } : {}) }, [ENDED]: `unreadable: paused` });
   const grants = context.delegated!.grants;
@@ -668,7 +677,7 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
     const answers = await readWith(undefined, paths, { credential: "anonymous", context: { place, facts: { visibility: "public" }, repo } });
-    return answers === "unreachable" ? later("public read") : bounded(shaped(repo, asked, answers, "anonymous"));
+    return answers === "unreachable" ? later("public read") : result(answers, "anonymous");
   }
   if (basis.kind === "chat-bound") {
     // Under the chat's link: that very link (its version), of that installation, for that number, by the link's own record.
@@ -690,7 +699,7 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     const answers = await readWith(token.token, paths, { credential: "installation", context: { place, facts: { visibility: "private" }, repo } });
     if (answers === "unreachable") return later("installation read");
     context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: chatLendCondition({ v: 1, kind: "github-chat", scope: scopeName(scope), repo, under: basis.under }), generation: 0 });
-    return bounded(shaped(repo, asked, answers, "installation"));
+    return result(answers, "installation");
   }
   // With the setter's own authorisation: the one account it was set with (a new authorisation of the same account
   // serves, by the user's decision; another account never), where they still are (a chat of the organisation's own,
@@ -726,7 +735,7 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   context.delegated?.used?.();
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
   context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: readCondition(name, repo, item.repo_id, done.account, done.mark), generation: done.generation });
-  return bounded("facts" in done ? done.facts : shaped(repo, asked, done.answers, "person"));
+  return "facts" in done ? bounded(done.facts) : result(done.answers, "person");
 }
 
 export const githubRead: ConnectorTool = {

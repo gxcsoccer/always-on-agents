@@ -655,6 +655,11 @@ export const MIGRATIONS: string[] = [
   // 68: receipt order across side_chat and inbox. Existing messages have no known position.
   `CREATE INDEX IF NOT EXISTS side_chat_by_written ON side_chat (session_key, written_at);`,
   `CREATE TABLE IF NOT EXISTS setup_disclosures (idem TEXT PRIMARY KEY, run_id TEXT NOT NULL, target TEXT, text TEXT NOT NULL);`,
+  `CREATE TABLE IF NOT EXISTS timer_probes (
+     timer TEXT PRIMARY KEY REFERENCES timers(id) ON DELETE CASCADE, resource TEXT NOT NULL,
+     baseline TEXT, identity TEXT, skips INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE TABLE IF NOT EXISTS budget_controls (event INTEGER PRIMARY KEY REFERENCES inbox(id) ON DELETE CASCADE, decision TEXT NOT NULL);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

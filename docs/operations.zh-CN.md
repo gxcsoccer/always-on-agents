@@ -201,15 +201,18 @@ curl -X PUT -H "authorization: Bearer $ADMIN_KEY" -H "content-type: application/
   https://<你的域名>/v1/admin/tenants/<租户>/limits
 ```
 
-可改的项：`scope_daily_tokens`（每个作用域每天的 token）、`tenant_daily_tokens`（租户每天的 token）、`scope_active_tasks`（每个作用域同时进行的任务）、`tenant_sandboxes`（租户同时运行的沙箱）、`run_steps`（agent 一次运行最多调用模型几次，1–100）、`task_minutes`（一个沙箱任务最长运行多少分钟，5–480）、`task_model_calls`（一个沙箱任务最多调用模型几次，1–5000）。前四项是不小于 0 的整数；后三项有各自的范围，不能为 0（想不让任务运行，把同时进行的任务数设为 0）。`task_minutes` 和 `task_model_calls` 在任务交办时定下，已经在跑的任务按它开始时的值；`tenant_daily_tokens` 要么是 0，要么不小于 20000（每次调用模型前会先预留这么多，比它小就一次也调不了）。返回里的 `overrides` 是这个租户显式设过的项，`least` 和 `most` 是每项允许的最小值和最大值。租户不存在返回 404，写法不对返回 400。
+可改的项：`scope_daily_tokens`（每个作用域每天的 token）、`scope_control_daily_tokens`（每个作用域每天用于控制请求的 token）、`tenant_daily_tokens`（租户每天的 token）、`scope_active_tasks`（每个作用域同时进行的任务）、`tenant_sandboxes`（租户同时运行的沙箱）、`run_steps`（agent 一次运行最多调用模型几次，1–100）、`task_minutes`（一个沙箱任务最长运行多少分钟，5–480）、`task_model_calls`（一个沙箱任务最多调用模型几次，1–5000）。前五项是不小于 0 的整数；后三项有各自的范围，不能为 0（想不让任务运行，把同时进行的任务数设为 0）。`task_minutes` 和 `task_model_calls` 在任务交办时定下，已经在跑的任务按它开始时的值；`tenant_daily_tokens` 要么是 0，要么不小于 20000（每次调用模型前会先预留这么多，比它小就一次也调不了）。返回里的 `overrides` 是这个租户显式设过的项，`least` 和 `most` 是每项允许的最小值和最大值。租户不存在返回 404，写法不对返回 400。
 
-设为 0 的含义：`scope_daily_tokens` 为 0 时，该作用域里 agent 自己不再调用模型；已经在跑的沙箱任务会做完，它们的用量在结束时计入。`tenant_daily_tokens` 为 0 时，整个租户的 agent 和沙箱都不能再开始新的模型调用。两个并发上限为 0 时只是不再接新任务，已有的照常收尾。
+普通作用域或租户的每日 token 上限设为零时，对应层级停止接纳普通模型调用。已运行的沙箱任务会收尾并上报用量。并发上限设为零时停止接纳新任务。
 
-改动从该作用域下一次调用模型时起生效（在那之前已经发出的工具调用仍按旧值）；已经因为当天额度用完而暂停的作用域，要到次日（UTC）才会继续，调高额度不会把它提前叫醒。
+`scope_control_daily_tokens` 是普通额度耗尽后给直接发给助手的控制请求使用的独立额度。每个作用域每个 UTC 日默认十万 token，设为零会关闭控制轮的模型调用。控制轮最多调用一次模型，可以停止有权操作的定时器、任务或仓库订阅。其他请求继续排队。作用域检查接口通过 `control_tokens_today` 返回当天的控制用量。
+
+管理员提高每日额度时会唤醒正在等待的作用域，进入新 UTC 日时也会重新检查额度。
 
 | 项目 | 上限 |
 |---|---|
 | 每个作用域每天的 token | 2,000,000（可改） |
+| 每个作用域每天的控制 token | 100,000（可改） |
 | 每个租户每天的 token | 20,000,000（可改） |
 | 每次 run 的模型步数 | 16（可改） |
 | 一次 run 认领的事件数 | 40 |

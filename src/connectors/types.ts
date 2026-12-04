@@ -27,7 +27,16 @@ import type { OperationAuth } from "./github-operation";
 import type { Env } from "../env";
 import type { InboundEvent, MessageSnapshot, Principal, Scope, Target } from "../events";
 
+export type TimerProbe = { connector: string; repository: string; resources: { path: string; fields: string[]; last: boolean }[] };
+export type ProbeContext = Pick<ToolContext, "env" | "scope" | "origin" | "person" | "delegated" | "identified">;
+
 export interface Connector {
+  /** A bounded observation made under the timer's original read grant. Undefined wakes an ordinary turn. */
+  timerProbe?: {
+    readTool: string;
+    validate(resource: TimerProbe): boolean;
+    fingerprint(context: ProbeContext, resource: TimerProbe): Promise<string | undefined>;
+  };
   /** Lowercase; also the first path segment of its routes and the `source` of its events. */
   name: string;
   /**

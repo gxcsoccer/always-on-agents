@@ -137,6 +137,102 @@ describe("inbox and runs", () => {
         state.storage.sql.exec("UPDATE runs SET retry_at = ? WHERE status = 'running'", Date.now() - 1);
       });
 
+    it.each(["stop parked tracking", "ordinary request", "out of range", "unoffered tool", "reserve exhausted"] as const)("handles a bounded human control turn: %s", async mode => {
+      const { stub } = brain();
+      model.replies([call("set_timer", { delay_seconds: 60, repeat_every_seconds: 600, note: "追踪 PR 审批", reads: [], acts: [] })], [say("")]);
+      await stub.ingest(message("每十分钟追踪一下"));
+      await wake(stub);
+      await spent(stub, 99_999_999);
+      const day = new Date().toISOString().slice(0,10);
+      if (mode === "stop parked tracking") {
+        await runInDurableObject(stub, (_, state) => state.storage.sql.exec("UPDATE timers SET due_at=? WHERE status='active'", Date.now()-1));
+        await wake(stub);
+        expect((await stub.inspect()).active_run.retry_at).toBeGreaterThan(Date.now());
+      }
+      if (mode === "reserve exhausted") await runInDurableObject(stub, (_, state) => state.storage.sql.exec("INSERT INTO meta(key,value) VALUES (?, '100000')", "control_tokens:" + day));
+      const before = modelCalls.length;
+      if (mode !== "reserve exhausted") {
+        const answer = mode === "ordinary request" ? call("budget_reply", {})
+          : mode === "unoffered tool" ? call("set_timer", { delay_seconds: 60 })
+          : call("stop", { target: mode === "out of range" ? "2" : "1" });
+        model.replies([answer]);
+      }
+      await stub.ingest(message(mode === "ordinary request" ? "写一份周报" : "停止追踪"));
+      await wake(stub);
+      const s = await stub.inspect();
+      expect(modelCalls.length-before).toBe(mode === "reserve exhausted" ? 0 : 1);
+      expect(s.control_tokens_today).toBe(mode === "reserve exhausted" ? 100000 : 15);
+      expect(s.timers).toHaveLength(1);
+      expect(s.timers[0].status).toBe(mode === "stop parked tracking" ? "cancelled" : "active");
+      if (mode === "stop parked tracking") {
+        expect(s.outbox.map((v:any) => v.text)).toContain("已停止这项任务或追踪。");
+        const request = modelCalls.at(-1);
+        expect(request.tools.map((t:any) => t.name).sort()).toEqual(["budget_reply", "clarify", "stop"]);
+        expect(request.max_output_tokens).toBe(256);
+        expect(request.input).toHaveLength(1);
+      } else {
+        expect(s.outbox.map((v:any) => v.text)).toContain("我今天的用量已经用完，明天接着处理。");
+        expect(s.active_run).toBeTruthy();
+      }
+    });
+
+    it("cancels a running worker task under the separate control allowance when the tenant budget is exhausted", async () => {
+      const { stub, name } = brain();
+      const reg = (env as any).REGISTRY.getByName("global");
+      const tenant = name.split(":")[0];
+      await reg.createTenant(tenant, tenant);
+      model.replies([call("hand_over", { worker: "sandbox", title: "Track checks", brief: "List the current checks", repository: null, continue_from: null })], [say("")]);
+      await stub.ingest(message("Track checks in a worker"));
+      await wake(stub);
+      expect((await stub.inspect()).tasks[0].status).toBe("running");
+      await reg.setLimits(tenant, { tenant_daily_tokens: 0 });
+      const before = modelCalls.length;
+      model.replies([call("stop", { target: "1" })]);
+      await stub.ingest(message("Call off the worker"));
+      await wake(stub);
+      expect(modelCalls.length - before).toBe(1);
+      expect(JSON.parse(modelCalls.at(-1).input[0].content).targets).toEqual([{ target: "1", kind: "task", label: "Track checks" }]);
+      expect((await stub.inspect()).tasks[0].status).toBe("cancelled");
+    });
+
+    it("retries a pending stop after just the control allowance is raised", async () => {
+      const { stub, name } = brain(), tenant = name.split(":")[0];
+      const reg = (env as any).REGISTRY.getByName("global");
+      await reg.createTenant(tenant, tenant);
+      model.replies([call("set_timer", { delay_seconds: 60, repeat_every_seconds: 600, note: "watch CI", reads: [] })], [say("")]);
+      await stub.ingest(message("Track CI"));
+      await wake(stub);
+      await reg.setLimits(tenant, { scope_daily_tokens: 0, scope_control_daily_tokens: 0 });
+      await runInDurableObject(stub, (_, state) => state.storage.sql.exec("UPDATE timers SET due_at=?", Date.now()-1));
+      await wake(stub);
+      const before = modelCalls.length;
+      await stub.ingest(message("Stop tracking"));
+      await wake(stub);
+      expect(modelCalls.length).toBe(before);
+      expect((await stub.inspect()).timers[0].status).toBe("active");
+      await reg.setLimits(tenant, { scope_control_daily_tokens: 100000 });
+      model.replies([call("stop", { target: "1" })]);
+      await wake(stub);
+      expect(modelCalls.length - before).toBe(1);
+      expect((await stub.inspect()).timers[0].status).toBe("cancelled");
+    });
+
+    it("retries a parked run immediately on a tenant limit raise without another message", async () => {
+      const { stub, name } = brain(), tenant = name.split(":")[0];
+      const reg = (env as any).REGISTRY.getByName("global");
+      await reg.createTenant(tenant, tenant);
+      await reg.setLimits(tenant, { scope_daily_tokens: 0 });
+      await stub.ingest(message("Summarise this"));
+      await wake(stub);
+      const first = (await stub.inspect()).active_run;
+      expect(first.retry_at).toBeGreaterThan(Date.now());
+      await reg.setLimits(tenant, { scope_daily_tokens: 100000 });
+      expect((await stub.inspect()).active_run.retry_at).toBeLessThanOrEqual(Date.now());
+      model.replies([say("")]);
+      await wake(stub);
+      expect((await stub.inspect()).active_run).toBeNull();
+    });
+
     it("waits minutes, not until midnight, and goes on once there is room again, saying it waits only once", async () => {
       const { stub } = brain();
       await stub.ingest(message("hi"));
@@ -2310,7 +2406,7 @@ describe("records and limits", () => {
       return { status: response.status, ...((await response.json()) as { limits?: Record<string, number>; overrides?: Record<string, number>; defaults?: Record<string, number>; least?: Record<string, number>; most?: Record<string, number>; error?: string }) };
     };
     // Nothing set: the defaults.
-    const defaults = { scope_daily_tokens: 2_000_000, tenant_daily_tokens: 20_000_000, scope_active_tasks: 3, tenant_sandboxes: 5, run_steps: 16, task_minutes: 120, task_model_calls: 400 };
+    const defaults = { scope_daily_tokens: 2_000_000, scope_control_daily_tokens: 100_000, tenant_daily_tokens: 20_000_000, scope_active_tasks: 3, tenant_sandboxes: 5, run_steps: 16, task_minutes: 120, task_model_calls: 400 };
     expect(await admin("GET")).toMatchObject({ status: 200, limits: defaults, overrides: {}, defaults, least: { run_steps: 1, task_minutes: 5, task_model_calls: 1, scope_active_tasks: 0 }, most: { scope_active_tasks: 50, task_minutes: 480 } });
     // Set by figure; those not named stay as they are.
     expect((await admin("PUT", { scope_active_tasks: 1, tenant_daily_tokens: 30_000_000 })).limits).toEqual({ ...defaults, scope_active_tasks: 1, tenant_daily_tokens: 30_000_000 });
@@ -2352,8 +2448,8 @@ describe("records and limits", () => {
     expect(String(toolOutputs().at(-1).error)).toContain("the limit set for this place is none");
     await admin("PUT", { scope_active_tasks: 1 });
 
-    // And what it may spend in a day: set to nothing, the next run waits for tomorrow without asking the model.
-    await admin("PUT", { scope_daily_tokens: 0 });
+    // With both daily allowances disabled, even an addressed request with an active task waits without a model call.
+    await admin("PUT", { scope_daily_tokens: 0, scope_control_daily_tokens: 0 });
     const asked = modelCalls.length;
     await stub.ingest(message("and another"));
     await wake(stub);
@@ -2362,7 +2458,7 @@ describe("records and limits", () => {
     expect((await stub.inspect()).limits.scope_daily_tokens).toBe(0);
 
     // Back to the default by null; with nothing left set, as if never set.
-    expect((await admin("PUT", { scope_daily_tokens: null, scope_active_tasks: null, tenant_daily_tokens: null })).limits).toEqual(defaults);
+    expect((await admin("PUT", { scope_daily_tokens: null, scope_control_daily_tokens: null, scope_active_tasks: null, tenant_daily_tokens: null })).limits).toEqual(defaults);
     expect((await registry.recordUsage(tenant, 0)).allowed).toBe(false);
     // How far one run may go: with a single step, a run that would have gone on to a second is ended as it stands.
     const third = `${tenant}-steps`;

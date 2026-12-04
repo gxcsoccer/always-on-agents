@@ -11,6 +11,11 @@
  * summary for each repository, however much arrives at once and however late.
  */
 import { type Mentioned, mentionLink, type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, linksTo, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
+import type { InboxRow } from "./store";
+import type { StopTarget } from "./budget-control";
+import { isOn } from "../connectors/off";
+import { currentRevisionFeishu } from "../connectors/feishu";
+import { mayStopWatch } from "../connectors/github-watch";
 import { SetterWatches } from "./setter-watch";
 import type { PlatformStanding } from "./basis";
 import type { Env } from "../env";
@@ -125,6 +130,42 @@ export class Watch implements Wakes {
       this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'mention', ?, ?)", idem, JSON.stringify({ item, version }), JSON.stringify(dest));
       this.#b.enqueue(idem, this.#session(), "…", targetOf(dest));
     });
+  }
+
+  /** Existing subscriptions the addressed person can stop from this chat. */
+  async controls(event: InboxRow): Promise<StopTarget[]> {
+    const { env } = this.#b, scope = this.#s.scope();
+    const data = JSON.parse(event.data ?? "{}"), origin = data.origin;
+    const target = JSON.parse(event.reply_to ?? "null");
+    if (target?.connector !== "feishu" || target.address?.app_id !== origin?.app_id || target.address?.chat_id !== scope.id || target.address?.visible_to) return [];
+    if (scope.kind !== "chat" || event.source !== "feishu" || !isOn(env, "github") || !origin?.app_id || !origin.tenant_key) return [];
+    const person: string = JSON.parse(event.principal).id;
+    const dest: Dest = { connector: "feishu", app_id: origin.app_id, chat: scope.id };
+    const registryDb = registry(env);
+    const watches = await registryDb.repoWatches(scope.tenant, scope.id);
+    const targets: StopTarget[] = [];
+    // The registry can also know private repositories other people watch. Only the setter's targets
+    // at this origin are candidates. A name reaches the control prompt only if the requester wrote it.
+    const messageStands = async () => {
+      if (!data.message_id) return false;
+      const current = await currentRevisionFeishu(env, scope, { data }, "feishu:message:" + data.message_id);
+      return typeof current === "object" && !current.edited;
+    };
+    const label = (repo: string) => event.text?.toLowerCase().includes(repo.toLowerCase()) ? repo : "repository subscription";
+    for (const id of new Set(watches.map(w => w.repo_id))) {
+      const entries = watches.filter(w => w.repo_id === id && w.status !== "ended");
+      if (!entries.length || entries.some(w => w.by !== person || w.app_id !== origin.app_id || w.tenant_key !== origin.tenant_key)) continue;
+      const ids = entries.map(w => w.watch_id).sort(), repo = entries[0].repo;
+      targets.push({ key: "watch:" + JSON.stringify(ids), kind: "watch", label: label(repo), stop: async valid =>
+        await mayStopWatch(env, scope.tenant, dest, origin.tenant_key, person, repo, id, false) && await messageStands() && valid() && await registryDb.unwatchRepo(scope.tenant, scope.id, id, ids) > 0 });
+    }
+    for (const row of this.#s.rows<{version: string; repo_id: number; repo: string}>(`SELECT version,repo_id,json_extract(spec,'$.repo') AS repo FROM setter_watches
+      WHERE ended=0 AND setter=? AND json_extract(spec,'$.dest.app_id')=? AND json_extract(spec,'$.tenantKey')=?`, person, origin.app_id, origin.tenant_key)) {
+      targets.push({ key: "setter-watch:" + row.version, kind: "watch", label: label(row.repo), stop: async valid =>
+        await mayStopWatch(env, scope.tenant, dest, origin.tenant_key, person, row.repo, row.repo_id, true) && await messageStands() && valid() &&
+        this.#s.rows("SELECT 1 FROM setter_watches WHERE version=? AND ended=0", row.version).length > 0 && this.setters.cancel(person, row.repo_id) });
+    }
+    return targets;
   }
 
   /** What the chat watches, to be said there by the system, as it is when it is sent. */
