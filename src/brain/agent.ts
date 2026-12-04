@@ -40,9 +40,6 @@ import { Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
-import { keepCiControl, stopped } from "./ci-controls";
-import { CiPush } from "./ci-push";
-import type { CiTask, CiPatch, CiComment } from "../connectors/github-ci-approval";
 import { CiFollowup } from "./ci-followup";
 import type { CiSignal } from "../connectors/github-ci-events";
 import { Watch } from "./watch";
@@ -97,14 +94,12 @@ export class BrainAgent extends DurableObject<Env> {
   /** Repositories this chat watches: what was opened there, said here (RFC #201). */
   readonly #watch: Watch;
   readonly #ci: CiFollowup;
-  readonly #ciPush: CiPush;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
-    this.#ciPush = new CiPush(this.#store,env);
     this.#ci = new CiFollowup(this.#store, env);
     this.#side = new SideChat(this.#store);
     this.#watch = new Watch(this.#store, {
@@ -342,27 +337,6 @@ export class BrainAgent extends DurableObject<Env> {
     if(this.#ci.start(id,Date.now()))await this.#wakeBy(Date.now());
   }
 
-  async ciStopped(id:number,number:number) { return stopped(this.#store,id,number); }
-
-  async ciStatus(repo:number,epoch:string,number:number,head:string) {
-    return this.#store.rows<{state:string}>("SELECT state FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head=?",repo,epoch,number,head)[0]?.state ?? null;
-  }
-
-  async ciChatVeto(id:string,words:string,message:string) {
-    const accepted=await this.#ciPush.chatVeto(id,words,message);
-    if(accepted)await this.#wakeBy(Date.now());
-    return accepted;
-  }
-
-  async ciPushComment(repoId:number,number:number,action:string,comment:CiComment,author:boolean) {
-    this.#ciPush.comment(repoId,number,action,comment,author);
-    if(await keepCiControl(this.#store,repoId,number,action,comment,author)) await this.#wakeBy(Date.now());
-  }
-
-  async ciPush(task:string,request:string,target:CiTask,patch:CiPatch) {
-    return this.#ciPush.hold(task,request,target,patch);
-  }
-
   async ciEvent(signal: CiSignal) {
     const result = this.#ci.receive(signal,Date.now());
     if (result.accepted && !result.duplicate) await this.#wakeBy(Date.now());
@@ -370,7 +344,6 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   async ciPullChanged(repoId: number, number: number, head: string | null, ready: boolean) {
-    this.#ciPush.voidPull(repoId,number,head);
     this.#ci.pull(repoId,number,head,ready,Date.now());
     await this.#wakeBy(Date.now());
   }

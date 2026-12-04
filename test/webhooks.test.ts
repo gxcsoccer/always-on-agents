@@ -41,15 +41,17 @@ describe("the GitHub webhook endpoint", () => {
     const head = "a".repeat(40);
     const pr = (number: number) => ({number,state:"open",draft:false,user:{type:"User"},head:{sha:head,ref:"topic",repo:repository},base:{repo:repository}});
     const previous = (env as any).GITHUB_CI_FOLLOWUP;
-    (env as any).GITHUB_CI_FOLLOWUP = JSON.stringify([{tenant:org,id:61,repo,epoch:"one",mode:"on"}]);
+    (env as any).GITHUB_CI_FOLLOWUP = JSON.stringify([{tenant:org,id:61,repo,epoch:"one",mode:"on",fix:true,push:true}]);
     const check = {id:12,status:"completed",conclusion:"failure",name:"unit",head_sha:head,app:{id:99,slug:"external"},pull_requests:[]};
     const run = {id:92,name:"build",path:".github/workflows/build.yml",status:"completed",conclusion:"failure",run_attempt:1,head_sha:head,repository,pull_requests:[{number:8},{number:9},{number:10}]};
     const status = {id:52,context:"legacy",state:"failure",sha:head};
     let pulls: number[] = [];
     let green = false;
+    let packs = 0;
     const previousFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/git-receive-pack")) { packs++; return new Response(); }
       if (url.hostname !== "api.github.com") return previousFetch(input,init);
       const path = url.pathname.slice(("/repos/"+repo).length);
       if (path === "") return Response.json(repository);
@@ -80,10 +82,15 @@ describe("the GitHub webhook endpoint", () => {
       pulls = [7,8,9];
       // A later index scan adds #7, which was absent from every delivery hint.
       await db("UPDATE ci_sites SET scan_at=0");
-      model.replies(say(""),say(""),say(""));
+      model.replies([call("hand_over",{worker:"sandbox",title:"Fix",brief:"Commit a fix and push to topic.",repository:repo})],say(""),say(""),say(""));
       await wake(brain);
       expect((await brain.inspect()).ci_rounds.map((r:any)=>r.number).sort()).toEqual(pulls);
       expect(await db("SELECT count(*) AS n FROM inbox WHERE kind='github.ci_failed'")).toEqual([{n:3}]);
+      expect(modelCalls.length).toBeGreaterThanOrEqual(2);
+      expect(modelCalls.every(req=>req.tools.every((tool:{name:string})=>tool.name==="send_message"))).toBe(true);
+      expect(modelCalls.some(req=>req.input.some((item:any)=>item.type==="function_call_output" && JSON.parse(item.output).error))).toBe(true);
+      expect(await db("SELECT count(*) AS n FROM tasks")).toEqual([{n:0}]);
+      expect(packs).toBe(0);
       green=true;
       const calls = modelCalls.length;
       await send("workflow_run",{action:"completed",workflow_run:{...run,run_attempt:2,conclusion:"success"}});

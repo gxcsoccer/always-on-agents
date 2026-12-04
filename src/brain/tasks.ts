@@ -7,8 +7,6 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
-import type { CiTask } from "../connectors/github-ci-approval";
-import { repositoryNamed } from "../connectors/github-app";
 import { notSteered, postCheckedReview, taskReview, type ReviewOutcome } from "./pr-review";
 import { freezeReview, type ReviewBinding } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
@@ -412,7 +410,7 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { ci?: CiTask; review?: ReviewBinding; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
+  #lendOf(taskId: string): { review?: ReviewBinding; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -426,8 +424,7 @@ export class Tasks implements Wakes {
     const unbound = this.#unbound(taskId);
     const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     const review = this.#s.meta(`pr_review:${taskId}`);
-    const ci=this.#s.meta("ci_task:"+taskId);
-    return { ...(ci?{ci:JSON.parse(ci) as CiTask}:{}), ...(review ? { review: JSON.parse(review) as ReviewBinding } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+    return { ...(review ? { review: JSON.parse(review) as ReviewBinding } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
   /**
@@ -554,33 +551,6 @@ export class Tasks implements Wakes {
     let said: string | undefined;
     /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
     let handed: string | undefined;
-    const ciSignal = this.#s.rows(
-      "SELECT json_extract(data,'$.ci_target') target FROM inbox WHERE run_id=? AND source='github' AND kind='github.ci_failed' AND json_extract(data,'$.ci_round')=1",
-      run.id,
-    );
-    const ci: CiTask | undefined = ciSignal.length ? JSON.parse(ciSignal[0].target) : undefined;
-    if (
-      ci &&
-      (ciSignal.length !== 1 ||
-        scope.kind !== "repo" ||
-        scope.id !== ci.repo ||
-        sessionKey !== "pr:" + ci.number ||
-        name !== "sandbox" ||
-        from ||
-        attach.length ||
-        options.review_pr ||
-        options.link_chat ||
-        (Array.isArray(options.repositories) && options.repositories.length) ||
-        (Array.isArray(options.publish) && options.publish.length))
-    )
-      throw new Error("CI work is bound to one fresh task on the verified PR head.");
-    if (ci) {
-      const repository = options.repository;
-      if (repository !== undefined && repository !== null && repositoryNamed(String(repository)) !== ci.repo)
-        throw new Error("A CI task reads its own repository.");
-      options = { ...options, repository: "https://github.com/" + ci.repo + ".git" };
-    }
-    if (from && this.#s.meta("ci_task:" + from)) throw new Error("Start a fresh CI task on the current PR head.");
     let review: ReviewBinding | undefined;
     const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
@@ -749,7 +719,6 @@ export class Tasks implements Wakes {
         if (!kept || kept.status !== "resuming" || kept.run_id !== run.id || kept.person !== asker) throw new Error("what this was waiting as has ended, or is no longer this run's to carry on; nothing was started");
       }
       const id = crypto.randomUUID();
-      if(ci)this.#s.setMeta("ci_task:"+id,JSON.stringify(ci));
       // What is attached, as it stands now that everyone has been asked: with nothing awaited from here to the task being written.
       const looked = attach.length > 0 ? this.#a.look(run, sessionKey, attach) : undefined;
       // The task and its row in the index of work exist together or not at all.

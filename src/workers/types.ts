@@ -70,7 +70,6 @@ export type Prepared =
 
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
-  ci?: import("../connectors/github-ci-approval").CiTask;
   review?: import("../connectors/github-review-access").ReviewBinding;
   id: string;
   /** Everything the worker needs: it knows nothing of the conversation. */

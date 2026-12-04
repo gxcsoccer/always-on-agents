@@ -21,7 +21,7 @@ import { mentionsOf, emphasised, mentionToken } from "./markdown";
 import type { Env } from "../env";
 import { type InboundEvent, type Scope, type Target, privateSessionKey, scopeName } from "../events";
 import { AMBIENT_GOAL_MAX, type FeishuApp, registry } from "../registry";
-import { API, chatFactsFor, hex, personInChat, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
+import { API, chatFactsFor, hex, tenantAccessToken, forgetTenantAccessToken } from "./feishu-api";
 export { type ChatFacts, chatFacts } from "./feishu-api";
 import { type DocumentRef, authorisationHolds, documentOf, documentsIn, handleOauthCallback, invitationFor, linksIn, readDocument } from "./feishu-docs";
 import { grantOf } from "./feishu-grant";
@@ -282,47 +282,6 @@ export async function receiveFeishu(env: Env, app: FeishuApp, body: any, defer?:
   // What happened in a chat that bears on listening there (a message taken back, people coming and going, the bot taken out).
   const happened = await chatEvent(env, app, body);
   if (happened !== undefined) return happened;
-  if (env.GITHUB_CI_FOLLOWUP && body.header?.event_type === "im.message.receive_v1") {
-    const msg = body.event?.message,
-      sender = body.event?.sender;
-    const who = sender?.sender_id?.open_id,
-      org = sender?.tenant_key;
-    if (
-      msg?.message_type === "text" &&
-      sender?.sender_type === "user" &&
-      typeof who === "string" &&
-      org &&
-      org === body.header.tenant_key &&
-      typeof msg.parent_id === "string" &&
-      /^[\w-]{1,100}$/.test(msg.parent_id)
-    ) {
-      const ref = await registry(env).ciCardQuestion(app.tenant, app.app_id, "feishu:message:" + msg.parent_id);
-      const kind = msg.chat_type === "group" ? "chat" : msg.chat_type === "p2p" ? "user" : null;
-      if (
-        ref?.proposal &&
-        kind &&
-        ref.org === org &&
-        ref.scope === scopeName({ tenant: app.tenant, kind, id: kind === "chat" ? msg.chat_id : who }) &&
-        (kind === "chat" ? (await personInChat(env, app.app_id, msg.chat_id, who)) === true : ref.person === who)
-      ) {
-        let words: unknown;
-        try {
-          words = JSON.parse(msg.content).text;
-        } catch {}
-        if (typeof words === "string" && (await env.BRAIN.getByName(ref.brain).ciChatVeto(ref.proposal, words, String(msg.message_id)))) {
-          const token = await tenantAccessToken(env, app.app_id);
-          const answer = await fetch(API + "/im/v1/messages/" + encodeURIComponent(msg.parent_id), {
-            method: "PATCH",
-            headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-            body: JSON.stringify({ content: JSON.stringify(plainCard({ title: "CI 跟进", text: "已受理否决。" })) }),
-          });
-          if (!answer.ok || ((await answer.json()) as { code?: number }).code !== 0)
-            throw new Error("CI veto accepted; receipt delivery is pending.");
-          return { accepted: true };
-        }
-      }
-    }
-  }
   const normalized = normalize(app, body, body.header?.event_type === "im.message.receive_v1" ? await listenedChats(env, app) : undefined);
   if (!normalized) return { ignored: true };
   // An overheard reply can become an addressed message. Only its addressed form keeps this evidence.

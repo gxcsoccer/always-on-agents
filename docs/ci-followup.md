@@ -1,21 +1,15 @@
-# GitHub CI follow-up
+# GitHub CI notifications and diagnosis
 
 [中文](ci-followup.zh-CN.md)
 
-The deployment setting `GITHUB_CI_FOLLOWUP` selects the repositories that use signed CI readback. Its default is an empty list. Use the registered tenant, canonical repository name and GitHub's numeric repository ID. Give each activation a fresh epoch. The epoch separates buffered failures across rollouts.
+Set `GITHUB_CI_FOLLOWUP` at deployment to enable signed CI readback for selected repositories. It defaults to an empty list. Use the registered tenant, canonical repository name, numeric repository ID and a fresh epoch for each activation.
 
 ```json
-[{"tenant":"example","repo":"example/project","id":12345,"epoch":"pilot-1","mode":"on","fix":false,"push":false}]
+[{"tenant":"example","repo":"example/project","id":12345,"epoch":"pilot-1","mode":"on","wait_for":["test"]}]
 ```
 
-With this entry the Brain reads Checks, Commit Statuses and Actions, correlates every matching open PR and can start diagnosis. Set `mode` to `off` to use subscriptions and explicit handovers alone. The optional installation-level `org` accepts `on` or `forbid`. A repository can set `on`, `off` or `forbid`. A prohibition at either level disables handovers and automatic diagnosis. Provision rollout entries through the deployment's normal configuration review.
+Subscribe the webhook to `check_run`, `check_suite`, `workflow_run`, `status` and `pull_request`. The installation needs read access to pull requests, checks, commit statuses and Actions. Posting a diagnosis or recovery notice requires pull request write access.
 
-Enable the four webhook subscriptions `check_run`, `check_suite`, `workflow_run` and `status`, together with `pull_request` and `issue_comment`. The installation needs read access to metadata, contents, pull requests, checks, commit statuses and Actions. Writing a proposal requires pull request write access. Sending an approved commit requires contents write access. Both use tokens issued for that repository.
+A group can ask to receive CI notifications for a repository. A person can hand over a specific PR in its linked internal group or in a DM for a public repository. The service rechecks visibility before each delivery and updates the same card. Private repositories require an eligible internal group.
 
-A group can ask “Notify this chat about CI in example/project”. A person can ask “Follow CI on https://github.com/example/project/pull/12”. Each notified group must still be internal and able to see that repository when a card is sent or updated. An explicit handover stays with the requester and original conversation. For a private repository in a direct message, the confirmation and progress page require a live GitHub login. The direct message carries a generic card.
-
-The Brain buffers failures for 24 hours while indexing open PRs. A failure starts at most one diagnostic conversation per PR and commit. A success triggers readback. Recovery requires three quiet minutes, complete pages, no running or newly failed checks, and success or neutral for every original failure and every entry in `wait_for`. Unknown evidence leaves verification open. Rules come from `.aoa/ci.md` on the default branch. Supported frontmatter fields are `auto`, `wait_for`, `ignore`, `protected_paths` and `max_rounds`.
-
-`fix` permits a repair task on the verified PR head. Also setting `push` allows the outbound proxy to ask on that PR about one proposed fast-forward. Before claiming it, the service checks the original and new commit, repository, ref, current PR, writer and both comment edit histories. A signed PR reply can approve. A reply to the delivered chat card can veto. An unavailable read or uncertain interpretation leaves the push pending.
-
-The Rystic workflow runs against a disposable simulator. It exercises native check delivery and redelivery and also signs representative suite and workflow envelopes. The Worker reads the simulator's PR and CI state to decide what reaches the Brain.
+Set `mode` to `on` to allow automatic diagnosis, or `off` for subscriptions and explicit handovers. Organization or repository `forbid` disables diagnosis and handovers. A failure can start one reporting conversation per PR and commit. The diagnostic agent receives the verified failed check names and can reply on the PR. The service buffers unmatched evidence for 24 hours. Recovery requires complete pages, the original failures and all `wait_for` checks passing or neutral, no new failures or running checks, and three quiet minutes.

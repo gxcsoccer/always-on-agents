@@ -1791,7 +1791,13 @@ export class Runner {
     return this.#s.rows<{ session_key: string }>("SELECT s.session_key FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?", runId)[0]?.session_key ?? "";
   }
 
+  /** A diagnosis can report the signed CI evidence in its PR conversation. */
+  #ciDiagnosis(runId: string): boolean {
+    return this.#s.rows("SELECT 1 FROM inbox WHERE run_id=? AND source='github' AND kind='github.ci_failed' AND json_extract(data,'$.ci_round')=1 LIMIT 1",runId).length > 0;
+  }
+
   #toolsFor(runId: string): ToolDefinition[] {
+    if (this.#ciDiagnosis(runId)) return TOOLS.filter(tool => tool.name === "send_message");
     if (discussionOf(this.#s, runId)) {
       const tools = TOOLS.filter(each => each.name === "send_message");
       const read = this.#b.toolsOn("github").find(each => each.name === "github_read");
@@ -1837,6 +1843,7 @@ export class Runner {
    * it.
    */
   mayUse(runId: string, name: string): boolean {
+    if (this.#ciDiagnosis(runId)) return name === "send_message";
     if (discussionOf(this.#s, runId)) return name === "send_message" || (name === "github_read" && this.#b.toolsOn("github").some(tool => tool.name === name));
     const carried = this.#b.requests.continuationOf(runId);
     // The one call made for it (checked again, by its id, where it is carried out) and its answer.

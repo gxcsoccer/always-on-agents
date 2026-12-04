@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { readCiEvidence, ciVerdict, QUIET_MS, originalOnNewHead } from "../src/connectors/github-ci-evidence";
-import { parseCiRules } from "../src/connectors/github-ci-config";
 import type { Get } from "../src/connectors/github-reviewers";
 
 const head = "1".repeat(40);
@@ -90,16 +89,5 @@ describe("CI readback", () => {
     expect(yes({ ...current, checks: current.checks.map((c) => ({ ...c, state: "skipped" })) })).toBe(false);
     expect(yes({ ...current, checks: [] })).toBe(false);
     expect((await readCiEvidence(fixture([run(11, 1, "success")], [], true), repo, 17, head)).complete).toBe(false);
-  });
-  it("reads only known YAML fields, rejects conflicts and caps the configured number of rounds", () => {
-    expect(parseCiRules("---\nauto: false\nwait_for: [unit]\nignore: [flaky]\nmax_rounds: 50\n---\nRun make verify.", "a")).toMatchObject({
-      auto: false,
-      wait_for: ["unit"],
-      ignore: ["flaky"],
-      max_rounds: 5,
-      instructions: "Run make verify.",
-    });
-    for (const yaml of ["wait_for: lint", "wait_for: [lint]\nignore: [lint]", "grant: all", "auto: false\nauto: true"])
-      expect(parseCiRules("---\n" + yaml + "\n---\n", "b").invalid).toBe("b");
   });
 });
