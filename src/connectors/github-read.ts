@@ -19,6 +19,7 @@ import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
 import { searchOf } from "./github-search";
+import { publicReader } from "./github-read-identity";
 import { classifyRest, type Place } from "./github-policy";
 import { labelPath } from "./github-edits";
 import { type GithubGrant, type ReadAnswer, grantHolds, grantName, readAnswer, writeThrough, headersFor, READ_COMMENTS, readCondition, readPaths, type ReadAsked, redirectUri, reposIn, repositoryOf, setUp } from "./github-grant";
@@ -356,28 +357,6 @@ function installationJobs(env: Env, tenant: string, repo: string, only?: string,
   };
 }
 
-/** An existing grant may read public content for its requester in their DM or an unbound internal group.
- * Check the audience before using the credential and again before returning or delivering the result. */
-async function readPublicAsPerson(context: ToolContext, repo: string, asked: ReadAsked, expectedId?: number) {
-  const { env, scope, origin } = context;
-  const app = await registry(env).feishuApp(origin.app_id ?? "");
-  if (!app || app.tenant !== scope.tenant || !origin.tenant_key || !context.unsteered) return;
-  if (await context.unsteered() !== true) return;
-  if (scope.kind === "chat" && await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key) !== "yes") return;
-  const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
-  const grant = env.GITHUB_GRANTS.getByName(name);
-  const found = await grant.publicRepository(repo).catch(() => "later" as const);
-  if (found === "later") return later("repository");
-  if (found === "unauthorised") return;
-  if (found === "not_public") return refuse("not the organisation's");
-  if ("limited" in found) return rateLimited(found, "public probe");
-  if ((expectedId !== undefined && expectedId !== found.id) || context.pin?.(repo, found.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
-  const own = await context.unsteered();
-  if (own === "later") return later("identity");
-  if (own !== true) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
-  return readAsPerson(context, name, repo, found.id, asked, true);
-}
-
 /** A repository conversation reads with its pinned installation. Diagnostic results contain check facts, never raw job logs. */
 export async function readDiscussion(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
   const repo = scope.id.toLowerCase();
@@ -422,15 +401,21 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   const publicContent = asked.what === "api" ? publicContentPath(asked.path) : ["file", "issue", "search"].includes(asked.what);
   const connected = await connectedRepository(env, scope.tenant, repo);
   const mayBePublic = connected === "not_connected" || (typeof connected === "object" && !connected.private);
-  const link = publicContent && mayBePublic && scope.kind === "chat"
-    ? await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const)
+  const reader = publicContent && mayBePublic
+    ? await publicReader(env, scope, repo, connected, context, !(asked.what === "api" && inlineReviewComments(asked.path)))
     : undefined;
-  // Only an absent link permits a personal read in a group. A stale or unverified link stays on the public path.
-  const ownDM = scope.kind === "user" && scope.id === context.person && connected === "not_connected";
-  const unbound = link === "none" && !(asked.what === "api" && inlineReviewComments(asked.path));
-  if (publicContent && (ownDM || unbound) && setUp(env)) {
-    const result = await readPublicAsPerson(context, repo, asked, typeof connected === "object" ? connected.id : undefined);
-    if (result !== undefined) return result;
+  if (reader && "problem" in reader) {
+    switch (reader.problem) {
+      case "not_public": return refuse("not the organisation's");
+      case "moved": return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
+      case "withdrawn": return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
+      case "limited": return rateLimited(reader, "public probe");
+      default: return later(reader.problem);
+    }
+  }
+  if (reader?.use === "personal") {
+    if (context.pin?.(repo, reader.id) === "mismatch") return { error: NOW_ANOTHER, [ENDED]: "unreadable: name moved" };
+    return readAsPerson(context, reader.name, repo, reader.id, asked, true, reader.audit);
   }
   const identity = await readingIdentity(env, scope, repo, connected);
   if (identity.kind === "undetermined") return identity.limit ? rateLimited(identity.limit, identity.step) : later(identity.step);
@@ -445,19 +430,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
     }
-    const dm = scope.kind === "user";
-    // A metadata-only installation token can see privileged metadata even on a public repository.
-    // Use it only for content routes shared by public readers. Generic API reads keep their anonymous response elsewhere.
+    const by = reader?.use ?? "anonymous";
     const installed = typeof identity.repository === "object" ? identity.repository.installation : undefined;
-    // An installation covering a repository does not connect it to every group in the tenant.
-    // Use the current link only after the chat service and GitHub confirm its audience, number and installation.
-    const linked = typeof link === "object" && link.repo_id === pinId && link.installation === installed;
-    const useInstallation = publicContent && installed && (dm || linked);
-    const token = useInstallation ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
-    if (useInstallation && !token) return later("installation token");
-    const by = token ? "installation" : "anonymous";
-    const place: Place | undefined = dm ? { kind: "dm" } : linked ? { kind: "internal_group", linked: [repo] } : undefined;
-    const answers = await readWith(token?.token, paths, { credential: by, ...(place ? { context: { place, facts: { visibility: "public", covered: Boolean(installed), publicContent }, repo } } : {}) });
+    const token = by === "installation" ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
+    if (by === "installation" && !token) return later("installation token");
+    const answers = await readWith(token?.token, paths, { credential: by, context: reader?.audit });
     if (answers === "unreachable") return later("public read");
     if (token && asked.what === "api") for (const answer of answers) answer.body = withoutIssueFields(answer.body);
     return bounded(shaped(repo, asked, answers, by));
@@ -576,11 +553,11 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
   return readAsPerson(context, name, repo, repository.id, asked);
 }
 
-async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false) {
+async function readAsPerson(context: ToolContext, name: string, repo: string, repoId: number, asked: ReadAsked, publicOnly = false, audit?: CallMeta["context"]) {
   const grant = context.env.GITHUB_GRANTS.getByName(name);
   const request = asked.what === "reviewers" || asked.what === "ci"
     ? grant.readPullFacts(repo, repoId, asked)
-    : grant.read(repo, repoId, asked, undefined, publicOnly);
+    : grant.read(repo, repoId, asked, undefined, publicOnly, audit);
   // The RPC stub loses the shape of the facts and answers returned by the grant.
   const done = (await request.catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
