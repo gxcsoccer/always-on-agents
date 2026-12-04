@@ -74,6 +74,7 @@ export async function freezeWrite(
   repoId: number,
   number: number,
   asked: RequestedWrite,
+  phase: "proposal" | "claim" = "proposal",
 ): Promise<WriteDecision<GitHubOperation, string>> {
   const base = "/repos/" + repo;
   const repository = await objectAt(get, base);
@@ -89,6 +90,13 @@ export async function freezeWrite(
     object = "pull";
     item = await objectAt(get, base + "/pulls/" + number);
   }
+  // GitHub can return null while it computes mergeability after a push or base change.
+  if (asked.kind === "merge") {
+    for (let retry = 0; retry < 3 && item?.mergeable === null; retry++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+      item = await objectAt(get, base + "/pulls/" + number);
+    }
+  }
   if (
     !item ||
     item.number !== number ||
@@ -103,7 +111,7 @@ export async function freezeWrite(
   if (
     item.draft !== false ||
     item.merged !== false ||
-    item.mergeable !== true ||
+    (item.mergeable !== true && !(phase === "claim" && item.mergeable === null)) ||
     !isCommitId(item.head?.sha) ||
     !isCommitId(item.base?.sha) ||
     !item.head?.ref ||
@@ -144,6 +152,7 @@ export async function targetStands(get: Get, r: OperationRequest): Promise<boole
     op.kind === "close"
       ? { kind: "close", object: op.object }
       : { kind: "merge", method: op.method, sha: op.head },
+    "claim",
   );
   return "ok" in latest && JSON.stringify(latest.ok) === JSON.stringify(op);
 }

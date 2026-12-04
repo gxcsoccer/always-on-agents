@@ -90,6 +90,33 @@ describe("only a frozen close or merge can be sent", () => {
       ok: { kind: "close", object: "pull", id: 700 },
     });
   });
+  it.each([
+    { values: [null, true], phase: "proposal" as const, allowed: true, reads: 2 },
+    { values: [null], phase: "proposal" as const, allowed: false, reads: 4 },
+    { values: [false], phase: "proposal" as const, allowed: false, reads: 1 },
+    { values: [false], phase: "claim" as const, allowed: false, reads: 1 },
+    { values: [null], phase: "claim" as const, allowed: true, reads: 4 },
+  ])("mergeability $values at $phase", async ({ values, phase, allowed, reads }) => {
+    const asked = { kind: "merge", method: "squash" } as const;
+    const frozen = await freezeWrite(api(), repo, 33, 7, asked);
+    expect(frozen.ok).not.toHaveProperty("mergeable");
+    const r = request(frozen.ok!);
+    let read = 0;
+    const get = async (path: string) => path.endsWith("/pulls/7")
+      ? { status: 200, body: { ...pull(), mergeable: values[Math.min(read++, values.length - 1)] } }
+      : api()(path);
+    const ok = phase === "claim" ? await targetStands(get, r) : !!(await freezeWrite(get, repo, 33, 7, asked)).ok;
+    expect(ok).toBe(allowed);
+    expect(read).toBe(reads);
+    if (phase === "claim" && allowed) {
+      const send = vi.fn(() => Promise.resolve(Response.json({ message: "cannot merge" }, { status: 405 })));
+      vi.stubGlobal("fetch", send);
+      expect(await sendApprovedWrite("installation", r, {
+        credential: "installation", account: 77, started: Date.now(), until: Date.now() + 30_000,
+      })).toMatchObject({ state: "refused", status: 405 });
+      expect(send).toHaveBeenCalledTimes(1);
+    }
+  });
   it.each(["same", "head", "base", "source repository", "method disabled", "protected", "draft"])(
     "rechecks merge inputs and eligibility: %s",
     async (mode) => {
