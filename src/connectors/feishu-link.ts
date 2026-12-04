@@ -74,6 +74,8 @@ export class FeishuLink extends DurableObject<Env> {
   #lastFrameAt = 0;
   #connecting = false;
   #newerVersionAt = 0;
+  #drainUntil = 0;
+  #handlingFrames = 0;
   #inFlight = 0;
   /**
    * The app, as the registry last said within the minute, for telling a group message for nobody
@@ -138,6 +140,7 @@ export class FeishuLink extends DurableObject<Env> {
     const floor = kv.get<number>("version_floor") ?? 0;
     if (ownAt > floor) kv.put("version_floor", ownAt);
     if (caller.id === own.id || callerAt <= Math.max(ownAt, floor, this.#newerVersionAt)) return;
+    if (!this.#newerVersionAt) this.#drainUntil = Date.now() + 10_000;
     this.#newerVersionAt = callerAt;
     // Return the caller's RPC before recycling. The next alarm owns the handoff.
     await this.ctx.storage.setAlarm(Date.now() + 100);
@@ -149,9 +152,18 @@ export class FeishuLink extends DurableObject<Env> {
     if (this.#newerVersionAt) {
       // The platform chooses the next version. If the old one comes back, the same hint must
       // leave it connected. Commit both the attempted timestamp and the wakeup before aborting.
-      this.ctx.storage.kv.put("version_floor", this.#newerVersionAt);
+      const target = this.#newerVersionAt;
+      this.ctx.storage.kv.put("version_floor", target);
       await this.ctx.storage.setAlarm(Date.now() + 500);
       await this.ctx.storage.sync();
+      if (target !== this.#newerVersionAt) return;
+      if (Date.now() >= this.#drainUntil) {
+        // Another alarm will run the normal watchdog. The persisted floor suppresses another attempt.
+        this.#newerVersionAt = 0;
+        return;
+      }
+      // Check after the last await. No new frame can enter between observing idle and dropping the socket.
+      if (this.#handlingFrames || this.#inFlight || this.#parts.size) return;
       const socket = this.#socket;
       if (socket?.readyState === 1) {
         // close() queues a frame. Aborting in the same turn can replace code 1000 with 1006.
@@ -318,7 +330,10 @@ export class FeishuLink extends DurableObject<Env> {
       socket.binaryType = "arraybuffer";
       socket.accept();
       socket.addEventListener("message", (event) => {
-        this.ctx.waitUntil(this.#onMessage(socket, event.data).catch(() => this.#trouble("frame_invalid")));
+        this.#handlingFrames++;
+        this.ctx.waitUntil(this.#onMessage(socket, event.data)
+          .catch(() => this.#trouble("frame_invalid"))
+          .finally(() => { this.#handlingFrames--; }));
       });
       const gone = () => {
         if (this.#socket === socket) this.#socket = undefined;
@@ -385,13 +400,14 @@ export class FeishuLink extends DurableObject<Env> {
       reply.code = 500;
       this.#trouble("too_busy");
     } else {
-      // A successful socket ACK ends redelivery. Wait for the durable handler, even for a slow card press.
+      // Keep the slot through deferred card filing, including after Feishu has shown the pending toast.
       this.#inFlight += 1;
+      const later: Promise<unknown>[] = [];
       try {
         const body = JSON.parse(new TextDecoder().decode(assembled));
         const app = await this.#wanted(this.ctx.storage.kv.get<string>("app_id") ?? "");
         if (!app || body?.header?.app_id !== app.app_id) throw new Error("not for this app");
-        const answer = await receiveFeishu(this.env, app, body);
+        const answer = await receiveFeishu(this.env, app, body, work => later.push(work));
         // Only a card callback has an answer Feishu shows to anyone.
         if (body?.header?.event_type === "card.action.trigger") reply.data = base64(JSON.stringify(answer));
         this.#note({ events: this.#stats().events + 1, last_event_at: Date.now() });
@@ -399,7 +415,7 @@ export class FeishuLink extends DurableObject<Env> {
         reply.code = 500;
         this.#trouble("handling_failed");
       } finally {
-        this.#inFlight -= 1;
+        this.ctx.waitUntil(Promise.allSettled(later).then(() => { this.#inFlight--; }));
       }
     }
     if (socket === this.#socket && socket.readyState === 1) {

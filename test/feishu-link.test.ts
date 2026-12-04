@@ -209,7 +209,7 @@ describe("the Feishu long connection", () => {
     expect(scope.recent_events[0]).toMatchObject({ kind: "message", text: "deny K7PW" });
   });
 
-  it("asks Feishu to redeliver a card when filing fails", async () => {
+  it("returns failure for an unfiled card press and accepts a retry", async () => {
     const feishu = fakeFeishu();
     const { tenant, appId, link } = await linkedApp();
     await link.ensure(appId, true);
@@ -232,42 +232,99 @@ describe("the Feishu long connection", () => {
     expect((await brain.inspect()).recent_events).toHaveLength(1);
   });
 
-  it("leaves a slow card unacknowledged across a restart and files its redeliveries once", async () => {
+  it.each(["settles", "still pending"])("gives a pending toast and drains card filing before a recycle: %s", async outcome => {
     const feishu = fakeFeishu();
     const { tenant, appId, link } = await linkedApp();
-    await link.ensure(appId, true);
-    await runDurableObjectAlarm(link);
-    await feishu.waitFor(1);
+    const previous = (env as any).VERSION;
+    const newer = { id: "new", timestamp: "2026-02-02" };
+    Object.assign(env, { VERSION: { id: "old", timestamp: "2026-02-01" } });
     const brain = (env as any).BRAIN.getByName(tenant + ":user:ou_frank");
-    const frame = feishu.data("card", cardPress(appId, "restart-press"));
-    // Keep the real filing RPC behind the Brain's input gate past the webhook's two-second toast budget.
-    let entered = false;
     const release = Promise.withResolvers<void>();
-    const held = runInDurableObject(brain, (_i, state) => state.blockConcurrencyWhile(() => {
-      entered = true;
-      return release.promise;
-    }));
+    let held: Promise<unknown> | undefined;
+    const frame = feishu.data("card", cardPress(appId, "restart-press"));
     try {
+      await link.ensure(appId, true);
+      await runDurableObjectAlarm(link);
+      await feishu.waitFor(1);
+      let entered = false;
+      held = runInDurableObject(brain, (_i, state) => state.blockConcurrencyWhile(() => {
+        entered = true;
+        return release.promise;
+      }));
       await expect.poll(() => entered).toBe(true);
       await feishu.send(frame);
       await expect.poll(async () => (await link.status()).in_flight).toBe(1);
-      await new Promise(resolve => setTimeout(resolve, 2_100));
-      expect(await feishu.peer.received()).toHaveLength(1); // Only the opening ping.
-      await expect(runInDurableObject(link, (_i, state) => state.abort("test: interrupted before ACK"))).rejects.toThrow();
+      await link.status(newer);
+      await runDurableObjectAlarm(link);
+      // Filing is blocked beyond the two-second response budget. The client gets a pending toast.
+      await expect.poll(async () => (await feishu.peer.received()).length, { timeout: 3_000 }).toBe(2);
+      const ack = JSON.parse(new TextDecoder().decode((await feishu.waitFor(2))[1].payload));
+      expect(ack.code).toBe(200);
+      expect(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(ack.data), c => c.charCodeAt(0)))).toast).toMatchObject({
+        type: "warning", content: expect.stringContaining("如果对话里一直没有回应，请再点一次"),
+      });
+      await runDurableObjectAlarm(link);
+      expect(await link.status()).toMatchObject({ connected: true, in_flight: 1 });
+      if (outcome === "still pending") {
+        const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+        try { await runDurableObjectAlarm(link); } finally { clock.mockRestore(); }
+        expect(await link.status(newer)).toMatchObject({ connected: true, in_flight: 1 });
+      }
+      release.resolve();
+      await held;
+      await expect.poll(async () => (await link.status()).in_flight).toBe(0);
+      if (outcome === "settles") {
+        await expect(runDurableObjectAlarm(link)).rejects.toThrow("Feishu link code update");
+        await runDurableObjectAlarm((env as any).FEISHU_LINKS.getByName(appId));
+        await feishu.waitFor(3);
+      } else {
+        await runDurableObjectAlarm(link);
+        expect(await feishu.peer.closeCodes()).toEqual([]);
+      }
+      // Replaying the same event ID leaves just one approval event in the inbox.
+      await feishu.send(frame);
+      const frames = await feishu.waitFor(outcome === "settles" ? 4 : 3);
+      expect(JSON.parse(new TextDecoder().decode(frames.at(-1)!.payload)).code).toBe(200);
+      expect((await brain.inspect()).recent_events.filter((e: { text: string }) => e.text === "deny K7PW")).toHaveLength(1);
     } finally {
       release.resolve();
       await held;
+      if (previous === undefined) delete (env as any).VERSION;
+      else Object.assign(env, { VERSION: previous });
     }
-    const replacement = (env as any).FEISHU_LINKS.getByName(appId);
-    await runDurableObjectAlarm(replacement);
-    expect((await feishu.waitFor(2)).map(f => f.method)).toEqual([CONTROL, CONTROL]);
-    for (const count of [3, 4]) {
-      await feishu.send(frame);
-      const ack = (await feishu.waitFor(count))[count - 1];
-      expect(JSON.parse(new TextDecoder().decode(ack.payload)).code).toBe(200);
+  });
+
+  it("waits for both pieces of an ordinary message before recycling", async () => {
+    const feishu = fakeFeishu();
+    const { tenant, appId, link } = await linkedApp();
+    const previous = (env as any).VERSION;
+    Object.assign(env, { VERSION: { id: "old", timestamp: "2026-02-01" } });
+    try {
+      await link.ensure(appId, true);
+      await runDurableObjectAlarm(link);
+      await feishu.waitFor(1);
+      const frame = decodeFrame(feishu.data("event", message(appId, "om_split", "across a deployment")));
+      const half = Math.floor(frame.payload.length / 2);
+      const sendPiece = (seq: number, payload: Uint8Array) => feishu.send(encodeFrame({
+        ...frame, payload, headers: frame.headers.map(h => h.key === "sum" ? { ...h, value: "2" } : h.key === "seq" ? { ...h, value: String(seq) } : h),
+      }));
+      await sendPiece(0, frame.payload.subarray(0, half));
+      await expect.poll(async () => (await link.status()).last_frame_at).toBeTypeOf("number");
+      await link.status({ id: "new", timestamp: "2026-02-02" });
+      await runDurableObjectAlarm(link);
+      expect(await link.status()).toMatchObject({ connected: true, in_flight: 0 });
+      expect(await feishu.peer.received()).toHaveLength(1);
+      await sendPiece(1, frame.payload.subarray(half));
+      const ack = (await feishu.waitFor(2))[1];
+      expect(JSON.parse(new TextDecoder().decode(ack.payload))).toEqual({ code: 200 });
+      const brain = (env as any).BRAIN.getByName(tenant + ":user:ou_frank");
+      expect((await brain.inspect()).recent_events).toMatchObject([{ text: "across a deployment" }]);
+      await expect(runDurableObjectAlarm(link)).rejects.toThrow("Feishu link code update");
+      await expect.poll(() => feishu.peer.closeCodes()).toEqual([1000]);
+    } finally {
+      if (previous === undefined) delete (env as any).VERSION;
+      else Object.assign(env, { VERSION: previous });
     }
-    const events = (await brain.inspect()).recent_events;
-    expect(events.filter((e: { text: string }) => e.text === "deny K7PW")).toHaveLength(1);
   });
 
   it("puts a message that came in pieces back together, and tells Feishu to redeliver what it cannot handle", async () => {
