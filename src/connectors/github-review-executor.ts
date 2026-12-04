@@ -15,7 +15,7 @@ async function apiFor(env: Env, b: ReviewBinding, write: boolean): Promise<Revie
   const t = b.target;
   const got = await githubTokenFor(env, t.tenant, t.repo, write ? "review" : "pulls", t.installation, t.repoId);
   if (!got || got.installation !== t.installation) return;
-  return (path, init) => fetch("https://api.github.com" + path, { ...init, redirect: "error", headers: { ...headersFor(got.token), ...(init?.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(15_000) });
+  return (path, init) => fetch("https://api.github.com" + path, { ...init, redirect: "manual", headers: { ...headersFor(got.token), ...(init?.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(15_000) });
 }
 
 /** A lost response, process restart or concurrent caller can reconcile a claimed operation, never send it a second time. */

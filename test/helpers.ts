@@ -34,7 +34,10 @@ export function installFakeModel() {
       if (!validTables.has(key)) {
         const problems = toolTableProblems(body.tools);
         if (problems.length) invalidTools.push(...problems);
-        else validTables.add(key);
+        else {
+          validTables.add(key);
+          if (import.meta.env.MODE === "live-tool-contract") console.log("AOA_TOOL_TABLE " + key);
+        }
       }
     }
     modelCalls.push(body);

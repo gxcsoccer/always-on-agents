@@ -12941,7 +12941,11 @@ describe("a Feishu request to review a frozen PR", () => {
         vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(input instanceof Request ? input.url : String(input));
           if (url.host === "api.github.com" && url.pathname.includes("/pulls/")) {
-            return networkFetch(bridge + url.pathname + url.search, init);
+            expect(init?.redirect).toBe("manual");
+            return networkFetch(bridge + url.pathname + url.search, init).catch(error => {
+              console.error("Rystic bridge", url.pathname, String(error));
+              throw error;
+            });
           }
           return fallback(input, init);
         });
@@ -12949,11 +12953,12 @@ describe("a Feishu request to review a frozen PR", () => {
         world.messages.set(id, { chat, by: someone().openId, text: `https://github.com/${repo}/pull/${number}`, updated: true });
         return id;
       } });
-    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks")).toHaveLength(1);
+    const outcome = () => JSON.stringify({ messages: s.group.heard(), toolOutputs: modelCalls.flatMap(req => toolOutputs(req)) });
+    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks"), outcome()).toHaveLength(1);
     const report = { head, base, text: JSON.stringify({ commit: head, summary: "Review of the Rystic fixture diff.", comments }) };
     await s.finish(true, s.task, report);
     await s.finish(true, s.task, report);
-    expect(s.group.heard().filter(text => text.includes(`已审阅 ${repo}#${number}`))).toHaveLength(1);
+    expect(s.group.heard().filter(text => text.includes(`已审阅 ${repo}#${number}`)), outcome()).toHaveLength(1);
   });
 
   it.each(["Feishu enrichment", "human edit"] as const)("checks the digest and PR target of a quoted rich post after %s", async variant => {

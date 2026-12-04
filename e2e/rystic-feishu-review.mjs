@@ -59,6 +59,10 @@ const bridge = createServer(async (req, res) => {
     if (body) posts.push(JSON.parse(body));
     const result = await request(url.pathname + url.search, req.method, "ghp_tb_maintainer", body);
     const data = await result.json();
+    console.log("Rystic", req.method, url.pathname, result.status, url.pathname === pull ? {
+      id: data.id, state: data.state, base: [data.base?.repo?.id, data.base?.repo?.full_name, data.base?.sha],
+      head: [data.head?.repo?.id, data.head?.repo?.full_name, data.head?.sha],
+    } : "");
     res.writeHead(result.status, { "content-type": "application/json", ...(result.headers.has("link") ? { link: result.headers.get("link") } : {}) });
     res.end(JSON.stringify(url.pathname.startsWith(reviews) || inline ? asInstallation(data) : data));
   } catch (error) {

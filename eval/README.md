@@ -44,3 +44,9 @@ A case that fails once in several runs is a judgement that is not settled, not n
 What a case's rule does and does not show is in the rule itself: most look only at the first hand-over (which worker, which earlier piece, what the brief leaves out), some at whether a message was sent and with which words. A rule that passes when nothing is handed over does not show that the right thing was said.
 
 Everything in the conversations is made up.
+
+## Cross-product contract checks
+
+`pnpm check` validates the complete function-tool tables sent to the scripted model, including tools offered only in particular conversations. To check those tables with the configured Responses model, export `OPENAI_API_KEY` and run `node e2e/live-tool-contract.mjs`. It runs Vitest, submits one synthetic request per distinct table and verifies that the provider rejects the historical open-object schema. Pass Vitest file or filter arguments to limit the run. Live requests use the model and endpoint in `wrangler.jsonc`.
+
+With the GitHub Rystic twin running the `github-pulls_open_queue` scenario, run `RYSTIC_PORT=8080 node e2e/rystic-feishu-review.mjs`. A synthetic Feishu reply and sandbox result drive the Brain's publisher. The test reads the review and its inline coordinates back from the twin, repeats completion, and checks a control PR.
