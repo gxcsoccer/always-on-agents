@@ -7,6 +7,8 @@ import { openForVisit, sealForVisit, giveBack } from "./link-token";
 import { getWith } from "./github-reviewers";
 import { ciRepairRollout } from "./github-ci-config";
 import { ciPull } from "./github-ci-events";
+import { guidanceEnabled } from "./github-capabilities";
+import { CI_SOURCES, guidanceSummary } from "./github-guidance";
 
 const name = /^[A-Za-z0-9_-]{43}$/;
 export const CI_STATE = /^ci\.([A-Za-z0-9_-]{43})$/;
@@ -70,7 +72,7 @@ async function access(env: Env, t: CiTicket, token: string) {
   if (repo === "unreachable" || repo.status !== 200 || (repo.body as { id?: number })?.id !== t.repoId) return;
   const result = await get(base + "/pulls/" + t.number);
   const pr = result !== "unreachable" && result.status === 200 ? ciPull(result.body, t.repoId) : undefined;
-  return pr?.number === t.number ? pr : undefined;
+  return pr?.number === t.number ? { ...pr, installation: meta.installation } : undefined;
 }
 
 export async function ciCallback(req: Request, env: Env) {
@@ -156,7 +158,9 @@ export async function ciConfirm(req: Request, env: Env) {
     await reg.finishCiVisit(id);
     return gone();
   }
-  if (!(await reg.confirmCiHandover(id, who, confirm))) return gone();
+  const target = { tenant: t.tenant, repo: t.repo, id: t.repoId, installation: pr.installation };
+  const results = guidanceEnabled(env) ? await reg.githubSetupFor(target, [...CI_SOURCES]) : undefined;
+  if (!(await reg.confirmCiHandover(id, who, confirm, results && { installation: pr.installation, results }))) return gone();
   await env.BRAIN.getByName(scopeName({ tenant: t.tenant, kind: "repo", id: t.repo })).ciPullChanged(t.repoId, t.number, pr.head, true);
-  return page("已交办", "进展可在此处用 GitHub 登录查看。");
+  return page("已交办", "进展可在此处用 GitHub 登录查看。" + (results ? guidanceSummary(results, true) : ""));
 }

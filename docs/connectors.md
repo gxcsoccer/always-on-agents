@@ -167,7 +167,9 @@ In practice this route is not reliable for card callbacks: Feishu expects a butt
 
 An app is served through one transport only. Switching it re-registers the app with the other value and changes the subscription mode in the developer console.
 
-The optional `GITHUB_CAPABILITY_GUIDANCE=1` deployment setting enables the capability checks for GitHub App setup described in [step 6](design/github-integration.zh-CN.md). The setting defaults to off. Existing watch records retain their identifiers, deadlines and delivery receipts across the switch.
+Set `GITHUB_CAPABILITY_GUIDANCE=1` to enable the [GitHub App setup checks](design/github-integration.zh-CN.md). It defaults to off. Installation, first repository use and periodic polling check the effective event subscriptions and permission levels. Watch, CI, review and branch publication requests check the capabilities they need. Existing watches retain their identifiers, deadlines and delivery receipts.
+
+Configure App registration contacts with `PUT /v1/admin/operator-contacts`. For an organization installation, set candidate GitHub account IDs with `PUT /v1/admin/tenants/{tenant}/installations/{id}/setup-owners` and a body such as `{"accounts":[12345]}`. Each installation approval card requires a personal account bound in that tenant and current organization ownership, or a matching numeric owner for a personal installation. Private cards update in place. Requesters can see which capabilities are ready in their original conversation. [Deployment acceptance procedure](design/github-integration.zh-CN.md)
 
 ### Letting a group work on a repository
 

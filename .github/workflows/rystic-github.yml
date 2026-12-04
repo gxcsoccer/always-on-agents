@@ -93,6 +93,7 @@ jobs:
           printf '%s\n' 'OPENAI_API_KEY=fixture-model' 'ADMIN_KEY=fixture-admin' >.dev.vars
           pnpm e2e rystic-mentions
           pnpm e2e rystic-setter-watch
+          pnpm e2e rystic-guidance
 
       - name: Show recent runtime logs on failure
         if: failure()

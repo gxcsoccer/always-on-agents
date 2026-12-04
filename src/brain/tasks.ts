@@ -12,6 +12,8 @@ import type { CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
 import { reposOf } from "../connectors/github-lend";
 import { notSteered, postCheckedReview, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
+import { reviewExecutorName } from "../connectors/github-review-executor";
+import { guidanceEnabled } from "../connectors/github-capabilities";
 import { freezeReview, ReviewRefusal, type ReviewBinding } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
@@ -245,7 +247,9 @@ export class Tasks implements Wakes {
 
   /** When the earliest set-aside question, or task whose start was not answered, is to be asked about again. */
   nextWakeAt(_now: number): number | null {
-    return this.#s.rows<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM task_refusals UNION ALL SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at ?? null;
+    const pending = this.#s.rows<{next_at:number|null}>("SELECT MIN(next_at) AS next_at FROM (SELECT next_at FROM task_refusals UNION ALL SELECT next_at FROM unsettled UNION ALL SELECT next_at FROM unconfirmed UNION ALL SELECT next_at FROM task_queued UNION ALL SELECT next_at FROM task_releases)")[0]?.next_at;
+    const review = this.#s.rows<{at:number|null}>("SELECT MIN(next_at) AS at FROM review_setup_waits")[0]?.at;
+    return pending == null ? review ?? null : review == null ? pending : Math.min(pending,review);
   }
 
   /**
@@ -2085,6 +2089,7 @@ export class Tasks implements Wakes {
         const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
         const session = this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0];
         this.#s.setMeta(`pr_review_receipt:${taskId}`, JSON.stringify(reviewOutcome));
+        if (reviewOutcome.state === "waiting_setup") this.#s.sql.exec("INSERT OR IGNORE INTO review_setup_waits VALUES(?,?,?)",taskId,Date.now()+60_000,Number(task.created_at)+7*86_400_000);
         if (where && session) this.#b.enqueue(`pr_review_receipt:${taskId}`, session.id, null, "已处理", undefined, undefined, { target: where });
         return { known: true, wake: true, terminal: true, spent };
       }
@@ -2205,7 +2210,34 @@ export class Tasks implements Wakes {
     }
   }
 
+  async #resumeReviews() {
+    for (const row of this.#s.rows<{task_id:string;expires:number}>("SELECT task_id,expires FROM review_setup_waits WHERE next_at<=? ORDER BY next_at LIMIT 5",Date.now())) {
+      const id = row.task_id;
+      const binding = taskReview(this.#s,id);
+      const waiting = this.#s.meta("pr_review_receipt:"+id);
+      let result: ReviewOutcome;
+      if (!waiting || !binding || !guidanceEnabled(this.#b.env) || !notSteered(this.#s,id,binding)) result = {state:"refused"};
+      else if (Date.now() >= row.expires) result = {state:"expired"};
+      else {
+        this.#s.sql.exec("UPDATE review_setup_waits SET next_at=MIN(expires,?) WHERE task_id=?",Date.now()+5*60_000,id);
+        const held = await this.requestsHoldNow(id);
+        if (held === "later") continue;
+        result = held === "yes" ? await this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(binding)).resumeAppReview(binding,id) : {state:"refused"};
+        if (result.state === "waiting_setup" || result.state === "pending" || result.state === "retryable") continue;
+      }
+      this.#s.transaction(() => {
+        if (!this.#s.sql.exec("DELETE FROM review_setup_waits WHERE task_id=?",id).rowsWritten) return;
+        this.#s.setMeta("pr_review_receipt:"+id, JSON.stringify(result));
+        // If the first notice has never been attempted it will render the final state on delivery.
+        if (this.#s.rows("SELECT 1 FROM outbox WHERE idem=? AND status='pending' AND started IS NULL","pr_review_receipt:"+id).length) return;
+        const dest = this.#s.rows<{target:string;session:string}>("SELECT w.target,s.id AS session FROM task_where w JOIN tasks t ON t.id=w.task_id JOIN sessions s ON s.session_key=t.session_key WHERE t.id=?",id)[0];
+        if (dest) this.#b.enqueue("pr_review_resumed:"+id,dest.session,null,"已处理",undefined,undefined,{target:dest.target});
+      });
+    }
+  }
+
   async settle(): Promise<void> {
+    await this.#resumeReviews();
     this.questionsEnded();
     await this.#refuseOwed();
     await this.#confirm();

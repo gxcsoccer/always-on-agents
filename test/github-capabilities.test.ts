@@ -20,7 +20,7 @@ describe("GitHub capability guidance", () => {
     expect(new Set(Object.entries(CAPABILITIES).filter(([id]) => id.startsWith("ci.")).map(([,req]) => "event" in req && req.event))).toEqual(CI_EVENTS);
     expect(CAPABILITIES.review.permissions).toEqual({ pull_requests: "write" });
     expect(CAPABILITIES.push.permissions).toEqual({ contents: "write" });
-    expect(CAPABILITIES.draft.permissions).toEqual({ pull_requests: "write" });
+    expect(CAPABILITIES.draft.permissions).toEqual({ contents: "write", pull_requests: "write" });
     for (const id of ["mention.issue","mention.pr","mention.comment","mention.line"] as const) expect(CAPABILITIES[id].permissions).toEqual(TOKEN_PERMISSIONS.answer);
   });
 

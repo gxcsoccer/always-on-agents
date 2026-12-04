@@ -13,6 +13,7 @@ import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
 import type { Env } from "../../env";
+import { guidanceEnabled } from "../../connectors/github-capabilities";
 
 export const BRAIN_HOST = "brain.internal";
 
@@ -174,7 +175,12 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     const publishing = given ? await this.#task.publishing(repo) : undefined;
     if (!publishing) return this.#refuse(request, url, `this task may not push to ${git.repo}`);
     // Asking what the remote has is harmless; the push itself is the request that carries commits.
-    if (git.endpoint === "info/refs") return (await credited(() => this.#task.pushToken(repo))) ?? fetch(new Request(`https://github.com/${git.repo}.git/info/refs?service=git-receive-pack`, new Request(request, { headers, redirect: "manual" })));
+    const setup = () => this.#task.awaitPublishSetup(repo,"push");
+    if (git.endpoint === "info/refs") {
+      const checked = guidanceEnabled(this.env) ? await setup() : undefined;
+      if (checked && !checked.ready) return new Response("推送权限暂不可用或等待已到期。",{status:409});
+      return (await credited(() => this.#task.pushToken(repo,checked?.target))) ?? fetch(new Request(`https://github.com/${git.repo}.git/info/refs?service=git-receive-pack`, new Request(request, { headers, redirect: "manual" })));
+    }
 
     // A push is decided here, by what the request is, not by what the command looked like. The body
     // says exactly which refs would move to which commits, and that is what a person approves.
@@ -189,8 +195,10 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
     // Whatever is sent from here on goes out under a credential asked for at that moment: reading
     // the body and waiting for a person both take time, and access may have been withdrawn since.
+    const checked = guidanceEnabled(this.env) ? await setup() : undefined;
+    if (checked && !checked.ready) return new Response("推送权限暂不可用或等待已到期。",{status:409});
     const send = async (): Promise<Response> => {
-      const current = await this.#task.pushToken(repo);
+      const current = await this.#task.pushToken(repo,checked?.target);
       if (!current) return new Response(`this task is no longer allowed a credential for ${git.repo}\n`, { status: 403 });
       // (Asking took a moment, and a credential held from before may be handed to a task that has ended since: such a one sends nothing, approved or not.)
       if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });

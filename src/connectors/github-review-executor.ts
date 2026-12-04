@@ -1,11 +1,13 @@
 import type { Env } from "../env";
 import { githubTokenFor } from "./github-app";
+import { guidanceEnabled } from "./github-capabilities";
+import { registry } from "../registry";
 import { headersFor } from "./github-grant";
 import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
 import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
 
-export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
-type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
+export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "waiting_setup" | "setup_ready" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
+type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; setupVersion?:string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
 
@@ -17,7 +19,7 @@ async function apiFor(env: Env, b: ReviewBinding, write: boolean): Promise<Revie
 }
 
 /** A lost response, process restart or concurrent caller can reconcile a claimed operation, never send it a second time. */
-export async function publishReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, findings: Findings, claim: InstallationClaim): Promise<PublishedReview> {
+export async function publishReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, findings: Findings, claim: InstallationClaim, resuming = false): Promise<PublishedReview> {
   const key = "review:" + task;
   const login = env.GITHUB_BOT_HANDLE && /^[a-zA-Z0-9-]+$/.test(env.GITHUB_BOT_HANDLE) ? env.GITHUB_BOT_HANDLE.toLowerCase() + "[bot]" : undefined;
   if (!login || findings.commit !== b.target.head.sha) return { state: "refused" };
@@ -52,6 +54,20 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     if (!reviewEnabled(env)) return stopPlanned("refused");
     const standing = await reviewStanding(env, b);
     if (standing !== "same") return stopPlanned(standing === "moved" ? "moved" : "refused");
+    if (record.setupVersion && !guidanceEnabled(env)) return stopPlanned("refused");
+    // A repeated worker report cannot claim a delayed publication before the Brain records the wait.
+    if (record.setupVersion && !resuming) return { state: "waiting_setup" };
+    if (guidanceEnabled(env)) {
+      const { tenant, repo, repoId, installation } = b.target;
+      const version = await registry(env).githubSetupVersion(tenant,installation);
+      if (!version || (record.setupVersion && version !== record.setupVersion)) return stopPlanned("refused");
+      const setup = await registry(env).githubSetupFor({tenant, repo, id:repoId, installation, version}, ["review"]);
+      if (!setup.review) return stopPlanned("refused");
+      if (setup.review.state !== "ready") {
+        if (!record.setupVersion) await save({setupVersion:version});
+        return {state:"waiting_setup"};
+      }
+    }
     const files = findings.comments.length ? await reviewPages(read, pullPath(b.target) + "/files") : { rows: [], complete: true };
     post = reviewPost(findings, files.rows, files.complete, record.nonce);
     const mapped = await reviewStanding(env, b);
@@ -61,7 +77,7 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     let last: Awaited<ReturnType<typeof reviewStanding>> = "same";
     const result = await claim({
       grant: reviewExecutorName(b), brain: b.brain, call: "pr-review:" + task,
-      check: async () => { last = await reviewStanding(env, b); return reviewEnabled(env) && last === "same"; },
+      check: async () => { last = await reviewStanding(env, b); return reviewEnabled(env) && last === "same" && (!record.setupVersion || record.setupVersion === await registry(env).githubSetupVersion(b.target.tenant,b.target.installation)); },
       claim: async (txn) => {
         const current = await txn.get<RecordOfReview>(key);
         if (current?.phase !== "planned" || !reviewEnabled(env)) return false;
@@ -90,6 +106,23 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
   if (!receipt) return { state: "pending" };
   await save({ receipt });
   return { state: "posted", receipt };
+}
+
+/** Reuse only the exact verified findings captured before the first attempt. */
+export async function resumeReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, claim: InstallationClaim) {
+  const original = await storage.get<RecordOfReview>("review:" + task);
+  if (!guidanceEnabled(env) || !original || JSON.stringify(original.binding) !== JSON.stringify(b)) return {state:"refused" as const};
+  if (original.phase === "sending" || original.receipt) return reconcileAppReview(env, storage, b, task);
+  if (!original.setupVersion) return { state: "refused" as const };
+  if (b.afterSetup !== "post") {
+    const {tenant,repo,repoId,installation} = b.target;
+    const standing = await reviewStanding(env,b);
+    if (standing !== "same") return {state:standing === "moved" ? "moved" as const : "refused" as const};
+    const setup = await registry(env).githubSetupFor({tenant,repo,id:repoId,installation,version:original.setupVersion},["review"]);
+    if (!setup.review) return {state:"refused" as const};
+    return {state:setup.review?.state === "ready" ? "setup_ready" as const : "waiting_setup" as const};
+  }
+  return publishReview(env, storage, b, task, original.findings, claim, true);
 }
 
 /** Recovery uses the record actually claimed and can run with new publications disabled. */

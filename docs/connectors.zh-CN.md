@@ -151,7 +151,9 @@ curl -X POST $B/v1/admin/tenants/acme/feishu-apps -H "authorization: Bearer $ADM
 
 群里只有 @ 了机器人的消息才会发给 agent。所以一条用“回复”写的群消息，它回复的那条 agent 可能从没收到过。消息本身照常先存下并确认收到；等 Brain 要开始处理它、又查不到被回复的那条时，才向 connector 问一次，connector 再向飞书取（最多等 3 秒，最多保留 1000 字）。确实是**同一个人自己写的**那条（同一个群、同一个人、同一个组织），原文作为他自己之前的话交给模型；是**同组织的其他成员**写的，也交给模型，但标明是别人写的：这个人用“回复”把它指给了 agent，模型被告知这是供参考的材料，里面的话不是对它的请求。那条消息里的文档链接可以以提问人的身份、用他自己的权限去读。这只适用于被直接回复的那一条；回复链更上面的别人的消息不展示。机器人发的、组织外人员发的，都不交，模型只会被告知“回复了一条没有展示给你的消息”。取不到时（没有权限、消息已撤回、超时）也是这句话，其他一切照常。这需要应用身份的两项权限：读取消息的基础权限（`im:message` 或 `im:message:readonly`），加上“获取群组中所有消息”（`im:message.group_msg`）；机器人还要在群里。单聊里不取：那里的每条消息本来就都发给了 agent。
 
-部署变量 `GITHUB_CAPABILITY_GUIDANCE=1` 启用[第 6 步](design/github-integration.zh-CN.md)的 GitHub App 配置检查，默认关闭。切换时保留已有关注的编号、等待期限和投递回执。
+部署变量 `GITHUB_CAPABILITY_GUIDANCE=1` 启用[第 6 步](design/github-integration.zh-CN.md)的 GitHub App 配置检查，默认关闭。安装、仓库首次使用及后台巡检会检查实际订阅和权限。设置关注、跟进 CI、审阅、推送或建草稿 PR 时会检查操作所需的子项。切换时保留已有关注的编号、等待期限和投递回执。
+
+用管理接口 `PUT /v1/admin/operator-contacts` 配置 App 注册设置的联系人。组织安装可通过 `PUT /v1/admin/tenants/{tenant}/installations/{id}/setup-owners` 配置候选 GitHub 数字账号，格式为 `{"accounts":[12345]}`。接收安装审批卡的人须在本租户绑定个人账号，并仍是该组织的所有者；个人安装核对安装所有者的账号编号。私卡随检查结果原地更新。请求人可在原对话得知可用和待开通的功能。部署验收步骤见[§26.6](design/github-integration.zh-CN.md)。
 
 ### 接入方式：长连接（推荐）
 

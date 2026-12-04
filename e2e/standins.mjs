@@ -31,6 +31,7 @@ export async function standins() {
   const state = {
     /** What the Worker sent to chats: to which place, of what kind, with what content. */
     sent: [],
+    cardEdits: [],
     /** Calls to Feishu nothing here stands in for: answered 404, and kept, so that a Worker relying on one is seen to. */
     unstood: [],
     /** People of the organisation, by open_id, with their GitHub account number. */
@@ -146,8 +147,11 @@ export async function standins() {
         return json(res, { code: 0, data: { message_id: `om_sent_${state.sent.length}` } });
       }
       if (req.method === "GET" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) return json(res, { code: 230011, msg: "not found" }, 400);
-      // A card written over once it is over, or one shown to one person taken away: done, and nothing kept.
-      if ((req.method === "PATCH" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) || path === "/ephemeral/v1/delete") return json(res, { code: 0, data: {} });
+      if (req.method === "PATCH" && /^\/im\/v1\/messages\/[^/]+$/.test(path)) {
+        state.cardEdits.push({ id: path.split("/").at(-1), content: JSON.parse(given.content) });
+        return json(res, { code: 0, data: {} });
+      }
+      if (path === "/ephemeral/v1/delete") return json(res, { code: 0, data: {} });
       state.unstood.push(`${req.method} ${path}`);
       return json(res, { code: 404, msg: `not stood in for: ${req.method} ${path}` }, 404);
     }

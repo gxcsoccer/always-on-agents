@@ -379,6 +379,12 @@ const scenarios = {
       return setterWatch(base, await feishu(base, stood), stood);
     },
   },
+  "rystic-guidance": {
+    needs:["rystic"], stood:true, app:true, sandbox:false,
+    async run(base,stood) {
+      return mentionLocations(base,await feishu(base,stood),stood,vars.ADMIN_KEY,true);
+    }
+  },
   "rystic-mentions": {
     needs: ["rystic"], stood: true, app: true, sandbox: false,
     async run(base, stood) {
@@ -820,7 +826,8 @@ let failed = 0;
 try {
 const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
 if (stood) started.push(() => stood.stop());
-if (stood && asked.length === 1 && ["rystic-mentions", "rystic-setter-watch"].includes(asked[0]) && process.env.E2E_SCRIPTED_MODEL === "1") {
+if (stood && asked.length === 1 && asked[0] === "rystic-guidance") stood.vars.GITHUB_CAPABILITY_GUIDANCE = "1";
+if (stood && asked.length === 1 && ["rystic-mentions", "rystic-setter-watch", "rystic-guidance"].includes(asked[0]) && process.env.E2E_SCRIPTED_MODEL === "1") {
   Object.assign(stood.vars, { OPENAI_BASE_URL: stood.origin + "/fixture", OPENAI_API_KEY: "fixture-model" });
 }
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };

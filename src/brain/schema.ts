@@ -614,6 +614,8 @@ export const MIGRATIONS: string[] = [
    CREATE TABLE IF NOT EXISTS ci_control_words(key TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, number INTEGER NOT NULL,action TEXT NOT NULL,word TEXT NOT NULL,due INTEGER);
    CREATE INDEX IF NOT EXISTS ci_control_due ON ci_control_words(due);`,
   legacyReminderNotice,
+  `CREATE TABLE IF NOT EXISTS review_setup_waits (task_id TEXT PRIMARY KEY, next_at INTEGER NOT NULL, expires INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS setter_setup_kinds (version TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER, notice TEXT, PRIMARY KEY(version,kind));`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

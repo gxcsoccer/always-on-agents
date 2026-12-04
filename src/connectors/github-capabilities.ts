@@ -53,7 +53,7 @@ const receiving = (event: AppEvent): Requirements => ({ event, permissions: { [e
 export const CAPABILITIES = {
   review: { permissions: TOKEN_PERMISSIONS.review },
   push: { permissions: TOKEN_PERMISSIONS["ci-push"] },
-  draft: { permissions: TOKEN_PERMISSIONS.review },
+  draft: { permissions: { ...TOKEN_PERMISSIONS["ci-push"], ...TOKEN_PERMISSIONS.review } },
   "ci.check_run": receiving("check_run"),
   "ci.check_suite": receiving("check_suite"),
   "ci.workflow_run": receiving("workflow_run"),

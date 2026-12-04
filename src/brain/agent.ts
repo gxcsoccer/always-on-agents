@@ -16,6 +16,7 @@
  * Every write after an await re-checks that the run is still the active one.
  */
 import { notSteered, reviewReceiptText, taskReview } from "./pr-review";
+import { guidanceEnabled } from "../connectors/github-capabilities";
 import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
@@ -942,7 +943,9 @@ export class BrainAgent extends DurableObject<Env> {
       const held = await this.#tasks.requestsHoldNow(task);
       if (held === "later") return "held";
       const active = this.#store.rows("SELECT 1 FROM tasks WHERE id = ? AND status IN ('dispatching','running','needs_input','unconfirmed')", task).length > 0;
-      return active && held === "yes" && notSteered(this.#store, task, binding) && basisHoldsNow(this.#store, binding.basis) === "yes" ? "go" : "withdrawn";
+      const resuming = guidanceEnabled(this.env) && binding.afterSetup === "post" && this.#store.rows(
+        "SELECT 1 FROM review_setup_waits w JOIN tasks t ON t.id=w.task_id WHERE t.id=? AND t.status='succeeded' AND w.expires>?",task,Date.now()).length > 0;
+      return (active || resuming) && held === "yes" && notSteered(this.#store, task, binding) && basisHoldsNow(this.#store, binding.basis) === "yes" ? "go" : "withdrawn";
     }
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.

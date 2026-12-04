@@ -5,6 +5,8 @@ import { ticketUrl } from "./github-ci-visit";
 import { random } from "./feishu-grant";
 import { setUp } from "./github-grant";
 import { ciRollout } from "./github-ci-rollout";
+import { guidanceEnabled } from "./github-capabilities";
+import { CI_SOURCES, guidanceSummary } from "./github-guidance";
 import { ciRepairRollout } from "./github-ci-config";
 import { ciPull, positiveId } from "./github-ci-events";
 import { repositoryOf } from "./github-grant";
@@ -159,10 +161,12 @@ export const githubCiFollow: ConnectorTool = {
       if (!p || p.number !== number) return { error: "An open PR from this repository is required." };
       head = p.head;
     }
+    const setup = !remove && r.installation && guidanceEnabled(env)
+      ? await registry(env).githubSetupFor({tenant:scope.tenant,repo,id:r.id,installation:r.installation}, [...CI_SOURCES]) : undefined;
     if (ctx.writesStand && !ctx.writesStand()) return { error: "The request changed." };
-    await registry(env).setCiDestination(scope.tenant, r.id, number, d, remove);
+    await registry(env).setCiDestination(scope.tenant, r.id, number, d, remove, setup && r.installation ? {repo,installation:r.installation,results:setup} : undefined);
     if (head)
       await env.BRAIN.getByName(scopeName({ tenant: scope.tenant, kind: "repo", id: repo })).ciPullChanged(r.id, number, head, true);
-    return { ok: true, action };
+    return { ok: true, action, ...(setup ? { note: guidanceSummary(setup, scope.kind === "user") } : {}) };
   },
 };

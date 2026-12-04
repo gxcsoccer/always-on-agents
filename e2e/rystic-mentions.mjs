@@ -6,7 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { simulator } from "./rystic-triage.mjs";
 import { redeliver, verifiedGroup } from "./github-mention.mjs";
 
-export async function mentionLocations(base, chat, stood, adminKey) {
+export async function mentionLocations(base, chat, stood, adminKey, guidance = false) {
   const { request, api } = simulator(Number(process.env.RYSTIC_PORT), "api.github.com");
   assert.equal((await api("/_rystic/version")).product, "github-pulls-twin");
   const repo = "tb-owner/tb-repo";
@@ -16,13 +16,43 @@ export async function mentionLocations(base, chat, stood, adminKey) {
   const key = randomUUID().slice(0, 8);
   const body = "@always-on-agent please reply in this discussion with received-" + key;
   const installation = "919";
+  let oldMention;
   const registered = stood.watchedRepo(repo, { installation });
   registered.id = repository.id;
+  if (guidance) {
+    stood.state.app.events = ["check_run","issue_comment","pull_request"];
+    stood.accept(installation,stood.state.app.events);
+  }
   await chat.installed(installation);
   const group = await verifiedGroup(base, chat, adminKey, repo, repository.id, installation);
 
   // Seeded time is February 2026. New fixtures must be younger than the watch delivery deadline.
   await api("/_rystic/clock", { time: new Date().toISOString() });
+  if (guidance) {
+    const operator = chat.someone("operator");
+    const configured = await fetch(base+"/v1/admin/operator-contacts",{
+      method:"PUT",headers:{authorization:"Bearer "+adminKey,"content-type":"application/json"},
+      body:JSON.stringify({contacts:[{connector:"feishu",app_id:chat.app,open_id:operator.openId}]})
+    });
+    assert.equal(configured.status,200);
+    oldMention = await api(root+"/issues",{title:"old-mention-"+key,body});
+    // The unregistered Issues subscription never delivers this event. The install/cron must suffice.
+    const card = await chat.sent(m=>m.type==="interactive" && m.to===operator.openId && JSON.stringify(m.content).includes("Subscribe to events → Issues"),150_000);
+    assert.ok(card,"one private registration card without a webhook");
+    assert.ok(!JSON.stringify(card.content).includes(repo));
+    assert.equal(stood.state.sent.filter(m=>m.type==="interactive" && m.to===operator.openId).length,1);
+    const supplied = ["issues","issue_comment","pull_request","pull_request_review_comment"];
+    stood.state.app.events = supplied;
+    stood.accept(installation,supplied);
+    // No signed event or user request after changing settings. Wait for an edit to the original private card.
+    const receipt = "om_sent_" + (stood.state.sent.indexOf(card) + 1);
+    const resolved = () => stood.state.cardEdits.some(edit => edit.id === receipt && JSON.stringify(edit.content).includes("本次待办已结束"));
+    const deadline = Date.now() + 180_000;
+    while (!resolved() && Date.now() < deadline) await wait(500);
+    assert.ok(resolved(), "the background check resolves the original card without a webhook");
+    assert.equal(stood.state.sent.filter(m => m.type === "interactive" && m.to === operator.openId).length, 1);
+    assert.deepEqual(await api(root+"/issues/"+oldMention.number+"/comments"),[],"old mention has no reply after silent activation");
+  }
   const [example] = await api(root + "/pulls?state=open");
   const branch = "mention-" + key;
   await api(root + "/git/refs", { ref: "refs/heads/" + branch, sha: example.head.sha });
@@ -94,6 +124,7 @@ export async function mentionLocations(base, chat, stood, adminKey) {
       assert.deepEqual(links?.map(m => m.text), [link], event + ": group visibility");
     }
     assert.equal(writes.length, cases.length);
+    if (oldMention) assert.deepEqual(await api(`${root}/issues/${oldMention.number}/comments`), [], "activation does not replay an undelivered mention");
     return { ok: true, verified_locations: cases.map(c => c[0]), writes: writes.length };
   } finally { stood.useGithubTwin(undefined); }
 }

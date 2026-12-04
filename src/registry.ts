@@ -7,6 +7,8 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
+import { GithubGuidance, type RepoSetup, type GuidedFeature } from "./connectors/github-guidance";
+import { guidanceEnabled, type Readiness } from "./connectors/github-capabilities";
 import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
 import { giveBack, openForVisit } from "./connectors/link-token";
@@ -152,6 +154,45 @@ export interface Tenant {
 const SLOT_TTL_MS = 3 * 60 * 60 * 1_000;
 
 export class Registry extends DurableObject<Env> {
+  #guidance?: GithubGuidance;
+  get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
+
+  async githubSetupSeen(target:RepoSetup) {
+    return guidanceEnabled(this.env) && this.#setup.sql.exec("SELECT 1 FROM capability_uses WHERE tenant=? AND installation=? AND repo_id=? AND repo=? AND until=0 LIMIT 1",target.tenant,target.installation,target.id,target.repo).toArray().length>0;
+  }
+
+  async firstGithubUse(target: RepoSetup) {
+    if (guidanceEnabled(this.env) && this.#setup.firstUse(target)) await this.#seeTo(Date.now());
+  }
+
+  /** The minute cron discovers installations that predate rollout without any incoming traffic. */
+  async scheduleGithubSetup() {
+    if (!guidanceEnabled(this.env)) return;
+    this.#setup.enroll();
+    await this.#setup.configuredSites();
+    const next = this.#setup.next();
+    if (next !== null) await this.#seeTo(next);
+  }
+
+  async githubSetupVersion(tenant:string, installation:string) {
+    if (!guidanceEnabled(this.env)) return;
+    this.#setup.install(tenant,installation);
+    return this.#setup.version(tenant,installation);
+  }
+
+  async githubSetupFor(target: RepoSetup, features: GuidedFeature[]) {
+    if (!guidanceEnabled(this.env)) return {};
+    await this.#seeTo(Date.now());
+    return this.#setup.inspect(target, features);
+  }
+
+  async githubSetupOwners(tenant: string, installation: string, accounts?: number[]) {
+    if (!guidanceEnabled(this.env)) return [];
+    const result = this.#setup.owners(tenant, installation, accounts);
+    if (accounts) await this.#seeTo(Date.now());
+    return result;
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`
@@ -462,6 +503,7 @@ export class Registry extends DurableObject<Env> {
       // (GitHub says nothing of this: a watch of another tenant waiting on it ends here, in the same step.)
       this.#endWaiting("installation = ? AND tenant != ?", [installationId, tenant], "notset", { why: "gone" });
     });
+    if (guidanceEnabled(this.env)) this.#setup.install(tenant, installationId);
     await this.#seeTo(Date.now());
   }
 
@@ -1275,16 +1317,18 @@ export class Registry extends DurableObject<Env> {
     } catch (err) {
       console.log(JSON.stringify({ watch: "hand_on_failed", kind: err instanceof Error ? err.name : typeof err }));
     }
+    if (guidanceEnabled(this.env)) await this.#setup.due();
     const next = sql.exec<{ at: number | null }>("SELECT MIN(at) AS at FROM (SELECT MIN(give_back_at) AS at FROM chat_link_tokens UNION ALL SELECT MIN(created_at) + ? FROM chat_link_visits UNION ALL SELECT MIN(tell_at) FROM chat_link_invitations UNION ALL SELECT MIN(next_at) FROM watch_handoffs UNION ALL SELECT MIN(received_at) FROM watch_intake WHERE done = 0)", CHAT_LINK_VISIT_MS).one().at;
     // (And the waiting watches' own times, apart: SQLite takes only so many parts in one compound SELECT.)
     const waits = [
+      guidanceEnabled(this.env) ? this.#setup.next() : null,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM installation_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_notices").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM watch_update_checks").one().at,
       sql.exec<{ at: number | null }>("SELECT MIN(until) AS at FROM chat_repo_watches WHERE status = 'waiting'").one().at,
       // (A card with something to do: when, by the same condition its batch is taken by; one something changed for,
       // maybe while this ran, at once, whatever wake-up was asked for meanwhile.)
-      sql.exec<{ at: number | null }>("SELECT MIN(CASE WHEN dirty = 1 THEN 0 ELSE next_at END) AS at FROM setup_cards WHERE dirty = 1 OR state IN ('pending', 'retired') OR (state = 'sent' AND tries > 0)").one().at,
+      guidanceEnabled(this.env) ? null : sql.exec<{ at: number | null }>("SELECT MIN(CASE WHEN dirty = 1 THEN 0 ELSE next_at END) AS at FROM setup_cards WHERE dirty = 1 OR state IN ('pending', 'retired') OR (state = 'sent' AND tries > 0)").one().at,
     ].filter((each): each is number => each !== null);
     const soonest = [next, ...waits].filter((each): each is number => each !== null);
     const nextAt = soonest.length > 0 ? Math.min(...soonest) : null;
@@ -1387,6 +1431,11 @@ export class Registry extends DurableObject<Env> {
         }
         // (Never looked at by the alarm yet: a delivery from GitHub may bring its first look forward at once.)
         sql.exec("INSERT OR IGNORE INTO installation_checks (installation, state, checked_at, next_at) VALUES (?, 'ok', 0, ?)", waiting.installation, now + WAIT_LOOKS_MS[0]);
+        if (guidanceEnabled(this.env) && waiting.setup) {
+          this.#setup.sql.exec(`INSERT OR REPLACE INTO capability_watch_gaps(watch_id,result) SELECT watch_id,? FROM chat_repo_watches
+            WHERE tenant=? AND chat=? AND repo_id=? AND kind=? AND status='waiting'`,JSON.stringify(waiting.setup),tenant,chat,repo.id,kind);
+          this.#setup.wake(waiting.installation);
+        }
         out[kind] = "waiting";
       }
       if (startedNow.length > 0) this.#notice({ tenant, chat, connector: dest.connector, app_id: dest.app_id, tenant_key: dest.tenant_key, repo_id: repo.id, repo: repo.name.toLowerCase() }, "started", { kinds: startedNow.map((each) => each.kind) }, startedNow.map((each) => each.id));
@@ -1495,6 +1544,7 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       sql.exec("DELETE FROM operator_contacts");
       for (const each of contacts) sql.exec("INSERT OR IGNORE INTO operator_contacts (connector, app_id, open_id) VALUES (?, ?, ?)", each.connector, each.app_id, each.open_id);
+      if (guidanceEnabled(this.env)) this.#setup.sql.exec("UPDATE capability_installations SET next_at=MIN(next_at,?)",Date.now());
       const now = new Set(this.#contacts());
       // Cards to whoever is no longer a contact: not sent, and one sent is told it is no longer theirs (and then let go).
       for (const card of sql.exec<{ gap: string; contact: string; state: string; message_id: string | null }>("SELECT gap, contact, state, message_id FROM setup_cards").toArray()) {
@@ -1542,6 +1592,7 @@ export class Registry extends DurableObject<Env> {
       sql.exec("INSERT INTO github_deliveries (id, at) VALUES (?, ?)", delivery, now);
       // (What was kept of the App itself is no longer taken for how it is: it may be what changed.)
       forgetAppSetup();
+      if (guidanceEnabled(this.env)) this.#setup.wake(installation);
       sql.exec("UPDATE installation_checks SET next_at = MAX(?, checked_at + ?), prompted = 1 WHERE installation = ?", now, WAIT_LOOK_GAP_MS, installation);
       this.#nextLookMoved(installation);
       return "noted" as const;
@@ -1593,7 +1644,7 @@ export class Registry extends DurableObject<Env> {
       // to be said of it, kept in one step: a watch is never active without its word kept to be said.
       const ready: WaitingRow[] = [];
       const unseen: WaitingRow[] = [];
-      const moved: { row: WaitingRow; who: string[]; gap: string[] }[] = [];
+      const moved: { row: WaitingRow; who: string[]; gap: string[]; setup?:Readiness }[] = [];
       for (const row of waiting.filter((each) => each.tenant === owner)) {
         // By the same rule it was set by (kindState), where the chat may still see it and the installation it waited on
         // still covers it: started where it reaches; told anew who can turn it on where that changed; held, saying
@@ -1602,10 +1653,11 @@ export class Registry extends DurableObject<Env> {
         if (now === "ended") unseen.push(row);
         else if (now === "held" || now.state === "unknown") continue;
         else if (now.state === "reaches") ready.push(row);
-        else moved.push({ row, who: [now.who], gap: now.gap });
+        else moved.push({ row, who: [now.who], gap: now.gap, setup:now.setup });
       }
       this.ctx.storage.transactionSync(() => {
-        for (const { row, who, gap } of moved) {
+        for (const { row, who, gap, setup } of moved) {
+          if (guidanceEnabled(this.env) && setup) this.#setup.sql.exec("INSERT OR REPLACE INTO capability_watch_gaps VALUES(?,?)",row.watch_id,JSON.stringify(setup));
           // (No longer counted on the operator's card once it is the installation's owner's to turn on.)
           const now2 = sql.exec<{ told: string | null }>("UPDATE chat_repo_watches SET who = ?, gap = ? WHERE watch_id = ? AND status = 'waiting' RETURNING told", JSON.stringify(who), JSON.stringify(gap), row.watch_id).toArray()[0];
           // (Told once, where it moved on from whoever runs the service to the installation's owner.)
@@ -1633,7 +1685,7 @@ export class Registry extends DurableObject<Env> {
       });
     }
     // The operator's cards first: what a chat is told of them (that whoever runs the service was told) is as they went.
-    await this.#setupCards(now);
+    if (!guidanceEnabled(this.env)) await this.#setupCards(now);
     // What is to be said, handed to each chat's Brain, which says it as it may be said when it is sent.
     for (const due of sql.exec<{ id: string; tenant: string; chat: string; connector: string; app_id: string; repo_id: number; repo: string; what: string; detail: string; watch_ids: string; tries: number }>("SELECT * FROM watch_notices WHERE next_at <= ? ORDER BY next_at LIMIT 50", now).toArray()) {
       const notice: WatchNotice = { id: due.id, repo_id: due.repo_id, repo: due.repo, what: due.what as WatchNotice["what"], detail: JSON.parse(due.detail), watch_ids: JSON.parse(due.watch_ids) };
@@ -1761,7 +1813,7 @@ export class Registry extends DurableObject<Env> {
   async ciVisitProof(id:string,browser:string,confirm:string) {
     return this.ctx.storage.sql.exec<{ticket:string;token:string}>("SELECT v.ticket,t.token FROM ci_visits v JOIN chat_link_tokens t ON t.visit=v.id WHERE id=? AND browser=? AND confirm=? AND stage='confirm' AND expires>? AND give_back_at>?",id,browser,confirm,Date.now(),Date.now()).toArray()[0] ?? null;
   }
-  async confirmCiHandover(id:string,browser:string,confirm:string) {
+  async confirmCiHandover(id:string,browser:string,confirm:string, setup?: { installation:string; results:Partial<Record<GuidedFeature,Readiness>> }) {
     const sql=this.ctx.storage.sql,now=Date.now();
     const admitted=this.ctx.storage.transactionSync(()=>{
       const row=sql.exec<{ticket:string;spec:string}>(`SELECT v.ticket,t.spec FROM ci_visits v JOIN ci_tickets t ON t.id=v.ticket
@@ -1773,6 +1825,10 @@ export class Registry extends DurableObject<Env> {
       const place=JSON.stringify([d.scope,d.app,d.thread ?? ""]);
       sql.exec("INSERT INTO ci_destinations VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant,repo_id,number,place,requester) DO UPDATE SET dest=excluded.dest",
         t.tenant,t.repoId,t.number,place,d.person,JSON.stringify(d),now);
+      if (setup && guidanceEnabled(this.env)) {
+        const target = { tenant: t.tenant, id: t.repoId, repo: t.repo, installation: setup.installation };
+        this.#setup.rememberCi(target, t.number, place, d.person, d, setup.results);
+      }
       sql.exec("UPDATE ci_tickets SET confirmed=?,expires=? WHERE id=?",now,now+30*86_400_000,row.ticket);
       sql.exec("DELETE FROM ci_visits WHERE id=?",id);
       sql.exec("UPDATE chat_link_tokens SET give_back_at=? WHERE visit=?",now,id);
@@ -1799,7 +1855,7 @@ export class Registry extends DurableObject<Env> {
   }
 
   /** A repository-wide subscription is notify-only. A handover names its original PR, person and destination. */
-  async setCiDestination(tenant: string, id: number, number: number, d: CiDestination, remove: boolean) {
+  async setCiDestination(tenant: string, id: number, number: number, d: CiDestination, remove: boolean, setup?: {repo:string;installation:string;results:Partial<Record<GuidedFeature, Readiness>>}) {
     const place = JSON.stringify([d.scope,d.app,d.thread ?? ""]);
     const person = number ? d.person : "";
     const sql = this.ctx.storage.sql;
@@ -1809,7 +1865,10 @@ export class Registry extends DurableObject<Env> {
         AND json_extract(spec,'$.dest.scope')=? AND json_extract(spec,'$.dest.app')=? AND coalesce(json_extract(spec,'$.dest.thread'),'')=? AND json_extract(spec,'$.dest.person')=?`,
         tenant,id,number,d.scope,d.app,d.thread??"",person);
     });
-    else sql.exec("INSERT OR IGNORE INTO ci_destinations VALUES(?,?,?,?,?,?,?)",tenant,id,number,place,person,JSON.stringify(d),Date.now());
+    else this.ctx.storage.transactionSync(() => {
+      sql.exec("INSERT OR IGNORE INTO ci_destinations VALUES(?,?,?,?,?,?,?)",tenant,id,number,place,person,JSON.stringify(d),Date.now());
+      if (setup && guidanceEnabled(this.env)) this.#setup.rememberCi({tenant,id,repo:setup.repo,installation:setup.installation},number,place,person,d,setup.results);
+    });
   }
 
   async ciDestinations(tenant: string, id: number, number: number) {
@@ -1819,8 +1878,11 @@ export class Registry extends DurableObject<Env> {
 
   /** Everything a chat watches, ended or not, each kind by itself. */
   async repoWatches(tenant: string, chat: string): Promise<RepoWatch[]> {
-    return this.ctx.storage.sql
-      .exec<RepoWatch>("SELECT connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_ AS by, status, ended_reason, ended_at, watch_id, until, gap, who, card FROM chat_repo_watches WHERE tenant = ? AND chat = ? ORDER BY repo, kind", tenant, chat)
+    const guided = guidanceEnabled(this.env);
+    const sql = guided ? this.#setup.sql : this.ctx.storage.sql;
+    const status = guided ? ", (SELECT json_extract(result,'$.state') FROM capability_watch_gaps g WHERE g.watch_id=w.watch_id) AS setup" : "";
+    return sql
+      .exec<RepoWatch>(`SELECT connector, app_id, tenant_key, repo_id, repo, kind, enabled_at, by_ AS by, status, ended_reason, ended_at, watch_id, until, gap, who, card${status} FROM chat_repo_watches w WHERE tenant = ? AND chat = ? ORDER BY repo, kind`, tenant, chat)
       .toArray()
       .map((each) => ({ ...each }));
   }
@@ -2399,9 +2461,9 @@ export const aspectOf = (kind: WatchKind): WatchAspect | undefined => (kind.incl
 /** The kinds of update of the base kinds watched, of the aspects asked for. */
 export const updateKinds = (bases: BaseKind[], aspects: WatchAspect[]): WatchKind[] => WATCH_KINDS.filter((each) => each.includes(".") && bases.includes(each.split(".")[0] as BaseKind) && aspects.includes(aspectOf(each)!));
 /** One kind of what is opened in a repository, as a chat watches it. */
-export type RepoWatch = { connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "waiting" | "ended"; ended_reason: string | null; ended_at: number | null; watch_id: string; until: number | null; gap?: string | null; who?: string | null; card?: string | null };
+export type RepoWatch = { setup?: Readiness["state"] | null; connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; enabled_at: number; by: string; status: "active" | "waiting" | "ended"; ended_reason: string | null; ended_at: number | null; watch_id: string; until: number | null; gap?: string | null; who?: string | null; card?: string | null };
 /** How GitHub's word of one kind reaches here, for a watch being set: it does, or not yet (on which installation, what is missing, who can turn it on, and where). */
-export type WatchReach = { ok: true } | { waiting: { installation: string; gap: string[]; who: ("operator" | "installation_owner")[]; page?: string; account?: string; settings?: string } };
+export type WatchReach = { ok: true } | { waiting: { installation: string; gap: string[]; who: ("operator" | "installation_owner")[]; setup?: Readiness; page?: string; account?: string; settings?: string } };
 /** What is to be said in a chat of its watches' state, by the system, looked at as it is sent. */
 export type WatchNotice = { id: string; repo_id: number; repo: string; what: "waiting" | "started" | "more" | "over" | "notset"; detail: Record<string, unknown>; watch_ids: string[] };
 type WaitingRow = { tenant: string; chat: string; connector: string; app_id: string; tenant_key: string | null; repo_id: number; repo: string; kind: WatchKind; watch_id: string; who: string | null; told: string | null; gap: string | null; card: string | null };
