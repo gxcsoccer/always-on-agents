@@ -309,7 +309,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci, this.#operationChat, this.#operations];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -383,9 +383,14 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   async githubOperationDecision(input: OperationAnswer): Promise<string> {
-    const result = await this.#operations.chat(input);
-    if (result === "approved") await this.#wakeBy(Date.now());
+    const result = input.button ? await this.#operations.chat(input) : this.#operations.fileWords(input);
+    if (result === "approved" || result === "filed") await this.#wakeBy(Date.now());
     return result;
+  }
+
+  async githubWordOutcome(request:string,event:string,result:string) {
+    await this.#operationChat.outcome(request,event,result,e => this.ingest(e));
+    await this.#wakeBy(Date.now());
   }
 
   async githubOperationComment(repo: number, number: number, installation: string, action: string, c: CiComment, author: boolean) {
@@ -693,6 +698,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#watch.due(Date.now());
       await this.#watch.updatesDue(Date.now());
       await this.#ci.settle(Date.now());
+      await this.#operations.settleWords(Date.now());
       await this.#operationChat.due(Date.now());
       await this.#holdersOwed();
       await this.#outbox.flush();
@@ -784,6 +790,9 @@ export class BrainAgent extends DurableObject<Env> {
     this.#store.setMeta("housekeeping_at", String(now + 86_400_000));
     const old = now - RETAIN_RECORDS_MS;
     this.#store.transaction(() => {
+      this.#store.sql.exec("DELETE FROM github_operation_word_work WHERE request IN (SELECT id FROM github_operations WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_chat_closed WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);
+      this.#store.sql.exec("DELETE FROM github_operation_word_delivery WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)",old);
       this.#store.sql.exec("DELETE FROM github_operation_inputs WHERE request IN (SELECT id FROM github_operations WHERE expires<?)", old);
       this.#store.sql.exec("DELETE FROM github_operations WHERE expires<?", old);
       this.#store.sql.exec("DELETE FROM github_operation_words WHERE request IN (SELECT id FROM github_operation_chats WHERE expires<?)", old);

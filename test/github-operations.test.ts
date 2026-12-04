@@ -429,3 +429,121 @@ describe("verified Feishu words and the original card receipt", () => {
     });
   });
 });
+
+describe("durable text input before the Feishu acknowledgement", () => {
+  for (const mode of ["slow interpretation", "claim during veto"]) {
+    it(mode, async () => {
+      const r = await fixture(),
+        id = r.id.slice(6, 24),
+        chatId = "oc_" + id;
+      r.origin.brain = "op:chat:" + chatId;
+      r.origin.target.address.chat_id = chatId;
+      const repoStub = (env as any).BRAIN.getByName("op:repo:" + r.repo),
+        chatStub = (env as any).BRAIN.getByName(r.origin.brain);
+      let started = 0,
+        finish!: () => void,
+        began!: () => void;
+      const working = new Promise<void>((resolve) => (began = resolve)),
+        paused = new Promise<void>((resolve) => (finish = resolve));
+      const e: any = {
+        ...env,
+        GITHUB_GRANTS: {
+          getByName: () => ({ sees: async () => ({ ...r.personal, push: true }) }),
+        },
+        OPENAI_BASE_URL: "https://model.test",
+        OPENAI_API_KEY: "x",
+        BRAIN_MODEL: "unit",
+        BRAIN: {
+          getByName: () => ({
+            githubBasisStands: async () => true,
+            githubWordOutcome: async () => {},
+          }),
+        },
+      };
+      vi.stubGlobal("fetch", async () => {
+        started++;
+        began();
+        await paused;
+        return Response.json({
+          status: "completed",
+          output: [say(JSON.stringify({ decision: "veto" }))],
+        });
+      });
+      await runInDurableObject(repoStub, async (_, rs) => {
+        const ops = new GitHubOperations(new BrainStore(rs), e);
+        expect(await ops.open(r)).toBe(true);
+        expect(
+          await ops.chat({
+            ...actor,
+            brain: r.origin.brain,
+            id: r.id,
+            event: "card:first",
+            button: "approve",
+          }),
+        ).toBe("approved");
+      });
+      await runInDurableObject(chatStub, async (_, cs) => {
+        const db = new BrainStore(cs);
+        const routes: any = {
+          ...e,
+          BRAIN: {
+            getByName: (name: string) =>
+              name === r.origin.brain
+                ? { githubChatInput: (i: any) => chat.input(i) }
+                : (env as any).BRAIN.getByName(name),
+          },
+        };
+        const chat = new OperationChat(db, routes);
+        expect(chat.register(r, Date.now() + DAY)).toBe(true);
+        db.sql.exec(
+          "UPDATE outbox SET status='sent',receipt=?,sent_at=? WHERE idem=?",
+          JSON.stringify({ subject: "feishu:message:om_q", holder: "" }),
+          Date.now() - 1000,
+          r.id,
+        );
+        const event = {
+          schema: "2.0",
+          header: { event_type: "im.message.receive_v1", tenant_key: "org" },
+          event: {
+            sender: { sender_type: "user", tenant_key: "org", sender_id: { open_id: "ou_1" } },
+            message: {
+              message_id: "om_veto",
+              chat_id: chatId,
+              chat_type: "group",
+              message_type: "text",
+              content: JSON.stringify({ text: "先别做" }),
+              parent_id: "om_q",
+              create_time: String(Date.now()),
+            },
+          },
+        };
+        const before = Date.now();
+        expect(await receiveFeishu(routes, app, event)).toMatchObject({
+          accepted: true,
+          decision: "filed",
+        });
+        expect(Date.now() - before).toBeLessThan(1500);
+        expect(await receiveFeishu(routes, app, event)).toMatchObject({
+          accepted: true,
+          decision: "filed",
+        });
+        expect(started).toBe(0);
+      });
+      // A new instance sees exactly the input which was acknowledged before the simulated restart.
+      await runInDurableObject(repoStub, async (_, rs) => {
+        const ops = new GitHubOperations(new BrainStore(rs), e);
+        const pending = ops.settleWords(Date.now());
+        await working;
+        if (mode === "slow interpretation")
+          await new Promise((resolve) => setTimeout(resolve, 3100));
+        const claimed = await ops.claim(r.id, async () => ({ ok: "ticket" }));
+        expect("not" in claimed).toBe(true);
+        finish();
+        await pending;
+        expect(ops.row(r.id).phase).toBe("refused");
+        expect(started).toBe(1);
+        expect(ops.nextWakeAt()).toBeNull();
+      });
+    });
+  }
+});

@@ -1,5 +1,5 @@
 import type { Env } from "../env";
-import { parseScope, scopeName, type Target } from "../events";
+import { parseScope, scopeName, type Target, type InboundEvent } from "../events";
 import type { ApprovalQuestion, Receipt } from "../connectors/types";
 import { amendFeishu, currentRevisionFeishu } from "../connectors/feishu";
 import {
@@ -25,6 +25,7 @@ export interface VerifiedChatInput {
   words?: string;
   at?: number;
   digest?: string;
+  ordinary?: InboundEvent;
 }
 interface ChatRow {
   id: string;
@@ -147,6 +148,12 @@ export class OperationChat {
       !(await this.env.BRAIN.getByName(o.brain).delegationLive(o.task, undefined, true))
     )
       return false;
+    if (
+      winner &&
+      this.store.rows("SELECT 1 FROM github_operation_word_delivery WHERE request=? AND unthreaded>=0 LIMIT 1", r.id)
+        .length
+    )
+      return false;
     return sameDestination && marks.every((m) => standingOfMark(this.store, m) === "stands");
   }
   async input(input: VerifiedChatInput): Promise<string> {
@@ -183,8 +190,8 @@ export class OperationChat {
     for (const row of matches) {
       if (!input.button && input.at! < row.sent_at) continue;
       if (!input.parent) {
-        const phase = await this.env.BRAIN.getByName(row.repo_brain).githubOperationPhase(row.id);
-        if (phase !== "pending" && phase !== "approved") continue;
+        if (s.rows("SELECT 1 FROM github_operation_chat_closed WHERE request=?", row.id).length)
+          continue;
         const other = s.rows(
           "SELECT 1 FROM inbox WHERE session_key=? AND received_at>? AND kind='message' UNION ALL SELECT 1 FROM outbox WHERE sent_at>? AND idem NOT IN (?,?) AND target=? LIMIT 1",
           row.session,
@@ -215,6 +222,19 @@ export class OperationChat {
         input.event,
         input.digest,
       );
+    if (!input.button) {
+      const ordinary =
+        !input.parent && input.ordinary
+          ? { ...input.ordinary, data: { ...input.ordinary.data, content_digest: input.digest } }
+          : undefined;
+      s.sql.exec(
+        "INSERT OR IGNORE INTO github_operation_word_delivery(request,event,unthreaded,ordinary) VALUES (?,?,?,?)",
+        row.id,
+        input.event,
+        input.parent ? 0 : 1,
+        ordinary ? JSON.stringify(ordinary) : null,
+      );
+    }
     const result = await this.env.BRAIN.getByName(row.repo_brain).githubOperationDecision({
       id: row.id,
       event: input.event,
@@ -226,14 +246,60 @@ export class OperationChat {
       button: input.button,
       words: input.words,
     });
-    if ((result === "uncertain" || result === "unreadable") && input.parent)
-      this.say(
-        row.id + ":clarify:" + input.event,
-        row.target,
-        "请确认是否同意卡片上的这次操作，也可以用按钮。",
+    if (["closed", "late", "refused"].includes(result))
+      s.sql.exec("INSERT OR IGNORE INTO github_operation_chat_closed(request) VALUES (?)", row.id);
+    if (!input.button && ["closed", "late", "ineligible"].includes(result)) {
+      s.sql.exec(
+        "UPDATE github_operation_word_delivery SET unthreaded=-1,ordinary=NULL WHERE request=? AND event=?",
+        row.id,
+        input.event,
       );
-    return result === "uncertain" && !input.parent ? "unrelated" : result;
+      return input.parent ? result : "unrelated";
+    }
+    return result;
   }
+
+  async outcome(
+    request: string,
+    event: string,
+    result: string,
+    ingest: (e: InboundEvent) => Promise<unknown>,
+  ) {
+    const s = this.store;
+    const row = s.rows<{ target: string; ordinary: string | null; unthreaded: number }>(
+      "SELECT o.target,d.ordinary,d.unthreaded FROM github_operation_word_delivery d JOIN outbox o ON o.idem=d.request WHERE d.request=? AND d.event=? AND d.unthreaded>=0",
+      request,
+      event,
+    )[0];
+    if (!row) return;
+    if (["refused", "late", "closed"].includes(result))
+      s.sql.exec("INSERT OR IGNORE INTO github_operation_chat_closed(request) VALUES (?)", request);
+    if (
+      row.ordinary &&
+      row.unthreaded &&
+      ["uncertain", "unreadable", "closed", "late"].includes(result)
+    ) {
+      await ingest(JSON.parse(row.ordinary));
+    } else {
+      const message =
+        result === "approved"
+          ? "已记录同意。"
+          : result === "refused"
+            ? "已记录拒绝。"
+            : result === "late"
+              ? "操作已被认领，这次决定来晚了。"
+              : result === "closed"
+                ? "这次审批已经结束。"
+                : "请确认是否同意卡片上的这次操作，也可以用按钮。";
+      this.say(request + ":decision:" + event, row.target, message);
+    }
+    s.sql.exec(
+      "UPDATE github_operation_word_delivery SET unthreaded=-1,ordinary=NULL WHERE request=? AND event=?",
+      request,
+      event,
+    );
+  }
+
   say(id: string, target: string, text: string) {
     this.store.sql.exec(
       "INSERT OR IGNORE INTO outbox(idem,target,text,next_at,created_at,private) VALUES (?,?,?,?,?,1)",

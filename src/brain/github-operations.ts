@@ -163,23 +163,132 @@ export class GitHubOperations {
           JSON.stringify(winner),
           id,
         );
-      return decision === "uncertain" ? "uncertain" : this.row(id).phase;
+      const result = decision === "uncertain" ? "uncertain" : this.row(id).phase;
+      if (event.startsWith("feishu:"))
+        this.store.sql.exec(
+          "UPDATE github_operation_word_work SET result=? WHERE request=? AND event=?",
+          result,
+          id,
+          event,
+        );
+      return result;
     });
   }
+  private eligible(r: OperationRequest, input: OperationAnswer) {
+    const o = r.origin;
+    return (
+      !!r.personal &&
+      o.brain === input.brain &&
+      o.session === input.session &&
+      o.person === input.person &&
+      o.app === input.app &&
+      o.org === input.org
+    );
+  }
+
+  /** The verified Feishu receive path ends at this transaction. It stores no button queue. */
+  fileWords(input: OperationAnswer): string {
+    const row = this.row(input.id);
+    if (
+      !row ||
+      input.button ||
+      typeof input.words !== "string" ||
+      !this.eligible(JSON.parse(row.proposal), input)
+    )
+      return "ineligible";
+    const event = "feishu:" + input.event;
+    return this.store.transaction(() => {
+      const existing = this.store.rows<{ state: string }>(
+        "SELECT state FROM github_operation_inputs WHERE request=? AND event=?",
+        input.id,
+        event,
+      )[0];
+      if (existing)
+        return existing.state === "checking"
+          ? "filed"
+          : existing.state === "uncertain" || existing.state === "clarify"
+            ? "uncertain"
+            : row.phase;
+      if (!active(row)) return row.phase === "claimed" ? "late" : "closed";
+      this.store.sql.exec(
+        "INSERT OR IGNORE INTO github_operation_inputs(request,event,state,evidence) VALUES (?,?,'checking',?)",
+        input.id,
+        event,
+        JSON.stringify(input),
+      );
+      this.store.sql.exec(
+        "INSERT INTO github_operation_word_work(request,event,due) VALUES (?,?,?)",
+        input.id,
+        event,
+        Date.now(),
+      );
+      this.store.sql.exec("UPDATE github_operations SET revision=revision+1 WHERE id=?", input.id);
+      return "filed";
+    });
+  }
+
+  nextWakeAt() {
+    return (
+      this.store.rows<{ due: number | null }>(
+        "SELECT MIN(due) AS due FROM github_operation_word_work",
+      )[0]?.due ?? null
+    );
+  }
+
+  async settleWords(now: number) {
+    const work = this.store.rows<{
+      request: string;
+      event: string;
+      evidence: string;
+      result: string | null;
+    }>(
+      "SELECT w.request,w.event,i.evidence,w.result FROM github_operation_word_work w JOIN github_operation_inputs i ON w.request=i.request AND w.event=i.event WHERE w.due<=? ORDER BY i.rowid LIMIT 16",
+      now,
+    );
+    for (const w of work) {
+      const input = JSON.parse(w.evidence) as OperationAnswer;
+      this.store.sql.exec(
+        "UPDATE github_operation_word_work SET due=? WHERE request=? AND event=?",
+        Date.now() + 30000,
+        w.request,
+        w.event,
+      );
+      try {
+        const result = w.result ?? (await this.chat(input));
+        this.store.sql.exec(
+          "UPDATE github_operation_word_work SET result=? WHERE request=? AND event=?",
+          result,
+          w.request,
+          w.event,
+        );
+        await this.env.BRAIN.getByName(input.brain).githubWordOutcome(
+          input.id,
+          input.event,
+          result,
+        );
+        this.store.transaction(() => {
+          this.store.sql.exec(
+            "UPDATE github_operation_inputs SET evidence=NULL WHERE request=? AND event=?",
+            w.request,
+            w.event,
+          );
+          this.store.sql.exec(
+            "DELETE FROM github_operation_word_work WHERE request=? AND event=?",
+            w.request,
+            w.event,
+          );
+        });
+      } catch {
+        // An unavailable model or original conversation is retried by the alarm. Until interpreted, the input blocks claim.
+      }
+    }
+  }
+
   async chat(input: OperationAnswer) {
     const row = this.row(input.id);
     if (!active(row)) return row?.phase === "claimed" ? "late" : "closed";
     const r = JSON.parse(row.proposal) as OperationRequest;
-    const o = r.origin;
-    if (
-      !r.personal ||
-      o.brain !== input.brain ||
-      o.session !== input.session ||
-      o.person !== input.person ||
-      o.app !== input.app ||
-      o.org !== input.org
-    )
-      return "ineligible";
+    if (!r.personal || !this.eligible(r, input)) return "ineligible";
     const event = "feishu:" + input.event;
     const old = this.store.rows<{ state: string }>(
       "SELECT state FROM github_operation_inputs WHERE request=? AND event=?",
@@ -340,7 +449,7 @@ export class GitHubOperations {
       return { state: "unknown" } as const;
     const evidence = this.store
       .rows<{ evidence: string }>(
-        "SELECT evidence FROM github_operation_inputs WHERE request=? AND evidence IS NOT NULL",
+        "SELECT evidence FROM github_operation_inputs WHERE request=? AND event LIKE 'github:%' AND evidence IS NOT NULL",
         r.id,
       )
       .map((row) => JSON.parse(row.evidence) as CiComment);
@@ -355,6 +464,13 @@ export class GitHubOperations {
         const row = this.row(id);
         if (!active(row) || row.phase !== "approved" || !row.winner)
           return { not: "no current approval" };
+        if (
+          this.store.rows(
+            "SELECT 1 FROM github_operation_inputs WHERE request=? AND state IN ('checking','clarify') LIMIT 1",
+            id,
+          ).length
+        )
+          return { not: "a received decision is still being checked" };
         const r = JSON.parse(row.proposal) as OperationRequest;
         const winner = JSON.parse(row.winner) as OperationDecision;
         if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
