@@ -12102,6 +12102,32 @@ describe("one acting basis per request, every path through the same scenarios (R
     expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_plain_1")).toMatchObject({ edited: false });
   });
 
+  it("does not take Feishu's own update of a message just after it was sent (a link preview, a mention) as an edit", async () => {
+    // As seen live: a message with a link and a mention, never edited, comes back `updated: true` with an update_time a
+    // few seconds after its create_time. Only an update well after it was written is an edit.
+    const scope = { tenant: TENANT, kind: "chat" as const, id: "oc_preview" };
+    const origin = { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } };
+    const answer = (update: number) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("/im/v1/messages/om_preview_1")) return Response.json({ code: 0, data: { items: [{ message_id: "om_preview_1", create_time: "1796000000000", update_time: String(1796000000000 + update), updated: true }] } });
+        if (url.includes("tenant_access_token")) return Response.json({ code: 0, tenant_access_token: "t-preview", expire: 7200 });
+        return new Response("not mocked", { status: 599 });
+      });
+    let spy = answer(4_000);
+    try {
+      expect(await currentRevisionFeishu(env as any, scope, origin, "feishu:message:om_preview_1")).toMatchObject({ edited: false });
+    } finally {
+      spy.mockRestore();
+    }
+    spy = answer(10 * 60_000);
+    try {
+      expect(await currentRevisionFeishu(env as any, scope, origin, "feishu:message:om_preview_1")).toMatchObject({ edited: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {
     for (const edited of [false, true]) {
       const ann = someone();
