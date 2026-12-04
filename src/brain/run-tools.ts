@@ -10,6 +10,7 @@ import { asksForReviewRepository, githubReplyIdentifiers, labelPull, pullMention
 import { ReviewRefusal, reviewEnabled, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import { deliveredReplyText } from "../connectors/feishu";
+import type { TimerProbe } from "../connectors/types";
 import { isWatchWords } from "./watch";
 import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
@@ -22,12 +23,12 @@ import { reposOf } from "../connectors/github-lend";
 import { personalProof, readDiscussion, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
-import { answered, openHere, queueNotice, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
+import { answered, openHere, queueNotice, cancelTimer, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem } from "./reminder-confirm";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
-import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
+import { connector, isOn, type ConnectorTool, type Waiting, isSettled, isWaiting } from "../connectors";
 import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
@@ -832,7 +833,7 @@ export class RunTools {
     // A timer set, with what it was settled it reads (see setTimer). What it reads, the timer, where it was set and the
     // word of it said there go in one step: a reminder that was to read something is set reading it, or not set at all.
     // A replayed call finds the one it set and sets nothing new.
-    const setIt = (id: string, fresh: boolean, settled: { names: string[]; grants?: ReminderGrant[]; anchors: Anchor[]; unconfirmed: string[]; later?: true; writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean) => {
+    const setIt = (id: string, fresh: boolean, settled: { names: string[]; grants?: ReminderGrant[]; anchors: Anchor[]; unconfirmed: string[]; later?: true; writes?: (WriteTuple & { marks: Mark[] })[]; writesWhy?: string; writesLater?: true }, delaySeconds: number, note: string, repeat: number | null, stopAfterReminding: boolean, probe?: TimerProbe) => {
       const acting = this.#b.actingFor(run.id);
       // What it was to do in their name (RFC #243 §4.1): where that cannot be, nothing is set, and the model is told why.
       if (settled.writesLater) return { ok: false, set: false, note: "Nothing was set: what it is to do in their name could not be confirmed just now. Try again in a little while." };
@@ -856,6 +857,7 @@ export class RunTools {
           const asked = this.#b.reminders.asked(run.id);
           const kept = asked ? JSON.stringify({ ...asked, ...(stopAfterReminding && repeat !== null ? { stop_after_reminding: true } : {}) }) : null;
           sql.exec("INSERT INTO timers (id, due_at, every_s, session_key, note, data, created_at, delegation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", id, Date.now() + delaySeconds * 1_000, repeat, session.session_key, note, kept, Date.now(), made ? JSON.stringify(made) : null);
+          if (probe) sql.exec("INSERT INTO timer_probes(timer,resource) VALUES (?,?)", id, JSON.stringify(probe));
           // (Where word of those messages being taken back is to reach this conversation: told to the registry, owed until it has it.)
           if (made) toSync(this.#s, [...made.made_from, ...(made.writes ?? []).flatMap((each) => each.marks)].map((each) => each.subject));
 
@@ -1497,7 +1499,10 @@ export class RunTools {
         return { ok: true, deleted: existed };
       },
 
-      setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = []) => {
+      setTimer: (callId, delaySeconds, note, repeat, stopAfterReminding = false, reads = [], acts = [], probe) => {
+        if (probe && (!repeat || typeof probe.connector !== "string" || !isOn(this.#b.env, probe.connector) ||
+            !reads.includes(probe.repository) || !connector(probe.connector)?.timerProbe?.validate(probe)))
+          throw new Error("a probe needs a supported resource in a recurring timer's own reads");
         if (delaySeconds < 5 || delaySeconds > 366 * 86_400) throw new Error("delay_seconds must be between 5 and one year");
         if (repeat !== null && repeat < 60) throw new Error("repeat_every_seconds must be at least 60");
         const id = `tmr_${callId.replace(/[^A-Za-z0-9]/g, "").slice(-24)}`;
@@ -1510,7 +1515,7 @@ export class RunTools {
             // (What it writes on, it reads to find what to write: as anyone, or under this chat's link, where that is how
             // it would be read; never in the setter's name for that alone. Each bound as any other item.)
             const extra = await this.#writeReads(run, (writes as { writes?: WriteTuple[] }).writes ?? [], settled.grants ?? []);
-            return setIt(id, fresh, { ...settled, ...writes, grants: [...(settled.grants ?? []), ...extra] }, delaySeconds, note, repeat, stopAfterReminding);
+            return setIt(id, fresh, { ...settled, ...writes, grants: [...(settled.grants ?? []), ...extra] }, delaySeconds, note, repeat, stopAfterReminding, probe);
           });
         return setIt(id, fresh, { names: [], anchors: [], unconfirmed: [] }, delaySeconds, note, repeat, stopAfterReminding);
       },
@@ -1525,15 +1530,7 @@ export class RunTools {
           ...(t.before === TIMER_TO_BE_SET_ANEW ? { has_nowhere_to_speak: "it was set before the place a timer speaks at was kept, and that place could not be made out: cancel it and set it again where it should speak" } : {}),
         })),
       }),
-      cancelTimer: (id) => {
-        // (One that is over, with an item still waiting to be confirmed or made up for, may still be called off: that goes with it.)
-        const active = this.#s.rows("SELECT 1 FROM timers WHERE id = ? AND (status = 'active' OR (status = 'done' AND ?)) AND (data IS NULL OR json_extract(data, '$.task_id') IS NULL)", id, stillOwed(this.#s, id) ? 1 : 0).length > 0;
-        if (active) this.#s.transaction(() => {
-          sql.exec("UPDATE timers SET status = 'cancelled' WHERE id = ?", id);
-          calledOff(this.#s, id);
-        });
-        return { ok: true, cancelled: active };
-      },
+      cancelTimer: (id) => ({ ok: true, cancelled: cancelTimer(this.#s, id) }),
       confirmReminder: async (notice) => this.#confirmReminder(run, notice),
 
       handOver: async (callId, name, title, brief, options, continueFrom, replaces, then = [], attach = []) => {

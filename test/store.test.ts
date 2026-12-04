@@ -124,7 +124,8 @@ describe("the steps a Brain's database is brought up to date by", () => {
     // Where each of the latest sits, by number: a step put in before one that databases already ran is never run for them.
     const at = (table: string) => MIGRATIONS.findIndex((step) => step.includes(`CREATE TABLE IF NOT EXISTS ${table} `));
     expect([at("task_lends"), at("latest_states"), at("approvals_void")]).toEqual([41, 42, 43]);
-    expect(MIGRATIONS).toHaveLength(69);
+    expect(MIGRATIONS).toHaveLength(70);
+    expect([at("timer_probes"), at("budget_controls")]).toEqual([69, 69]);
     expect(at("setup_disclosures")).toBe(68);
     expect(MIGRATIONS[67]).toContain("CREATE INDEX IF NOT EXISTS side_chat_by_written");
     expect(MIGRATIONS[66]).toContain("CREATE INDEX IF NOT EXISTS ci_signal_age");

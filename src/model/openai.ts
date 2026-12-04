@@ -34,6 +34,8 @@ export interface ModelRequest {
   instructions: string;
   input: Item[];
   tools: ToolDefinition[];
+  maxOutputTokens?: number;
+  singleAttempt?: boolean;
 }
 
 export class ModelError extends Error {
@@ -49,6 +51,7 @@ export class ModelError extends Error {
 const RETRY_DELAYS_MS = [1_000, 4_000, 10_000];
 
 export async function respond(request: ModelRequest): Promise<ModelResponse> {
+  if (request.singleAttempt) return once(request);
   let lastError: ModelError | undefined;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
@@ -70,6 +73,7 @@ async function once(request: ModelRequest): Promise<ModelResponse> {
       headers: { authorization: `Bearer ${request.apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({
         model: request.model,
+        ...(request.maxOutputTokens ? { max_output_tokens: request.maxOutputTokens } : {}),
         instructions: request.instructions,
         input: request.input,
         tools: request.tools,

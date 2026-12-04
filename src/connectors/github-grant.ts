@@ -419,7 +419,7 @@ export function undoStopped(code: string): string | undefined {
 }
 
 /** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
-export type ReadAnswer = { status: number; body: unknown; limited?: true; retryAt?: number };
+export type ReadAnswer = { status: number; body: unknown; pagination?: { more: boolean; last?: number }; limited?: true; retryAt?: number };
 
 /**
  * Whether GitHub is holding a request off (the one classifier of every read path, and of an undo's look at its
@@ -438,7 +438,17 @@ export function heldOff(response: Response, body?: unknown): boolean {
 /** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
 export async function readAnswer(response: Response): Promise<ReadAnswer> {
   const body = await response.json().catch(() => null);
-  if (!heldOff(response, body)) return { status: response.status, body };
+  if (!heldOff(response, body)) {
+    const link = response.headers.get("link");
+    if (!link) return { status: response.status, body };
+    const more = /;\s*rel=["']?next\b/i.test(link);
+    const last = /<([^>]+)>;\s*rel=["']?last\b/i.exec(link);
+    let page: number | undefined;
+    if (last) {
+      try { page = Number(new URL(last[1]).searchParams.get("page")); } catch { /* unknown page */ }
+    }
+    return { status: response.status, body, pagination: { more, ...(page && Number.isSafeInteger(page) && page > 1 ? { last: page } : {}) } };
+  }
   const until = retryAt(response, "");
   return { status: response.status, body, limited: true, ...(until ? { retryAt: until } : {}) };
 }

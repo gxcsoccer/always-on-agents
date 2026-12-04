@@ -1042,6 +1042,29 @@ describe("the run loop, by itself", () => {
       });
     });
 
+    it("resumes the same queued run at UTC midnight without another inbound event", async () => {
+      await within(async ({ runner, store, model, event, run, asked }) => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(new Date("2026-12-04T23:59:58Z"));
+          store.setMeta("tokens:2026-12-04", "2000000");
+          event("continue in the morning");
+          const id = (await runner.next())!;
+          await runner.execute(id);
+          expect(run(id).retry_at).toBe(Date.parse("2026-12-05T00:00:00Z"));
+          expect(await runner.next()).toBeUndefined();
+          vi.setSystemTime(new Date("2026-12-05T00:00:00Z"));
+          expect(await runner.next()).toBe(id);
+          model.push(answer([says("done")]));
+          await runner.execute(id);
+          expect(asked).toHaveLength(1);
+          expect(run(id).status).toBe("done");
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
     it("pauses until tomorrow when the day's budget is spent, without counting that as a failure", async () => {
       await within(async ({ runner, event, store, model, asked, run, of, tenant }) => {
         store.setMeta(`tokens:${new Date().toISOString().slice(0, 10)}`, "2000000");

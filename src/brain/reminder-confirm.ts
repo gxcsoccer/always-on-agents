@@ -275,6 +275,16 @@ export function firingLive(store: BrainStore, id: string): boolean {
   return firingHolds(store, id, (timer, repo) => itemState(store, timer, repo) === "granted", (timer) => delegationOf(store, timer), (timer, made) => delegationStands(store, timer, made) === "live");
 }
 
+export function cancelTimer(store: BrainStore, id: string): boolean {
+  return store.transaction(() => {
+    const changed = store.rows(`UPDATE timers SET status='cancelled' WHERE id=? AND
+      (status='active' OR (status='done' AND ?)) AND json_extract(data,'$.task_id') IS NULL RETURNING id`,
+      id, stillOwed(store, id) ? 1 : 0).length > 0;
+    if (changed) calledOff(store, id);
+    return changed;
+  });
+}
+
 /** A reminder called off: what it waited to be confirmed, or to be made up for, is over with it. */
 export function calledOff(store: BrainStore, timer: string): void {
   for (const each of pendings(store)) if (each.timer === timer && (each.state === "asked" || each.state === "redacted")) put(store, { ...each, state: "void" });

@@ -10,8 +10,10 @@
  */
 import { ciRepairRollout } from "../connectors/github-ci-config";
 import type { CiTask } from "../connectors/github-ci-approval";
-import type { ConnectorTool, Quoted } from "../connectors";
-import type { Picture, PictureRef } from "../connectors/types";
+import { connector, isOn, type ConnectorTool, type Quoted } from "../connectors";
+import { deferredControl, type BudgetControl } from "./budget-control";
+import { noticeFor } from "./outbox";
+import type { Picture, PictureRef, TimerProbe } from "../connectors/types";
 import type { Env } from "../env";
 import { pinnedReview, type Worker } from "../workers/types";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
@@ -130,6 +132,8 @@ export interface RunnerHost {
   /** Who a message may remind: see Reminders. */
   readonly reminders: Pick<Reminders, "claimed">;
   readonly tools: Pick<RunTools, "for">;
+  readonly control?: Pick<BudgetControl, "handle">;
+  budgetWait?(limits: ReturnType<typeof limitsFrom>): Promise<boolean>;
 }
 
 export class Runner {
@@ -619,6 +623,16 @@ export class Runner {
     // A timer's firing, by what the timer was given to do in someone's name: whether that stands here, found out once,
     // as the run starts (and asked again at every use by whatever uses it).
     if (entered.steps === 0 && entered.status === "running") await this.#delegationAtStart(runId);
+    const observation = entered.steps === 0 ? await this.#observeTimer(runId) : undefined;
+    if (!this.#stillActive(runId)) return;
+    if (observation?.skip && observation.stands()) {
+      this.#s.transaction(() => {
+        this.#s.sql.exec("DELETE FROM items WHERE run_id=?", runId);
+        this.#s.sql.exec("UPDATE timer_probes SET skips=skips+1 WHERE timer=?", observation.timer);
+        this.#finish(runId, "done");
+      });
+      return;
+    }
     // Taken up again after an interruption: what it had read of the conversation's record is not
     // given to the model a second time as it stood then. It reads again, and is given what stands now.
     // (Whatever it read, it read in an earlier entry: nothing of this one has happened yet.)
@@ -743,17 +757,30 @@ export class Runner {
           this.#s.log("budget_exhausted", { run: runId, tokens_today: this.tokensToday() });
           break;
         }
+        const basis = this.#b.requests.basis(runId);
+        if (run.steps === 0 && basis.length === 1 && await this.#controlMessage(basis[0], run, limits.scope_control_daily_tokens, false))
+          return this.#finish(runId, "done");
+        // A timer or a different person's request may already occupy the runner. A bounded
+        // control decision on a pending message does not take over its transcript or authority.
+        const pendingThrough = this.#s.rows<{ id: number }>("SELECT coalesce(max(id),0) AS id FROM inbox")[0].id;
+        const more = await this.#pendingControls(run, limits.scope_control_daily_tokens);
+        if (!this.#stillActive(runId)) return;
+        if (this.#timerCancelled(basis)) return this.#finish(runId, "done");
         // The run stays claimed and resumes after midnight UTC; nothing is dropped. This pause is
         // not a failure, so it does not count towards the run's entry limit.
-        this.#b.outbox.notify(`budget:${runId}:${today()}`, run.session_id, runId, this.#b.outbox.notice("tomorrow", run.session_id));
+        if (!basis.some(e => this.#s.rows("SELECT 1 FROM outbox WHERE idem=?", "control:" + e.id + ":budget:" + today()).length))
+          this.#b.outbox.notify(`budget:${runId}:${today()}`, run.session_id, runId, this.#b.outbox.notice("tomorrow", run.session_id));
         this.#s.log("budget_exhausted", { run: runId, tokens_today: this.tokensToday() });
         // Looked at again before long, not only after midnight: a limit raised meanwhile, or a day's
         // count that has turned over, lets it go on (the notice above is said once a day, by its key).
         const midnight = new Date();
-        midnight.setUTCHours(24, 0, 30, 0);
-        this.#s.sql.exec("UPDATE runs SET retry_at = ?, entries = entries - 1 WHERE id = ?", Math.min(midnight.getTime(), Date.now() + BUDGET_RECHECK_MS), runId);
+        midnight.setUTCHours(24, 0, 0, 0);
+        this.#s.sql.exec("UPDATE runs SET retry_at = ?, entries = entries - 1 WHERE id = ?", Math.min(midnight.getTime(), Date.now() + (more ? 300 : BUDGET_RECHECK_MS)), runId);
         // Why it waits, so that what is said here meanwhile can have it looked at again at once (see unparkForBudget).
         this.#s.setMeta(`parked:${runId}`, "budget");
+        const raised = await this.#b.budgetWait?.(limits).catch(() => false);
+        const arrived = this.#s.rows("SELECT 1 FROM inbox WHERE id>? AND status='pending' AND kind='message' LIMIT 1", pendingThrough).length > 0;
+        if (raised || arrived) this.unparkForBudget();
         return;
       }
 
@@ -834,6 +861,8 @@ export class Runner {
       const offered = this.#toolsFor(runId);
       // What the model is asked with: the same for the note of its shape and for the call.
       const input = this.#withPictures(runId, items, pictures);
+      if (observation && run.steps === 0 && observation.current && observation.stands())
+        input.push({ role: "user", content: "Timer change probe fingerprints " + JSON.stringify({ previous: observation.previous, current: observation.current }) });
       this.#noteShape(runId, input, offered);
       let response;
       try {
@@ -856,6 +885,7 @@ export class Runner {
         return void (await trueUp());
       }
       this.#s.transaction(() => {
+        if (observation && run.steps === 0) this.#s.sql.exec("UPDATE timer_probes SET baseline=?,identity=?,skips=0 WHERE timer=?", observation.stands() ? observation.current ?? null : null, observation.identity, observation.timer);
         for (const item of response.output) this.append(run.session_id, runId, item);
         this.#s.sql.exec(
           "UPDATE runs SET steps = steps + 1, input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE id = ?",
@@ -869,6 +899,79 @@ export class Runner {
       await trueUp();
     }
     this.#finish(runId, "done");
+  }
+
+  #timerCancelled(basis: InboxRow[]): boolean {
+    const timer = firingOf(basis);
+    return !!timer && this.#s.rows("SELECT 1 FROM timers WHERE id=? AND status='cancelled'", timer).length > 0;
+  }
+
+  #controlEligible(event: InboxRow): boolean {
+    return event.kind === "message" && !!event.reply_to && !!event.text &&
+      this.#b.isDecider(JSON.parse(event.principal), event.source) && this.#b.wanted(event.source, event.kind) &&
+      plain(JSON.parse(event.data ?? "{}")) && this.#b.stillStands(event);
+  }
+
+  async #pendingControls(run: RunRow, limit: number): Promise<boolean> {
+    if (!this.#b.control) return false;
+    let after = 0, handled = 0;
+    for (;;) {
+      const page = this.#s.rows<InboxRow>(`SELECT i.* FROM inbox i WHERE i.status='pending' AND i.kind='message'
+        AND i.id>? AND json_extract(i.principal,'$.kind')='human' AND (NOT EXISTS
+        (SELECT 1 FROM outbox o WHERE o.idem='control:'||i.id||':budget:'||?) OR EXISTS
+        (SELECT 1 FROM budget_controls c WHERE c.event=i.id AND c.decision LIKE 'deferred:%' AND c.decision!=?))
+        ORDER BY i.id LIMIT 24`, after, today(), deferredControl(today(), limit));
+      if (!page.length) return false;
+      for (const event of page) {
+        after = event.id;
+        if (!this.#controlEligible(event)) continue;
+        if (++handled > 4) return true;
+        await this.#controlMessage(event, run, limit, true);
+      }
+    }
+  }
+
+  async #controlMessage(event: InboxRow, run: RunRow, limit: number, pending: boolean) {
+    if (!this.#b.control || !this.#controlEligible(event)) return false;
+    const result = await this.#b.control.handle(event, limit).catch(() => "budget" as const);
+    if (!this.#stillActive(run.id) || !this.#b.stillStands(event)) return false;
+    if (result === "budget" && !pending) return false;
+    this.#s.transaction(() => {
+      const notice = result === "stopped" ? "controlStopped" : result === "clarify" ? "controlClarify" : result === "unavailable" ? "controlUnavailable" : "tomorrow";
+      const key = "control:" + event.id + ":" + (result === "budget" ? "budget:" + today() : "result");
+      this.#b.outbox.notify(key, run.session_id, null, noticeFor(notice, event.text!), undefined, { target: event.reply_to! });
+      if (pending && result !== "budget") this.#s.sql.exec("UPDATE inbox SET status='done' WHERE id=? AND status='pending'", event.id);
+    });
+    return result !== "budget";
+  }
+
+  async #observeTimer(runId: string) {
+    const basis = this.#b.requests.basis(runId);
+    const timer = firingOf(basis);
+    if (!timer || basis.length !== 1 || JSON.parse(basis[0].data ?? "{}").redo) return;
+    const row = this.#s.rows<{ probe: string; previous: string | null; identity: string | null; skips: number; status: string }>(
+      "SELECT p.resource AS probe,p.baseline AS previous,p.identity,p.skips,t.status FROM timer_probes p JOIN timers t ON t.id=p.timer WHERE t.id=? AND t.every_s IS NOT NULL", timer)[0];
+    if (!row) return;
+    let resource: TimerProbe;
+    try { resource = JSON.parse(row.probe); } catch { return; }
+    if (!resource || typeof resource.connector !== "string") return;
+    const actor = this.actingFor(runId);
+    const hook = connector(resource.connector)?.timerProbe;
+    const original = actor?.delegated?.grants?.find(g => g.repo === resource.repository);
+    const stands = () => {
+      const current = this.actingFor(runId)?.delegated;
+      const grant = current?.grants?.find(g => g.repo === resource.repository);
+      return this.#stillActive(runId) !== undefined && current?.timer === timer && grant !== undefined &&
+        !grant.withdrawn && !grant.paused && JSON.stringify(grant) === JSON.stringify(original) && delegationStands(this.#s, timer, current.made) === "live";
+    };
+    const current = actor?.delegated && hook && isOn(this.#b.env, resource.connector) &&
+      actor.delegated.tools.includes(hook.readTool) && this.#b.toolsOn(actor.connector).some(tool => tool.name === hook.readTool) && stands()
+      ? await hook.fingerprint({ env: this.#b.env, scope: this.#s.scope(), origin: actor.origin, person: actor.person,
+          delegated: { ...actor.delegated, stands } }, resource).catch(() => undefined) : undefined;
+    const digest = current && stands() && /^[a-f0-9]{64}$/.test(current) ? current : undefined;
+    const identity = original ? JSON.stringify([original.repo_id, original.setter, original.basis, original.place]) : null;
+    const previous = row.identity === identity ? row.previous : null;
+    return { timer, identity, previous, stands, current: digest, skip: digest !== undefined && digest === previous && row.skips < 6 && row.status === "active" };
   }
 
   /** The run, if it is still the one this object is working on. Checked after every await. */
@@ -2052,7 +2155,12 @@ export class Runner {
       if (!first) return undefined;
       if (first.kind !== "request.ready") {
         // The very messages looked at are the ones taken up: what arrives meanwhile waits its turn.
-        const batch = this.#batch(first);
+        let batch = this.#batch(first);
+        if (this.#b.control && batch.length > 1 && this.#controlEligible(first)) {
+          // Each person gets a distinct control decision when ordinary work cannot start.
+          const usage = await this.#b.registry().recordUsage(this.#s.scope().tenant, 0);
+          if (usage.budget - usage.used < MODEL_CALL_RESERVE || this.tokensToday() >= limitsFrom(usage.limits).scope_daily_tokens) batch = [first];
+        }
         await this.#quote(batch);
         const runId = this.#claim(batch.map((each) => each.id));
         if (runId || this.activeRun()) return runId;

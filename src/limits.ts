@@ -6,6 +6,8 @@
 export interface Limits {
   /** Tokens one scope (a person's own, a chat, a repository) may spend on models per UTC day, its workers' included. */
   scope_daily_tokens: number;
+  /** Separate daily allowance for brief human control turns after ordinary admission closes. */
+  scope_control_daily_tokens: number;
   /** Tokens the tenant may spend per UTC day, across all of its scopes and sandboxes. */
   tenant_daily_tokens: number;
   /** How many tasks one scope may have under way at once. */
@@ -22,6 +24,7 @@ export interface Limits {
 
 export const DEFAULT_LIMITS: Limits = {
   scope_daily_tokens: 2_000_000,
+  scope_control_daily_tokens: 100_000,
   tenant_daily_tokens: 20_000_000,
   scope_active_tasks: 3,
   tenant_sandboxes: 5,
@@ -40,6 +43,7 @@ export const MODEL_CALL_RESERVE = 20_000;
 /** The most each may be set to: beyond these a figure is a mistake, not a limit. */
 export const MOST: Limits = {
   scope_daily_tokens: 1_000_000_000,
+  scope_control_daily_tokens: 10_000_000,
   tenant_daily_tokens: 10_000_000_000,
   scope_active_tasks: 50,
   tenant_sandboxes: 100,
@@ -49,12 +53,13 @@ export const MOST: Limits = {
 };
 
 /**
- * The least each may be set to. Nothing is 0 for the four that say how much may be used: that
+ * The least each may be set to. Nothing is 0 for the five that say how much may be used: that
  * turns the thing off. The rest say how far one run or one task may go, and a run of no steps
  * or a task of no time is not a limit but a mistake; to have no tasks, set how many may be under way.
  */
 export const LEAST: Limits = {
   scope_daily_tokens: 0,
+  scope_control_daily_tokens: 0,
   tenant_daily_tokens: 0,
   scope_active_tasks: 0,
   tenant_sandboxes: 0,
