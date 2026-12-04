@@ -23,7 +23,7 @@ export type CiTask = {
   guidance?: string;
 };
 export type CiPatch = { old: string; new: string; ref: string; paths: string[]; summary: string };
-export type CiComment = { id: number; node: string; body: string; account: number; login: string; bot: boolean; url: string };
+export type CiComment = { id: number; node: string; body: string; account: number; login: string; bot: boolean; url: string; appId?: string };
 export type CiQuestion = { id: string; task: string; target: CiTask; patch: CiPatch; comment: CiComment; at: number };
 
 export function ciComment(x: any): CiComment | undefined {
@@ -46,6 +46,7 @@ export function ciComment(x: any): CiComment | undefined {
     login: x.user.login,
     bot: x.user.type !== "User",
     url: x.issue_url,
+    ...(x.performed_via_github_app?.id != null ? { appId: String(x.performed_via_github_app.id) } : {}),
   };
 }
 export const questionPlace = (t: CiTask) => "https://api.github.com/repos/" + t.repo + "/issues/" + t.number;
@@ -104,8 +105,8 @@ export async function patchStanding(env: Env, tenant: string, t: CiTask, p: CiPa
   if (!pr || pr.number !== t.number || pr.ref !== t.ref || pr.head !== p.old || (t.automatic && !pr.automatic)) return;
   return githubTokenFor(env, tenant, t.repo, "review", token.installation, t.repoId);
 }
-export async function askCiPush(token: string, t: CiTask, p: CiPatch, id: string) {
-  const body = [
+function questionBody(t: CiTask, p: CiPatch, id: string) {
+  return [
     "Ready to push the proposed CI fix to `" + t.repo + "` on `" + p.ref + "`.",
     "From `" + p.old + "` to `" + p.new + "`.",
     "Change summary: " + p.summary,
@@ -114,14 +115,37 @@ export async function askCiPush(token: string, t: CiTask, p: CiPatch, id: string
     "May I push this exact change? 可以推送这次改动吗？",
     "<!-- aoa-ci-proposal:" + id + " -->",
   ].join("\n\n");
-  if (body.length > 60_000) return;
-  const response = await githubFetch(
-    questionPlace(t) + "/comments",
-    { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "error", signal: AbortSignal.timeout(15_000) },
-    { entry: "event", credential: "installation" },
-  );
-  const comment = response.status === 201 ? ciComment(await response.json()) : undefined;
-  return comment?.bot && comment.body === body && comment.url.toLowerCase() === questionPlace(t).toLowerCase() ? comment : undefined;
+}
+
+export async function askCiPush(token: string, t: CiTask, p: CiPatch, id: string): Promise<CiComment | "uncertain" | "refused"> {
+  const body = questionBody(t, p, id);
+  if (body.length > 60_000) return "refused";
+  try {
+    const response = await githubFetch(
+      questionPlace(t) + "/comments",
+      { method: "POST", headers: headers(token), body: JSON.stringify({ body }), redirect: "error", signal: AbortSignal.timeout(15_000) },
+      { entry: "event", credential: "installation" },
+    );
+    const limited = response.headers.has("retry-after") || response.headers.get("x-ratelimit-remaining") === "0";
+    if ([400, 401, 404, 410, 422].includes(response.status) || (response.status === 403 && !limited)) return "refused";
+    const c = response.status === 201 ? ciComment(await response.json()) : undefined;
+    return c?.bot && c.body === body && c.url.toLowerCase() === questionPlace(t).toLowerCase() ? c : "uncertain";
+  } catch {
+    return "uncertain";
+  }
+}
+
+/** A lost create receipt is recoverable only from this App's original, unedited question on the frozen PR. */
+export async function findCiQuestion(env: Env, token: string, t: CiTask, p: CiPatch, id: string) {
+  const body = questionBody(t, p, id);
+  const comments = await pullComments(token, t);
+  const login = env.GITHUB_BOT_HANDLE && env.GITHUB_BOT_HANDLE.toLowerCase() + "[bot]";
+  const matches = comments?.filter(c => {
+    if (!c.bot || !c.login.toLowerCase().endsWith("[bot]") || c.body !== body) return false;
+    if (login && c.login.toLowerCase() !== login) return false;
+    return c.appId !== undefined ? c.appId === env.GITHUB_APP_ID : !!login;
+  });
+  if (matches?.length === 1 && await pristine(token, t, matches[0]).catch(() => false)) return matches[0];
 }
 
 export async function liveWriter(token: string, repo: string, login: string, account: number) {
@@ -143,6 +167,7 @@ export async function pristine(token: string, t: CiTask, c: CiComment) {
     live.node !== c.node ||
     live.url.toLowerCase() !== questionPlace(t).toLowerCase() ||
     live.account !== c.account ||
+    (c.appId !== undefined && live.appId !== c.appId) ||
     live.body !== c.body ||
     live.bot !== c.bot
   )
@@ -203,6 +228,25 @@ export async function ciDecision(env: Env, question: string, prior: string[], re
   return (result.value as { decision: "approve" | "veto" | "stop" | "resume" | "uncertain" }).decision;
 }
 
+async function pullComments(token: string, target: CiTask) {
+  const all: CiComment[] = [];
+  const get = getWith(token);
+  // Read complete chronological PR context, including other open questions before this proposal. Oversize is unresolved.
+  for (let page = 1; page <= 10; page++) {
+    const got = await get("/repos/" + target.repo + "/issues/" + target.number + "/comments?per_page=100&page=" + page);
+    if (got === "unreachable" || got.status !== 200 || !Array.isArray(got.body)) return;
+    for (const row of got.body) {
+      const c = ciComment(row);
+      if (!c || c.url.toLowerCase() !== questionPlace(target).toLowerCase() || (all.length && all.at(-1)!.id >= c.id))
+        return;
+      all.push(c);
+    }
+    if (!got.link?.includes('rel="next"')) break;
+    if (page === 10) return;
+  }
+  return all;
+}
+
 /** Missed replies can veto; only a verified, signed created delivery can supply approval. */
 export async function syncCiReplies(
   env: Env,
@@ -213,21 +257,8 @@ export async function syncCiReplies(
   resumedAt = 0,
 ) {
   if (!(await pristine(token, q.target, q.comment))) return { state: "invalid" } as const;
-  const all: CiComment[] = [];
-  const get = getWith(token);
-  // Read complete chronological PR context, including other open questions before this proposal. Oversize is unresolved.
-  for (let page = 1; page <= 10; page++) {
-    const got = await get("/repos/" + q.target.repo + "/issues/" + q.target.number + "/comments?per_page=100&page=" + page);
-    if (got === "unreachable" || got.status !== 200 || !Array.isArray(got.body)) return { state: "pending" } as const;
-    for (const row of got.body) {
-      const c = ciComment(row);
-      if (!c || c.url.toLowerCase() !== questionPlace(q.target).toLowerCase() || (all.length && all.at(-1)!.id >= c.id))
-        return { state: "pending" } as const;
-      all.push(c);
-    }
-    if (!got.link?.includes('rel="next"')) break;
-    if (page === 10) return { state: "pending" } as const;
-  }
+  const all = await pullComments(token, q.target);
+  if (!all) return { state: "pending" } as const;
   const pos = all.findIndex((c) => c.id === q.comment.id);
   if (pos < 0) return { state: "pending" } as const;
   const context: string[] = [];

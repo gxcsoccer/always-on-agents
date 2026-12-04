@@ -15,6 +15,13 @@ const patch = { old: head, new: "b".repeat(40), ref: "refs/heads/topic", paths: 
 
 const cases = [
   "approved",
+  "lost question receipt",
+  "question visible on retry",
+  "question from another app",
+  "edited question after 502",
+  "different question body",
+  "no question after 502",
+  "veto after recovery",
   "edited",
   "withdrawn",
   "moved",
@@ -31,6 +38,9 @@ const cases = [
 ];
 describe("claiming one CI patch", () => {
   it.each(cases)("%s", async (mode) => {
+    const lostQuestion = ["lost question receipt", "question visible on retry", "question from another app", "edited question after 502",
+      "different question body", "no question after 502", "veto after recovery"].includes(mode);
+    const allowed = ["approved", "lost question receipt", "question visible on retry"].includes(mode);
     const boundTarget = mode === "prepared before enabling push" ? { ...target, push: false } : target;
     const tenant = "gate-" + mode.replaceAll(" ", "-");
     const name = tenant + ":repo:" + repo;
@@ -71,10 +81,12 @@ describe("claiming one CI patch", () => {
       node_id: "IC" + id,
       issue_url: issue,
       body,
+      performed_via_github_app: bot ? { id: mode === "question from another app" ? 987 : 123 } : null,
       user: { id: bot ? 40 : 41, login: bot ? "aoa[bot]" : "writer", type: bot ? "Bot" : "User" },
     });
     const comments: ReturnType<typeof raw>[] = [];
-    let currentHead = head;
+    let currentHead = head,
+      listReads = 0;
     const previous = globalThis.fetch;
     let declared = 0,
       forwarded = 0;
@@ -109,18 +121,23 @@ describe("claiming one CI patch", () => {
       if (path === "/graphql") {
         const id = payload.variables.id;
         return Response.json({
-          data: { node: { id, lastEditedAt: mode === "edited" && id === "IC52" ? "2026-12-04" : null, includesCreatedEdit: false } },
+          data: { node: { id, lastEditedAt: (mode === "edited" && id === "IC52") || (mode === "edited question after 502" && id === "IC51") ? "2026-12-04" : null, includesCreatedEdit: false } },
         });
       }
       if (path.includes("/collaborators/"))
         return Response.json({ permission: mode === "lost access" ? "read" : "write", user: { id: 41 } });
       if (path.endsWith("/issues/1/comments") && init?.method === "POST") {
         const q = raw(51, payload.body, true);
-        comments.push(q);
+        if (mode === "different question body") q.body = q.body.replace(patch.new, "c".repeat(40));
+        if (mode !== "no question after 502") comments.push(q);
         declared++;
+        if (lostQuestion) return new Response("gateway lost the create receipt", { status: 502 });
         return Response.json(q, { status: 201 });
       }
-      if (path.endsWith("/issues/1/comments")) return Response.json(comments);
+      if (path.endsWith("/issues/1/comments")) {
+        listReads++;
+        return Response.json(mode === "question visible on retry" && listReads === 1 ? [] : comments);
+      }
       if (path.includes("/issues/comments/")) return Response.json(comments.find((c) => c.id === Number(path.split("/").pop())) ?? null);
       if (path.endsWith("/pulls/1"))
         return Response.json({
@@ -148,21 +165,32 @@ describe("claiming one CI patch", () => {
           if (opened.state === "deny") return opened;
           expect(opened.state).toBe("pending");
           expect(declared).toBe(1);
+          if (lostQuestion) expect(listReads).toBeGreaterThan(0);
+          if (mode === "question visible on retry") {
+            expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("asking");
+            expect((await claim()).state).toBe("pending");
+            expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("open");
+          }
           const a = raw(52, "推吧");
           if (mode === "group only") {
             const question = db.rows("SELECT id FROM ci_proposals")[0].id;
             expect(await gate.chatVeto(question, "推吧", "group-reply")).toBe(false);
           } else comments.push(a);
           if (mode !== "unsigned" && mode !== "group only") gate.comment(55, 1, "created", ciComment(a)!, true);
-          if (mode === "withdrawn" || mode === "veto") {
-            const b = raw(53, mode === "veto" ? "别推" : "再看看");
+          if (mode === "withdrawn" || mode === "veto" || mode === "veto after recovery") {
+            const b = raw(53, mode === "withdrawn" ? "再看看" : "别推");
             comments.push(b);
-            if (mode === "veto") gate.comment(55, 1, "created", ciComment(b)!, true);
+            if (mode !== "withdrawn") gate.comment(55, 1, "created", ciComment(b)!, true);
           }
           if (mode === "moved") currentHead = "c".repeat(40);
           if (mode === "disabled before claim") withApp.GITHUB_CI_REPAIR = undefined;
+          if (mode === "no question after 502") db.sql.exec("UPDATE ci_proposals SET at=0");
           const first = mode === "other patch" ? await gate.hold("t", held, boundTarget, { ...patch, new: "d".repeat(40) }) : await claim();
-          expect(first.state === "allow").toBe(mode === "approved");
+          if (mode === "no question after 502") {
+            expect(first.state).toBe("deny");
+            expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("void");
+          }
+          expect(first.state === "allow").toBe(allowed);
           // End the held test request when the evidence does not approve it.
           return first.state === "pending" ? { state: "deny", reason: "test request ended while pending" } : first;
         }
@@ -187,9 +215,9 @@ describe("claiming one CI patch", () => {
         const packet = (line.length + 4).toString(16).padStart(4, "0") + line + "0000PACK....";
         const send = () =>
           proxy.fetch(new Request("https://github.com/" + repo + ".git/git-receive-pack", { method: "POST", body: packet }));
-        expect((await send()).status).toBe(mode === "approved" ? 200 : 403);
-        if (mode === "approved") expect((await send()).status).toBe(403);
-        expect(forwarded).toBe(mode === "approved" ? 1 : 0);
+        expect((await send()).status).toBe(allowed ? 200 : 403);
+        if (allowed) expect((await send()).status).toBe(403);
+        expect(forwarded).toBe(allowed ? 1 : 0);
         expect(declared).toBe(["intake only", "prepare only", "stale epoch", "prepared before enabling push"].includes(mode) ? 0 : 1);
       });
     } finally {

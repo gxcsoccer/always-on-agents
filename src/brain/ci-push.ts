@@ -3,6 +3,7 @@ import type { Env } from "../env";
 import type { BrainStore } from "./store";
 import {
   askCiPush,
+  findCiQuestion,
   pristine,
   ciDecision,
   liveWriter,
@@ -104,13 +105,12 @@ export class CiPush {
     )
       return deny;
     const encoded = JSON.stringify(patch);
-    let row = this.db.rows("SELECT * FROM ci_proposals WHERE task=? AND held=?", task, held)[0];
+    const row = this.db.rows("SELECT * FROM ci_proposals WHERE task=? AND held=?", task, held)[0];
     if (row && row.patch !== encoded) {
       this.db.sql.exec("UPDATE ci_proposals SET state='void',rev=rev+1 WHERE id=? AND state IN ('open','asking')", row.id);
       return deny;
     }
     if (row && !["open", "asking"].includes(row.state)) return deny;
-    if (row?.state === "asking") return Date.now() - row.at > 60_000 ? deny : wait;
     if (row && row.check_at > Date.now()) return wait;
     const current = () =>
       !stopped(this.db, target.repoId, target.number) &&
@@ -127,54 +127,60 @@ export class CiPush {
     )
       return wait;
     if (row && this.db.rows("SELECT 1 FROM ci_objections WHERE proposal=? AND decision='pending'", row.id).length) return wait;
-    if (!row) {
-      const id = crypto.randomUUID();
-      const reserved = this.db.transaction(() => {
-        if (
-          this.db.rows(
-            "SELECT 1 FROM ci_proposals WHERE repo_id=? AND number=? AND old_sha=? AND state='claimed'",
+    if (!row || row.state === "asking") {
+      const id: string = row?.id ?? crypto.randomUUID();
+      const at = row?.at ?? Date.now();
+      if (!row) {
+        const reserved = this.db.transaction(() => {
+          if (
+            this.db.rows(
+              "SELECT 1 FROM ci_proposals WHERE repo_id=? AND number=? AND old_sha=? AND state='claimed'",
+              target.repoId,
+              target.number,
+              target.head,
+            ).length
+          )
+            return "used";
+          if (this.db.rows("SELECT 1 FROM ci_proposals WHERE task=? AND held=?", task, held).length) return false;
+          this.db.sql.exec(
+            "UPDATE ci_proposals SET state='void',rev=rev+1 WHERE repo_id=? AND number=? AND state IN ('asking','open')",
+            target.repoId,
+            target.number,
+          );
+          this.db.sql.exec(
+            "INSERT INTO ci_proposals(id,task,held,repo_id,number,old_sha,patch,state,at) VALUES(?,?,?,?,?,?,?,'asking',?)",
+            id,
+            task,
+            held,
             target.repoId,
             target.number,
             target.head,
-          ).length
-        )
-          return "used";
-        if (this.db.rows("SELECT 1 FROM ci_proposals WHERE task=? AND held=?", task, held).length) return false;
-        this.db.sql.exec(
-          "UPDATE ci_proposals SET state='void',rev=rev+1 WHERE repo_id=? AND number=? AND state IN ('asking','open')",
-          target.repoId,
-          target.number,
-        );
-        this.db.sql.exec(
-          "INSERT INTO ci_proposals(id,task,held,repo_id,number,old_sha,patch,state,at) VALUES(?,?,?,?,?,?,?,'asking',?)",
-          id,
-          task,
-          held,
-          target.repoId,
-          target.number,
-          target.head,
-          encoded,
-          Date.now(),
-        );
-        return true;
-      });
-      if (reserved === "used") return deny;
-      if (!reserved) return wait;
+            encoded,
+            at,
+          );
+          return true;
+        });
+        if (reserved === "used") return deny;
+        if (!reserved) return wait;
+      } else {
+        this.db.sql.exec("UPDATE ci_proposals SET check_at=? WHERE id=? AND state='asking'", Date.now() + 15_000, id);
+      }
       const token = await patchStanding(this.env, tenant, target, patch);
-      if (!token || !current()) {
-        this.db.sql.exec("UPDATE ci_proposals SET state='void' WHERE id=?", id);
+      const abandon = () => {
+        this.db.sql.exec("UPDATE ci_proposals SET state='void',rev=rev+1 WHERE id=? AND state='asking'", id);
         return deny;
-      }
+      };
+      if (!token || !current()) return abandon();
       // Reserve before POST. A lost receipt cannot create another question or release a push.
-      const comment = await askCiPush(token.token, target, patch, id);
-      if (!comment) {
-        this.db.sql.exec("UPDATE ci_proposals SET state='void' WHERE id=?", id);
-        return deny;
-      }
+      const sent = row ? "uncertain" : await askCiPush(token.token, target, patch, id);
+      if (sent === "refused") return abandon();
+      const comment = sent === "uncertain" ? await findCiQuestion(this.env, token.token, target, patch, id) : sent;
+      if (!comment) return Date.now() - at > 60_000 ? abandon() : wait;
+      if (!current()) return abandon();
       const q: CiQuestion = { id, task, target, patch, comment, at: Date.now() };
       this.db.transaction(() => {
         if (
-          this.db.rows("UPDATE ci_proposals SET state='open',question=? WHERE id=? AND state='asking' RETURNING id", JSON.stringify(q), id)
+          this.db.rows("UPDATE ci_proposals SET state='open',question=?,check_at=0 WHERE id=? AND state='asking' RETURNING id", JSON.stringify(q), id)
             .length
         )
           this.db.sql.exec(
