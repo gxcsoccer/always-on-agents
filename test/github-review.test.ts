@@ -1,4 +1,4 @@
-import { createdReview, findingsOf, reviewPost, sameTarget, verifyReview } from "../src/connectors/github-pr-review";
+import { createdReview, findingsOf, reviewPost, sameTarget, targetOf, verifyReview } from "../src/connectors/github-pr-review";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -123,6 +123,26 @@ describe("a code review on GitHub", () => {
     });
     expect(await send()).toMatchObject({ subject: "github:review:99" });
     expect(posted).toHaveLength(1);
+  });
+
+  it.each(["unchanged", "prefix", "zero"])("rechecks the full SHA-256 head at the write claim (%s)", async mode => {
+    const head = HEAD.padEnd(64, "b");
+    let reads = 0;
+    const posted = github({ head: () => ++reads === 1 || mode === "unchanged" ? head : mode === "prefix" ? HEAD : "0".repeat(64) });
+    const delivery = send({ ...review, commit: head });
+    if (mode === "unchanged") {
+      await delivery;
+      expect(posted[0].body.commit_id).toBe(head);
+    } else {
+      await expect(delivery).rejects.toBeInstanceOf(DeliveryDeferred);
+      expect(posted).toHaveLength(0);
+    }
+  });
+
+  it("rejects a SHA-1 prefix of a SHA-256 head without publishing anything", async () => {
+    const posted = github({ head: () => HEAD.padEnd(64, "b") });
+    await expect(send()).rejects.toThrow("repository object format");
+    expect(posted).toHaveLength(0);
   });
 
   it("posts a review of an earlier commit as a comment that says so, and never as a review of the current one", async () => {
@@ -303,6 +323,18 @@ describe("a frozen Feishu review", () => {
     { path: "missing", line: 4, side: "RIGHT", body: "missing file" },
   ];
   const patch = [{ filename: "a", patch: "@@ -2,2 +2,2 @@\n-removed\n+added\n context" }, { filename: "new", previous_filename: "old", status: "renamed", patch: "@@ -0,0 +1 @@\n+hi" }];
+  it.each([40, 64])("pins a PR with matching %i-digit object IDs", (width) => {
+    const revision = (sha: string) => ({ repo: { id: 101, full_name: "acme/demo" }, sha });
+    const parse = (base: string, head: string) => targetOf("t", "5", "acme/demo", 101, 8,
+      { id: 97, number: 8, state: "open", base: revision(base), head: revision(head) });
+    const base = "a".repeat(width), head = "b".repeat(width);
+    expect(parse(base, head)?.head.sha).toBe(head);
+    for (const bad of [head.toUpperCase(), "0".repeat(width), head.slice(1), "e".repeat(width === 40 ? 64 : 40)]) {
+      expect(parse(base, bad)).toBeUndefined();
+      expect(parse(bad, head)).toBeUndefined();
+    }
+  });
+
   it("pins full identities and uses definite old-side deletions only, preserving unplaceable findings", () => {
     const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments, event: "APPROVE", repo: "elsewhere/else" }), target.head.sha)!;
     const post = reviewPost(found, patch, false, "once");
@@ -316,18 +348,19 @@ describe("a frozen Feishu review", () => {
     expect(sameTarget(target, { ...target, head: { ...target.head, id: 999 } })).toBe(false);
   });
 
-  it("proves the bot, destination, reviewed SHA and each original inline ID, including short list entries", async () => {
-    const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments: comments.slice(0, 1) }), target.head.sha)!;
+  it.each([40, 64])("proves the bot, destination, full %i-digit commit and each original inline ID", async (width) => {
+    const pinned = { ...target, base: { ...target.base, sha: "a".repeat(width) }, head: { ...target.head, sha: "b".repeat(width) } };
+    const found = findingsOf(JSON.stringify({ commit: pinned.head.sha, summary: "review", comments: comments.slice(0, 1) }), pinned.head.sha)!;
     const post = reviewPost(found, patch, true, "once");
     const user = { login: "app[bot]", type: "Bot" };
-    const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: target.head.sha, pull_request_url: "https://api.github.com/repos/Acme/Demo/pulls/8" };
-    const inline = { ...post.comments[0], id: 901, user, original_line: 2, original_commit_id: target.head.sha, pull_request_review_id: 900 };
+    const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: pinned.head.sha, pull_request_url: "https://api.github.com/repos/Acme/Demo/pulls/8" };
+    const inline = { ...post.comments[0], id: 901, user, original_line: 2, original_commit_id: pinned.head.sha, pull_request_review_id: 900 };
     const api = async (path: string) => Response.json(path.includes("/pulls/comments/") ? inline : path.includes("/comments?") ? [{ id: 901 }] : path.includes("/reviews?") ? [row] : row);
-    expect(await verifyReview(api, target, post, "app[bot]")).toEqual({ review: 900, inline: [901] });
-    for (const override of [{ state: "APPROVED" }, { user: { ...user, type: "User" } }, { commit_id: target.base.sha }, { pull_request_url: row.pull_request_url + "9" }, { body: "some other operation" }]) {
-      expect(createdReview({ ...row, ...override }, target, post, "app[bot]")).toBeUndefined();
+    expect(await verifyReview(api, pinned, post, "app[bot]")).toEqual({ review: 900, inline: [901] });
+    for (const override of [{ state: "APPROVED" }, { user: { ...user, type: "User" } }, { commit_id: pinned.base.sha }, { commit_id: pinned.head.sha.slice(0, width === 64 ? 40 : 12) }, { pull_request_url: row.pull_request_url + "9" }, { body: "some other operation" }]) {
+      expect(createdReview({ ...row, ...override }, pinned, post, "app[bot]")).toBeUndefined();
     }
     inline.original_line = 3;
-    expect(await verifyReview(api, target, post, "app[bot]", 900)).toBeUndefined();
+    expect(await verifyReview(api, pinned, post, "app[bot]", 900)).toBeUndefined();
   });
 });

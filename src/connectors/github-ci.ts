@@ -1,10 +1,11 @@
+import { readCiObjectId } from "../git-object-id";
+import { ciPullHead } from "./github-ci-events";
 import type { Get } from "./github-reviewers";
 
 type JsonObject = Record<string, unknown>;
 const isRecord = (value: unknown): value is JsonObject => typeof value === "object" && value !== null && !Array.isArray(value);
 const failedConclusions = new Set(["failure", "timed_out", "action_required", "startup_failure"]);
 const MAX_DETAIL_TARGETS = 8;
-const normalSha = (value: unknown) => typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : undefined;
 const gone = (status: number) => status === 404 || status === 410;
 
 type GithubResponse = Exclude<Awaited<ReturnType<Get>>, "unreachable">;
@@ -50,7 +51,7 @@ async function failedJobs(get: Get, root: string, sha: string, ids: NonNullable<
   const unknown = { steps_unavailable: true };
   const run = await get(root + ids.runPath);
   if (run === "unreachable" || run.status !== 200) return unavailableDetails(run);
-  if (!isRecord(run.body) || normalSha(run.body.head_sha) !== sha || String(run.body.id) !== ids.run) return unknown;
+  if (!isRecord(run.body) || readCiObjectId(run.body.head_sha) !== sha || String(run.body.id) !== ids.run) return unknown;
   if (ids.attempt && String(run.body.run_attempt) !== ids.attempt) return unknown;
   const listQuery = ids.attempt ? "?per_page=100" : "?filter=latest&per_page=100";
   const jobs = await get(root + (ids.job ? "/actions/jobs/" + ids.job : ids.runPath + "/jobs" + listQuery));
@@ -62,7 +63,7 @@ async function failedJobs(get: Get, root: string, sha: string, ids: NonNullable<
   let partial = !ids.job && partialPage(jobs.body, list.length, jobs.link);
   for (const job of list) {
     if (!isRecord(job) || String(job.run_id) !== ids.run || (ids.job && String(job.id) !== ids.job)
-      || (ids.attempt && String(job.run_attempt) !== ids.attempt) || (job.head_sha !== undefined && normalSha(job.head_sha) !== sha)) {
+      || (ids.attempt && String(job.run_attempt) !== ids.attempt) || (job.head_sha !== undefined && readCiObjectId(job.head_sha) !== sha)) {
       partial = true;
       continue;
     }
@@ -91,7 +92,7 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
   if (gone(pull.status)) return { error: "there is no pull request of that number there" };
   if (temporary(pull)) return "unreachable";
   if (pull.status !== 200 || !isRecord(pull.body) || pull.body.number !== number || !isRecord(pull.body.head)) return { error: "the pull request could not be read" };
-  const sha = normalSha(pull.body.head.sha);
+  const sha = ciPullHead(pull.body.head.sha, isRecord(pull.body.base) ? pull.body.base.sha : undefined);
   if (!sha) return { error: "the PR head commit is unknown" };
   const page = await get(root + "/commits/" + sha + "/check-runs?filter=latest&per_page=100");
   if (page === "unreachable" || temporary(page)) return "unreachable";
@@ -129,7 +130,7 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
   };
   let partial = partialPage(page.body, page.body.check_runs.length, page.link);
   for (const check of page.body.check_runs) {
-    if (!isRecord(check) || normalSha(check.head_sha) !== sha || typeof check.name !== "string" || typeof check.status !== "string" || !(check.conclusion === null || typeof check.conclusion === "string")) {
+    if (!isRecord(check) || readCiObjectId(check.head_sha) !== sha || typeof check.name !== "string" || typeof check.status !== "string" || !(check.conclusion === null || typeof check.conclusion === "string")) {
       partial = true;
       continue;
     }
@@ -143,7 +144,7 @@ export async function ciFacts(get: Get, repo: string, number: number, getActions
   // A push can land while the individual checks and jobs are being read.
   const current = await get(root + "/pulls/" + number);
   if (current === "unreachable" || temporary(current)) return "unreachable";
-  if (current.status !== 200 || !isRecord(current.body) || current.body.number !== number || !isRecord(current.body.head) || normalSha(current.body.head.sha) !== sha) {
+  if (current.status !== 200 || !isRecord(current.body) || current.body.number !== number || !isRecord(current.body.head) || ciPullHead(current.body.head.sha, isRecord(current.body.base) ? current.body.base.sha : undefined) !== sha) {
     return { error: "the PR head changed or could not be confirmed; read its CI again before reporting" };
   }
   return {

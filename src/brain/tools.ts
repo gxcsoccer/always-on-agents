@@ -5,6 +5,7 @@
  * Every tool must be safe to execute twice with the same call id: after a crash the Brain re-runs
  * any tool call that has no recorded output.
  */
+import { isCommitId } from "../git-object-id";
 import type { ToolDefinition } from "../model/openai";
 import { MAX_ATTACHED } from "./attached";
 
@@ -314,8 +315,8 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
         body: text(c?.body, `comments[${i}].body`, 2_000),
       }));
       if (comments.some((c) => c.line < 1 || !/^[^\s\\][^\n\\]*$/.test(c.path) || c.path.startsWith("/") || c.path.split("/").includes(".."))) throw new Error("each comment needs a path inside the repository and a line number of at least 1");
-      const commit = a.commit == null ? null : text(a.commit, "commit", 40);
-      if (commit !== null && !/^[0-9a-f]{40}$/.test(commit)) throw new Error("commit must be a full 40-character SHA, or null");
+      const commit = a.commit ?? null;
+      if (commit !== null && !isCommitId(commit)) throw new Error("commit must be a full lowercase 40- or 64-character commit SHA, or null");
       const work = a.work_id == null ? undefined : text(a.work_id, "work_id", 64);
       const undo = a.undo_inline == null ? undefined : integer(a.undo_inline, "undo_inline");
       if ((work && !/^[a-f0-9-]{36}$/i.test(work)) || (undo !== undefined && (!work || undo < 1))) throw new Error("undo_inline needs a review work ID and a positive inline comment ID");

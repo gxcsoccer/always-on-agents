@@ -1,6 +1,7 @@
+import { readCiObjectId } from "../git-object-id";
 import type { Get } from "./github-reviewers";
 import { actionsIds } from "./github-ci";
-import { ciFailure, commitSha, positiveId } from "./github-ci-events";
+import { ciFailure, positiveId } from "./github-ci-events";
 
 type Item = Record<string, any>;
 type Page = { items: Item[]; whole: boolean };
@@ -80,7 +81,7 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
   const latest = new Map<number, Item>();
   for (const r of runs.items) {
     if (
-      commitSha(r.head_sha) !== head ||
+      readCiObjectId(r.head_sha) !== head ||
       r.repository?.id !== repoId ||
       !positiveId(r.run_attempt) ||
       typeof r.path !== "string" ||
@@ -110,7 +111,7 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
 
   const jobs = new Map<number, Page>();
   for (const c of checks.items) {
-    if (commitSha(c.head_sha) !== head || !positiveId(c.app?.id) || typeof c.name !== "string" || !c.name) {
+    if (readCiObjectId(c.head_sha) !== head || !positiveId(c.app?.id) || typeof c.name !== "string" || !c.name) {
       out.complete = false;
       continue;
     }
@@ -134,7 +135,7 @@ export async function readCiEvidence(get: Get, repo: string, repoId: number, hea
         if (
           !ids.job ||
           !list.whole ||
-          list.items.some((j) => j.run_id !== run.id || j.run_attempt !== run.run_attempt || commitSha(j.head_sha) !== head)
+          list.items.some((j) => j.run_id !== run.id || j.run_attempt !== run.run_attempt || readCiObjectId(j.head_sha) !== head)
         ) {
           out.complete = false;
           continue;

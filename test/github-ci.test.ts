@@ -9,13 +9,13 @@ const other = "b".repeat(40);
 const run = "https://github.com/acme/tool/actions/runs/7";
 const job = { name: "integration", id: 8, run_id: 7, conclusion: "failure", steps: [{ name: "checkout", conclusion: "success" }, { name: "contract", conclusion: "failure" }] };
 
-function fixture({ url = run, checkHead = sha, runHead = sha, nextHead = sha, total = 1, denied = false } = {}) {
+function fixture({ url = run, head = sha, base = head, checkHead = head, runHead = head, nextHead = head, total = 1, denied = false } = {}) {
   const calls: string[] = [];
   let pullReads = 0;
   const get: Get = async (path) => {
     calls.push(path);
-    if (path === root + "/pulls/3") return { status: 200, body: { number: 3, head: { sha: pullReads++ ? nextHead : sha } } };
-    if (path === root + "/commits/" + sha + "/check-runs?filter=latest&per_page=100") return {
+    if (path === root + "/pulls/3") return { status: 200, body: { number: 3, head: { sha: pullReads++ ? nextHead : head }, base: { sha: base } } };
+    if (path === root + "/commits/" + head + "/check-runs?filter=latest&per_page=100") return {
       status: 200, body: { total_count: total, check_runs: [{ name: "verify", status: "completed", conclusion: "failure", head_sha: checkHead, details_url: url }] },
     };
     if (path === root + "/actions/runs/7") return { status: 200, body: { id: 7, head_sha: runHead } };
@@ -28,6 +28,15 @@ function fixture({ url = run, checkHead = sha, runHead = sha, nextHead = sha, to
 }
 
 describe("CI for the current pull request head", () => {
+  it("reads checks for a full SHA-256 head and rejects a mixed-format base or a truncated reread", async () => {
+    const head = "a".repeat(64);
+    expect(await ciFacts(fixture({ head }).get, repo, 3)).toMatchObject({ head_sha: head, checks: [{ failed_jobs: [{ failed_steps: ["contract"] }] }] });
+    const mixed = fixture({ head, base: sha });
+    expect(await ciFacts(mixed.get, repo, 3)).toHaveProperty("error");
+    expect(mixed.calls).toEqual([root + "/pulls/3"]);
+    expect(await ciFacts(fixture({ head, nextHead: sha }).get, repo, 3)).toHaveProperty("error");
+  });
+
   it.each([run, run + "/job/8"])("reads failed steps using the Actions link %s", async (url) => {
     const { get, calls } = fixture({ url });
     expect(await ciFacts(get, repo, 3)).toMatchObject({

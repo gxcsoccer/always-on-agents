@@ -1,3 +1,4 @@
+import { isCommitId } from "../git-object-id";
 import { ciHandoverStands } from "../connectors/github-ci-chat";
 import { settleCiControls, stopped } from "./ci-controls";
 import { queueCiCards, flushCiCard, flushCiPrNotice, type CiRoute } from "./ci-notices";
@@ -64,7 +65,7 @@ export class CiFollowup implements Wakes {
   receive(signal: CiSignal, now: number) {
     return this.db.transaction(() => {
       const policy = this.activate(signal.repoId, now);
-      if (!policy) return { accepted: false, duplicate: false };
+      if (!policy || !isCommitId(signal.head)) return { accepted: false, duplicate: false };
       const id = ciKey(this.db.scope().tenant, signal);
       const inserted = this.db.rows(
         "INSERT OR IGNORE INTO ci_signals(id,repo_id,epoch,head,signal,received_at) VALUES(?,?,?,?,?,?) RETURNING id",
@@ -82,6 +83,7 @@ export class CiFollowup implements Wakes {
 
   private index(id: number, number: number, head: string, now: number) {
     const prev = this.db.rows("SELECT head FROM ci_pulls WHERE repo_id=? AND number=?", id, number)[0]?.head;
+    if (!isCommitId(head) || (prev != null && !isCommitId(prev, head.length))) return undefined;
     this.db.sql.exec("INSERT OR REPLACE INTO ci_pulls VALUES(?,?,?,?)", id, number, head, now);
     return prev !== head;
   }
@@ -92,7 +94,8 @@ export class CiFollowup implements Wakes {
       const policy = this.activate(id, now);
       if (!policy) return;
       if (head) {
-        if (this.index(id, number, head, now) || ready) this.queue(id, head, now);
+        const changed = this.index(id, number, head, now);
+        if (changed !== undefined && (changed || ready)) this.queue(id, head, now);
       } else this.db.sql.exec("DELETE FROM ci_pulls WHERE repo_id=? AND number=?", id, number);
     });
   }
@@ -324,8 +327,8 @@ export class CiFollowup implements Wakes {
       const earlier = round
         ? undefined
         : this.db.rows(
-            "SELECT original FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head<>? AND state IN ('failed','verifying') ORDER BY updated DESC LIMIT 1",
-            ...args,
+            "SELECT original FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head<>? AND length(head)=? AND state IN ('failed','verifying') ORDER BY updated DESC LIMIT 1",
+            ...args, head.length,
           )[0];
       const original: string[] = round ? JSON.parse(round.original) : earlier ? originalOnNewHead(JSON.parse(earlier.original)) : [];
       const verdict = ciVerdict(evidence, original, rules.wait_for, rules.ignore, round?.quiet_since ?? now, now);

@@ -1,7 +1,7 @@
 import { parseDocument } from "yaml";
 import type { Env } from "../env";
 import type { Get } from "./github-reviewers";
-import { commitSha } from "./github-ci-events";
+import { readCiObjectId } from "../git-object-id";
 
 import { ciRollout } from "./github-ci-rollout";
 
@@ -83,10 +83,11 @@ export async function readCiRules(get: Get, repo: string, id: number): Promise<C
   if (got === "unreachable") return;
   if (got.status === 404) return defaultCiRules();
   const f = got.body as Record<string, unknown> | null;
+  const blob = readCiObjectId(f?.sha);
   if (
     got.status !== 200 ||
     !f ||
-    !commitSha(f.sha) ||
+    !blob ||
     f.type !== "file" ||
     f.encoding !== "base64" ||
     typeof f.content !== "string" ||
@@ -95,7 +96,7 @@ export async function readCiRules(get: Get, repo: string, id: number): Promise<C
     return;
   try {
     const bytes = Uint8Array.from(atob(f.content.replace(/\s/g, "")), (x) => x.charCodeAt(0));
-    return parseCiRules(new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n"), String(f.sha));
+    return parseCiRules(new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n"), blob);
   } catch {
     return;
   }

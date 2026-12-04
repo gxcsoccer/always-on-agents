@@ -6,6 +6,7 @@
  * hearing so (unverified). The Brain builds this part on its own database; what it needs from the
  * rest of the Brain it is handed (OutboxHost).
  */
+import { isCommitId } from "../git-object-id";
 import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
 import { UNVERIFIABLE_REQUEST } from "./basis";
 import { type Target, isPrivateSession } from "../events";
@@ -482,7 +483,9 @@ export class Outbox implements Wakes {
       Date.now(), wire, row.id, status, row.closed, row.target, row.text, row.attempts, row.next_at,
       row.guard, row.continuation, row.interaction, row.ask, row.review,
     ).length > 0;
+    let review: CodeReview | undefined;
     const claimGithubDelivery = async () => {
+      if (review?.commit != null && !isCommitId(review.commit)) throw new DeliveryVoid("the stored review commit is invalid");
       const gate = status === "reconciling"
         ? (row.guard ? await this.#b.requests.gate({ ...row, continuation: null, interaction: null } as Row) : "send")
         : await this.#b.requests.gate(row);
@@ -498,7 +501,8 @@ export class Outbox implements Wakes {
     try {
       // The time it was written goes along, so a retry looks for an earlier attempt in the same place every time.
       if (target.connector === "github" && target.address.subject && standingOfMark(this.#s, { subject: target.address.subject, holder: target.address.holder, revision: Number(target.address.revision) }) !== "stands") throw new DeliveryVoid("the request was edited or deleted");
-      const receipt = await this.#b.deliver(target, { ...(target.connector === "github" ? { claimGithubDelivery } : {}), id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(row.review ? { review: JSON.parse(row.review) as CodeReview } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
+      review = row.review ? JSON.parse(row.review) as CodeReview : undefined;
+      const receipt = await this.#b.deliver(target, { ...(target.connector === "github" ? { claimGithubDelivery } : {}), id: row.id, idem: row.idem, text: row.text, authored: row.authored === 1, ...this.#reminds(String(row.idem)), encoding: wire, created_at: row.created_at, ...(row.ask ? { ask: JSON.parse(row.ask) as ApprovalQuestion } : {}), ...(review ? { review } : {}), ...(row.interaction ? { interaction: row.interaction as string } : {}) });
       // If an earlier attempt had in fact been posted, that is when people could first answer it.
       const sentAt = receipt?.posted_at ?? Date.now();
       this.#s.transaction(() => {

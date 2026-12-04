@@ -403,7 +403,7 @@ export function installWorld() {
       if (rv[5] !== undefined) return new Response(null, { status: world.assignable.has(`${repoName}:${decodeURIComponent(rv[5]).toLowerCase()}`) ? 204 : 404 });
       const pr = world.rpulls.get(rvKey)!;
       const number = Number(rv[2] ?? rv[4]);
-      const shown = () => ({ number, html_url: `https://github.com/${world.repos.get(repoName)!.full_name}/pull/${number}`, node_id: `PR_kw${number}`, state: pr.state, merged: pr.merged, draft: false, user: { login: loginOf(pr.author), id: pr.author }, base: { ref: "main", sha: "base1" }, requested_reviewers: pr.users.map((login) => ({ login })), requested_teams: pr.teams.map((slug) => ({ slug })) });
+      const shown = () => ({ number, html_url: `https://github.com/${world.repos.get(repoName)!.full_name}/pull/${number}`, node_id: `PR_kw${number}`, state: pr.state, merged: pr.merged, draft: false, user: { login: loginOf(pr.author), id: pr.author }, base: { ref: "main", sha: "1".repeat(40) }, requested_reviewers: pr.users.map((login) => ({ login })), requested_teams: pr.teams.map((slug) => ({ slug })) });
       if (rv[4] !== undefined) return Response.json(world.eventsHidden ? [] : pr.events);
       if (rv[3] === "/files") return Response.json([{ filename: "src/a.ts", changes: 10 }]);
       if (rv[3] === "/reviews") return Response.json(pr.reviewed.map((login) => ({ user: { login }, state: "APPROVED" })));

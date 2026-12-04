@@ -23,6 +23,16 @@ function proposal(db: BrainStore, id: string, state: string, at: number) {
   db.sql.exec("INSERT INTO ci_proposals(id,task,held,repo_id,number,old_sha,patch,state,at,question) VALUES(?,?,'hold',23,1,?,'body',?,?,'question')", id, id, head, state, at);
 }
 
+it("keeps the full indexed SHA-256 head when a shorter ready event arrives", async () => {
+  await within("ci-object-format", async (db, ci) => {
+    const sha = "a".repeat(64), now = Date.now();
+    ci.pull(23, 1, sha, true, now);
+    ci.pull(23, 1, sha.slice(0, 40), true, now + 1);
+    expect(db.rows("SELECT head FROM ci_pulls")).toEqual([{ head: sha }]);
+    expect(db.rows("SELECT head FROM ci_reads")).toEqual([{ head: sha }]);
+  });
+});
+
 it("a replay at the recovery boundary still dedupes after its payload is gone, without scheduling another read", async () => {
   await within("ci-replay", async (db, ci) => {
     const at = 10 * DAY;

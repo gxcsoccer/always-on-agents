@@ -107,6 +107,22 @@ describe("the outbox, by itself", () => {
     });
   });
 
+  it.each([["a".repeat(64), true], ["0".repeat(64), false], ["a".repeat(63), false]] as const)("checks the stored review commit at the GitHub claim: %s", async (commit, valid) => {
+    await within(async ({ outbox, channel, row }) => {
+      outbox.enqueue("review", SESSION, null, "review", undefined, { summary: "review", commit, comments: [] },
+        { target: JSON.stringify({ connector: "github", address: { repo: "acme/demo", number: "7" } }) });
+      let writes = 0;
+      channel.review = async message => {
+        await message.claimGithubDelivery!();
+        writes++;
+        return { subject: "github:review:42", holder: "bot" };
+      };
+      await outbox.flush();
+      expect(writes).toBe(valid ? 1 : 0);
+      expect(row("review").status).toBe(valid ? "sent" : "void");
+    });
+  });
+
   describe("keeping a message", () => {
     it("addresses it to where the conversation is answered, once per key", async () => {
       await within(({ outbox, row, store }) => {

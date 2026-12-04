@@ -5,6 +5,7 @@
  * Nothing here decides who; the model does, from the facts. What is here only reads, sends one request, and tells
  * apart, reviewer by reviewer, one this request added from one that was there already, or that someone else added.
  */
+import { isCommitId } from "../git-object-id";
 import { githubFetch } from "./github-call";
 const API = "https://api.github.com";
 
@@ -75,7 +76,7 @@ export type PullOf = { number: number; url: string; node_id: string; state: "ope
 
 export function pullOf(body: unknown): PullOf | undefined {
   const b = body as Record<string, any> | null;
-  if (!b || typeof b.number !== "number" || typeof b.html_url !== "string" || typeof b.node_id !== "string" || typeof b.user?.login !== "string" || typeof b.base?.sha !== "string") return undefined;
+  if (!b || typeof b.number !== "number" || typeof b.html_url !== "string" || typeof b.node_id !== "string" || typeof b.user?.login !== "string" || !isCommitId(b.base?.sha)) return undefined;
   return { number: b.number, url: b.html_url, node_id: b.node_id, state: b.state === "closed" ? "closed" : "open", merged: b.merged === true || (b.merged_at !== null && b.merged_at !== undefined), draft: b.draft === true, author: lower(b.user.login), author_id: Number(b.user.id), base: { ref: String(b.base.ref ?? ""), sha: b.base.sha } };
 }
 

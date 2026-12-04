@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const script = fileURLToPath(new URL("../container/prepare-review.sh", import.meta.url));
 
-test("review checkout retains the frozen head, surrounding code and history for local checks on a large PR", (t) => {
+for (const format of ["sha1", "sha256"]) test(`review and CI check out the full frozen commit of a ${format} repository`, (t) => {
   const root = mkdtempSync(join(tmpdir(), "aoa-review-checkout-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "remote");
@@ -20,7 +20,7 @@ test("review checkout retains the frozen head, surrounding code and history for 
     git("commit", "-qm", "fixture change");
     return git("rev-parse", "HEAD");
   }
-  git("init", "-q", "-b", "base");
+  git("init", "-q", "--object-format=" + format, "-b", "base");
   const common = commit("context.mjs", "export const expected = 42;\n");
   git("switch", "-qc", "feature");
   commit("large.txt", "new review line\n".repeat(5000));
@@ -33,6 +33,13 @@ test("review checkout retains the frozen head, surrounding code and history for 
     mkdirSync(cwd);
     return { result: spawnSync("sh", [script, pathToFileURL(repo).href, base, wanted, "7"], { cwd }), checkout: join(cwd, "repo") };
   }
+  assert.equal(head.length, format === "sha1" ? 40 : 64);
+  const clone = join(root, "ci-clone");
+  git("clone", "--quiet", "--depth", "1", "--no-single-branch", "--branch", "feature", "--", pathToFileURL(repo).href, clone);
+  assert.equal(git("-C", clone, "rev-parse", "--show-object-format"), format);
+  assert.equal(git("-C", clone, "rev-parse", "HEAD^{commit}"), head);
+  const mixed = format === "sha1" ? head.padEnd(64, "f") : head.slice(0, 40);
+  assert.notEqual(prepare("mixed", mixed).result.status, 0);
   const { result, checkout } = prepare("valid", head);
   assert.equal(result.status, 0, result.stderr.toString());
   const read = (...args) => execFileSync("git", args, { cwd: checkout, encoding: "utf8" }).trim();

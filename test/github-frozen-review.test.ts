@@ -36,7 +36,6 @@ async function fixtureStep<T>(phase: string, action: () => Promise<T>): Promise<
 
 describe("a Feishu request to review a frozen PR", () => {
   const installation = "88";
-  const base = "1".repeat(40);
   const head = "2".repeat(40);
   useGithubInstallation(installation);
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
@@ -52,7 +51,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
+  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -63,6 +62,8 @@ describe("a Feishu request to review a frozen PR", () => {
       world.repos.get(repo)!.members.push(ann.account);
     }
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
+    const width = options.objectIdWidth ?? 40;
+    const head = "2".repeat(width), base = "1".repeat(width);
     const number = options.number ?? 7;
     const pulls = "/repos/" + repo + "/pulls/";
     const flags = { head, readOnly:options.readOnlyInstallation, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false, loseDelete: false };
@@ -101,7 +102,7 @@ describe("a Feishu request to review a frozen PR", () => {
         return Response.json({ id: 900 + selected, number: selected, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
       }
       if (path === pull + "/files") {
-        if (flags.moveAtFiles) flags.head = "3".repeat(40);
+        if (flags.moveAtFiles) flags.head = "3".repeat(width);
         return Response.json([{ filename: "a.ts", patch: "@@ -1,2 +1,2 @@\n-old\n+new\n same" }, { filename: "logo.png" }]);
       }
       if (path === pull + "/reviews" && init?.method === "POST") {
@@ -515,11 +516,11 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.writes).toEqual([]);
   });
 
-  it("posts one App COMMENT with two actual inline IDs, keeps an uncertain finding in the body and delivers one receipt", async () => {
-    const s = await scenario();
+  it.each([40, 64] as const)("posts one App COMMENT on a %i-digit commit with two actual inline IDs and one receipt", async width => {
+    const s = await scenario(PRIVATE, { objectIdWidth: width });
     const heard = await s.finish();
     expect(s.writes).toHaveLength(1);
-    expect(s.writes[0]).toMatchObject({ method: "POST", token: "Bearer ghs_88", body: { event: "COMMENT", commit_id: head, body: expect.stringContaining("no textual patch") } });
+    expect(s.writes[0]).toMatchObject({ method: "POST", token: "Bearer ghs_88", body: { event: "COMMENT", commit_id: "2".repeat(width), body: expect.stringContaining("no textual patch") } });
     expect(s.writes[0]!.body.comments).toHaveLength(2);
     expect(heard.filter((m) => m.includes("2 条行内意见"))).toHaveLength(1);
     expect(s.issuance).toContainEqual({ repositories: ["core"], permissions: { pull_requests: "write" } });

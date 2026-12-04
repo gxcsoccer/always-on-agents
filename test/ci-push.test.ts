@@ -3,18 +3,22 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, vi } from "vitest";
 import { BrainStore } from "../src/brain/store";
 import { CiPush } from "../src/brain/ci-push";
-import { ciComment, type CiTask } from "../src/connectors/github-ci-approval";
+import { ciComment, validCiPatch, type CiTask } from "../src/connectors/github-ci-approval";
 import { say } from "./helpers";
 import { Outbound } from "../src/workers/sandbox/outbound";
 import type { RefUpdate } from "../src/workers/questions";
 
-const repo = "acme/ci-proof",
-  head = "a".repeat(40);
-const target: CiTask = { repo, repoId: 55, number: 1, head, ref: "topic", epoch: "one", fix: true, push: true, automatic: true };
-const patch = { old: head, new: "b".repeat(40), ref: "refs/heads/topic", paths: ["src/ci.ts"], summary: "1 file changed, 1 insertion(+)" };
+const repo = "acme/ci-proof";
+function fixture(width: number) {
+  const head = "a".repeat(width);
+  const target: CiTask = { repo, repoId: 55, number: 1, head, ref: "topic", epoch: "one", fix: true, push: true, automatic: true };
+  const patch = { old: head, new: "b".repeat(width), ref: "refs/heads/topic", paths: ["src/ci.ts"], summary: "1 file changed, 1 insertion(+)" };
+  return { target, head, patch };
+}
 
 const cases = [
   "approved",
+  "approved sha256",
   "lost question receipt",
   "question visible on retry",
   "question from another app",
@@ -37,10 +41,19 @@ const cases = [
   "prepared before enabling push",
 ];
 describe("claiming one CI patch", () => {
+  it.each([40, 64])("refuses zero, mixed-format and stale commits in %i-digit repair approvals", width => {
+    const { target, patch } = fixture(width);
+    for (const bad of ["0".repeat(width), "c".repeat(width === 40 ? 64 : 40), patch.new.slice(1)]) {
+      expect(validCiPatch(target, { ...patch, new: bad })).toBe(false);
+      expect(validCiPatch({ ...target, head: bad }, { ...patch, old: bad })).toBe(false);
+    }
+    expect(validCiPatch({ ...target, head: patch.new }, patch)).toBe(false);
+  });
   it.each(cases)("%s", async (mode) => {
+    const { target, head, patch } = fixture(mode === "approved sha256" ? 64 : 40);
     const lostQuestion = ["lost question receipt", "question visible on retry", "question from another app", "edited question after 502",
       "different question body", "no question after 502", "veto after recovery"].includes(mode);
-    const allowed = ["approved", "lost question receipt", "question visible on retry"].includes(mode);
+    const allowed = ["approved", "approved sha256", "lost question receipt", "question visible on retry"].includes(mode);
     const boundTarget = mode === "prepared before enabling push" ? { ...target, push: false } : target;
     const tenant = "gate-" + mode.replaceAll(" ", "-");
     const name = tenant + ":repo:" + repo;

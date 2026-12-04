@@ -1,10 +1,11 @@
+import { isCommitId } from "../git-object-id";
 import type { Env } from "../env";
 import { ciHandoverStands } from "./github-ci-chat";
 import { registry, type CiDestination } from "../registry";
 import { githubFetch } from "./github-call";
 import { githubTokenFor } from "./github-app";
 import { getWith } from "./github-reviewers";
-import { ciPull, positiveId, commitSha } from "./github-ci-events";
+import { ciPull, positiveId } from "./github-ci-events";
 import { ciRepairRollout, readCiRules } from "./github-ci-config";
 import { matcher } from "./github-reviewers";
 import { structured } from "../model/openai";
@@ -59,8 +60,8 @@ export function validCiPatch(t: CiTask, p: CiPatch) {
     p.summary.length <= 280 &&
     !/[\x00-\x1f\x7f]/.test(p.summary) &&
     p.old === t.head &&
-    commitSha(p.new) === p.new &&
-    !/^0+$/.test(p.new) &&
+    isCommitId(p.old) &&
+    isCommitId(p.new, p.old.length) &&
     p.new !== p.old &&
     p.ref === "refs/heads/" + t.ref &&
     /^[\w][\w./-]{0,200}$/.test(t.ref) &&

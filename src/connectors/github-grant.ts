@@ -13,6 +13,7 @@ import { recheckAndClaim } from "./github-prewrite";
  * grant object, sealed, and is used there and nowhere else. See
  * docs/design/github-as-the-person.zh-CN.md.
  */
+import { isCommitId } from "../git-object-id";
 import { publishReview, reconcileAppReview, removeReviewComment, resumeReview, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
 import type { ReviewBinding } from "./github-review-access";
 import type { Findings } from "./github-pr-review";
@@ -872,6 +873,7 @@ export class GithubGrant extends DurableObject<Env> {
    * sent the line is only ever settled and looked at again, never sent again. Done holding the line (see #onLine).
    */
   async pullOpen(of: { generation: number; mark: string; account: number; task: string }, line: string, what: { repo: string; repo_id: number; branch: string; base: string; title: string; text: string; head: string; brain: string; session?: string }, recheck: Recheck = async () => "later"): Promise<PullAnswer> {
+    if (!isCommitId(what.head)) return { state: "unknown" };
     return this.#onLine(line, { state: "unknown" }, async () => {
       const acting = await this.#acting(of);
       if (typeof acting === "string") return { state: acting };
@@ -883,7 +885,9 @@ export class GithubGrant extends DurableObject<Env> {
       if ((await this.#reconcile(line, acting)) !== "clear") return { state: "unknown" };
       const settled = await this.#triesOf(line);
       const mark = await pullMark(this.ctx.id.toString(), line);
-      const heads = [...new Set([...settled.flatMap(([, each]) => each.heads ?? []), what.head])].slice(-MAX_HEADS);
+      const previous = settled.flatMap(([, each]) => each.heads ?? []);
+      if (!previous.every(id => isCommitId(id, what.head.length))) return { state: "changed" };
+      const heads = [...new Set([...previous, what.head])].slice(-MAX_HEADS);
       // Opened by this line already: that one, as it is now.
       const opened = settled.find(([, each]) => (each.log === "confirmed" || each.log === "differs") && each.pull);
       if (opened) {
@@ -2298,8 +2302,11 @@ export class GithubGrant extends DurableObject<Env> {
    * commit is still ours (see github-pulls.ts). Only under what the work was lent.
    */
   async pullPushed(of: { generation: number; mark: string; account: number }, line: string, sha: string): Promise<boolean> {
-    for (const [key, op] of await this.#triesOf(line)) {
-      if (op.log === "refused" || !sameGiving(op, of) || op.heads?.includes(sha)) continue;
+    if (!isCommitId(sha)) return false;
+    const tries = (await this.#triesOf(line)).filter(([, op]) => op.log !== "refused" && sameGiving(op, of));
+    if (tries.some(([, op]) => op.heads?.some(id => !isCommitId(id, sha.length)))) return false;
+    for (const [key, op] of tries) {
+      if (op.heads?.includes(sha)) continue;
       await this.ctx.storage.put(key, { ...op, heads: [...(op.heads ?? []), sha].slice(-MAX_HEADS) } satisfies Op);
     }
     return true;

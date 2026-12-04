@@ -2,6 +2,8 @@
 
 [中文](ci-followup.zh-CN.md)
 
+CI follow-up pins the full PR commit throughout diagnosis, approval and push. It accepts 40-digit SHA-1 and 64-digit SHA-256 object IDs and checks that both ends of a ref update use the same format.
+
 Set `GITHUB_CI_FOLLOWUP` at deployment to enable signed CI readback for selected repositories. It defaults to an empty list. Use the registered tenant, canonical repository name, numeric repository ID and a fresh epoch for each activation.
 
 ```json
