@@ -1088,7 +1088,7 @@ export async function deliverFeishu(env: Env, scope: Scope, target: Target, mess
  * text (another way to the same end, for whoever the buttons are not for). Never two buttons that
  * do the same.
  */
-function plainCard(invitation: Invitation): unknown {
+export function plainCard(invitation: Invitation): unknown {
   const plain = (content: string) => ({ tag: "plain_text", content: content.slice(0, 1_000) });
   // What is put before the person to decide on is shown whole or not at all: never cut.
   const whole = (content: string) => ({ tag: "plain_text", content });

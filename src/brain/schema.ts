@@ -555,6 +555,19 @@ export const MIGRATIONS: string[] = [
   // Private watches own a copy of the request basis for as long as this subscription is live.
   `CREATE TABLE IF NOT EXISTS setter_watches (version TEXT PRIMARY KEY, setter TEXT NOT NULL, repo_id INTEGER NOT NULL, spec TEXT NOT NULL, basis TEXT NOT NULL, created_at INTEGER NOT NULL, active_at INTEGER, ended INTEGER NOT NULL DEFAULT 0, check_at INTEGER NOT NULL);
    CREATE UNIQUE INDEX IF NOT EXISTS setter_watches_live ON setter_watches(setter,repo_id) WHERE ended = 0;`,
+  // CI delivery ledger, open PR index and durable readback queue. Each activation owns its work.
+  `CREATE TABLE IF NOT EXISTS ci_sites (repo_id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1, scan_at INTEGER NOT NULL, scan_since INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS ci_signals (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, head TEXT NOT NULL, signal TEXT NOT NULL, received_at INTEGER NOT NULL);
+   CREATE INDEX IF NOT EXISTS ci_signal_head ON ci_signals(repo_id,epoch,head,received_at);
+   CREATE TABLE IF NOT EXISTS ci_pulls (repo_id INTEGER NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(repo_id,number));
+   CREATE INDEX IF NOT EXISTS ci_pull_head ON ci_pulls(repo_id,head);
+   CREATE TABLE IF NOT EXISTS ci_reads (repo_id INTEGER NOT NULL, head TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, due INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repo_id,head));
+   CREATE TABLE IF NOT EXISTS ci_rounds (repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, state TEXT NOT NULL, original TEXT NOT NULL, shape TEXT NOT NULL, quiet_since INTEGER NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(repo_id,epoch,number,head));
+   CREATE INDEX IF NOT EXISTS ci_round_head ON ci_rounds(repo_id,epoch,head);`,
+  `CREATE TABLE IF NOT EXISTS ci_cards (id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, epoch TEXT NOT NULL, number INTEGER NOT NULL, head TEXT NOT NULL, place TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, due INTEGER, receipt TEXT, first_try INTEGER);
+   CREATE INDEX IF NOT EXISTS ci_cards_due ON ci_cards(due);
+   CREATE TABLE IF NOT EXISTS ci_pr_notices(repo_id INTEGER NOT NULL,epoch TEXT NOT NULL,number INTEGER NOT NULL,head TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created INTEGER NOT NULL,due INTEGER, PRIMARY KEY(repo_id,epoch,number,head,version));
+   CREATE INDEX IF NOT EXISTS ci_pr_notices_due ON ci_pr_notices(due);`,
 ];
 
 /** What a timer's kept place says of when it was set (timer_where.before): before places were kept (its place is made out as it first fires), or that none could be made out then, and it is to be set anew. */

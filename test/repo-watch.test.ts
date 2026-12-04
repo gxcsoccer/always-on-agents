@@ -8,6 +8,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { githubCiFollow } from "../src/connectors/github-ci-chat";
 import { normalize } from "../src/connectors/feishu";
 import { grantName } from "../src/connectors/github-grant";
 import { call, installFakeModel, model, modelCalls, say } from "./helpers";
@@ -288,6 +289,111 @@ afterEach(() => {
   delete (env as any).GITHUB_APP_ID;
   delete (env as any).GITHUB_APP_PRIVATE_KEY;
   vi.unstubAllGlobals();
+});
+
+describe("CI round cards", () => {
+  it("binds a public draft handover to the requester and original DM, and withholds a private repository without browser proof",async()=>{
+    const person="ou_handover",number=12;
+    const cmd=(who:string,repo:string,action:string)=>githubCiFollow.run(context(who,action+" CI "+repo+" #12",{person:who,scope:{tenant:TENANT,kind:"user",id:who}}),{action,repository:repo,number});
+    (env as any).GITHUB_CI_FOLLOWUP=JSON.stringify([["acme/site",501],["acme/core",502]].map(([repo,id])=>({tenant:TENANT,repo,id,epoch:"demo",mode:"off"})));
+    const otherwise=globalThis.fetch;
+    vi.stubGlobal("fetch",async(input:RequestInfo|URL,init?:RequestInit)=>{
+      const u=new URL(input instanceof Request ? input.url:String(input));
+      if(u.hostname==="api.github.com" && u.pathname==="/repos/acme/site/pulls/12")return Response.json({number,state:"open",draft:true,
+        head:{sha:"a".repeat(40),ref:"topic",repo:{id:501}},base:{repo:{id:501}},user:{type:"User"}});
+      return otherwise(input,init);
+    });
+    try {
+      expect(await cmd(person,"acme/site","follow")).toMatchObject({ok:true});
+      expect(await registry().ciDestinations(TENANT,501,number)).toMatchObject([{number,dest:{scope:TENANT+":user:"+person,person}}]);
+      expect(await cmd("ou_other","acme/site","unfollow")).toMatchObject({ok:true});
+      expect(await registry().ciDestinations(TENANT,501,number)).toHaveLength(1);
+      expect(await cmd(person,"acme/core","follow")).toHaveProperty("error");
+      expect(await registry().ciDestinations(TENANT,502,number)).toEqual([]);
+      expect(await cmd(person,"acme/site","unfollow")).toMatchObject({ok:true});
+      expect(await registry().ciDestinations(TENANT,501,number)).toEqual([]);
+    } finally {delete (env as any).GITHUB_CI_FOLLOWUP;}
+  });
+  it("subscribes only to notices, updates one card after recovery, and withholds the next update after the audience changes", async () => {
+    const repo = "acme/site",
+      id = 501,
+      chat = newChat(),
+      head = "a".repeat(40),
+      brain = repoBrain(repo);
+    const config = JSON.stringify([{ tenant: TENANT, repo, id, epoch: "card", mode: "off" }]);
+    (env as any).GITHUB_CI_FOLLOWUP = config;
+    await registry().setWatchHours(TENANT, { zone: "UTC", from: 0, to: 24, days: [1, 2, 3, 4, 5, 6, 7] });
+    let state = "failure",
+      currentId = 75;
+    const pulling = {
+      number: 12,
+      state: "open",
+      head: { sha: head, ref: "fix", repo: { id } },
+      base: { repo: { id } },
+      draft: false,
+      user: { type: "User" },
+    };
+    const use = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const p = url.pathname;
+      if (url.hostname === "api.github.com") {
+        if (p === "/repos/" + repo + "/pulls") return Response.json([pulling]);
+        if (p === "/repos/" + repo + "/pulls/12") return Response.json(pulling);
+        if (p.endsWith("/statuses")) return Response.json([{ id: currentId, context: "vendor", state }]);
+        if (p.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
+        if (p.endsWith("/actions/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
+        if (p === "/repos/" + repo) {
+          const r = await use(input, init);
+          const body = (await r.json()) as object;
+          return Response.json({ ...body, default_branch: "main" }, { status: r.status });
+        }
+      }
+      return use(input, init);
+    });
+    const sql = (query: string) => runInDurableObject(brain, (_i: unknown, s: DurableObjectState) => s.storage.sql.exec(query).toArray());
+    try {
+      expect(
+        await githubCiFollow.run(context(chat, "关注 " + repo + " 的 CI 通知"), { action: "subscribe", repository: repo, number: null }),
+      ).toMatchObject({ ok: true });
+      const send = (id: number) => {
+        currentId = id;
+        return signed("status", {
+          repository: { id: 501, full_name: repo },
+          installation: { id: Number(INSTALLATION) },
+          sha: head,
+          context: "vendor",
+          state,
+          id,
+        });
+      };
+      await send(75);
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect(textsTo(chat)).toHaveLength(1);
+      expect(textsTo(chat)[0]).toContain("检查失败");
+      expect(await sql("SELECT 1 FROM inbox WHERE kind='github.ci_failed'")).toHaveLength(0);
+      state = "success";
+      await send(76);
+      await runDurableObjectAlarm(brain);
+      await sql("UPDATE ci_rounds SET quiet_since=0");
+      await sql("UPDATE ci_reads SET due=0");
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect(textsTo(chat)).toHaveLength(1);
+      expect([...world.patched.values()].join("")).toContain("已核实");
+      world.external.add(chat);
+      const last = [...world.patched.values()];
+      state = "failure";
+      await send(77);
+      await runDurableObjectAlarm(brain);
+      await runDurableObjectAlarm(brain);
+      expect((await sql("SELECT state FROM ci_rounds"))[0]).toMatchObject({ state: "failed" });
+      expect([...world.patched.values()]).toEqual(last);
+    } finally {
+      delete (env as any).GITHUB_CI_FOLLOWUP;
+    }
+  });
 });
 
 describe("private watches authorised by their setter", () => {

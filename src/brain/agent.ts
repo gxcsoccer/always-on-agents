@@ -40,6 +40,8 @@ import { Tasks } from "./tasks";
 import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
+import { CiFollowup } from "./ci-followup";
+import type { CiSignal } from "../connectors/github-ci-events";
 import { Watch } from "./watch";
 import type { Dest, Mentioned, Opened, SetterEvent, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
@@ -91,12 +93,14 @@ export class BrainAgent extends DurableObject<Env> {
   readonly #side: SideChat;
   /** Repositories this chat watches: what was opened there, said here (RFC #201). */
   readonly #watch: Watch;
+  readonly #ci: CiFollowup;
   /** The parts that can ask to be woken. */
   readonly #parts: Wakes[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
+    this.#ci = new CiFollowup(this.#store, env);
     this.#side = new SideChat(this.#store);
     this.#watch = new Watch(this.#store, {
       settle: () => this.#holdersOwed(),
@@ -292,7 +296,7 @@ export class BrainAgent extends DurableObject<Env> {
         return prepared.kind === "waiting" ? { waits: (prepared.waiting as { subject: string }).subject } : { goes: true };
       },
     });
-    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch];
+    this.#parts = [this.#timers, this.#requests, this.#outbox, this.#tasks, this.#marks, this.#side, this.#watch, this.#ci];
     migrate(ctx.storage);
     // If an invocation died between committing work and scheduling the wake-up for it, nothing else
     // would ever schedule it. Any activation of this object repairs that.
@@ -332,6 +336,21 @@ export class BrainAgent extends DurableObject<Env> {
     } catch {
       // Not told this time.
     }
+  }
+
+  async ciEnabled(id:number) {
+    if(this.#ci.start(id,Date.now()))await this.#wakeBy(Date.now());
+  }
+
+  async ciEvent(signal: CiSignal) {
+    const result = this.#ci.receive(signal,Date.now());
+    if (result.accepted && !result.duplicate) await this.#wakeBy(Date.now());
+    return result;
+  }
+
+  async ciPullChanged(repoId: number, number: number, head: string | null, ready: boolean) {
+    this.#ci.pull(repoId,number,head,ready,Date.now());
+    await this.#wakeBy(Date.now());
   }
 
   async ingest(event: InboundEvent): Promise<{ accepted: true; duplicate: boolean }> {
@@ -597,6 +616,7 @@ export class BrainAgent extends DurableObject<Env> {
       this.#side.purge(Date.now());
       this.#watch.due(Date.now());
       await this.#watch.updatesDue(Date.now());
+      await this.#ci.settle(Date.now());
       await this.#holdersOwed();
       await this.#outbox.flush();
       await this.#tasks.settle();
@@ -1344,6 +1364,7 @@ export class BrainAgent extends DurableObject<Env> {
     };
     return {
       scope: this.#store.meta("scope"),
+      ...(scope.kind === "repo" ? { ci_rounds: this.#store.rows("SELECT repo_id,number,head,state,version FROM ci_rounds ORDER BY updated DESC LIMIT 50") } : {}),
       alarm_at: await this.ctx.storage.getAlarm(),
       active_run: this.#runner.activeRun() ?? null,
       inbox: { pending: count("inbox", "status = 'pending'"), claimed: count("inbox", "status = 'claimed'"), done: count("inbox", "status = 'done'"), dead: count("inbox", "status = 'dead'"), dropped: count("inbox", "status = 'dropped'") },

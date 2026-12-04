@@ -23,6 +23,7 @@ on:
       - 'src/brain/setter-watch.ts'
       - 'src/brain/watch.ts'
       - 'src/brain/store.ts'
+      - 'src/brain/ci-*.ts'
       - 'src/brain/schema.ts'
       - 'test/entry.ts'
       - 'test/wrangler.jsonc'
@@ -79,6 +80,7 @@ jobs:
             curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 3 "$url" >/dev/null
           done
           node e2e/rystic-github.mjs
+          node e2e/rystic-ci-events.mjs
 
       - name: Verify four discussion reply locations with the simulator
         env:

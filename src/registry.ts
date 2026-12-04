@@ -332,6 +332,9 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS repo_id_fills (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, repo_id INTEGER NOT NULL, evidence TEXT NOT NULL, at INTEGER NOT NULL)");
     // A chat watching a repository for what is opened there (RFC #201): one row for each kind, each with when it
     // began. One that ended by itself stays, with why; one taken away is gone.
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS ci_destinations (
+      tenant TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, place TEXT NOT NULL,
+      requester TEXT NOT NULL, dest TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(tenant,repo_id,number,place,requester))`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS chat_repo_watches (
       tenant TEXT NOT NULL, chat TEXT NOT NULL, connector TEXT NOT NULL, app_id TEXT NOT NULL, tenant_key TEXT,
       repo_id INTEGER NOT NULL, repo TEXT NOT NULL, kind TEXT NOT NULL, enabled_at INTEGER NOT NULL, by_ TEXT NOT NULL,
@@ -1720,6 +1723,20 @@ export class Registry extends DurableObject<Env> {
     return gone;
   }
 
+  /** A repository-wide subscription is notify-only. A handover names its original PR, person and destination. */
+  async setCiDestination(tenant: string, id: number, number: number, d: CiDestination, remove: boolean) {
+    const place = JSON.stringify([d.scope,d.app,d.thread ?? ""]);
+    const person = number ? d.person : "";
+    const sql = this.ctx.storage.sql;
+    if (remove) sql.exec("DELETE FROM ci_destinations WHERE tenant=? AND repo_id=? AND number=? AND place=? AND requester=?",tenant,id,number,place,person);
+    else sql.exec("INSERT OR IGNORE INTO ci_destinations VALUES(?,?,?,?,?,?,?)",tenant,id,number,place,person,JSON.stringify(d),Date.now());
+  }
+
+  async ciDestinations(tenant: string, id: number, number: number) {
+    return this.ctx.storage.sql.exec<{number:number;dest:string;since:number}>("SELECT number,dest,since FROM ci_destinations WHERE tenant=? AND repo_id=? AND number IN (0,?)",tenant,id,number).toArray()
+      .map(r => ({ number:r.number, since:r.since, dest:JSON.parse(r.dest) as CiDestination }));
+  }
+
   /** Everything a chat watches, ended or not, each kind by itself. */
   async repoWatches(tenant: string, chat: string): Promise<RepoWatch[]> {
     return this.ctx.storage.sql
@@ -2284,6 +2301,7 @@ const WATCH_KEPT_MS = 48 * 60 * 60_000;
 /** What is opened: issues and pull requests. */
 export type BaseKind = "issue" | "pr";
 /** The kinds of update a chat may be told of (RFC #231): comments, state changes, review requests and reviews. */
+export type CiDestination = { scope:string; app:string; org:string; person:string; thread?:string; parent?:string };
 export type WatchAspect = "comment" | "state" | "review";
 export const WATCH_ASPECTS: WatchAspect[] = ["comment", "state", "review"];
 /**
