@@ -69,6 +69,10 @@ Runs happen only inside `alarm()`. An alarm never re-enters, so a scope has at m
 
 **Why not Cloudflare Workflows.** A Brain run is short; the slow work is dispatched. A Workflow would add a second copy of durable state that has to agree with the one in the Durable Object, and the guarantee of one run at a time would break exactly where the two meet.
 
+## Read-only revision reviews
+
+For a Feishu request to review a GitHub PR, the GitHub connector fixes the repository, PR, base and head. The Brain can offer the job to a registered adapter that pins both revisions, confines the material it reads and can retrieve the result from its own trusted host records. The worker gets the frozen resource and its read path. Before publication the Brain looks up the adapter recorded for that task and matches the task ID, both revisions and exact report. A missing record or unknown material clearance prevents publication. The GitHub connector checks the destination and performs the write. The sandbox implements this contract using its existing checkout and egress checks. [Worker contract](../src/workers/types.ts)
+
 ## The sandbox worker
 
 Each task gets one `TaskSandbox` Durable Object and one container. The container runs a coding agent ([pi](https://pi.dev)) in headless mode.

@@ -73,7 +73,7 @@ export type Prepared =
 /** One piece of work, as the Brain hands it over. `id` is the Brain's, kept before the worker is asked: the same id is the same piece of work. */
 export interface Work {
   ci?: import("../connectors/github-ci-approval").CiTask;
-  review?: import("../connectors/github-review-access").ReviewBinding;
+  review?: import("../connectors/github-review-access").ReviewInput;
   id: string;
   /** Everything the worker needs: it knows nothing of the conversation. */
   brief: string;
@@ -148,7 +148,32 @@ export interface Handed {
   lend?: unknown;
 }
 
+/** Host-observed result for a read-only review. Each adapter obtains this from its own trusted
+ * records, independently of the guest report. Only an explicitly unrestricted result may leave. */
+export interface ReviewEvidence {
+  task: string;
+  base: string;
+  head: string;
+  text: string;
+  restricted: boolean;
+}
+
+/** A host-started worker that can pin both revisions, confine material and verify its result. */
+export function pinnedReview(worker: Worker | undefined) {
+  const review = worker?.revisionReview;
+  if (worker?.start && worker.prepareStart && !worker.tool && review?.pinsRevisions === true && review.confinesMaterial === true && typeof review.readEvidence === "function") return review;
+}
+
 export interface Worker {
+  /** Declaring this capability commits start to the connector's pinned, read-only input and to
+   * controlling material egress. Read from host records for this work ID. Return null if the
+   * revisions or the result cannot be verified, and mark every uncleared material source restricted.
+   * A guest's own claim about what it inspected never supplies evidence. */
+  revisionReview?: {
+    pinsRevisions: boolean;
+    confinesMaterial: boolean;
+    readEvidence(env: Env, task: string): Promise<ReviewEvidence | null>;
+  };
   /** Short and lowercase; what a piece of work is recorded under. */
   name: string;
   /** For the model: what this worker is good at, and what it cannot do. */
@@ -174,7 +199,7 @@ export interface Worker {
    * they wrote, each with a reference to the message): for the worker to check, never to store whole.
    * `call`: which hand-over this is, the same however often it is made again (also after a wait).
    */
-  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; actor?: Actor; call: string; look?: true }): Promise<Prepared>;
+  prepareStart?(env: Env, about: { scope: Scope; sessionKey: string; by: string | null; options: Record<string, unknown>; continueFrom: string | null; earlier?: Handed; review?: Work["review"]; actor?: Actor; call: string; look?: true }): Promise<Prepared>;
   /**
    * Whether what a piece of work was allowed under still stands: by the record kept with it where
    * the worker bound it (see `prepareStart`), and otherwise by whatever the worker itself keeps of

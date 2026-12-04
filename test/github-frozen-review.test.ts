@@ -2,10 +2,12 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as adapters from "../src/workers";
+import type { ReviewEvidence, Work, Worker } from "../src/workers/types";
 import { reviewMessageRefusal } from "../src/brain/pr-review";
 import { BrainStore } from "../src/brain/store";
 import { toolTableProblems } from "./strict-tool-schemas";
-import { pullMentions } from "../src/connectors/github-review-targets";
+import { githubReviewOptions, pullMentions } from "../src/connectors/github-review-targets";
 import { currentRevisionFeishu, quotedBy, receiveFeishu } from "../src/connectors/feishu";
 import { githubApi } from "../src/connectors/github-read";
 import { call, model, modelCalls, say } from "./helpers";
@@ -53,7 +55,7 @@ describe("a Feishu request to review a frozen PR", () => {
     }
   });
 
-  async function scenario(repo = PRIVATE, options: { objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number | Record<number, number>; reviewPostStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
+  async function scenario(repo = PRIVATE, options: { worker?: string; objectIdWidth?: 40 | 64; linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; states?: Record<number, "open" | "merged" | "closed">; readStatus?: number | Record<number, number>; reviewPostStatus?: number; authored?: string | string[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -145,7 +147,7 @@ describe("a Feishu request to review a frozen PR", () => {
       await someone().at(chat).saysViaFeishu("帮我看看这个问题");
     }
     const parent = await options.beforeRequest?.(group, ann, chat);
-    const handOver = (publish = true, selected = number) => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? selected : null, attach: publish ? options.attach ?? null : null, then: null });
+    const handOver = (publish = true, selected = number) => call("hand_over", { worker: options.worker ?? "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: publish ? selected : null, attach: publish ? options.attach ?? null : null, then: null });
     model.replies(...(pinCall ? [[pinCall]] : []), ...(options.resolveNearest === undefined ? [] : [[call("resolve_review_targets", { nearest: options.resolveNearest })]]), ...(options.selections ?? [number]).map(n => [handOver(true, n)]), ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), ...[options.authored ?? []].flat().map(text => [call("send_message", { text, notify: null })]), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"), parent || undefined);
     const started = await rowsOf(group.stub, "SELECT id, op_id FROM tasks ORDER BY created_at DESC");
@@ -162,6 +164,64 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, handOver, comments: () => allComments.get(number) ?? [] };
   }
+
+  it.each(["verified", "guest only", "restricted", "unpinned", "unconfined", "capability withdrawn", "needs input"] as const)("uses a second review adapter's host record: %s", async mode => {
+    const starts: Work[] = [];
+    const records = new Map<string, ReviewEvidence>();
+    const cancelled: string[] = [];
+    const alternate: Worker = {
+      name: "pinned-reader", description: "A read-only revision reviewer", acts_as: "agent",
+      options: githubReviewOptions,
+      cancel: async (_env, id) => { cancelled.push(id); return "stopped"; },
+      prepareStart: async () => ({ kind: "ordinary" }),
+      start: async (_env, work) => { starts.push(work); return { state: "started" }; },
+      revisionReview: {
+        pinsRevisions: mode !== "unpinned", confinesMaterial: mode !== "unconfined",
+        readEvidence: async (_env, id) => records.get(id) ?? null,
+      },
+    };
+    const offered = adapters.workers();
+    const named = adapters.workerNamed;
+    const known = adapters.workerKnown;
+    const spies = [
+      vi.spyOn(adapters, "workers").mockImplementation(() => mode === "guest only" ? [...offered, alternate] : [alternate]),
+      vi.spyOn(adapters, "workerNamed").mockImplementation(name => name === alternate.name ? alternate : named(name)),
+      vi.spyOn(adapters, "workerKnown").mockImplementation(name => name === alternate.name ? alternate : known(name)),
+    ];
+    try {
+      const s = await scenario(PRIVATE, { worker: alternate.name });
+      const tools = modelCalls.find(req => req.tools)?.tools ?? [];
+      const capable = mode !== "unpinned" && mode !== "unconfined";
+      expect(tools.some((t: { name: string }) => t.name === "resolve_review_targets")).toBe(capable);
+      const hand = tools.find((t: { name: string }) => t.name === "hand_over");
+      expect(Boolean(hand?.parameters?.properties?.review_pr)).toBe(capable);
+      if (!capable) {
+        expect(s.task).toBeUndefined();
+        expect(starts).toHaveLength(0);
+        expect(s.writes).toHaveLength(0);
+        return;
+      }
+      expect(starts, JSON.stringify(modelCalls.slice(-2).flatMap((v: any) => toolOutputs(v)))).toHaveLength(1);
+      const work = starts[0]!;
+      expect(work.id).toBe(s.task);
+      expect(work.review?.target).toMatchObject({ repo: PRIVATE, base: { sha: "1".repeat(40) }, head: { sha: head } });
+      expect(work.review).not.toHaveProperty("basis");
+      if (mode === "needs input") {
+        await s.group.stub.taskEvent(work.id, 1, "needs_input", { text: "need more" });
+        expect(cancelled).toEqual([work.id]);
+        expect(s.writes).toHaveLength(0);
+        return;
+      }
+      if (mode === "capability withdrawn") alternate.revisionReview!.confinesMaterial = false;
+      const text = JSON.stringify({ commit: head, complete: true, summary: "Read this change", comments: [] });
+      if (mode !== "guest only") records.set(work.id, { task: work.id, base: work.review!.target.base.sha, head, text, restricted: mode === "restricted" });
+      // Even a matching sandbox record cannot certify a task assigned to another adapter.
+      await s.finish(true, work.id, { base: "1".repeat(40), head, text });
+      expect(s.writes.filter(w => w.method === "POST")).toHaveLength(mode === "verified" ? 1 : 0);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
 
   describe.each(["DM", "group"] as const)("live Responses tool table in a Feishu %s", place => {
     it.each([

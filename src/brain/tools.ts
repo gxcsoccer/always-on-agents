@@ -110,7 +110,7 @@ export const RESOLVE_REVIEW_TARGETS: ToolDefinition = tool(
 );
 
 export const REVIEW_ACK_GUIDANCE = "After handing over all selected PRs, send one brief acknowledgement in your own words with send_message, then finish. The system sends the combined result separately.";
-export const FEISHU_REVIEW_GUIDANCE = "In Feishu a request to review a PR (review 下, 仔细 review, 在 PR 里 comment) means hand it to the sandbox and post the review. For a context-dependent target or short follow-up to a review request, call resolve_review_targets first, even if an older PR is the only one visible in your transcript. The tool can check newer messages from this conversation. Use hand_over with worker sandbox, repository and review_pr once per selected PR. A github_api skim cannot complete the review. If the choice among nearby PRs is unclear ask which, and keep explicit private feedback in chat. An open, merged or closed PR is eligible. For a bare number or a repository supplied after a clarification, use only the targets resolve_review_targets verifies. If it asks for the repository, ask the requester once. If every handover is refused, explain it once. Keep individual failures out of the acknowledgement. " + REVIEW_ACK_GUIDANCE;
+export const FEISHU_REVIEW_GUIDANCE = "In Feishu a request to review a PR (review 下, 仔细 review, 在 PR 里 comment) means hand it to a worker offering review_pr and post the review. For a context-dependent target or short follow-up to a review request, call resolve_review_targets first, even if an older PR is the only one visible in your transcript. The tool can check newer messages from this conversation. Use hand_over with one of the workers listed for review_pr, repository and review_pr once per selected PR. A github_api skim cannot complete the review. If the choice among nearby PRs is unclear ask which, and keep explicit private feedback in chat. An open, merged or closed PR is eligible. For a bare number or a repository supplied after a clarification, use only the targets resolve_review_targets verifies. If it asks for the repository, ask the requester once. If every handover is refused, explain it once. Keep individual failures out of the acknowledgement. " + REVIEW_ACK_GUIDANCE;
 
 export const LIST_REPO_WATCHES: ToolDefinition = tool(
   "list_repo_watches",
@@ -228,12 +228,16 @@ export function workTools(workers: { name: string; description: string; acts_as:
   ];
   if (workers.length === 0) return standing;
   const options: Record<string, unknown> = {};
+  const schemas = new Map<string, unknown>();
   for (const each of workers) {
     for (const [key, schema] of Object.entries(each.options ?? {})) {
-      // One name, one meaning: two workers cannot both have an option of the same name.
+      // Adapters can explicitly share one schema object. Independent meanings still collide.
+      if (schemas.has(key) && schemas.get(key) === schema) continue;
       if (key in options || ["worker", "title", "brief", "continue_from", "replaces", "then", "attach"].includes(key)) throw new Error(`the option "${key}" of the worker "${each.name}" is already taken`);
+      schemas.set(key, schema);
+      const names = workers.filter(w => w.options?.[key] === schema).map(w => '"' + w.name + '"');
       const described = schema as { description?: string };
-      options[key] = { ...described, description: `Only for the worker "${each.name}"; null for any other. ${described.description ?? ""}`.trim() };
+      options[key] = { ...described, description: `Only for the worker${names.length > 1 ? "s" : ""} ${names.join(" or ")}; null for any other. ${described.description ?? ""}`.trim() };
     }
   }
   const listed = workers.map((each) => `- ${each.name}${each.acts_as === "person" ? " (does things as the person you are talking to, with their own account)" : ""}: ${each.description}`).join("\n");

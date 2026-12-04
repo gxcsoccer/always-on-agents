@@ -14,7 +14,7 @@ import { reposOf } from "../connectors/github-lend";
 import { notSteered, postCheckedReview, recordReviewItem, reviewBatchKey, reviewItems, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import { guidanceEnabled } from "../connectors/github-capabilities";
-import { freezeReview, ReviewRefusal, type ReviewBinding } from "../connectors/github-review-access";
+import { freezeReview, reviewInput, ReviewRefusal, type ReviewBinding, type ReviewInput } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
@@ -26,7 +26,7 @@ import type { Principal, Target, WorkerEventKind } from "../events";
 import type { registry } from "../registry";
 import { type QuestionFate, clipResult } from "../workers/result";
 import type { Started, Worker } from "../workers";
-import type { Actor, Handed, Prepared } from "../workers/types";
+import { pinnedReview, type Actor, type Handed, type Prepared } from "../workers/types";
 import { ATTACHED_GONE, Attached, LEFT_GONE } from "./attached";
 import { History } from "./history";
 import type { Outbox } from "./outbox";
@@ -416,7 +416,7 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { ci?: CiTask; review?: ReviewBinding; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
+  #lendOf(taskId: string): { ci?: CiTask; review?: ReviewInput; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -431,7 +431,7 @@ export class Tasks implements Wakes {
     const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
     const review = this.#s.meta(`pr_review:${taskId}`);
     const ci=this.#s.meta("ci_task:"+taskId);
-    return { ...(ci?{ci:JSON.parse(ci) as CiTask}:{}), ...(review ? { review: JSON.parse(review) as ReviewBinding } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+    return { ...(ci?{ci:JSON.parse(ci) as CiTask}:{}), ...(review ? { review: reviewInput(JSON.parse(review) as ReviewBinding) } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
   /**
@@ -474,7 +474,9 @@ export class Tasks implements Wakes {
   }
 
   /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
-  async #liveForStart(taskId: string): Promise<PlatformStanding> {
+  async #liveForStart(taskId: string, worker?: Worker): Promise<PlatformStanding> {
+    // An already-written start may be retried after its adapter lost a capability.
+    if (worker && !pinnedReview(worker) && taskReview(this.#s, taskId)) return "unverifiable";
     if (taskRequests(this.#s, taskId) === undefined) return "yes";
     return this.requestsHoldNow(taskId).catch(() => "later" as const);
   }
@@ -543,7 +545,8 @@ export class Tasks implements Wakes {
     // Messages to be attached are looked at before anyone is asked anything, so that what cannot be
     // attached is said at once: only a worker that gives its agent such words apart from the brief
     // takes any, and every one named has to be attachable here now. (Looked at again as the task is written.)
-    if (!task && offered?.name === "sandbox") {
+    if (!task && options.review_pr != null && !pinnedReview(offered)) throw new ReviewRefusal("这个执行器无法提供可核验的只读审阅。");
+    if (!task && pinnedReview(offered)) {
       if (options.review_pr == null) {
         const repos = reposOf(options);
         const refused = reviewItems(this.#s, run.id).find(item => item.reason && (!item.repo || !repos.length || repos.includes(item.repo)));
@@ -634,7 +637,7 @@ export class Tasks implements Wakes {
         }
       }
       if (mine.review_pr != null) {
-        if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的沙箱任务，只能指定一个仓库和一个 PR。");
+        if (!Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的只读任务，只能指定一个仓库和一个 PR。");
         const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
         review = { ...await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr)), requestRun: run.id };
         if (pinBasis(this.#s, callId, repo, review.target.repoId) !== "ok")
@@ -646,9 +649,7 @@ export class Tasks implements Wakes {
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = review?.visibility.kind === "public" && review.visibility.installationRead
-          ? { kind: "ordinary", pins: { [review.target.repo]: review.target.repoId } }
-          : await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
+        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, ...(review ? { review: reviewInput(review) } : {}), continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -979,7 +980,7 @@ export class Tasks implements Wakes {
     let basisNow: Exclude<PlatformStanding, "yes"> | undefined;
     const start = async (): Promise<Started | undefined> => {
       // (Lent a person's own authorisation: the requests it rests on, as frozen, before each asking (RFC #257 §24.4).)
-      const live = await this.#liveForStart(String(task.id));
+      const live = await this.#liveForStart(String(task.id), worker);
       if (live !== "yes") return (basisNow = live), undefined;
       const given = this.#material(String(task.id));
       if (!given) return (withheld = true), Promise.resolve(undefined);
@@ -1284,7 +1285,7 @@ export class Tasks implements Wakes {
       // may have been taken then, and is found out about as any start that was not answered.
       // (Asked again for one let through before: the requests it rests on, first, before anything is read or noted as given.
       // Not known just now: looked at again later, as it is. Taken back: as for what is attached no longer standing.)
-      const live = await this.#liveForStart(row.task_id);
+      const live = await this.#liveForStart(row.task_id, worker);
       if (live === "later") {
         later(QUEUED_AGAIN_MS);
         continue;
@@ -1883,13 +1884,14 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     let gone = false;
+    let worker: Worker | undefined;
     const review = taskReview(this.#s, taskId);
     let reviewOutcome: ReviewOutcome | undefined;
     if (review && kind === "progress") body = { text: "Review in progress." };
-    if (review && kind === "needs_input") {
+    const reviewQuestion = review && kind === "needs_input";
+    if (reviewQuestion) {
       kind = "failed";
       body = { error: "The review needs further input and cannot be published." };
-      this.#b.waitUntil(this.#b.env.TASKS.getByName(taskId).cancel().catch(() => undefined));
     }
     let letGo: (() => void) | undefined;
     const bound = this.#lendOf(taskId).lend;
@@ -1903,12 +1905,12 @@ export class Tasks implements Wakes {
       if (task && !TERMINAL_TASK.has(task.status) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? AND seq = ?", taskId, seq).length === 0) {
         // Its worker as it is known here, also one no longer offered. One that is not known at all
         // cannot say that what the work was bound to stands. (One that has no such word to say is not asked.)
-        let worker: Worker | undefined;
         try {
           worker = this.#b.workerOf(task.worker);
         } catch {
           worker = undefined;
         }
+        if (reviewQuestion && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).catch(() => undefined));
         // (Work that was bound to nothing is asked about too, of a worker that has such a word: what it was allowed
         // under may be the worker's own to know. A worker that is not known is no reason to drop such work.)
         // (And work handed over by what a timer was given to do in someone's name: only while that still stands.)
@@ -1947,8 +1949,8 @@ export class Tasks implements Wakes {
       const existing = this.#s.meta(`pr_review_receipt:${taskId}`);
       if (!existing) {
         reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
-          ? await postCheckedReview(this.#b.env, taskId, review, body.text)
-          : { state: "incomplete", reason: kind === "failed" ? "沙箱审阅任务执行失败" : kind === "lost" ? "沙箱审阅任务已失联" : gone ? "审阅请求或读取权限已失效" : "原请求后收到了新的指示" };
+          ? await postCheckedReview(this.#b.env, worker, taskId, review, body.text)
+          : { state: "incomplete", reason: kind === "failed" ? "审阅任务执行失败" : kind === "lost" ? "审阅任务已失联" : gone ? "审阅请求或读取权限已失效" : "原请求后收到了新的指示" };
         // Leave the numbered report in the worker outbox until the unclaimed review can be checked again.
         if (reviewOutcome.state === "retryable") throw new Error("Review was not claimed. Retry this report.");
       }

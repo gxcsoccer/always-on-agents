@@ -29,7 +29,7 @@ import { type ConnectorTool, type Waiting, isSettled, isWaiting } from "../conne
 import type { ReminderGrant, WriteTuple } from "../connectors/types";
 
 import type { Env } from "../env";
-import type { Worker } from "../workers";
+import { pinnedReview, type Worker } from "../workers/types";
 import { chainLevels, scopeName, type Target } from "../events";
 import { type History, readsHistory } from "./history";
 import type { Outbox } from "./outbox";
@@ -1370,7 +1370,7 @@ export class RunTools {
       resolveReviewTargets: async (nearest) => {
         const acting = this.#b.actingFor(run.id);
         const basis = this.#b.requests.basis(run.id);
-        if (!reviewEnabled(this.#b.env) || acting?.connector !== "feishu" || acting.delegated || basis.length !== 1 || !this.#b.workers().some(w => w.name === "sandbox"))
+        if (!reviewEnabled(this.#b.env) || acting?.connector !== "feishu" || acting.delegated || basis.length !== 1 || !this.#b.workers().some(pinnedReview))
           throw new Error('there is no tool "resolve_review_targets" in this run');
         const choice = await this.#reviewSelection(run.id, basis[0]!, acting.person, nearest);
         this.#recordRepoQuestion(run, basis[0]!, choice);
@@ -1533,11 +1533,13 @@ export class RunTools {
         if (kept) return host.connectorTool(callId, kept.tool, { brief, continue_from: continueFrom, replaces });
         const worker = workersIn(this.#b.actingFor(run.id), this.#b.toolsOn, this.#b.workers()).find((each) => each.name === name);
         if (!worker) throw new Error(`there is no worker "${name}" to hand this to here`);
-        // Messages of the conversation go only to a worker the Brain starts that takes them, and only from a
-        // conversation whose record can be read back: said here, before anything else is looked at or anyone is
-        // asked. (Which messages, and whether each may be had, is settled where the work is written: see Tasks.dispatch.)
-        if (attach.length > 0 && (worker.tool !== undefined || !worker.takes_material)) throw new Error(`messages cannot be attached to work handed to "${name}"; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief`);
-        if (options.review_pr == null && attach.length > 0 && !readsHistory(this.#s.scope(), String(session?.session_key ?? ""))) throw new Error("messages cannot be attached to work handed over from this conversation; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief");
+        const publishing = options.review_pr != null;
+        if (publishing && !pinnedReview(worker)) throw new Error("This worker cannot perform a verified read-only review.");
+        // For a PR review Tasks validates and discards redundant references to the requester's own words.
+        if (attach.length && !publishing) {
+          if (worker.tool || !worker.takes_material) throw new Error(`messages cannot be attached to work handed to "${name}"; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief`);
+          if (!readsHistory(this.#s.scope(), String(session?.session_key ?? ""))) throw new Error("messages cannot be attached to work handed over from this conversation; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief");
+        }
         // Each worker has its own options and no other's.
         const foreign = Object.entries(options).filter(([key, value]) => value != null && !(key in (worker.options ?? {})));
         if (foreign.length > 0) throw new Error(`the worker "${name}" has no option ${foreign.map(([key]) => key).join(", ")}; leave it null`);
@@ -1566,7 +1568,7 @@ export class RunTools {
         // look (stillWaited), at every start, at every use of what is lent, and before what it comes to is said. (Only for
         // work its worker looks at before it is written and that is on a repository: no other is lent anyone's own.)
         const requestRows = this.#b.requests.basis(run.id);
-        const reviewCall = name === "sandbox" && !carried && acting?.connector === "feishu" && !acting.delegated && requestRows.length === 1;
+        const reviewCall = pinnedReview(worker) && !carried && acting?.connector === "feishu" && !acting.delegated && requestRows.length === 1;
         const review = reviewCall && (own.review_pr != null || repositoryAnswer(requestRows[0]!.text ?? ""))
           ? await this.#selectedReview(run.id, requestRows[0]!, acting.person) : undefined;
         if (review?.answered && own.review_pr == null) {
@@ -1655,7 +1657,7 @@ export class RunTools {
               ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, undefined, undefined, attach)
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
-          if (own.review_pr != null && name === "sandbox" && acting?.connector === "feishu" && !carried && !acting.delegated) {
+          if (own.review_pr != null && pinnedReview(worker) && acting?.connector === "feishu" && !carried && !acting.delegated) {
             const repo = reposOf(own)[0] ?? "";
             const verified = review?.targets.find(t => t.repo === repo && t.number === Number(own.review_pr));
             const why = err instanceof ReviewRefusal ? err.message : "暂时无法启动这次审阅，这次没有发表。";

@@ -13,7 +13,7 @@ import type { CiTask } from "../connectors/github-ci-approval";
 import type { ConnectorTool, Quoted } from "../connectors";
 import type { Picture, PictureRef } from "../connectors/types";
 import type { Env } from "../env";
-import type { Worker } from "../workers";
+import { pinnedReview, type Worker } from "../workers/types";
 import { type ChainLevel, type Principal, type Target, chainLevels, privateSessionKey } from "../events";
 import { HISTORY_NOT_KEPT, History, readsHistory, threadBackground } from "./history";
 import { placeOfTimer } from "./timers";
@@ -1827,7 +1827,11 @@ export class Runner {
     const follows = acting && workers.some((each) => each.start !== undefined);
     const means = follows ? toolsIn(acting, this.#b.toolsOn).flatMap((each) => (each.follows ? Object.entries(each.conditions ?? {}).map(([condition, meaning]) => `- ${each.name}:${condition}: ${meaning}`) : [])).join("\n") : "";
     // (Messages can be attached where the conversation's record can be read back, for a worker the Brain starts that takes them.)
-    const handing = workTools(workers.map((each) => ({ name: each.name, description: each.description, acts_as: each.acts_as, options: each.options, continues: each.tool !== undefined || each.goes_on === true, tells: each.tell !== undefined, attaches: each.tool === undefined && each.takes_material === true })), carrying.size > 0 ? REPLACES : undefined, follows ? thenable(acting, this.#b.toolsOn) : [], means, readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)));
+    const handing = workTools(workers.map(each => {
+      const options = { ...each.options };
+      if (!pinnedReview(each)) delete options.review_pr;
+      return { name: each.name, description: each.description, acts_as: each.acts_as, options, continues: each.tool !== undefined || each.goes_on === true, tells: each.tell !== undefined, attaches: each.tool === undefined && each.takes_material === true };
+    }), carrying.size > 0 ? REPLACES : undefined, follows ? thenable(acting, this.#b.toolsOn) : [], means, readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)));
     // In a person's own conversation, what stands further back in it can be read: everything there is theirs.
     // (Where several people talk, what one person had read for them is in what was said there: see docs/design/history-on-demand.zh-CN.md.)
     // What was heard here, where listening is on: only for the one person whose own words started the run.
@@ -1836,7 +1840,7 @@ export class Runner {
     const scoping = this.#s.scope().kind === "chat" && this.#b.listening() && this.scopeAsker(runId) !== undefined ? [REPLY_SCOPE_SET] : [];
     // What a group watches, said by the system: in a group, for whoever asks there.
     const watching = this.#s.scope().kind === "chat" && acting ? [LIST_REPO_WATCHES] : [];
-    const review = reviewEnabled(this.#b.env) && acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && workers.some(w => w.name === "sandbox") ? [RESOLVE_REVIEW_TARGETS] : [];
+    const review = reviewEnabled(this.#b.env) && acting?.connector === "feishu" && !acting.delegated && this.#b.requests.basis(runId).length === 1 && workers.some(pinnedReview) ? [RESOLVE_REVIEW_TARGETS] : [];
     const own = [...TOOLS, ...review, ...(readsHistory(this.#s.scope(), this.#sessionKeyOf(runId)) ? [READ_HISTORY] : []), ...side, ...scoping, ...watching, ...handing];
     // (What a hand-over may name as to follow it: what the run may do in the person's name itself.)
     const all = acting ? [...own, ...toolsIn(acting, this.#b.toolsOn).filter((each) => each.hands_to === undefined).map((each) => describeTool(each.name, each.description, { ...each.parameters, replaces: REPLACES }))] : own;

@@ -16,6 +16,12 @@ type GrantIdentity = { generation: number; account: number; mark: string };
 type Visibility = { kind: "public"; installationRead: boolean; personal?: GrantIdentity } | { kind: "linked"; under: string } | { kind: "personal"; generation: number; account: number; mark: string };
 export type ReviewBinding = { requestRun?: string; brain: string; basis: string; who: string; app: string; org: string; visibility: Visibility; target: ReviewTarget; afterSetup?: "notify" | "post" };
 
+/** The worker needs the frozen resource and its read path. Publication authority stays here. */
+export type ReviewInput = { target: ReviewTarget; publicCheckout: boolean };
+export function reviewInput(binding: ReviewBinding): ReviewInput {
+  return { target: binding.target, publicCheckout: binding.visibility.kind === "public" && binding.visibility.installationRead };
+}
+
 export function reviewEnabled(env: Env) { return env.GITHUB_FEISHU_PR_REVIEWS === "1"; }
 
 /** These fixed reasons can be delivered to the requester in their original conversation. */
