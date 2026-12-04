@@ -14,8 +14,11 @@ import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
 import type { Env } from "../env";
 import { ciSignal, ciPull, CI_EVENTS, CI_PR_ACTIONS } from "./github-ci-events";
+import { CI_STATE,ciCallback,ciConfirm,ciVisitPage } from "./github-ci-visit";
+import { ciComment } from "./github-ci-approval";
 import { githubCiFollow } from "./github-ci-chat";
 import { ciRollout, ciSites } from "./github-ci-rollout";
+import { ciRepairRollout } from "./github-ci-config";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
@@ -68,6 +71,10 @@ export const githubConnector: Connector = {
     // Back from GitHub after the App was installed or given a repository: at the address set for that, or (where the
     // App asks for a person's authorisation as it is installed) at the callback, with no state of ours.
     if (request.method === "GET" && ((path[0] === "setup" && path.length === 1) || (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && !new URL(request.url).searchParams.has("state") && new URL(request.url).searchParams.has("installation_id")))) return linkResumed(request, env);
+    if(path[0]==="ci" && path[1]==="confirm" && path.length===2 && request.method==="POST") return ciConfirm(request,env);
+    if(path[0]==="ci" && path.length===2 && request.method==="GET") return ciVisitPage(env,path[1],false);
+    if(path[0]==="ci" && path[2]==="login" && path.length===3 && request.method==="POST") return ciVisitPage(env,path[1],true);
+    if(path[0]==="oauth" && path[1]==="callback" && path.length===2 && request.method==="GET" && CI_STATE.test(new URL(request.url).searchParams.get("state")??"")) return ciCallback(request,env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET" && LINK_STATE.test(new URL(request.url).searchParams.get("state") ?? "")) return linkCallback(request, env);
     if (path[0] === "oauth" && path[1] === "callback" && path.length === 2 && request.method === "GET") return grantCallback(request, env);
     if (path[0] === "link" && path[1] === "confirm" && path.length === 2 && request.method === "POST") return linkConfirm(request, env);
@@ -546,6 +553,10 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
       if (!signal) return json({ignored:"not a supported CI revision"},202);
       return json({...(await brain.ciEvent(signal)),scope,kind:"github.ci_signal"},202);
     }
+    if (type==="issue_comment" && ciRepairRollout(env,tenant,repoName,payload.repository.id) && payload.issue?.pull_request && ["created","edited","deleted"].includes(payload.action)) {
+      const comment=ciComment(payload.comment);
+      if (comment && Number.isSafeInteger(payload.issue.number)) await brain.ciPushComment(payload.repository.id,payload.issue.number,payload.action,comment,payload.sender?.id===comment.account && payload.sender?.type==="User");
+    }
     if (type === "pull_request" && CI_PR_ACTIONS.has(payload.action)) {
       const pull = ciPull(payload.pull_request,payload.repository.id);
       await brain.ciPullChanged(payload.repository.id,payload.pull_request?.number,pull?.head ?? null,payload.action === "ready_for_review");
@@ -755,7 +766,7 @@ export async function deliverCiNotice(env:Env,tenant:string,repo:string,n:{id:nu
   if(result.status!==200)return false;
   const pr=ciPull(await result.json(),n.id);
   if(pr?.number!==n.number || pr.head!==n.head || !current())return true;
-  const words=n.state==="failed"?"CI 检查失败，已开始诊断。":"已核实原失败项及预期检查全部通过。";
+  const words=n.state==="failed" ? (ciRepairRollout(env,tenant,repo,n.id)?"CI 检查失败，已开始跟进。要停止，可以在此 PR 上回复「先别跟了」。":"CI 检查失败，已开始诊断。") : "已核实原失败项及预期检查全部通过。";
   const sent=await githubFetch(comments,{method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(10_000),body:JSON.stringify({body:words+"\n\nCommit: `"+n.head+"`\n\n"+marker})},{entry:"event",credential:"installation"});
   return sent.status===201;
 }

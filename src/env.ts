@@ -47,6 +47,8 @@ export interface Env {
   GITHUB_AUTO_REVIEW?: string;
   /** JSON rollout entries pinned to a tenant, numeric repository id and activation epoch. */
   GITHUB_CI_FOLLOWUP?: string;
+  /** Independently opt a repository and intake epoch into repair preparation or approved pushes. */
+  GITHUB_CI_REPAIR?: string;
   /** The address commits are made under; for an App, `<bot user id>+<app-slug>[bot]@users.noreply.github.com`. */
   GITHUB_BOT_EMAIL?: string;
   /** Optional: a regular expression for shell commands inside the sandbox that a person must approve. Default: none. */

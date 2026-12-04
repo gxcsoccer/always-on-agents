@@ -21,7 +21,8 @@
     "tokens": "node design/build-tokens.mjs"
   },
   "dependencies": {
-    "@cloudflare/sandbox": "1.0.3"
+    "@cloudflare/sandbox": "1.0.3",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.4",

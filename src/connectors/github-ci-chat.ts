@@ -1,7 +1,11 @@
 import type { Env } from "../env";
 import { parseScope, scopeName, type Target } from "../events";
 import { registry, type CiDestination } from "../registry";
+import { ticketUrl } from "./github-ci-visit";
+import { random } from "./feishu-grant";
+import { setUp } from "./github-grant";
 import { ciRollout } from "./github-ci-rollout";
+import { ciRepairRollout } from "./github-ci-config";
 import { ciPull, positiveId } from "./github-ci-events";
 import { repositoryOf } from "./github-grant";
 import { githubTokenFor } from "./github-app";
@@ -28,6 +32,34 @@ export async function ciChatStanding(env: Env, tenant: string, repo: string, id:
   if (sees.repo.full_name.toLowerCase() !== repo) return "gone" as const;
   if (handover && (await standsInChat(env, d.app, scope.id, d.person, d.org)) !== "yes") return "gone" as const;
   return "visible" as const;
+}
+
+export async function ciHandoverStands(
+  env: Env,
+  tenant: string,
+  repo: string,
+  repoId: number,
+  number: number,
+  epoch: string,
+  d: CiDestination,
+) {
+  const current = await ciChatStanding(env, tenant, repo, repoId, d, true);
+  if (current === "gone" || current === "later") return current;
+  if (!d.ticket) return current === "visible" ? ("visible" as const) : ("gone" as const);
+  if (ciRepairRollout(env, tenant, repo, repoId)?.epoch !== epoch) return "gone" as const;
+  const ticket = await registry(env).ciTicket(d.ticket),
+    spec = ticket?.spec;
+  return ticket?.confirmed &&
+    spec?.epoch === epoch &&
+    spec.tenant === tenant &&
+    spec.repo === repo &&
+    spec.repoId === repoId &&
+    spec.number === number &&
+    spec.dest.scope === d.scope &&
+    spec.dest.person === d.person &&
+    spec.dest.app === d.app
+    ? ("visible" as const)
+    : ("gone" as const);
 }
 
 export function ciChatTarget(d: CiDestination): Target {
@@ -94,10 +126,32 @@ export const githubCiFollow: ConnectorTool = {
     if (ctx.pin?.(repo, r.id) === "mismatch") return { error: "The repository identity changed." };
     const roll = ciRollout(env, scope.tenant, repo, r.id);
     const can = await ciChatStanding(env, scope.tenant, repo, r.id, d, handover);
+    if (
+      roll?.handover &&
+      ciRepairRollout(env, scope.tenant, repo, r.id) &&
+      can === "private" &&
+      scope.kind === "user" &&
+      r.private &&
+      handover &&
+      setUp(env)
+    ) {
+      if (action === "unfollow") {
+        if (ctx.writesStand && !ctx.writesStand()) return { error: "The request changed." };
+        await registry(env).setCiDestination(scope.tenant, r.id, number, d, true);
+        return { ok: true, action };
+      }
+      const id = random(32),
+        url = ticketUrl(env, id);
+      if (!url || (ctx.writesStand && !ctx.writesStand())) return { error: "无法核验交办。" };
+      await registry(env).ciTicket(id, { tenant: scope.tenant, repo, repoId: r.id, number, epoch: roll.epoch, dest: d });
+      return { note: "请在核验页面用 GitHub 登录并确认 CI 交办。", url };
+    }
     if (!roll || can !== "visible" || (handover && !roll.handover)) return { error: "CI follow-up is unavailable for this conversation." };
     const remove = action === "unfollow" || action === "unsubscribe";
     let head: string | undefined;
     if (handover && !remove) {
+      if (await env.BRAIN.getByName(scopeName({ tenant: scope.tenant, kind: "repo", id: repo })).ciStopped(r.id, number))
+        return { error: "此 PR 已被叫停，需要有写权限的人在 PR 上确认恢复跟进。" };
       const token = await githubTokenFor(env, scope.tenant, repo, "pulls", r.installation, r.id);
       if (!token) return { error: "Cannot verify the pull request." };
       const got = await getWith(token.token)("/repos/" + repo + "/pulls/" + number);

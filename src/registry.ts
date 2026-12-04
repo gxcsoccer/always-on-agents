@@ -332,6 +332,15 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS repo_id_fills (tenant TEXT NOT NULL, chat TEXT NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, repo_id INTEGER NOT NULL, evidence TEXT NOT NULL, at INTEGER NOT NULL)");
     // A chat watching a repository for what is opened there (RFC #201): one row for each kind, each with when it
     // began. One that ended by itself stays, with why; one taken away is gone.
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ci_tickets(id TEXT PRIMARY KEY, spec TEXT NOT NULL, expires INTEGER NOT NULL, confirmed INTEGER)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ci_visits(id TEXT PRIMARY KEY,ticket TEXT NOT NULL,browser TEXT NOT NULL,verifier TEXT NOT NULL,confirm TEXT,stage TEXT NOT NULL,expires INTEGER NOT NULL)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ci_card_questions(tenant TEXT NOT NULL, app TEXT NOT NULL, receipt TEXT NOT NULL, org TEXT NOT NULL, scope TEXT NOT NULL, person TEXT NOT NULL, brain TEXT NOT NULL, proposal TEXT NOT NULL, PRIMARY KEY(tenant,app,receipt))",
+    );
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS ci_destinations (
       tenant TEXT NOT NULL, repo_id INTEGER NOT NULL, number INTEGER NOT NULL, place TEXT NOT NULL,
       requester TEXT NOT NULL, dest TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(tenant,repo_id,number,place,requester))`);
@@ -1723,12 +1732,84 @@ export class Registry extends DurableObject<Env> {
     return gone;
   }
 
+  async ciTicket(id:string,spec?:CiTicket) {
+    const sql=this.ctx.storage.sql,now=Date.now();
+    if(spec)sql.exec("INSERT INTO ci_tickets VALUES(?,?,?,NULL)",id,JSON.stringify(spec),now+86_400_000);
+    const row=sql.exec<{spec:string;confirmed:number|null}>("SELECT spec,confirmed FROM ci_tickets WHERE id=? AND expires>?",id,now).toArray()[0];
+    return row?{spec:JSON.parse(row.spec) as CiTicket,confirmed:row.confirmed!==null}:null;
+  }
+  async ciVisit(id:string, ticket:string,browser:string,verifier:string) {
+    if(!await this.ciTicket(ticket))return false;
+    const now=Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM ci_visits WHERE expires<=?",now);
+    this.ctx.storage.sql.exec("DELETE FROM ci_tickets WHERE expires<=?",now);
+    this.ctx.storage.sql.exec("INSERT INTO ci_visits VALUES(?,?,?,?,NULL,'open',?)",id,ticket,browser,verifier,now+600_000);
+    return true;
+  }
+  async ciVisitExchange(id:string,browser:string) {
+    return this.ctx.storage.sql.exec<{ticket:string;verifier:string}>("UPDATE ci_visits SET stage='exchange' WHERE id=? AND browser=? AND stage='open' AND expires>? RETURNING ticket,verifier",id,browser,Date.now()).toArray()[0] ?? null;
+  }
+  async ciVisitHold(id:string,browser:string,sealed:string,confirm:string) {
+    const now=Date.now(),sql=this.ctx.storage.sql;
+    const result=this.ctx.storage.transactionSync(()=>{
+      const row=sql.exec<{expires:number}>("UPDATE ci_visits SET stage='confirm',confirm=? WHERE id=? AND browser=? AND stage='exchange' AND expires>? RETURNING expires",confirm,id,browser,now).toArray()[0];
+      sql.exec("INSERT OR IGNORE INTO chat_link_tokens(visit,token,give_back_at) VALUES(?,?,?)",id,sealed,row?.expires ?? now);
+      return row?.expires;
+    });
+    await this.#seeTo(result ?? now);
+    return result!==undefined;
+  }
+  async ciVisitProof(id:string,browser:string,confirm:string) {
+    return this.ctx.storage.sql.exec<{ticket:string;token:string}>("SELECT v.ticket,t.token FROM ci_visits v JOIN chat_link_tokens t ON t.visit=v.id WHERE id=? AND browser=? AND confirm=? AND stage='confirm' AND expires>? AND give_back_at>?",id,browser,confirm,Date.now(),Date.now()).toArray()[0] ?? null;
+  }
+  async confirmCiHandover(id:string,browser:string,confirm:string) {
+    const sql=this.ctx.storage.sql,now=Date.now();
+    const admitted=this.ctx.storage.transactionSync(()=>{
+      const row=sql.exec<{ticket:string;spec:string}>(`SELECT v.ticket,t.spec FROM ci_visits v JOIN ci_tickets t ON t.id=v.ticket
+        JOIN chat_link_tokens e ON e.visit=v.id WHERE v.id=? AND v.browser=? AND v.confirm=? AND v.stage='confirm'
+        AND v.expires>? AND t.expires>? AND t.confirmed IS NULL AND e.give_back_at>?`,id,browser,confirm,now,now,now).toArray()[0];
+      if(!row)return false;
+      const t=JSON.parse(row.spec) as CiTicket;
+      const d={...t.dest,ticket:row.ticket};
+      const place=JSON.stringify([d.scope,d.app,d.thread ?? ""]);
+      sql.exec("INSERT INTO ci_destinations VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant,repo_id,number,place,requester) DO UPDATE SET dest=excluded.dest",
+        t.tenant,t.repoId,t.number,place,d.person,JSON.stringify(d),now);
+      sql.exec("UPDATE ci_tickets SET confirmed=?,expires=? WHERE id=?",now,now+30*86_400_000,row.ticket);
+      sql.exec("DELETE FROM ci_visits WHERE id=?",id);
+      sql.exec("UPDATE chat_link_tokens SET give_back_at=? WHERE visit=?",now,id);
+      return true;
+    });
+    if(admitted)await this.#seeTo(now);
+    return admitted;
+  }
+  async finishCiVisit(id:string) {
+    const sql=this.ctx.storage.sql,now=Date.now();
+    this.ctx.storage.transactionSync(()=>{
+      sql.exec("DELETE FROM ci_visits WHERE id=?",id);
+      sql.exec("UPDATE chat_link_tokens SET give_back_at=? WHERE visit=?",now,id);
+    });
+    await this.#seeTo(now);
+  }
+  async ciCardQuestion(tenant:string,app:string,receipt:string) {
+    return this.ctx.storage.sql.exec<{org:string;scope:string;person:string;brain:string;proposal:string}>("SELECT org,scope,person,brain,proposal FROM ci_card_questions WHERE tenant=? AND app=? AND receipt=?",tenant,app,receipt).toArray()[0] ?? null;
+  }
+
+  async bindCiCard(tenant:string,d:CiDestination,receipt:string,brain:string,proposal:string) {
+    // A reply to an old copy of an edited card cannot veto a different proposal by mistake.
+    this.ctx.storage.sql.exec("INSERT INTO ci_card_questions VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(tenant,app,receipt) DO UPDATE SET proposal=CASE WHEN proposal=excluded.proposal THEN proposal ELSE '' END",tenant,d.app,receipt,d.org,d.scope,d.person,brain,proposal);
+  }
+
   /** A repository-wide subscription is notify-only. A handover names its original PR, person and destination. */
   async setCiDestination(tenant: string, id: number, number: number, d: CiDestination, remove: boolean) {
     const place = JSON.stringify([d.scope,d.app,d.thread ?? ""]);
     const person = number ? d.person : "";
     const sql = this.ctx.storage.sql;
-    if (remove) sql.exec("DELETE FROM ci_destinations WHERE tenant=? AND repo_id=? AND number=? AND place=? AND requester=?",tenant,id,number,place,person);
+    if (remove) this.ctx.storage.transactionSync(()=>{
+      sql.exec("DELETE FROM ci_destinations WHERE tenant=? AND repo_id=? AND number=? AND place=? AND requester=?",tenant,id,number,place,person);
+      if(number)sql.exec(`DELETE FROM ci_tickets WHERE json_extract(spec,'$.tenant')=? AND json_extract(spec,'$.repoId')=? AND json_extract(spec,'$.number')=?
+        AND json_extract(spec,'$.dest.scope')=? AND json_extract(spec,'$.dest.app')=? AND coalesce(json_extract(spec,'$.dest.thread'),'')=? AND json_extract(spec,'$.dest.person')=?`,
+        tenant,id,number,d.scope,d.app,d.thread??"",person);
+    });
     else sql.exec("INSERT OR IGNORE INTO ci_destinations VALUES(?,?,?,?,?,?,?)",tenant,id,number,place,person,JSON.stringify(d),Date.now());
   }
 
@@ -2301,7 +2382,8 @@ const WATCH_KEPT_MS = 48 * 60 * 60_000;
 /** What is opened: issues and pull requests. */
 export type BaseKind = "issue" | "pr";
 /** The kinds of update a chat may be told of (RFC #231): comments, state changes, review requests and reviews. */
-export type CiDestination = { scope:string; app:string; org:string; person:string; thread?:string; parent?:string };
+export type CiTicket = {tenant:string;repo:string;repoId:number;number:number;epoch:string;dest:CiDestination};
+export type CiDestination = { ticket?:string; scope:string; app:string; org:string; person:string; thread?:string; parent?:string };
 export type WatchAspect = "comment" | "state" | "review";
 export const WATCH_ASPECTS: WatchAspect[] = ["comment", "state", "review"];
 /**
