@@ -12,7 +12,7 @@ const HEAD = "a".repeat(40);
 const PATCH = ["@@ -1,3 +1,4 @@", " one", "-two", "+TWO", "+two and a half", " three", "@@ -10,2 +11,2 @@", " ten", "+eleven"].join("\n");
 
 /** Stands in for GitHub's API for one pull request, and records what was posted. */
-function github(options: { pull?: number; reviews?: any[]; pages?: number; nextOnly?: boolean; comments?: any[]; refuse?: unknown; refuseHeaders?: Record<string, string>; refuseStatus?: number } = {}) {
+function github(options: { head?: () => string; pull?: number; reviews?: any[]; pages?: number; nextOnly?: boolean; comments?: any[]; refuse?: unknown; refuseHeaders?: Record<string, string>; refuseStatus?: number } = {}) {
   const posted: { url: string; body: any }[] = [];
   const asked: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -25,7 +25,7 @@ function github(options: { pull?: number; reviews?: any[]; pages?: number; nextO
       return Response.json({ id: 99, body: body.body });
     }
     asked.push(url);
-    if (path === "/pulls/7") return options.pull === 404 ? Response.json({}, { status: 404 }) : Response.json({ head: { sha: HEAD } });
+    if (path === "/pulls/7") return options.pull === 404 ? Response.json({}, { status: 404 }) : Response.json({ head: { sha: options.head?.() ?? HEAD } });
     if (path === "/pulls/7/reviews") {
       const page = Number(/[?&]page=(\d+)/.exec(url)?.[1] ?? 1);
       const pages = options.pages ?? 1;
@@ -71,6 +71,17 @@ describe("a code review on GitHub", () => {
     expect(lines.has("logo.png")).toBe(false);
     // Only the files asked about are looked at.
     expect(commentableLines([{ filename: "src/a.ts", patch: PATCH }], new Set(["other.ts"])).size).toBe(0);
+  });
+
+  it.each(["before the review", "before the body-only fallback"])("defers when the frozen PR moves %s", async when => {
+    let reads = 0;
+    const allowedReads = when === "before the review" ? 1 : 2;
+    const writes = github({
+      head: () => ++reads <= allowedReads ? HEAD : "b".repeat(40),
+      refuse: { errors: ["line must be part of the diff"] },
+    });
+    await expect(send()).rejects.toThrow("pull request moved");
+    expect(writes).toHaveLength(allowedReads - 1);
   });
 
   it("puts each comment on its line, keeps the others in the body, says what it reviewed, and only comments", async () => {

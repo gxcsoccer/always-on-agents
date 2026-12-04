@@ -53,18 +53,22 @@ export async function flushCiPrNotice(db: BrainStore, env: Env, now: number) {
   if (!row) return;
   const { id: repo, tenant } = db.scope(),
     key = [row.repo_id, row.epoch, row.number, row.head, row.version];
-  const due = (at: number | null) =>
-    db.sql.exec("UPDATE ci_pr_notices SET due=? WHERE repo_id=? AND epoch=? AND number=? AND head=? AND version=?", at, ...key);
+  let ownedDue = row.due;
+  const setDue = (at: number | null) => {
+    const changed = db.rows("UPDATE ci_pr_notices SET due=? WHERE repo_id=? AND epoch=? AND number=? AND head=? AND version=? AND due=? RETURNING 1", at, ...key, ownedDue).length > 0;
+    if (changed) ownedDue = at;
+    return changed;
+  };
   const current = () =>
     ciRollout(env, tenant, repo, row.repo_id)?.epoch === row.epoch &&
     !stopped(db, row.repo_id, row.number) &&
     db.rows("SELECT 1 FROM ci_rounds WHERE repo_id=? AND epoch=? AND number=? AND head=? AND version=? AND state=?", ...key, row.state)
       .length > 0;
   if (!current()) {
-    due(null);
+    setDue(null);
     return;
   }
-  due(now + 300_000);
+  if (!setDue(now + 300_000)) return;
   try {
     if (
       await deliverCiNotice(
@@ -80,10 +84,13 @@ export async function flushCiPrNotice(db: BrainStore, env: Env, now: number) {
           state: row.state,
           created: row.created,
         },
-        current,
+        () => current() && Date.now() < ownedDue &&
+          !db.rows("SELECT 1 FROM ci_control_words WHERE repo_id=? AND number=? AND due IS NOT NULL LIMIT 1", row.repo_id, row.number).length &&
+          setDue(Date.now() + 300_000),
       )
     )
-      due(null);
+      setDue(null);
+    else if (!current()) setDue(null);
   } catch {
     /* Retry with the same marker after a lost receipt. */
   }
