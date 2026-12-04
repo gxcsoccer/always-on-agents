@@ -2627,11 +2627,17 @@ export class GithubGrant extends DurableObject<Env> {
     // takes it back is told it was too late); then claimed (posting), and sent.
     const was = op.stage;
     let targetFailure: string | undefined;
+    let givingReplaced = false;
     const out = await this.#claimAndSend(
       {
         recheck,
         target: async () => {
           targetFailure = await checkTarget();
+          const current = await this.#load();
+          // The same account can grant access anew while GitHub is answering. Leave the request
+          // unclaimed so a new attempt can verify the target with that giving's own token.
+          givingReplaced = current?.generation === op.generation && !!current.grant && current.grant.version !== held.version;
+          if (givingReplaced) return "later";
           return targetFailure === undefined ? "yes" : "no";
         },
         of: { generation: op.generation, mark: op.mark, account: held.account },
@@ -2657,6 +2663,7 @@ export class GithubGrant extends DurableObject<Env> {
       },
     );
     if ("not" in out) {
+      if (givingReplaced) return "later";
       if (targetFailure === "unauthorised") {
         await this.#refused(held.version);
         return "unauthorised";
