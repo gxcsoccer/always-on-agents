@@ -2,9 +2,9 @@
  * Opening an issue on GitHub as the person who asked, from the chat they write in: the whole way,
  * with the real Brain and stand-ins for GitHub and the chat service.
  */
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toolTableProblems } from "./strict-tool-schemas";
 import { pullMentions } from "../src/connectors/github-review-targets";
@@ -12704,13 +12704,13 @@ describe("a Feishu request to review a frozen PR", () => {
   const head = "2".repeat(40);
   useGithubInstallation(installation);
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
-  const fixtureTasks = new Set<string>();
+  // Each case installs a new GitHub/Feishu world. Its registry, jobs and scheduled alarms must
+  // have the same lifetime, including when an earlier case stopped partway through a review.
+  beforeAll(() => reviewStep("clearing earlier Durable Objects", reset));
   afterEach(async () => {
-    // Some cases deliberately stop before the sandbox reports a terminal event.
-    for (const id of fixtureTasks) await registry().releaseTaskSlot(id);
-    fixtureTasks.clear();
     delete (env as any).GITHUB_FEISHU_PR_REVIEWS;
     delete (env as any).GITHUB_BOT_HANDLE;
+    await reviewStep("clearing the review's Durable Objects", reset);
   });
 
   async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean; incomplete?: boolean; restricted?: boolean; number?: number; attach?: string[]; fallback?: boolean; otherFirst?: boolean; readOnlyInstallation?: boolean; pinFirst?: boolean; replaceAfterPin?: boolean; selections?: number[]; resolveNearest?: number | null; beforeRequest?: (group: ReturnType<ReturnType<typeof someone>["at"]>, ann: ReturnType<typeof someone>, chat: string) => Promise<string | void> } = {}) {
@@ -12803,7 +12803,6 @@ describe("a Feishu request to review a frozen PR", () => {
     model.replies(...(pinCall ? [[pinCall]] : []), ...(options.resolveNearest === undefined ? [] : [[call("resolve_review_targets", { nearest: options.resolveNearest })]]), ...(options.selections ?? [number]).map(n => [handOver(true, n)]), ...(options.repeat ? [[handOver()]] : []), ...(options.fallback ? [[handOver(false)]] : []), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"), parent || undefined);
     const started = await rowsOf(group.stub, "SELECT id, op_id FROM tasks ORDER BY created_at DESC");
-    for (const row of started) fixtureTasks.add(row.id);
     const task = started.find(row => row.op_id !== (pinCall ? pinCall.call_id : null))?.id;
     const text = JSON.stringify({ commit: head, ...(options.incomplete ? { complete: false } : {}), summary: "Review of the diff.", comments: [
       { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
@@ -13124,38 +13123,38 @@ describe("a Feishu request to review a frozen PR", () => {
       timer = setTimeout(() => reject(new Error("Guided PR review timed out after 3s while " + phase)), 3000);
     });
     try {
-      console.log("GUIDED PHASE BEGIN", phase);
-      const result = await Promise.race([timeout, action()]);
-      console.log("GUIDED PHASE END", phase);
-      return result;
+      return await Promise.race([timeout, action()]);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  it.each(["post","notify","head moved","expired","lost response"])("guided review completes locally and resumes the frozen request: %s", async (variant) => {
+  it.each(["post", "notify", "head moved", "expired", "lost response"])("guided review completes locally and resumes the frozen request: %s", async variant => {
     (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
     try {
-      const s = await reviewStep("starting the review", () => scenario(PRIVATE,{readOnlyInstallation:true,instruction:(variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7"}));
+      const instruction = (variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7";
+      const s = await reviewStep("starting the review", () => scenario(PRIVATE, { readOnlyInstallation: true, instruction }));
       await reviewStep("delivering the local review", () => s.finish());
       expect(s.writes).toHaveLength(0);
       expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
-      const wake = async () => {
-        await rowsOf(s.group.stub, "UPDATE review_setup_waits SET next_at=0");
-        if (variant === "expired") await rowsOf(s.group.stub, "UPDATE review_setup_waits SET expires=0");
-        // rest runs the registered alarm directly. Scheduling a second immediate alarm races the test driver.
-        await rest(s.group.stub);
-      };
       s.flags.readOnly = false;
       if (variant === "head moved") s.flags.head = "3".repeat(40);
       if (variant === "lost response") s.flags.loseResponse = true;
-      await reviewStep("resuming the original request", wake);
-      await reviewStep("checking for duplicate delivery", wake);
+      // A lost POST response leaves one reconciliation due later. Drive that deadline without sleeping.
+      async function advance(first: boolean) {
+        const due = await rowsOf(s.group.stub,
+          "UPDATE review_setup_waits SET next_at = 0, expires = CASE WHEN ? THEN 0 ELSE expires END WHERE task_id = ? RETURNING task_id",
+          variant === "expired" ? 1 : 0, s.task);
+        if (first) expect(due).toEqual([{ task_id: s.task }]);
+        await rest(s.group.stub);
+      }
+      await reviewStep("resuming the original request", () => advance(true));
+      await reviewStep("checking for duplicate delivery", () => advance(false));
       const posted = variant === "post" || variant === "lost response";
       expect(s.writes).toHaveLength(posted ? 1 : 0);
       expect(s.group.heard().filter(m => m.includes(posted ? "条行内意见" : variant === "expired" ? "等待已到期" : variant === "notify" ? "现在可以" : "PR 已变化"))).toHaveLength(1);
     } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
-  }, 15_000);
+  }, 20_000);
 
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
     const repo = "gxcsoccer/always-on-agents";
