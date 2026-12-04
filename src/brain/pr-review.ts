@@ -36,9 +36,9 @@ export async function postCheckedReview(env: Env, task: string, b: ReviewBinding
 export async function reviewReceiptText(env: Env, store: BrainStore, task: string): Promise<string> {
   const b = taskReview(store, task);
   const status = store.meta("pr_review_receipt:" + task);
-  if (!b || !status) return "已处理，详情请私聊。";
+  if (!b || !status) return "已处理";
   const standing = await reviewStanding(env, b).catch(() => "hidden" as const);
-  if (standing === "hidden") return "已处理，详情请私聊。";
+  if (standing === "hidden") return "已处理";
   const result: ReviewOutcome = JSON.parse(status);
   const version = b.target.head.sha.slice(0, 12);
   if (result.state === "posted") {

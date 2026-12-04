@@ -855,8 +855,9 @@ export class TaskSandbox extends DurableObject<Env> {
     const state = this.#state();
     // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
     // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
+    if (state?.review) return null;
     if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.pulls ? { pulls: state.pulls } : {}), ...(state.plan ? { plan: state.plan } : {}) };
-    if (!state || state.review || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
+    if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
     if (Date.now() > until - 5 * 60_000) return null;

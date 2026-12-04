@@ -54,6 +54,8 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     if (standing !== "same") return stopPlanned(standing === "moved" ? "moved" : "refused");
     const files = findings.comments.length ? await reviewPages(read, pullPath(b.target) + "/files") : { rows: [], complete: true };
     post = reviewPost(findings, files.rows, files.complete, record.nonce);
+    const mapped = await reviewStanding(env, b);
+    if (mapped !== "same") return stopPlanned(mapped === "moved" ? "moved" : "refused");
     const write = await apiFor(env, b, true);
     if (!write) return stopPlanned("refused");
     let last: Awaited<ReturnType<typeof reviewStanding>> = "same";

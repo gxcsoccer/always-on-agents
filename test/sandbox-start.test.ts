@@ -141,14 +141,14 @@ function fixture() {
 }
 
 /** A container whose agent has ended as told: what the task reads of its files, and every command it was given. */
-function ended(container: { exec: (argv: string[]) => Promise<unknown> }, how: { code: string; events: object[] }) {
+function ended(container: { exec: (argv: string[]) => Promise<unknown> }, how: { code: string; events: object[]; patch?: string }) {
   const commands: string[][] = [];
   const out = (text: string | undefined) => ({ output: async () => ({ exitCode: text === undefined ? 1 : 0, stdout: new TextEncoder().encode(text ?? ""), stderr: new Uint8Array() }) });
   container.exec = async (argv) => {
     commands.push(argv);
     if (argv[0] !== "tail") return out("");
     const path = argv.at(-1)!;
-    return out(path.endsWith("/exit-code") ? how.code : path.endsWith("/events.jsonl") ? how.events.map((each) => JSON.stringify(each)).join("\n") : undefined);
+    return out(path.endsWith("/review.patch") ? how.patch : path.endsWith("/exit-code") ? how.code : path.endsWith("/events.jsonl") ? how.events.map((each) => JSON.stringify(each)).join("\n") : undefined);
   };
   return commands;
 }
@@ -1773,5 +1773,29 @@ describe("a sandbox task that was given messages of the conversation", () => {
     expect(await sandboxWorker.start!(env(left), work)).toEqual({ state: "started" });
     expect(starts.at(-1)).not.toHaveProperty("material");
     expect(starts.at(-1).seed).not.toHaveProperty("material");
+  });
+});
+
+describe("proof of the sandbox review", () => {
+  it.each(["read", "no read", "denied read", "truncated"])("only certifies a settled, bounded result after a successful patch read (%s)", async (mode) => {
+    const { task, container, records } = fixture();
+    const revision = (char: string) => ({ repo: "acme/app", id: 11, sha: char.repeat(40) });
+    const review = { tenant: "acme", installation: "8", repo: "acme/app", repoId: 11, pullId: 101, number: 7, base: revision("a"), head: revision("b") };
+    const text = mode === "truncated" ? "x".repeat(9000) : JSON.stringify({ commit: review.head.sha, summary: "looked", comments: [] });
+    const events = [
+      { type: "turn_end", toolResults: mode === "no read" ? [] : [{ role: "toolResult", toolName: "read", isError: mode === "denied read" }] },
+      { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } },
+      { type: "agent_settled" },
+    ];
+    const commands = ended(container, { code: "0", events, patch: "diff --git a/a b/a\n-old\n+new" });
+    await task.start({ id: "fixture", prompt: "review", brain: "acme:chat:c", repository: "https://github.com/acme/app", review });
+    expect(commands.some((argv) => argv.includes("/opt/agent/prepare-review.sh") && argv.includes(review.head.sha) && argv.includes(review.base.sha))).toBe(true);
+    expect(await task.isActive(true)).toBe(false);
+    const state = records.get("state");
+    state.model_calls = 1;
+    records.set("state", state);
+    await task.alarm();
+    expect(await task.checkedReview()).toEqual(mode === "read" ? { task: "fixture", base: review.base.sha, head: review.head.sha, text } : null);
+    expect(await task.snapshot()).toBeNull();
   });
 });

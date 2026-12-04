@@ -1,5 +1,6 @@
 // Run against fresh instances of github-pulls_open_queue and the local test Worker.
 import assert from "node:assert/strict";
+import { roundTripReview } from "./rystic-review.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const twin = "http://127.0.0.1:" + (process.env.RYSTIC_PORT ?? "8080");
@@ -20,7 +21,7 @@ async function request(url, token, { method = "GET", body, status = 200 } = {}) 
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(5000),
   });
-  assert.equal(response.status, status, method + " " + new URL(url).pathname + " returned " + response.status);
+  assert.ok([status].flat().includes(response.status), method + " " + new URL(url).pathname + " returned " + response.status);
   const text = await response.text();
   return text ? JSON.parse(text) : undefined;
 }
@@ -87,4 +88,6 @@ const failures = state.recent_events.filter((event) => event.kind === "github.ci
 assert.deepEqual(failures.map((event) => event.session_key), ["pr:" + target.number]);
 assert.ok(failures[0].text.includes(checkName) && failures[0].text.includes(target.head.sha.slice(0, 7)));
 assert.deepEqual(await github(controlComments), commentsBefore, "comments on the control PR changed");
+const reviewId = await roundTripReview(github, target, control);
+console.log("PASS: recovered the COMMENT review " + reviewId + " on its original commit; control PR reviews were untouched.");
 console.log("PASS: PR #" + target.number + " at " + target.head.sha.slice(0, 7) + " recorded one failed check after redelivery; control PR #" + control.number + " was untouched; invalid signature rejected.");

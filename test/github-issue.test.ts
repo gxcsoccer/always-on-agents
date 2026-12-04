@@ -12688,7 +12688,7 @@ describe("a Feishu request to review a frozen PR", () => {
     expect(s.reads.filter((r) => !r.token)).toEqual([]);
   });
 
-  it.each(["no installation write", "moved while mapping", "member left", "unlink", "relink", "private now", "request edited", "no checkout", "closed", "asking again"])("sends no review after %s", async (reason) => {
+  it.each(["no installation write", "moved while mapping", "member left", "unlink", "relink", "private now", "request edited", "request withdrawn", "no checkout", "closed", "asking again"])("sends no review after %s", async (reason) => {
     const repo = reason === "private now" ? PUBLIC : PRIVATE;
     const s = await scenario(repo);
     switch (reason) {
@@ -12701,6 +12701,9 @@ describe("a Feishu request to review a frozen PR", () => {
         if (reason === "relink") await registry().linkChatRepo(TENANT, s.chat, repo, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
         break;
       case "private now": world.repos.get(repo)!.private = true; break;
+      case "request withdrawn":
+        await receiveFeishu(env as any, APP, { schema: "2.0", header: { event_type: "im.message.recalled_v1", tenant_key: ORG, app_id: CHAT_APP, create_time: String(Date.now()) }, event: { message_id: s.msg, chat_id: s.chat, recall_time: String(Date.now()), recall_type: "message_owner" } });
+        break;
       case "request edited": world.received.get(s.msg)!.body.content = JSON.stringify({ text: "请先等等" }); break;
       case "closed": s.flags.closed = true; break;
       case "asking again":
@@ -12728,6 +12731,50 @@ describe("a Feishu request to review a frozen PR", () => {
     expect((await s.finish()).join(" ")).toContain("2 条行内意见");
     await s.finish();
     expect(s.writes).toHaveLength(1);
+  });
+
+  it("retries a failed Feishu receipt without sending the GitHub review again", async () => {
+    const s = await scenario();
+    world.messagesHeld = true;
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+    expect(s.group.heard().join(" ")).not.toContain("2 条行内意见");
+    world.messagesHeld = false;
+    await rowsOf(s.group.stub, "UPDATE outbox SET next_at = 0 WHERE idem = ?", "pr_review_receipt:" + s.task);
+    await rest(s.group.stub);
+    expect(s.group.heard().filter((m) => m.includes("2 条行内意见"))).toHaveLength(1);
+    expect(s.writes).toHaveLength(1);
+  });
+
+  it("asks only for a receipt after an ambiguous send, even after publication is switched off", async () => {
+    const s = await scenario();
+    s.flags.loseResponse = s.flags.hideReview = true;
+    expect((await s.finish()).join(" ")).toContain("待核实");
+    s.flags.hideReview = false;
+    delete (env as any).GITHUB_FEISHU_PR_REVIEWS;
+    model.replies([call("send_review", { work_id: s.task, undo_inline: null, commit: null, summary: "", comments: [] })], [say("")]);
+    await s.group.saysViaFeishu("查一下审阅回执");
+    expect(modelCalls.slice(-1).flatMap((r: any) => toolOutputs(r))).toContainEqual({ state: "posted", receipt: { review: 600, inline: [610, 611] } });
+    expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it("losing the personal credential before posting stops a private DM review", async () => {
+    const s = await scenario(PRIVATE, { linked: false, dm: true, personal: true });
+    for (const token of world.tokens.values()) if (token.account === s.ann.account) token.good = false;
+    await s.finish();
+    expect(s.writes).toEqual([]);
+  });
+
+  it("checks the run for interjections again even if they arrive after dispatch", async () => {
+    const s = await scenario();
+    const other = someone();
+    model.replies([say("")]);
+    await other.at(s.chat).saysViaFeishu("也帮我看下另外一个 PR");
+    // A different run elsewhere in this group is irrelevant. A message injected into the
+    // original run is steering, including one from another user.
+    await rowsOf(s.group.stub, "UPDATE inbox SET run_id = (SELECT run_id FROM task_run WHERE task_id = ?) WHERE json_extract(principal,'$.id') = ?", s.task, other.openId);
+    await s.finish();
+    expect(s.writes).toEqual([]);
   });
 
   it.each(["只给我看", "查下状态", "批准", "要求修改"])("an ordinary hand-over cannot add publication to %s", async (request) => {

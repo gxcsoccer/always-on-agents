@@ -11,6 +11,8 @@ on:
     paths:
       - '.github/workflows/rystic-github.yml'
       - 'e2e/rystic-*.mjs'
+      - 'e2e/review-checkout.test.mjs'
+      - 'container/prepare-review.sh'
       - 'e2e/standins.mjs'
       - 'src/connectors/github*.ts'
       - 'src/connectors/index.ts'
@@ -42,8 +44,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
-      - name: Verify pagination through the local GitHub adapter
-        run: node --test e2e/rystic-proxy.test.mjs
+      - name: Verify pagination and the frozen Git checkout
+        run: node --test e2e/rystic-proxy.test.mjs e2e/review-checkout.test.mjs
 
       - name: Start the GitHub simulator
         env:
