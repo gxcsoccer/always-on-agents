@@ -162,7 +162,7 @@ export const githubCiFollow: ConnectorTool = {
       head = p.head;
     }
     const setup = !remove && r.installation && guidanceEnabled(env)
-      ? await registry(env).githubSetupFor({tenant:scope.tenant,repo,id:r.id,installation:r.installation}, [...CI_SOURCES]) : undefined;
+      ? await registry(env).githubSetupFor({tenant:scope.tenant,repo,id:r.id,installation:r.installation}, [...CI_SOURCES], d) : undefined;
     if (ctx.writesStand && !ctx.writesStand()) return { error: "The request changed." };
     await registry(env).setCiDestination(scope.tenant, r.id, number, d, remove, setup && r.installation ? {repo,installation:r.installation,results:setup} : undefined);
     if (head)

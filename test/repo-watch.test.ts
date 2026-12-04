@@ -17,6 +17,7 @@ import { judged } from "../src/connectors/github-link";
 import { githubConnector } from "../src/connectors/github";
 import { githubWatchRepo, openedOf, WATCH_PAGE, WATCH_SINGLES } from "../src/connectors/github-watch";
 import { forgetAppSetup } from "../src/connectors/github-app";
+import { scopeName } from "../src/events";
 import type { ToolContext } from "../src/connectors";
 
 const TENANT = "watch";
@@ -292,6 +293,19 @@ afterEach(() => {
 });
 
 describe("CI setup notices", () => {
+  it("leaves lookup, polling and requester handoff dormant when guidance is disabled", async () => {
+    const target = {tenant:TENANT,installation:INSTALLATION,repo:"acme/site",id:501};
+    const caller = {scope:scopeName({tenant:TENANT,kind:"user",id:"ou_private"}),app:APP,org:ORG,person:"ou_private"};
+    const reads = world.asked.length;
+    await registry().firstGithubUse(target);
+    await registry().scheduleGithubSetup();
+    expect(await registry().githubSetupSeen(target)).toBe(false);
+    expect(await registry().githubSetupVersion(TENANT,INSTALLATION)).toBeUndefined();
+    expect(await registry().githubSetupFor(target,["review"],caller)).toEqual({});
+    expect(world.asked.length).toBe(reads);
+    expect(textsTo(caller.person)).toEqual([]);
+  });
+
   it.each(["activate","cancel","member left","replace"])("retains the original CI subscription through a capability change: %s",async variant=>{
     const repo="acme/ci-guidance", id=659, chat=newChat();
     world.repos.set(repo, { ...world.repos.get("acme/site")!, id, full_name: repo });
@@ -308,6 +322,7 @@ describe("CI setup notices", () => {
       expect(receipt).toMatchObject({ok:true});
       expect(receipt.note).toContain("已可用：check_run");
       expect(receipt.note).toContain("workflow_run");
+      expect(receipt.note).not.toMatch(/App|管理|所有者|安装|https?:|cli_|ou_/i);
       if (variant==="cancel" || variant==="replace") await set("unsubscribe");
       if (variant==="member left") world.people.delete(ctx.person!);
       world.appEvents.push("workflow_run","status");
@@ -565,7 +580,7 @@ describe("private watches authorised by their setter", () => {
       const former = person(), next = person(), ordinary = person();
       for (const member of [former,next,ordinary]) await authorise(member);
       const original = globalThis.fetch;
-      let administrator = former;
+      let administrator: typeof former | undefined = former;
       vi.stubGlobal("fetch", async (input:RequestInfo|URL,init?:RequestInit) => {
         const u = new URL(input instanceof Request ? input.url : String(input));
         if (u.pathname === "/app/installations/"+INSTALLATION) return Response.json({
@@ -574,14 +589,13 @@ describe("private watches authorised by their setter", () => {
         });
         if (u.pathname === "/user/memberships/orgs/acme") {
           const who = [former,next,ordinary].find(p=>new Headers(init?.headers).get("authorization") === "Bearer "+p.token);
-          return Response.json({organization:{id:7},user:{id:who?.account},state:"active",role:who === administrator ? "admin" : "member"});
+          return Response.json({organization:{id:7},user:{id:who?.account},state:"active",role:who && who === administrator ? "admin" : "member"});
         }
         return original(input,init);
       });
       world.appLevel.events = ["issues","pull_request","issue_comment","pull_request_review_comment"];
       const target = {tenant:TENANT,installation:INSTALLATION,repo:"acme/board",id:505};
       await registry().scheduleGithubSetup();
-      await registry().githubSetupOwners(TENANT,INSTALLATION,[former.account,ordinary.account]);
       const run = async () => runInDurableObject(registry(),async(o,state)=>{
         state.storage.sql.exec("UPDATE capability_installations SET next_at=0");
         await o.alarm();
@@ -592,11 +606,32 @@ describe("private watches authorised by their setter", () => {
       expect(textsTo(former.id)[0]).toContain("Pull requests → Read and write");
       expect(textsTo(ordinary.id)).toEqual([]);
       administrator = next;
-      await registry().githubSetupOwners(TENANT,INSTALLATION,[former.account,next.account,ordinary.account]);
+      // A cached negative expires; the former owner's positive still requires a live check before another card.
+      await runInDurableObject(registry(), (_, state) => {
+        state.storage.sql.exec("UPDATE capability_owner_checks SET checked=0");
+      });
       await run();
       expect(textsTo(next.id)).toHaveLength(1);
       expect(textsTo(former.id)).toHaveLength(1);
       expect(textsTo(ordinary.id)).toEqual([]);
+      // Losing the last verified owner gives only the requester a neutral, link-free private handoff.
+      administrator = undefined;
+      const chat = newChat();
+      const requester = {scope:scopeName({tenant:TENANT,kind:"chat",id:chat}), app:APP, org:ORG, person:ordinary.id};
+      await registry().githubSetupFor(target,["review"],requester);
+      await run();
+      await registry().githubSetupFor(target,["review"],requester);
+      await run();
+      expect(textsTo(ordinary.id)).toHaveLength(1);
+      expect(textsTo(ordinary.id)[0]).toContain("请将这条说明转给");
+      expect(textsTo(ordinary.id)[0]).not.toMatch(/https?:|acme|Pull requests|Read and write/);
+      expect(textsTo(chat)).toEqual([]);
+      expect(textsTo(next.id)).toHaveLength(1);
+      const departed = person();
+      await registry().githubSetupFor(target,["review"],{...requester,person:departed.id});
+      await run();
+      expect(textsTo(departed.id)).toEqual([]);
+
     } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
   });
 

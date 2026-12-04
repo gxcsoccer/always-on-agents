@@ -4,10 +4,11 @@
  * "global". Everything tenant-wide that needs a single consistent answer lives here.
  */
 import { DurableObject } from "cloudflare:workers";
+import { scopeName } from "./events";
 
 import type { Env } from "./env";
 import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
-import { GithubGuidance, type RepoSetup, type GuidedFeature } from "./connectors/github-guidance";
+import { GithubGuidance, type RepoSetup, type GuidedFeature, type SetupRequester } from "./connectors/github-guidance";
 import { guidanceEnabled, type Readiness } from "./connectors/github-capabilities";
 import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
@@ -180,17 +181,10 @@ export class Registry extends DurableObject<Env> {
     return this.#setup.version(tenant,installation);
   }
 
-  async githubSetupFor(target: RepoSetup, features: GuidedFeature[]) {
+  async githubSetupFor(target: RepoSetup, features: GuidedFeature[], requester?: SetupRequester) {
     if (!guidanceEnabled(this.env)) return {};
     await this.#seeTo(Date.now());
-    return this.#setup.inspect(target, features);
-  }
-
-  async githubSetupOwners(tenant: string, installation: string, accounts?: number[]) {
-    if (!guidanceEnabled(this.env)) return [];
-    const result = this.#setup.owners(tenant, installation, accounts);
-    if (accounts) await this.#seeTo(Date.now());
-    return result;
+    return this.#setup.inspect(target, features, requester);
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -1434,6 +1428,8 @@ export class Registry extends DurableObject<Env> {
         if (guidanceEnabled(this.env) && waiting.setup) {
           this.#setup.sql.exec(`INSERT OR REPLACE INTO capability_watch_gaps(watch_id,result) SELECT watch_id,? FROM chat_repo_watches
             WHERE tenant=? AND chat=? AND repo_id=? AND kind=? AND status='waiting'`,JSON.stringify(waiting.setup),tenant,chat,repo.id,kind);
+          if (dest.tenant_key && by) this.#setup.requester({tenant, repo:repo.name, id:repo.id, installation:waiting.installation},
+            {scope:scopeName({kind:"chat",tenant,id:chat}),app:dest.app_id,org:dest.tenant_key,person:by},waiting.setup.state);
           this.#setup.wake(waiting.installation);
         }
         out[kind] = "waiting";

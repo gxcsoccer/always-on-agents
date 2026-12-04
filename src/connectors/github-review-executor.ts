@@ -61,7 +61,8 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
       const { tenant, repo, repoId, installation } = b.target;
       const version = await registry(env).githubSetupVersion(tenant,installation);
       if (!version || (record.setupVersion && version !== record.setupVersion)) return stopPlanned("refused");
-      const setup = await registry(env).githubSetupFor({tenant, repo, id:repoId, installation, version}, ["review"]);
+      const requester = resuming ? undefined : { scope: b.brain, person: b.who, app: b.app, org: b.org };
+      const setup = await registry(env).githubSetupFor({tenant, repo, id:repoId, installation, version}, ["review"], requester);
       if (!setup.review) return stopPlanned("refused");
       if (setup.review.state !== "ready") {
         if (!record.setupVersion) await save({setupVersion:version});

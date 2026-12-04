@@ -18,6 +18,7 @@ import { parseScope } from "../events";
 export const CI_SOURCES = ["ci.check_run", "ci.check_suite", "ci.workflow_run", "ci.status"] as const;
 const MENTIONS = ["mention.issue", "mention.pr", "mention.comment", "mention.line"] as const;
 export type GuidedFeature = Capability | `setter:${WatchKind}`;
+export type SetupRequester = Pick<CiDestination, "scope" | "app" | "person" | "org">;
 export type RepoSetup = { tenant: string; installation: string; repo: string; id: number; version?: string };
 type RecordOfUse = {
   tenant: string;
@@ -81,15 +82,14 @@ export function guidanceSummary(results: Partial<Record<GuidedFeature, Readiness
       pending.push(
         label(key) +
           "（" +
-          { operator: "等待开通", installation_owner: "等待安装所有者批准", syncing: "等待 GitHub 同步", unknown: "暂时查不到" }[
-            value.state
-          ] +
+          { operator: "等待开通", installation_owner: "等待批准", syncing: "等待同步", unknown: "暂时查不到" }[value.state] +
           "）",
       );
   }
-  const forward = privateReply && Object.values(results).some(r => r.state === "operator" || r.state === "installation_owner")
-    ? "可将上面的待办转给 GitHub App 管理员。若需安装批准，请安装所有者查看 GitHub 的权限更新通知"
-    : "";
+  const forward =
+    privateReply && Object.values(results).some((r) => r.state === "operator" || r.state === "installation_owner")
+      ? "可将上面的待办转给 GitHub App 管理员。若需安装批准，请安装所有者查看 GitHub 的权限更新通知"
+      : "";
   return [ready.length ? "已可用：" + ready.join("、") : "", pending.join("、"), forward].filter(Boolean).join("。");
 }
 
@@ -115,7 +115,8 @@ export class GithubGuidance {
       END;
       CREATE TABLE IF NOT EXISTS capability_cards (audience TEXT NOT NULL, app TEXT NOT NULL, person TEXT NOT NULL, created TEXT NOT NULL, message TEXT, shown TEXT, first_try INTEGER,
         PRIMARY KEY(audience,app,person));
-      CREATE TABLE IF NOT EXISTS capability_owners (tenant TEXT NOT NULL, installation TEXT NOT NULL, account INTEGER NOT NULL, PRIMARY KEY(tenant,installation,account));`);
+      CREATE TABLE IF NOT EXISTS capability_owner_checks (version TEXT NOT NULL, account TEXT NOT NULL, binding TEXT NOT NULL, owner INTEGER NOT NULL, eligible INTEGER NOT NULL, checked INTEGER NOT NULL, PRIMARY KEY(version,account));
+      CREATE TABLE IF NOT EXISTS capability_handoffs (version TEXT NOT NULL, repo_id INTEGER NOT NULL, role TEXT NOT NULL, recipient TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(version,repo_id,role,recipient));`);
   }
 
   get sql() {
@@ -185,7 +186,10 @@ export class GithubGuidance {
     this.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM capability_uses WHERE installation = ?", installation);
       this.sql.exec("DELETE FROM capability_ci_waits WHERE installation = ?", installation);
-      this.sql.exec("DELETE FROM capability_owners WHERE installation = ? AND tenant != ?", installation, tenant);
+      if (previous) {
+        this.sql.exec("DELETE FROM capability_owner_checks WHERE version=?", previous.version);
+        this.sql.exec("DELETE FROM capability_handoffs WHERE version=?", previous.version);
+      }
       this.sql.exec(
         "INSERT OR REPLACE INTO capability_installations(installation,tenant,version,next_at) VALUES(?,?,?,?)",
         installation,
@@ -230,19 +234,19 @@ export class GithubGuidance {
     this.sql.exec("UPDATE capability_installations SET next_at = MIN(next_at, ?) WHERE installation = ?", Date.now(), installation);
   }
 
-  owners(tenant: string, installation: string, accounts?: number[]) {
-    if (!this.#owns(tenant, installation)) return [];
-    if (accounts)
-      this.storage.transactionSync(() => {
-        this.sql.exec("DELETE FROM capability_owners WHERE tenant=? AND installation=?", tenant, installation);
-        for (const account of new Set(accounts))
-          this.sql.exec("INSERT INTO capability_owners VALUES(?,?,?)", tenant, installation, account);
-        this.wake(installation);
-      });
-    return this.sql
-      .exec<{ account: number }>("SELECT account FROM capability_owners WHERE tenant=? AND installation=?", tenant, installation)
-      .toArray()
-      .map((row) => row.account);
+  requester(target: RepoSetup, to: SetupRequester, state: Readiness["state"]) {
+    if (state !== "operator" && state !== "installation_owner") return;
+    const version = this.version(target.tenant, target.installation);
+    if (!version || (target.version && version !== target.version)) return;
+    this.sql.exec(
+      "INSERT OR IGNORE INTO capability_handoffs VALUES(?,?,?,?,?)",
+      version,
+      target.id,
+      state,
+      JSON.stringify({ scope: to.scope, app: to.app, person: to.person, org: to.org }),
+      Date.now() + 60 * MINUTE,
+    );
+    this.wake(target.installation);
   }
 
   rememberCi(
@@ -364,7 +368,11 @@ export class GithubGuidance {
     }
   }
 
-  async inspect(target: RepoSetup, features: readonly GuidedFeature[]): Promise<Partial<Record<GuidedFeature, Readiness>>> {
+  async inspect(
+    target: RepoSetup,
+    features: readonly GuidedFeature[],
+    requester?: SetupRequester,
+  ): Promise<Partial<Record<GuidedFeature, Readiness>>> {
     if (!guidanceEnabled(this.env) || !this.#owns(target.tenant, target.installation)) return {};
     this.install(target.tenant, target.installation);
     if (target.version && this.version(target.tenant, target.installation) !== target.version) return {};
@@ -372,7 +380,7 @@ export class GithubGuidance {
     this.wake(target.installation);
     await this.#serialProbe(target.installation, true, target.id, features);
     if (target.version && this.version(target.tenant, target.installation) !== target.version) return {};
-    return Object.fromEntries(
+    const results: Partial<Record<GuidedFeature, Readiness>> = Object.fromEntries(
       this.sql
         .exec<RecordOfUse>(
           "SELECT * FROM capability_uses WHERE tenant=? AND installation=? AND repo_id=?",
@@ -384,6 +392,8 @@ export class GithubGuidance {
         .filter((row) => features.includes(row.feature))
         .map((row) => [row.feature, row.result ? JSON.parse(row.result) : { state: "unknown" }]),
     );
+    if (requester) for (const result of Object.values(results)) this.requester(target, requester, result.state);
+    return results;
   }
 
   // Each probe persists its snapshot and card receipts before the next one can edit them.
@@ -400,7 +410,8 @@ export class GithubGuidance {
       this.storage.transactionSync(() => {
         this.sql.exec("DELETE FROM capability_ci_waits WHERE installation=? AND tenant=?", installation, row.tenant);
         this.sql.exec("DELETE FROM capability_uses WHERE installation=? AND tenant=?", installation, row.tenant);
-        this.sql.exec("DELETE FROM capability_owners WHERE installation=? AND tenant=?", installation, row.tenant);
+        this.sql.exec("DELETE FROM capability_owner_checks WHERE version=?", row.version);
+        this.sql.exec("DELETE FROM capability_handoffs WHERE version=?", row.version);
         this.sql.exec("DELETE FROM capability_installations WHERE version=?", row.version);
       });
       return;
@@ -520,12 +531,19 @@ export class GithubGuidance {
     const own = this.sql
       .exec<{
         result: string;
-      }>("SELECT last_known AS result FROM capability_uses WHERE tenant=? AND installation=? AND last_known IS NOT NULL", row.tenant, row.installation)
+      }>(
+        "SELECT last_known AS result FROM capability_uses WHERE tenant=? AND installation=? AND last_known IS NOT NULL",
+        row.tenant,
+        row.installation,
+      )
       .toArray();
     const operator = this.sql
       .exec<{
         result: string;
-      }>("SELECT DISTINCT u.last_known AS result FROM capability_uses u JOIN github_installations i ON i.installation_id=u.installation AND i.tenant=u.tenant WHERE json_extract(u.last_known,'$.state')='operator' AND (u.until=0 OR u.until>?)", Date.now())
+      }>(
+        "SELECT DISTINCT u.last_known AS result FROM capability_uses u JOIN github_installations i ON i.installation_id=u.installation AND i.tenant=u.tenant WHERE json_extract(u.last_known,'$.state')='operator' AND (u.until=0 OR u.until>?)",
+        Date.now(),
+      )
       .toArray();
     this.sql.exec(
       "DELETE FROM capability_watch_gaps WHERE NOT EXISTS(SELECT 1 FROM chat_repo_watches w WHERE w.watch_id=capability_watch_gaps.watch_id AND w.status='waiting')",
@@ -559,7 +577,13 @@ export class GithubGuidance {
         "installation:" + row.version,
       )
       .toArray().length;
-    if (!operator.length && !items(own, "installation_owner").length && !existing) return;
+    if (
+      !operator.length &&
+      !items(own, "installation_owner").length &&
+      !existing &&
+      !this.sql.exec("SELECT 1 FROM capability_handoffs WHERE version=? LIMIT 1", row.version).toArray().length
+    )
+      return;
     const registration = await app();
     if (!current()) return;
     const admins = this.sql
@@ -581,35 +605,138 @@ export class GithubGuidance {
             .toArray().length > 0,
       );
     }
-    if (!installed.html_url || !installed.owner || !current()) return;
-    const accounts = installed.owner.type === "User" ? [installed.owner.id] : this.owners(row.tenant, row.installation);
-    for (const account of accounts) {
-      const linked = this.sql
-        .exec<{
-          grant_name: string;
-          binding: string;
-        }>("SELECT grant_name,binding FROM github_people WHERE tenant=? AND account=?", row.tenant, String(account))
-        .toArray()[0];
-      if (!linked?.binding) continue;
-      const to = await this.env.GITHUB_GRANTS.getByName(linked.grant_name).installationOwnerContact(
+    await this.#handoffs(row, "operator", admins.length > 0, current);
+    const ownerItems = items(own, "installation_owner");
+    let verifiedOwner = false;
+    if (installed.html_url && installed.owner && (ownerItems.length || existing)) {
+      const contact = await this.#owner(row, installed.owner, current);
+      if (contact && current()) {
+        const valid = () => current() && this.#linked(row.tenant, contact.account, contact.binding, contact.app);
+        if (valid()) {
+          await this.#card("installation:" + row.version, contact.app, contact.person, installed.html_url, ownerItems, valid);
+          verifiedOwner = true;
+        }
+      }
+    }
+    await this.#handoffs(row, "installation_owner", verifiedOwner, current);
+  }
+
+  #linked(tenant: string, account: string, binding: string, app: string) {
+    return (
+      this.sql
+        .exec(
+          `SELECT 1 FROM github_people p JOIN feishu_apps f ON f.tenant=p.tenant
+      WHERE p.tenant=? AND p.account=? AND p.binding=? AND f.app_id=?`,
+          tenant,
+          account,
+          binding,
+          app,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  /** A cached positive prioritizes the last owner. Only a new membership proof can authorize a card. */
+  async #owner(row: Schedule, owner: import("./github-app").InstallationOwner, current: () => boolean) {
+    const candidates = this.sql
+      .exec<{ account: string; grant_name: string; binding: string }>(
+        `SELECT p.account,p.grant_name,p.binding
+      FROM github_people p LEFT JOIN capability_owner_checks c ON c.version=? AND c.account=p.account AND c.binding=p.binding AND c.owner=?
+      WHERE p.tenant=? AND p.binding IS NOT NULL AND (?='Organization' OR p.account=?)
+        AND (c.checked IS NULL OR c.eligible=1 OR c.checked<=?)
+      ORDER BY coalesce(c.eligible,0) DESC, coalesce(c.checked,0), p.account LIMIT 8`,
+        row.version,
+        owner.id,
         row.tenant,
-        account,
-        linked.binding,
-        installed.owner,
+        owner.type,
+        String(owner.id),
+        Date.now() - 5 * MINUTE,
+      )
+      .toArray();
+    for (const candidate of candidates) {
+      if (!current()) return;
+      const to = await this.env.GITHUB_GRANTS.getByName(candidate.grant_name).installationOwnerContact(
+        row.tenant,
+        Number(candidate.account),
+        candidate.binding,
+        owner,
       );
-      const verified = () =>
-        current() &&
-        (installed.owner!.type === "User" || this.owners(row.tenant, row.installation).includes(account)) &&
-        this.sql
-          .exec("SELECT 1 FROM github_people WHERE tenant=? AND account=? AND binding=?", row.tenant, String(account), linked.binding)
-          .toArray().length > 0 &&
-        this.sql.exec("SELECT 1 FROM feishu_apps WHERE tenant=? AND app_id=?", row.tenant, to?.app ?? "").toArray().length > 0;
-      if (to && verified())
-        await this.#card("installation:" + row.version, to.app, to.person, installed.html_url, items(own, "installation_owner"), verified);
+      if (!current()) return;
+      const eligible = !!to && this.#linked(row.tenant, candidate.account, candidate.binding, to.app);
+      this.sql.exec(
+        "INSERT OR REPLACE INTO capability_owner_checks VALUES(?,?,?,?,?,?)",
+        row.version,
+        candidate.account,
+        candidate.binding,
+        owner.id,
+        eligible ? 1 : 0,
+        Date.now(),
+      );
+      if (eligible && to) return { ...to, account: candidate.account, binding: candidate.binding };
     }
   }
 
-  async #card(audience: string, app: string, person: string, url: string, items: string[], valid: () => boolean) {
+  async #handoffs(row: Schedule, role: "operator" | "installation_owner", hasContact: boolean, current: () => boolean) {
+    this.sql.exec("DELETE FROM capability_handoffs WHERE expires<=?", Date.now());
+    const requests = this.sql
+      .exec<{
+        repo_id: number;
+        recipient: string;
+        expires: number;
+      }>("SELECT repo_id,recipient,expires FROM capability_handoffs WHERE version=? AND role=? LIMIT 16", row.version, role)
+      .toArray();
+    for (const request of requests) {
+      const to: SetupRequester = JSON.parse(request.recipient);
+      const scope = parseScope(to.scope);
+      const valid = () =>
+        current() &&
+        Date.now() < request.expires &&
+        scope.tenant === row.tenant &&
+        this.sql.exec("SELECT 1 FROM feishu_apps WHERE tenant=? AND app_id=?", row.tenant, to.app).toArray().length > 0;
+      const live =
+        this.sql
+          .exec(
+            `SELECT 1 FROM capability_uses WHERE tenant=? AND installation=? AND repo_id=? AND json_extract(result,'$.state')=?
+        UNION ALL SELECT 1 FROM chat_repo_watches w JOIN capability_watch_gaps g USING(watch_id) WHERE w.tenant=? AND w.repo_id=?
+          AND w.chat=? AND w.by_=? AND w.status='waiting' AND json_extract(g.result,'$.state')=? LIMIT 1`,
+            row.tenant,
+            row.installation,
+            request.repo_id,
+            role,
+            row.tenant,
+            request.repo_id,
+            scope.id,
+            to.person,
+            role,
+          )
+          .toArray().length > 0;
+      if (!hasContact && live && valid()) {
+        const visibility =
+          scope.kind === "chat"
+            ? await (await import("./feishu-docs")).standsInChat(this.env, to.app, scope.id, to.person, to.org)
+            : scope.kind === "user" && scope.id === to.person
+              ? "yes"
+              : "no";
+        if (visibility === "unknown") continue;
+        if (visibility === "yes" && valid()) {
+          const line =
+            role === "installation_owner"
+              ? "请将这条说明转给组织或个人安装的所有者，请对方在 GitHub 检查安装权限更新通知并决定是否批准。"
+              : "请将这条说明转给维护 GitHub App 的人，请对方检查所需功能的事件订阅和仓库权限。";
+          await this.#card("handoff:" + row.version + ":" + role, to.app, to.person, null, [line], valid);
+        }
+      }
+      this.sql.exec(
+        "DELETE FROM capability_handoffs WHERE version=? AND repo_id=? AND role=? AND recipient=?",
+        row.version,
+        request.repo_id,
+        role,
+        request.recipient,
+      );
+    }
+  }
+
+  async #card(audience: string, app: string, person: string, url: string | null, items: string[], valid: () => boolean) {
     const row = () =>
       this.sql
         .exec<{
@@ -633,7 +760,10 @@ export class GithubGuidance {
             message_id: string | null;
             next_at: number;
             tries: number;
-          }>("SELECT * FROM setup_cards WHERE contact=? AND (state='sent' OR (state='pending' AND tries>0)) ORDER BY message_id IS NULL,made DESC LIMIT 1", app + ":" + person)
+          }>(
+            "SELECT * FROM setup_cards WHERE contact=? AND (state='sent' OR (state='pending' AND tries>0)) ORDER BY message_id IS NULL,made DESC LIMIT 1",
+            app + ":" + person,
+          )
           .toArray()[0];
       const key = legacy ? "setup:" + legacy.gap + ":" + legacy.contact + ":" + legacy.made : "github-guidance:" + crypto.randomUUID();
       this.sql.exec(
@@ -658,12 +788,10 @@ export class GithubGuidance {
           tag: "div",
           text: {
             tag: "plain_text",
-            content: items.length
-              ? items.join("\n") + "\n保存后会自动复核。" + checkTime
-              : "本次待办已结束。",
+            content: items.length ? items.join("\n") + "\n保存后会自动复核。" + checkTime : "本次待办已结束。",
           },
         },
-        ...(items.length
+        ...(items.length && url
           ? [{ tag: "action", actions: [{ tag: "button", text: { tag: "plain_text", content: "打开 GitHub 设置" }, url }] }]
           : []),
       ],

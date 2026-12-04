@@ -1261,9 +1261,12 @@ export class TaskSandbox extends DurableObject<Env> {
     target.version = await registry(this.env).githubSetupVersion(target.tenant,target.installation);
     if (!target.version) return {ready:false};
     const until = Math.min(before.created_at+lifetimeOf(before), Date.now()+PROXY_HOLD_MS);
+    const lend = readLend(before.lend);
+    const requester = lend ? {scope:lend.brain ?? scopeName({tenant:lend.tenant,kind:"user",id:lend.person}),
+      app:lend.origin.app_id,org:lend.origin.tenant_key,person:lend.person} : undefined;
     let announced = false;
     while (Date.now() < until && guidanceEnabled(this.env)) {
-      const status = await registry(this.env).githubSetupFor(target,[feature]);
+      const status = await registry(this.env).githubSetupFor(target,[feature],announced ? undefined : requester);
       const current = await this.#publicationTarget(repo);
       if (!current || current.id !== target.id || current.installation !== target.installation || current.tenant !== target.tenant) break;
       if (Date.now() >= until || !guidanceEnabled(this.env)) break;

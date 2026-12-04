@@ -57,6 +57,8 @@ export async function mentionLocations(base, chat, stood, adminKey, guidance = f
     assert.deepEqual(await api(root+"/issues/"+oldMention.number+"/comments"),[],"old mention has no reply after silent activation");
   }
   const group = await verifiedGroup(base, chat, adminKey, repo, repository.id, installation);
+  // New deliveries on the twin’s frozen clock must postdate the verified group link.
+  await api("/_rystic/clock", { time: new Date().toISOString() });
   const [example] = await api(root + "/pulls?state=open");
   const branch = "mention-" + key;
   await api(root + "/git/refs", { ref: "refs/heads/" + branch, sha: example.head.sha });

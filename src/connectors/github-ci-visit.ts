@@ -159,7 +159,7 @@ export async function ciConfirm(req: Request, env: Env) {
     return gone();
   }
   const target = { tenant: t.tenant, repo: t.repo, id: t.repoId, installation: pr.installation };
-  const results = guidanceEnabled(env) ? await reg.githubSetupFor(target, [...CI_SOURCES]) : undefined;
+  const results = guidanceEnabled(env) ? await reg.githubSetupFor(target, [...CI_SOURCES], t.dest) : undefined;
   if (!(await reg.confirmCiHandover(id, who, confirm, results && { installation: pr.installation, results }))) return gone();
   await env.BRAIN.getByName(scopeName({ tenant: t.tenant, kind: "repo", id: t.repo })).ciPullChanged(t.repoId, t.number, pr.head, true);
   return page("已交办", "进展可在此处用 GitHub 登录查看。" + (results ? guidanceSummary(results, true) : ""));

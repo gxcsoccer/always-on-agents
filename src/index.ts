@@ -85,17 +85,6 @@ async function admin(request: Request, env: Env, path: string[], url: URL): Prom
       return json({ contacts: await registry(env).operatorContacts() });
     }
   }
-  // Configure candidate GitHub account numbers. Current ownership and a bound private chat are verified for every card.
-  if (path[0] === "tenants" && path[2] === "installations" && path[4] === "setup-owners" && path.length === 5) {
-    if (env.GITHUB_CAPABILITY_GUIDANCE !== "1") return json({ error: "setup guidance disabled" }, 404);
-    if (await registry(env).tenantForGithubInstallation(path[3]) !== path[1]) return json({error:"unknown installation"},404);
-    if (method === "GET") return json({accounts:await registry(env).githubSetupOwners(path[1],path[3])});
-    if (method === "PUT") {
-      const { accounts } = await body();
-      if (!Array.isArray(accounts) || accounts.length > 20 || accounts.some(value => !Number.isSafeInteger(value) || value < 1)) return json({error:"expected up to 20 positive GitHub account numbers"},400);
-      return json({accounts:await registry(env).githubSetupOwners(path[1],path[3],accounts)});
-    }
-  }
   // What the branches the tenant's sandbox work pushes to begin with (null: back to the default, agent/).
   // A tenant's working hours, within which updates of watched repositories are said (RFC #231 §8).
   if (path[0] === "tenants" && path[2] === "watch-hours" && path.length === 3) {

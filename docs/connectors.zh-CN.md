@@ -153,7 +153,7 @@ curl -X POST $B/v1/admin/tenants/acme/feishu-apps -H "authorization: Bearer $ADM
 
 部署变量 `GITHUB_CAPABILITY_GUIDANCE=1` 启用[第 6 步](design/github-integration.zh-CN.md)的 GitHub App 配置检查，默认关闭。安装、仓库首次使用及后台巡检会检查实际订阅和权限。设置关注、跟进 CI、审阅、推送或建草稿 PR 时会检查操作所需的子项。切换时保留已有关注的编号、等待期限和投递回执。
 
-用管理接口 `PUT /v1/admin/operator-contacts` 配置 App 注册设置的联系人。组织安装可通过 `PUT /v1/admin/tenants/{tenant}/installations/{id}/setup-owners` 配置候选 GitHub 数字账号，格式为 `{"accounts":[12345]}`。接收安装审批卡的人须在本租户绑定个人账号，并仍是该组织的所有者；个人安装核对安装所有者的账号编号。私卡随检查结果原地更新。请求人可在原对话得知可用和待开通的功能。部署验收步骤见[§26.6](design/github-integration.zh-CN.md)。
+用管理接口 `PUT /v1/admin/operator-contacts` 配置 App 注册设置的联系人。组织安装会从本租户已绑定的 GitHub 账号中查找所有者，并在发卡前用对方自己的凭据复核组织编号、有效成员身份和所有者角色。个人安装核对账号编号。如果没有可核实的联系人，系统会私下给原请求人转交说明，安装所有者也可查看 GitHub 自带的权限更新通知。私卡随检查结果原地更新。请求人可在原对话得知可用和待开通的功能。部署验收步骤见[§26.6](design/github-integration.zh-CN.md)。
 
 ### 接入方式：长连接（推荐）
 

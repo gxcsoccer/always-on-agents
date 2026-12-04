@@ -970,7 +970,7 @@ export async function stateNoticeOf(env: Env, tenant: string, dest: Dest, notice
   if (guidanceEnabled(env)) {
     const active = rows.filter(w => w.status === "active" && (d as {watching_ids?:string[]}).watching_ids?.includes(w.watch_id)).map(w=>w.kind);
     const lead = active.length ? kindWords(active) + " 已在关注。" : "";
-    const reasons = { operator: "等待 App 管理员开通", installation_owner: "等待安装所有者批准", syncing: "等待 GitHub 同步", unknown: "暂时查不到", ready: "正在确认" };
+    const reasons = { operator: "等待开通", installation_owner: "等待批准", syncing: "等待同步", unknown: "暂时查不到", ready: "正在确认" };
     const pending = rows.filter(w => ids.has(w.watch_id) && w.status === "waiting").map(w => kindWords([w.kind]) + " " + (w.setup ? reasons[w.setup] : "等待开通"));
     return { say: lead + named + " 的关注状态：" + pending.join("、") + "。生效后会在这里通知。" };
   }
@@ -1111,7 +1111,8 @@ async function setForMember(context: ToolContext, dest: Dest, name: string, id: 
   if (!kinds.length && !guided) return { error: unavailable };
   const spec = { ...route, repo: name, repoId: id, installation: covered.installation, grant: { account: grant.account, generation: grant.generation, mark: grant.mark }, kinds, ...(guided ? {requested} : {}), ...(missingEvents.size ? { missing: [...missingEvents] } : {}) };
   if (await setterAccess(env, scope.tenant, spec) !== "yes" || await context.unsteered?.(true) !== true || !context.setterWatches.set(spec)) return { error: UNSEEN };
-  if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const));
+  if (guided) await registry(env).githubSetupFor({tenant:scope.tenant,repo:name,id,installation:covered.installation},requested.filter(k=>!kinds.includes(k)).map(k=>`setter:${k}` as const),
+    {scope:scopeName(scope), app:dest.app_id, person:context.person, org:origin.tenant_key});
   return { ok: true, note: `The system will announce the audience in this group. Updates start only after delivery. Subscribed event kinds: ${kinds.join(", ")}. ${guided ? "Waiting for setup: "+[...gaps].join(", ") : unavailable}` };
 }
 
