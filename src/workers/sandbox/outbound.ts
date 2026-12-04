@@ -1,3 +1,4 @@
+import { attestReviewRead, type ReviewRead } from "../../connectors/github-review-source";
 import type { RepoSetup } from "../../connectors/github-guidance";
 /**
  * The sandbox's only way out. The container has no internet and holds no real credential, so every
@@ -10,7 +11,7 @@ import type { RepoSetup } from "../../connectors/github-guidance";
 import { isCommitId, isGitObjectId, isZeroObjectId } from "../../git-object-id";
 import { githubFetch } from "../../connectors/github-call";
 import { classify, classifyGraphql } from "../../connectors/github-policy";
-import { OPEN_TO_ANYONE, withoutIssueFields } from "../../connectors/github-public";
+import { OPEN_TO_ANYONE, reviewReaderBody, withoutIssueFields } from "../../connectors/github-public";
 import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -79,13 +80,14 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (url.origin === upstream.origin) return this.#model(request, url, upstream);
     if (url.origin === "https://github.com") {
       if (mode === "review" && classifyGit(url, request.method)?.push) return this.#refuse(request, url, WRITES_ELSEWHERE);
-      return this.#github(request, url);
+      return this.#github(request, url, mode === "review");
     }
     if (url.origin === "https://api.github.com") {
       const read = request.method === "GET" || request.method === "HEAD" || (request.method === "POST" && url.pathname === "/graphql");
       if ((mode === "review" || mode === "ci") && !read) return this.#refuse(request, url, WRITES_ELSEWHERE);
-      const response = await this.#githubApi(request, url);
-      if (mode === "review" && response.ok) await this.#task.noteReviewSource(url.pathname);
+      let evidence: ReviewRead | undefined;
+      const response = await this.#githubApi(request, url, mode === "review" ? source => { evidence = source; } : undefined);
+      if (mode === "review" && response.ok) await this.#task.noteReviewSource(url.pathname, evidence);
       return response;
     }
     return this.#refuse(request, url, `${url.hostname} is not reachable from this sandbox`);
@@ -139,7 +141,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     return fetch(url, { method: "POST", headers, body, redirect: "manual" });
   }
 
-  async #github(request: Request, url: URL): Promise<Response> {
+  async #github(request: Request, url: URL, review: boolean): Promise<Response> {
     const git = classifyGit(url, request.method);
     // Only git's smart-HTTP endpoints. The rest of github.com is not needed and not offered.
     if (!git) return this.#refuse(request, url, "only git over HTTPS is allowed on github.com");
@@ -170,7 +172,20 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // What git reads with goes to the address made here from what the request was taken to be
     // (which repository, which of git's endpoints, for reading), not to the address as the guest wrote it.
     const reading = `https://github.com/${git.repo}.git/${git.endpoint}${git.endpoint === "info/refs" ? "?service=git-upload-pack" : ""}`;
-    if (!git.push) return (await credited(() => this.#task.githubFetchToken(repo))) ?? fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
+    if (!git.push) {
+      const denied = await credited(() => this.#task.githubFetchToken(repo));
+      if (denied) return denied;
+      if (review && !own && headers.has("authorization")) {
+        // For a public cross-repo clone use anonymous Git itself. A public repo name alone
+        // cannot attest to refs or bytes obtained using a privileged credential.
+        const discovery = await fetch("https://github.com/" + git.repo + ".git/info/refs?service=git-upload-pack", { redirect: "manual" }).catch(() => undefined);
+        if (discovery?.ok && discovery.headers.get("content-type")?.startsWith("application/x-git-upload-pack-advertisement")) headers.delete("authorization");
+        await discovery?.body?.cancel();
+      }
+      const result = await fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
+      if (review && !own && result.ok) await this.#task.noteReviewSource("git-upload-pack", { repo, anonymous: !headers.has("authorization") });
+      return result;
+    }
     // Pushed only where its plan says (the one repository of work under a tenant's right, or one the person asked to
     // have changed), each under what that is pushed with (see TaskSandbox.pushToken).
     const publishing = given ? await this.#task.publishing(repo) : undefined;
@@ -215,7 +230,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    * Never a write. The credential is one that can only read, lent by the same rule as the one for
    * git, and with none the read is anonymous: nothing is seen here that was not given to the task.
    */
-  async #githubApi(request: Request, url: URL): Promise<Response> {
+  async #githubApi(request: Request, url: URL, review?: (read: ReviewRead) => void): Promise<Response> {
     // A draft pull request opened, or its title and text changed, from the work's own branch: by the task, in the name
     // of the person who asked, with what it is to be read here (nothing else the guest sent goes out).
     const pull = classifyPull(url, request.method);
@@ -337,7 +352,21 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // Manual: a redirect is not followed on the guest's behalf.
       // (Which kind of credential went, for the log: a person's lent one, the tenant's installation's, or none.)
       const credential = !token ? ("anonymous" as const) : lentToPerson ? ("personal" as const) : ("installation" as const);
-      answer = await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox", credential });
+      // An exact anonymous response is proof that the cross-repository material is public.
+      // Keep the normal authorised route when that proof is unavailable and mark it accordingly.
+      let publicAnswer: Response | undefined;
+      if (review && own !== started && token) {
+        const guestHeaders = new Headers(headers);
+        guestHeaders.delete("authorization");
+        const guest = await githubFetch(target, { method: request.method, headers: guestHeaders, redirect: "manual" }, { entry: "sandbox", credential: "anonymous" }).catch(() => undefined);
+        if (guest?.ok) {
+          publicAnswer = guest;
+          headers.delete("authorization");
+          token = undefined;
+          optional = false;
+        } else await guest?.body?.cancel();
+      }
+      answer = publicAnswer ?? await githubFetch(target, { method: request.method, headers, redirect: "manual" }, { entry: "sandbox", credential });
       // Turned away as the installation (not there for it, not allowed it): asked again as a
       // stranger, and that answer is the one given. How GitHub turns an installation away says
       // things a stranger is not told (that something not public is there). Being told to slow
@@ -371,6 +400,14 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       await note(answer.status, {});
       return new Response("GitHub answers this with a download address somewhere else, which is not passed into this sandbox; use git for the files of the repository\n", { status: 403 });
     }
+    if (review && answer.ok) {
+      const source = { repo: own, anonymous: !headers.has("authorization") };
+      review(await attestReviewRead(target.pathname, source, () => reviewJson(answer), async parent => {
+        const response = await githubFetch(parent, { headers, redirect: "manual", signal: AbortSignal.timeout(5000) },
+          { entry: "sandbox", credential: lentToPerson ? "personal" : "installation" });
+        return response.ok ? reviewJson(response) : undefined;
+      }));
+    }
     if (!("search" in api) || !answer.ok || request.method === "HEAD") {
       // A file or a directory of the repository comes with an address to download it from, which
       // for a private one works for a while for whoever holds it. Read with a credential, it is
@@ -392,7 +429,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       // Read with the credential the task has no right to: what only some may see of an issue
       // (the values of its fields) is taken out of the answer, whether or not GitHub would have
       // given it. An answer that cannot be gone through is not passed on as it is.
-      if (optional && answer.ok && request.method === "GET" && /json/i.test(answer.headers.get("content-type") ?? "")) {
+      const issueFields = review && /^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)(?:\/\d+)?$/.test(url.pathname);
+      if ((optional || issueFields) && answer.ok && request.method === "GET" && /json/i.test(answer.headers.get("content-type") ?? "")) {
         let listed: unknown;
         try {
           listed = JSON.parse(await answer.text());
@@ -401,7 +439,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
           return new Response("GitHub's answer could not be read\n", { status: 502 });
         }
         await note(answer.status, {});
-        return passed(answer, JSON.stringify(withoutIssueFields(listed)));
+        return passed(answer, JSON.stringify(issueFields ? reviewReaderBody(listed, own) : withoutIssueFields(listed)));
       }
       // (Anything else read with that credential is not a description that can be gone through: not passed on, and counted as that.)
       if (optional && answer.ok && request.method === "GET") {
@@ -422,7 +460,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       return new Response("GitHub's answer to this search could not be read; it is not known what there is\n", { status: 502 });
     }
     const mine = rows.filter((each) => (each.repository_url as string).toLowerCase() === `https://api.github.com/repos/${own}`);
-    const items = optional ? (withoutIssueFields(mine) as typeof mine) : mine;
+    const items = (review ? reviewReaderBody(mine, own) : optional ? withoutIssueFields(mine) : mine) as typeof mine;
     // Something of another repository came back: the query was not held to this one after all, so
     // neither the count nor the pages are of this repository alone. Said as not complete; the
     // count is left out rather than made up.
@@ -757,8 +795,14 @@ function hasRemoteReference(value: unknown, key = "", depth = 0): boolean {
   return false;
 }
 
-/** Reads a request body, giving up (and returning undefined) as soon as it exceeds the limit. */
-async function readBounded(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+/** Bound the metadata inspected for publication. The original response still belongs to the guest. */
+async function reviewJson(response: Response): Promise<any> {
+  const bytes = await readBounded(response.clone(), 512 * 1024).catch(() => undefined);
+  try { return bytes ? JSON.parse(new TextDecoder().decode(bytes)) : undefined; } catch { return undefined; }
+}
+
+/** Gives up as soon as the body exceeds the limit. */
+async function readBounded(request: Request | Response, limit: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
   if (Number(request.headers.get("content-length") ?? 0) > limit) return undefined;
   if (!request.body) return new Uint8Array(new ArrayBuffer(0));
   const chunks: Uint8Array[] = [];

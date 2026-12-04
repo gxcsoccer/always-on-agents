@@ -1044,6 +1044,69 @@ describe("a draft pull request asked for over the proxy (docs/design/draft-prs.z
   });
 });
 
+describe("the source of review evidence", () => {
+  it.each([
+    ["issues/4", { issue_field_values: ["private field"] }, "shared"],
+    ["issues/4/comments", [], "shared"], ["pulls/22", {}, "shared"],
+    ["pulls/22/reviews", [{ state: "APPROVED", submitted_at: "2025-01-01" }], "shared"],
+    ["pulls/22/reviews", [{ state: "PENDING", submitted_at: null }], "draft_review"],
+    ["check-runs/42/annotations", [], "shared"], ["check-suites/7/check-runs", [], "shared"],
+    ["commits/abc/statuses", [], "shared"], ["actions/runs/3/jobs", {}, "shared"], ["actions/jobs/3/logs", {}, "shared"],
+    ["labels", [], "shared"], ["milestones", [], "shared"], ["contents/docs/secrets", {}, "shared"],
+    ["releases/latest", { draft: false, published_at: "2025-01-01" }, "shared"],
+    ["releases", [{ draft: false, published_at: "2025-01-01" }, { draft: true }], "draft_release"],
+    ["releases/7", { draft: true }, "draft_release"], ["releases/assets/1", {}, "draft_release"],
+    ["security-advisories", [], "advisory"], ["private-vulnerability-reporting", {}, "advisory"],
+    ["actions/secrets", {}, "secret"], ["actions/variables", {}, "secret"], ["environments/staging", {}, "environment"],
+    ["deployments/123/statuses", {}, "environment"], ["hooks", {}, "unverified"],
+  ] as const)("classifies %s from the successful response", async (path, payload, category) => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json(payload));
+    const response = await send("https://api.github.com/repos/acme/demo/" + path);
+    expect(response.status).toBe(200);
+    expect(await response.text()).not.toContain("private field");
+    expect(await recorded("audience")).toEqual([category]);
+  });
+
+  it.each([true,false])("checks the parent of each inline comment (submitted=%s)", async submitted => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json([{ pull_request_url: "https://api.github.com/repos/acme/demo/pulls/22", pull_request_review_id: 37 }]),
+      () => Response.json(submitted ? { id: 37, state: "COMMENTED", submitted_at: "2025-01-01" } : { id: 37, state: "PENDING" }));
+    await send("https://api.github.com/repos/acme/demo/pulls/22/comments");
+    expect(await recorded("audience")).toEqual([submitted ? "shared" : "draft_review"]);
+    expect(forwarded.at(-1)?.url).toBe("https://api.github.com/repos/acme/demo/pulls/22/reviews/37");
+  });
+
+  it.each([true,false])("uses the actual cross-repository response (public=%s)", async open => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo", others: ["other/src"], otherTokens: { "other/src": "lent" } });
+    answers.push(() => open ? Response.json({ title: "public bytes" }) : new Response(null, { status: 404 }), () => Response.json({ title: "authorised bytes" }));
+    const response = await send("https://api.github.com/repos/other/src/issues/1");
+    expect(await response.json()).toEqual({ title: open ? "public bytes" : "authorised bytes" });
+    expect(forwarded.map(r => r.headers.has("authorization"))).toEqual(open ? [false] : [false,true]);
+    expect(await recorded("audience")).toEqual([open ? "shared" : "other_repo"]);
+  });
+
+  it("keeps the private base of the reviewed PR and strips a narrower fork and viewer fields", async () => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json({ base: { repo: { full_name: "acme/demo", private: true }, sha: A },
+      head: { repo: { full_name: "other/fork", private: true }, ref: "narrow" }, permissions: { admin: true } }));
+    expect(await (await send("https://api.github.com/repos/acme/demo/pulls/12")).json()).toEqual({
+      base: { repo: { full_name: "acme/demo", private: true }, sha: A }, head: null,
+    });
+    expect(await recorded("audience")).toEqual(["shared"]);
+  });
+
+  it("attributes search after repository filtering and removing private issue fields", async () => {
+    const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
+    answers.push(() => Response.json({ items: [{ repository_url: "https://api.github.com/repos/acme/demo", issue_field_values: ["private field"] },
+      { repository_url: "https://api.github.com/repos/other/hidden", title: "different repo" }], total_count: 2 }));
+    const response = await send("https://api.github.com/search/issues?q=repo%3Aacme%2Fdemo");
+    expect(response.ok).toBe(true);
+    expect(await response.text()).not.toMatch(/private field|different repo/);
+    expect(await recorded("audience")).toEqual(["shared"]);
+  });
+});
+
 it("serves the review worker's normal Git and repository reads and rejects pushes and API writes", async () => {
   const { send, recorded } = await proxyFor({ review: true, repository: "acme/demo" });
   const remote = "https://github.com/acme/demo.git";
