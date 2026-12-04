@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS github_operations (
   winner TEXT, github_question TEXT, question_started INTEGER NOT NULL DEFAULT 0, result TEXT
 );
 CREATE INDEX IF NOT EXISTS github_operations_place ON github_operations(repo_id, number, phase, expires);
+CREATE TABLE IF NOT EXISTS github_operation_origins (id TEXT PRIMARY KEY, proposal TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS github_operation_jobs (
+  id TEXT PRIMARY KEY, due INTEGER NOT NULL, nonce TEXT, ticket TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS github_operation_locks (target TEXT PRIMARY KEY, request TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS github_operation_inputs (
   request TEXT NOT NULL, event TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, PRIMARY KEY(request, event)
 );

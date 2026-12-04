@@ -92,6 +92,7 @@ export class OperationChat {
   async stands(r: OperationRequest, winner?: OperationDecision) {
     const o = r.origin;
     if (o.brain !== this.store.scopeName() || !o.basis.length) return false;
+    if(o.run && this.store.rows("SELECT 1 FROM inbox WHERE run_id=? AND kind='message' AND (source!='feishu' OR json_extract(principal,'$.id')!=?) LIMIT 1",o.run,o.person).length)return false;
     let sameDestination = false;
     const marks: { subject: string; revision: number; holder: string }[] = [];
     for (const subject of o.basis) {
@@ -146,12 +147,6 @@ export class OperationChat {
     if (
       o.task &&
       !(await this.env.BRAIN.getByName(o.brain).delegationLive(o.task, undefined, true))
-    )
-      return false;
-    if (
-      winner &&
-      this.store.rows("SELECT 1 FROM github_operation_word_delivery WHERE request=? AND unthreaded>=0 LIMIT 1", r.id)
-        .length
     )
       return false;
     return sameDestination && marks.every((m) => standingOfMark(this.store, m) === "stands");
@@ -318,7 +313,7 @@ export class OperationChat {
       )[0]?.due ?? null
     );
   }
-  async due(now: number) {
+  async due(now: number, visible?: (id:string)=>Promise<boolean>) {
     this.store.sql.exec(
       "UPDATE github_operation_chats SET reminded=1 WHERE expires<=? AND reminded=0",
       now,
@@ -330,7 +325,7 @@ export class OperationChat {
     );
     for (const row of due) {
       const brain = this.env.BRAIN.getByName(row.repo_brain);
-      if ((await brain.githubOperationPhase(row.id)) === "pending") {
+      if ((!visible || await visible(row.id)) && (await brain.githubOperationPhase(row.id)) === "pending") {
         let edited = false;
         const receipt = row.receipt && (JSON.parse(row.receipt) as Receipt);
         if (receipt && /^feishu:message:[\w-]{1,100}$/.test(receipt.subject)) {

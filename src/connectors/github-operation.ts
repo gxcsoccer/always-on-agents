@@ -18,6 +18,7 @@ export type GitHubOperation =
       id: number;
       head: string;
       headRef: string;
+      headRepo: number;
       base: string;
       baseRef: string;
       method: "merge" | "squash" | "rebase";
@@ -50,7 +51,9 @@ export interface OperationRequest {
   repoId: number;
   number: number;
   op: GitHubOperation;
+  place?: { private: boolean; link?:string; reader?:PersonalRoute };
   origin: {
+    run?: string;
     brain: string;
     session: string;
     person: string;
@@ -81,7 +84,7 @@ export function operationQuestion(r: OperationRequest, channel: "feishu" | "gith
         ? "合并 PR · " +
           op.method +
           "\n" +
-          op.headRef +
+          "repo ID " + op.headRepo + " / " + op.headRef +
           " @ " +
           op.head +
           " → " +
@@ -164,6 +167,7 @@ export function validOperation(r: OperationRequest) {
     op.kind === "merge" &&
     isCommitId(op.head) &&
     isCommitId(op.base) &&
+    Number.isSafeInteger(op.headRepo) && op.headRepo > 0 &&
     !!op.headRef &&
     !!op.baseRef &&
     ["merge", "rebase", "squash"].includes(op.method)

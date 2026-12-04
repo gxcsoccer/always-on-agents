@@ -1,3 +1,5 @@
+import { freezeWrite, operationReadback, sendApprovedWrite, targetStands, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
+import type { OperationRequest, PersonalRoute } from "./github-operation";
 import { recheckAndClaim } from "./github-prewrite";
 /**
  * GitHub as the person: what the agent does on GitHub in a person's own name, where they ask for
@@ -23,7 +25,7 @@ import { DurableObject } from "cloudflare:workers";
 import { within } from "../brain/repo-intent";
 
 import type { Env } from "../env";
-import { type InboundEvent, type Scope, scopeName } from "../events";
+import { type InboundEvent, type Scope, parseScope, scopeName } from "../events";
 import { registry } from "../registry";
 import { chatFactsFor, personInChat } from "./feishu-api";
 import { chatIs, standsInChat } from "./feishu-docs";
@@ -2241,6 +2243,49 @@ export class GithubGrant extends DurableObject<Env> {
     deadline: { none: "the review is pinned to the verified PR state and reviewed head" },
     brain: { name: step.brain, call: step.call }, claim: step.claim,
   }, send);
+
+  async freezeOperation(route:PersonalRoute,repo:string,repoId:number,number:number,asked:RequestedWrite) {
+    if(route.grant!==this.ctx.id.name)return {not:"personal binding mismatch"} as const;
+    const held=await this.#acting(route);
+    if(typeof held!=="object")return {not:"personal authorization changed"} as const;
+    return freezeWrite(getWith(held.token),repo,repoId,number,asked);
+  }
+
+  async operationStands(r:OperationRequest):Promise<boolean>{
+    if(!r.personal || r.personal.grant!==this.ctx.id.name)return false;
+    const held=await this.#acting(r.personal);
+    return typeof held==="object" && await this.#writable(held,r.repo,r.repoId)==="yes" &&
+      await targetStands(getWith(held.token),r) && this.#same(await this.#load(),r.personal);
+  }
+
+  async readOperationResult(r:OperationRequest,ticket:WriteTicket):Promise<OperationReceipt>{
+    const unknown:OperationReceipt={state:"unknown",why:"the sending identity can no longer verify the operation"};
+    if(!r.personal || r.personal.grant!==this.ctx.id.name || ticket.credential!=="personal" || ticket.account!==r.personal.account)return unknown;
+    const held=await this.#acting(r.personal);
+    return typeof held==="object"?operationReadback(getWith(held.token),r,ticket):unknown;
+  }
+
+  /** Redeem only the repository Brain's live single-use ticket; the OAuth token stays in this object. */
+  async sendClaimedOperation(repoBrain:string,id:string,nonce:string):Promise<OperationReceipt>{
+    const claimed=await this.env.BRAIN.getByName(repoBrain).githubOperationHeld(id,nonce);
+    const denied:OperationReceipt={state:"refused",why:"the frozen personal authorization or target changed"};
+    if(!claimed || claimed.ticket.credential!=="personal")return denied;
+    const {request:r,ticket}=claimed;
+    if(!r.personal || r.personal.grant!==this.ctx.id.name || r.personal.account!==ticket.account ||
+       scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
+    const held=await this.#acting(r.personal);
+    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await targetStands(getWith(held.token),r))return denied;
+    const credential = r.personal;
+    const consumed=await this.ctx.storage.transaction(async tx=>{
+      const uses=await tx.get<Record<string,number>>("operation_sends") ?? {};
+      const currentUses=Object.fromEntries(Object.entries(uses).filter(([,until])=>until>Date.now()));
+      const current=await tx.get<Stored>("grant");
+      if(!this.#same(current,credential) || current?.grant?.version!==held.version || Date.now()>=ticket.until || currentUses[id]!==undefined)return false;
+      await tx.put("operation_sends",{...currentUses,[id]:ticket.until});
+      return true;
+    });
+    return consumed?sendApprovedWrite(held.token,r,ticket):this.readOperationResult(r,ticket);
+  }
 
   async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
     if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const, reason: "审阅执行器与冻结的仓库身份不符" };

@@ -115,6 +115,7 @@ export interface OutboxHost {
   /** Questions' cards may have left the queue undelivered: what is owed of them is made out from what is kept (see Tasks.questionsEnded). */
   questionsEnded(): void;
   /** The system's words of a repository a chat watches (see Watch.gate): written afresh just before each attempt, or not sent. */
+  githubOperationVisible?(id:string):Promise<boolean>;
   watchGate(row: Row, window: number | undefined): Promise<"send" | "void" | { hold: number | null }>;
   /** One of those reached the chat: called in the step that keeps it sent (see Watch.sent). */
   watchSent(row: Row, receipt: { subject?: string } | undefined): void;
@@ -467,6 +468,16 @@ export class Outbox implements Wakes {
       const attempt = this.#sendReviewResult(row, target).finally(() => this.#reviewDeliveries.delete(row.id));
       this.#reviewDeliveries.set(row.id, attempt);
       return attempt;
+    }
+    const operation=/^(gh-op:[a-f0-9]{64})(?::|$)/.exec(row.idem);
+    if(operation && this.#b.githubOperationVisible && !await this.#b.githubOperationVisible(operation[1])){
+      if(String(row.idem).endsWith(":result")){
+        this.#s.sql.exec("UPDATE outbox SET text=? WHERE id=?","GitHub 操作已处理，当前对话无法核对详情。",row.id);
+        row={...row,text:"GitHub 操作已处理，当前对话无法核对详情。"};
+      }else{
+        this.#s.sql.exec("UPDATE outbox SET status='void',text='',ask=NULL WHERE id=? AND status=?",row.id,status);
+        return true;
+      }
     }
     if (target.connector !== "github") return this.#deliver(row, status, target);
     // Concurrent flushes share the lookup, send and receipt for this row. After eviction the marker settles the outcome.

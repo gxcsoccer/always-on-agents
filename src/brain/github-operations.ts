@@ -98,14 +98,14 @@ export class GitHubOperations {
   }
   async askGithub(id: string) {
     const row = this.row(id);
-    if (!active(row) || row.github_question) return;
+    if (!active(row) || row.github_question || row.question_started===2) return;
     const r = JSON.parse(row.proposal) as OperationRequest;
     if (!r.installation) return;
     const token = await githubTokenFor(
       this.env,
       this.store.scope().tenant,
       r.repo,
-      "answer",
+      r.op.kind==="close" && r.op.object==="issue" ? "issue-close" : "review",
       r.installation,
       r.repoId,
     );
@@ -124,6 +124,7 @@ export class GitHubOperations {
     if (started) {
       const sent = await postApprovalQuestion(token.token, r, body);
       if (typeof sent === "object") q = sent;
+      if(sent==="refused")this.store.sql.exec("UPDATE github_operations SET question_started=2 WHERE id=? AND github_question IS NULL",id);
     } else {
       const matches = (await pullComments(token.token, r))?.filter(
         (c) => c.bot && c.appId === this.env.GITHUB_APP_ID && c.body === body,
@@ -458,6 +459,7 @@ export class GitHubOperations {
   async claim<T>(
     id: string,
     fresh: (r: OperationRequest, decision: OperationDecision) => Promise<WriteDecision<T, string>>,
+    book?: (ticket:T) => boolean,
   ): Promise<WriteDecision<T, string>> {
     return recheckAndClaim<{ ticket: T; revision: number }, T, string>({
       recheck: async (): Promise<WriteDecision<{ ticket: T; revision: number }, string>> => {
@@ -473,13 +475,15 @@ export class GitHubOperations {
           return { not: "a received decision is still being checked" };
         const r = JSON.parse(row.proposal) as OperationRequest;
         const winner = JSON.parse(row.winner) as OperationDecision;
+        if (r.origin.run && await this.env.BRAIN.getByName(r.origin.brain).githubWordsPending(id)) return {not:"a received decision is still being checked"};
         if (!(await this.env.BRAIN.getByName(r.origin.brain).githubBasisStands(r, winner)))
           return { not: "request or reply changed" };
-        if (r.installation) {
+        if (r.installation && (row.question_started!==2 || winner.via==="github")) {
           if (!row.github_question) return { not: "question unverified" };
           const current = await this.discussion(r, JSON.parse(row.github_question));
           if (current.state === "veto" || current.state === "invalid")
             this.#record(id, "sync", "veto");
+          if(current.state==="unknown")return {not:"GitHub discussion temporarily unavailable"};
           if (
             current.state !== "clear" ||
             (winner.via === "github" &&
@@ -503,7 +507,12 @@ export class GitHubOperations {
             Date.now(),
             id,
           );
-          return changed.length ? { ok: ticket } : { not: "decision changed or already claimed" };
+          if (!changed.length) return {not:"decision changed or already claimed"};
+          if (book && !book(ticket)) {
+            this.store.sql.exec("UPDATE github_operations SET phase='approved' WHERE id=?",id);
+            return {not:"another approved operation holds this target"};
+          }
+          return {ok:ticket};
         }),
     });
   }

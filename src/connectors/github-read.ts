@@ -1,3 +1,5 @@
+import { approvedRoute, type RequestedWrite } from "./github-approved-write";
+import { proposeOperation } from "./github-propose-operation";
 /**
  * Reading a repository's issues, pull requests and files for whoever asks (RFC #170).
  *
@@ -804,6 +806,11 @@ export const githubApi: ConnectorTool = {
       context.outcome?.("error");
       return { error: routed.error };
     }
+    if (routed.kind === "high") {
+      const result=await proposeOperation(context,routed.repo,routed.number,routed.asked);
+      context.outcome?.("error" in result ? "error" : "waiting: operation approval");
+      return result;
+    }
     const result = await writeThrough(routed.kind, context, routed.args);
     // Waiting for the person to authorise: carried on, once they have, as this very call (the same call, so the same
     // record of the executor), with what it was asked as: the method, the path and the body, never a read in its place.
@@ -827,7 +834,7 @@ function bodyOf(given: unknown): unknown {
   }
 }
 
-type Routed = { kind: "issue" | "comment" | "labels" | "assignees"; args: Record<string, unknown> } | { error: string };
+type Routed = { kind:"high"; repo:string; number:number; asked:RequestedWrite } | { kind: "issue" | "comment" | "labels" | "assignees"; args: Record<string, unknown> } | { error: string };
 
 /** Where the dedicated tools are for what github_api does not make yet. */
 const ELSEWHERE: Record<string, string> = {
@@ -865,6 +872,8 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
   if (!found.ok) return { error: `the system does not let this kind of request through (${found.why}); nothing was sent` };
   const op = found.op;
   if (op.repo !== repo) return { error: "the path has to be of the repository named; nothing was sent" };
+  const approved = op.tier === "high" ? approvedRoute(method,path,body) : undefined;
+  if (approved) return {kind:"high",repo,...approved};
   if (op.tier === "high") return { error: `this is a high-impact write (${op.kind}), which needs an approval this cannot ask for yet; nothing was sent. Tell the person they can do it on GitHub themselves` };
   if (op.tier !== "low") return { error: "this is not a write; nothing was sent" };
   // (The number of the issue or pull request as the route has it, right after the repository: never a part of the repository's own name.)
