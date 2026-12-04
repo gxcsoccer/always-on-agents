@@ -12571,3 +12571,169 @@ describe("one acting basis per request, every path through the same scenarios (R
     expect((await basisAt(alone.stub, `run:${run}`))?.pins?.[PUBLIC.toLowerCase()]).toBe(id);
   });
 });
+
+describe("a Feishu request to review a frozen PR", () => {
+  const installation = "88";
+  const base = "1".repeat(40);
+  const head = "2".repeat(40);
+  useGithubInstallation(installation);
+  beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
+  afterEach(() => { delete (env as any).GITHUB_FEISHU_PR_REVIEWS; delete (env as any).GITHUB_BOT_HANDLE; });
+
+  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string } = {}) {
+    const existing = globalThis.fetch;
+    const ann = someone();
+    const chat = "oc_review_" + ann.openId;
+    const group = ann.at(options.dm ? undefined : chat);
+    const id = world.repos.get(repo)!.id;
+    if (options.personal) {
+      await authorised(ann);
+      world.repos.get(repo)!.members.push(ann.account);
+    }
+    if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
+    const pull = "/repos/" + repo + "/pulls/7";
+    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false };
+    const writes: { method: string; path: string; body: any; token: string | null }[] = [];
+    const reads: { path: string; token: string | null }[] = [];
+    const issuance: any[] = [];
+    let review: any;
+    let comments: any[] = [];
+    const user = { login: "test-app[bot]", type: "Bot" };
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      const path = u.pathname;
+      const token = new Headers(init?.headers).get("authorization");
+      if (u.host !== "api.github.com") return existing(input, init);
+      if (path.endsWith("/access_tokens")) {
+        const asked = JSON.parse(String(init?.body));
+        issuance.push(asked);
+        if (flags.denyWrite && asked.permissions?.pull_requests === "write") return Response.json({}, { status: 422 });
+      }
+      if (path.startsWith("/repos/" + repo)) reads.push({ path, token });
+      if (path === pull) {
+        if (!token && repo === PUBLIC) return Response.json({}, { status: 429 });
+        const revision = (sha: string) => ({ sha, repo: { id, full_name: repo } });
+        return Response.json({ id: 900, number: 7, state: flags.closed ? "closed" : "open", base: revision(base), head: revision(flags.head) });
+      }
+      if (path === pull + "/files") {
+        if (flags.moveAtFiles) flags.head = "3".repeat(40);
+        return Response.json([{ filename: "a.ts", patch: "@@ -1,2 +1,2 @@\n-old\n+new\n same" }, { filename: "logo.png" }]);
+      }
+      if (path === pull + "/reviews" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        writes.push({ method: "POST", path, body, token });
+        review = { id: 600, state: "COMMENTED", commit_id: body.commit_id, user, body: body.body, pull_request_url: "https://api.github.com" + pull };
+        comments = body.comments.map((c: any, i: number) => ({ id: 610 + i, original_commit_id: head, original_line: c.line, ...c, pull_request_review_id: 600, user }));
+        if (flags.loseResponse) throw new Error("response lost after commit");
+        return Response.json(review, { status: 201 });
+      }
+      if (path === pull + "/reviews") return Response.json(flags.hideReview || !review ? [] : [review]);
+      if (path === pull + "/reviews/600") return Response.json(review);
+      if (path === pull + "/reviews/600/comments") return Response.json(comments);
+      if (path.startsWith("/repos/" + repo + "/pulls/comments/")) {
+        const cid = Number(path.split("/").at(-1));
+        const found = comments.find((c) => c.id === cid);
+        if (!found) return Response.json({}, { status: 404 });
+        if (init?.method === "DELETE") {
+          writes.push({ method: "DELETE", path, body: null, token });
+          comments = comments.filter((c) => c.id !== cid);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json(found);
+      }
+      return existing(input, init);
+    });
+    model.replies([call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: 7, then: null })], [say("")]);
+    const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"));
+    const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id;
+    const text = JSON.stringify({ commit: head, summary: "Review of the diff.", comments: [
+      { path: "a.ts", line: 1, side: "RIGHT", body: "added" }, { path: "a.ts", line: 1, side: "LEFT", body: "removed" }, { path: "logo.png", line: 1, side: "RIGHT", body: "check contrast" }] });
+    async function finish(proof = true) {
+      expect(task, JSON.stringify(modelCalls.slice(-1).flatMap((v: any) => toolOutputs(v)))).toBeTruthy();
+      if (proof) await runInDurableObject((env as any).TASKS.getByName(task), (_, state) => { state.storage.kv.put("checked_review", { task, head, base, text }); });
+      await group.stub.taskEvent(task, 1, "result", { text });
+      await rest(group.stub);
+      return group.heard();
+    }
+    return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => comments };
+  }
+
+  it("posts one App COMMENT with two actual inline IDs, keeps an uncertain finding in the body and delivers one receipt", async () => {
+    const s = await scenario();
+    const heard = await s.finish();
+    expect(s.writes).toHaveLength(1);
+    expect(s.writes[0]).toMatchObject({ method: "POST", token: "Bearer ghs_88", body: { event: "COMMENT", commit_id: head, body: expect.stringContaining("no textual patch") } });
+    expect(s.writes[0]!.body.comments).toHaveLength(2);
+    expect(heard.filter((m) => m.includes("2 条行内意见"))).toHaveLength(1);
+    expect(s.issuance).toContainEqual({ repositories: ["core"], permissions: { pull_requests: "write" } });
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+    async function remove(id: number, words: string) {
+      model.replies([call("send_review", { work_id: s.task, undo_inline: id, commit: null, summary: "", comments: [] })], [say("")]);
+      await s.group.saysViaFeishu(words);
+    }
+    await remove(610, "删除评论 611");
+    s.comments()[1]!.body += " (edited)";
+    await remove(611, "删除评论 611");
+    expect(s.writes).toHaveLength(1);
+    await remove(610, "删除评论 610");
+    await remove(610, "删除评论 610");
+    expect(s.writes.map((w) => [w.method, w.path])).toEqual([["POST", "/repos/acme/core/pulls/7/reviews"], ["DELETE", "/repos/acme/core/pulls/comments/610"]]);
+  });
+
+  it.each(["dm", "linked"])("uses an eligible public installation without anonymous reads (%s)", async (place) => {
+    const s = await scenario(PUBLIC, { dm: place === "dm" });
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+    expect(s.reads.filter((r) => !r.token)).toEqual([]);
+  });
+
+  it.each(["no installation write", "moved while mapping", "member left", "unlink", "relink", "private now", "request edited", "no checkout", "closed", "asking again"])("sends no review after %s", async (reason) => {
+    const repo = reason === "private now" ? PUBLIC : PRIVATE;
+    const s = await scenario(repo);
+    switch (reason) {
+      case "no installation write": s.flags.denyWrite = true; break;
+      case "moved while mapping": s.flags.moveAtFiles = true; break;
+      case "member left": world.gone.add(s.chat + ":" + s.ann.openId); break;
+      case "unlink":
+      case "relink":
+        await registry().unlinkChatRepo(TENANT, s.chat, repo);
+        if (reason === "relink") await registry().linkChatRepo(TENANT, s.chat, repo, { repo_id: 102, installation, app_id: CHAT_APP, tenant_key: ORG });
+        break;
+      case "private now": world.repos.get(repo)!.private = true; break;
+      case "request edited": world.received.get(s.msg)!.body.content = JSON.stringify({ text: "请先等等" }); break;
+      case "closed": s.flags.closed = true; break;
+      case "asking again":
+        model.replies([say("")]);
+        await s.group.saysViaFeishu("请先等等，不要发");
+        break;
+    }
+    const heard = await s.finish(reason !== "no checkout");
+    expect(s.writes).toEqual([]);
+    if (reason === "member left" || reason === "unlink" || reason === "private now") expect(heard.join(" ")).not.toContain(head.slice(0, 12));
+  });
+
+  it.each(["dm", "group"])("requires a current personal grant to review a private PR outside its linked group (%s)", async (place) => {
+    const no = await scenario(PRIVATE, { linked: false, dm: place === "dm" });
+    expect(no.task).toBeUndefined();
+    const yes = await scenario(PRIVATE, { linked: false, dm: place === "dm", personal: true });
+    await yes.finish();
+    expect(yes.reads.some((r) => r.path.endsWith("/pulls/7") && r.token?.includes("ghu_"))).toBe(true);
+    expect(yes.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it("reconciles a lost GitHub response using only reads; another result cannot cause another POST", async () => {
+    const s = await scenario();
+    s.flags.loseResponse = true;
+    expect((await s.finish()).join(" ")).toContain("2 条行内意见");
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
+  });
+
+  it.each(["只给我看", "查下状态", "批准", "要求修改"])("an ordinary hand-over cannot add publication to %s", async (request) => {
+    const s = await scenario(PRIVATE, { instruction: request + " https://github.com/acme/core/pull/7" });
+    expect(s.task).toBeUndefined();
+    expect(s.writes).toEqual([]);
+  });
+});
+

@@ -1,0 +1,143 @@
+import type { Env } from "../env";
+import { githubTokenFor } from "./github-app";
+import { headersFor } from "./github-grant";
+import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
+import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
+
+export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "pending" | "moved" | "refused" | "conflict" };
+type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "moved"; login: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
+export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
+export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
+
+async function apiFor(env: Env, b: ReviewBinding, write: boolean): Promise<ReviewApi | undefined> {
+  const t = b.target;
+  const got = await githubTokenFor(env, t.tenant, t.repo, write ? "review" : "pulls", t.installation, t.repoId);
+  if (!got || got.installation !== t.installation) return;
+  return (path, init) => fetch("https://api.github.com" + path, { ...init, redirect: "error", headers: { ...headersFor(got.token), ...(init?.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(15_000) });
+}
+
+/** A lost response, process restart or concurrent caller can reconcile a claimed operation, never send it a second time. */
+export async function publishReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, findings: Findings, claim: InstallationClaim): Promise<PublishedReview> {
+  const key = "review:" + task;
+  const login = env.GITHUB_BOT_HANDLE && /^[a-zA-Z0-9-]+$/.test(env.GITHUB_BOT_HANDLE) ? env.GITHUB_BOT_HANDLE.toLowerCase() + "[bot]" : undefined;
+  if (!login || findings.commit !== b.target.head.sha) return { state: "refused" };
+  const record = await storage.transaction(async (txn) => {
+    const saved = await txn.get<RecordOfReview>(key);
+    if (saved) return saved;
+    if (!reviewEnabled(env)) return;
+    const fresh: RecordOfReview = { binding: b, findings, nonce: crypto.randomUUID(), phase: "planned", login };
+    await txn.put(key, fresh);
+    return fresh;
+  });
+  if (!record) return { state: "refused" };
+  if (JSON.stringify(record.binding) !== JSON.stringify(b) || JSON.stringify(record.findings) !== JSON.stringify(findings) || record.login !== login) return { state: "conflict" };
+  if (record.receipt) return { state: "posted", receipt: record.receipt };
+  if (record.phase === "refused" || record.phase === "moved") return { state: record.phase };
+  const save = async (change: Partial<RecordOfReview>) => storage.transaction(async (txn) => {
+    const current = await txn.get<RecordOfReview>(key);
+    if (current) await txn.put(key, { ...current, ...change });
+  });
+  const stopPlanned = (reason: "moved" | "refused") => storage.transaction(async (txn): Promise<PublishedReview> => {
+    const current = await txn.get<RecordOfReview>(key);
+    if (current?.receipt) return { state: "posted", receipt: current.receipt };
+    if (current?.phase === "sending") return { state: "pending" };
+    if (current?.phase === "planned") await txn.put(key, { ...current, phase: reason });
+    return { state: current?.phase === "moved" || current?.phase === "refused" ? current.phase : reason };
+  });
+  const read = await apiFor(env, b, false);
+  if (!read) return stopPlanned("refused");
+  let post = record.post;
+  let id = record.responseId;
+  if (record.phase === "planned") {
+    if (!reviewEnabled(env)) return stopPlanned("refused");
+    const standing = await reviewStanding(env, b);
+    if (standing !== "same") return stopPlanned(standing === "moved" ? "moved" : "refused");
+    const files = findings.comments.length ? await reviewPages(read, pullPath(b.target) + "/files") : { rows: [], complete: true };
+    post = reviewPost(findings, files.rows, files.complete, record.nonce);
+    const write = await apiFor(env, b, true);
+    if (!write) return stopPlanned("refused");
+    let last: Awaited<ReturnType<typeof reviewStanding>> = "same";
+    const result = await claim({
+      grant: reviewExecutorName(b), brain: b.brain, call: "pr-review:" + task,
+      check: async () => { last = await reviewStanding(env, b); return reviewEnabled(env) && last === "same"; },
+      claim: async (txn) => {
+        const current = await txn.get<RecordOfReview>(key);
+        if (current?.phase !== "planned" || !reviewEnabled(env)) return false;
+        await txn.put(key, { ...current, phase: "sending", post });
+        return true;
+      },
+    }, () => write(pullPath(b.target) + "/reviews", { method: "POST", body: JSON.stringify(post) }));
+    if ("not" in result) {
+      if (result.not !== "claimed") return stopPlanned(String(last) === "moved" ? "moved" : "refused");
+      return { state: "pending" };
+    }
+    if (!result.sent.ok) {
+      if ([400, 401, 403, 404, 422].includes(result.sent.status)) {
+        await save({ phase: "refused" });
+        return { state: "refused" };
+      }
+      return { state: "pending" };
+    }
+    const answer: any = await result.sent.json().catch(() => null);
+    id = createdReview(answer, b.target, post, login);
+    if (!id) return { state: "pending" };
+    await save({ responseId: id });
+  }
+  if (!post) return { state: "pending" };
+  const receipt = await verifyReview(read, b.target, post, login, id);
+  if (!receipt) return { state: "pending" };
+  await save({ receipt });
+  return { state: "posted", receipt };
+}
+
+/** Recovery uses the record actually claimed and can run with new publications disabled. */
+export async function reconcileAppReview(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string): Promise<PublishedReview> {
+  const key = "review:" + task;
+  const op = await storage.get<RecordOfReview>(key);
+  if (!op || JSON.stringify(op.binding) !== JSON.stringify(b)) return { state: "refused" };
+  if (op.receipt) return { state: "posted", receipt: op.receipt };
+  if (op.phase !== "sending" || !op.post) return { state: op.phase === "moved" ? "moved" : "refused" };
+  const read = await apiFor(env, b, false);
+  const receipt = read && await verifyReview(read, b.target, op.post, op.login, op.responseId);
+  if (!receipt) return { state: "pending" };
+  await storage.transaction(async (txn) => {
+    const fresh = await txn.get<RecordOfReview>(key);
+    if (fresh) await txn.put(key, { ...fresh, receipt });
+  });
+  return { state: "posted", receipt };
+}
+
+export async function removeReviewComment(env: Env, storage: DurableObjectStorage, b: ReviewBinding, task: string, id: number, call: string, claim: InstallationClaim): Promise<"removed" | "gone" | "refused" | "pending"> {
+  const key = "review:" + task;
+  const op = await storage.get<RecordOfReview>(key);
+  if (!op?.receipt || !op.post || JSON.stringify(op.binding) !== JSON.stringify(b)) return "refused";
+  const at = op.receipt.inline.indexOf(id);
+  if (at < 0) return "refused";
+  if (op.undo?.[id] === "removed") return "removed";
+  if (!reviewEnabled(env) || await reviewStanding(env, b) !== "same") return "refused";
+  const read = await apiFor(env, b, false);
+  const path = "/repos/" + b.target.repo + "/pulls/comments/" + id;
+  if (!read) return "refused";
+  const response = await read(path);
+  if (response.status === 404) return "gone";
+  const inline = response.ok ? await response.json() as { id?: number } : undefined;
+  if (inline?.id !== id || !ownInline(inline, b.target, op.receipt.review, op.login, op.post.comments[at]!)) return "refused";
+  if (op.undo?.[id] === "sending") return "pending";
+  const write = await apiFor(env, b, true);
+  if (!write) return "refused";
+  const result = await claim({ grant: reviewExecutorName(b), brain: b.brain, call, check: async () => reviewEnabled(env) && await reviewStanding(env, b) === "same",
+    claim: async (txn) => {
+      const current = await txn.get<RecordOfReview>(key);
+      if (!current?.receipt || current.undo?.[id]) return false;
+      await txn.put(key, { ...current, undo: { ...current.undo, [id]: "sending" } });
+      return true;
+    },
+  }, () => write(path, { method: "DELETE" }));
+  if ("not" in result) return result.not === "claimed" || result.not === "not_yet" ? "pending" : "refused";
+  if (result.sent.status !== 204) return "pending";
+  await storage.transaction(async (txn) => {
+    const current = await txn.get<RecordOfReview>(key);
+    if (current) await txn.put(key, { ...current, undo: { ...current.undo, [id]: "removed" } });
+  });
+  return "removed";
+}

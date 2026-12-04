@@ -7,6 +7,8 @@
  * The Brain builds this part on its own database; what it needs from the rest of the Brain, and
  * from the systems outside it, it is handed (TasksHost).
  */
+import { notSteered, postCheckedReview, taskReview, type ReviewOutcome } from "./pr-review";
+import { freezeReview, type ReviewBinding } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
@@ -408,7 +410,7 @@ export class Tasks implements Wakes {
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
   }
 
-  #lendOf(taskId: string): { lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
+  #lendOf(taskId: string): { review?: ReviewBinding; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
     const kept = this.#s.rows<{ record: string }>("SELECT record FROM task_lends WHERE task_id = ?", taskId)[0]?.record;
     // (Handed over by what a timer was given to do: the bounds of that, and whether it still stands, as of this start.)
     const by = this.#s.rows<{ timer_id: string; made: number }>("SELECT timer_id, made FROM task_delegation WHERE task_id = ?", taskId)[0];
@@ -421,7 +423,8 @@ export class Tasks implements Wakes {
     const runs = plan?.items.filter((each) => !each.disclosure);
     const unbound = this.#unbound(taskId);
     const delegation = by ? { names: runs ? runs.map((each) => each.repo) : basis || unbound ? [] : d?.repos ?? [], ...(runs ? { items: runs.map((each) => ({ repo: each.repo, repo_id: each.repo_id, kind: each.kind, ...(each.under !== undefined ? { under: each.under } : {}) })) } : {}), live: !unbound && delegationStands(this.#s, by.timer_id, by.made) === "live" && (basis === undefined || (plan !== undefined && firingLive(this.#s, basis))) } : undefined;
-    return { ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
+    const review = this.#s.meta(`pr_review:${taskId}`);
+    return { ...(review ? { review: JSON.parse(review) as ReviewBinding } : {}), ...(kept === undefined ? {} : { lend: JSON.parse(kept) as unknown }), ...(delegation ? { delegation } : {}) };
   }
 
   /**
@@ -548,6 +551,7 @@ export class Tasks implements Wakes {
     let said: string | undefined;
     /** What the worker said to keep of it as it looked at it, for work that goes on from it (see #handed). */
     let handed: string | undefined;
+    let review: ReviewBinding | undefined;
     const answer = (row: Row) => (said ? { ...this.#told(row), note: said } : this.#told(row));
     if (!task && offered?.start && offered.prepareStart) {
       const mine = own(offered, options);
@@ -571,11 +575,19 @@ export class Tasks implements Wakes {
           throw new Error("it could not be confirmed just now that what the earlier work rested on still stands; nothing was handed over. The person can ask again in a little while");
         }
       }
+      if (mine.review_pr != null) {
+        if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || attach.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new Error("A published PR review requires one repository and a fresh, isolated task.");
+        const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
+        review = await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr));
+        if (!review) throw new Error("I could not verify this request to post a review or access to the PR. Nothing was posted.");
+      }
       const who = asked();
       const by = who.length === 1 ? who[0] : null;
       let prepared: Prepared | Error;
       try {
-        prepared = await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
+        prepared = review?.visibility.kind === "public" && review.visibility.installationRead
+          ? { kind: "ordinary", pins: { [review.target.repo]: review.target.repoId } }
+          : await offered.prepareStart(this.#b.env, { scope, sessionKey, by, options: mine, continueFrom: from, ...(from !== null ? { earlier: this.#handed(from) } : {}), ...(actor ? { actor } : {}), call: callId });
       } catch (err) {
         prepared = err instanceof Error ? err : new Error(String(err));
       }
@@ -673,6 +685,16 @@ export class Tasks implements Wakes {
       options = own(offered, options);
       // (Only for something new: one already written was taken, and is not turned away by a check made again.)
       offered.accepts?.(options, scope);
+      // Several model calls can respond to the same human message. They share one frozen review and operation.
+      const reviewRequest = review && actor ? "pr_review_request:" + actor.said[0]!.ref : undefined;
+      if (reviewRequest) {
+        const existing = this.#s.meta(reviewRequest);
+        if (existing) {
+          const previous = this.#s.rows<Row>("SELECT * FROM tasks WHERE id = ? AND session_key = ?", existing, sessionKey)[0];
+          if (previous) return this.#told(previous);
+          throw new Error("This message already requested a review. Ask again to start a new one.");
+        }
+      }
       const WORKER = offered.name;
       const most = this.#limits().scope_active_tasks;
       // (One that waits is not one that is at it: it is counted when its turn comes.)
@@ -776,6 +798,14 @@ export class Tasks implements Wakes {
           }
           const anchors = [...((actor as { anchors?: { repo: string; ref: number; marks?: unknown[] }[] } | undefined)?.anchors?.filter((each) => Array.isArray(each.marks)) ?? []), ...(from !== null ? (JSON.parse(this.#s.meta(`task_anchors:${from}`) ?? "[]") as unknown[]) : [])];
           if (own && anchors.length > 0) this.#s.setMeta(`task_anchors:${id}`, JSON.stringify(anchors));
+        }
+        if (review && actor && reviewRequest) {
+          this.#s.setMeta(reviewRequest, id);
+          const basis = resolveBasis(this.#s, review.basis);
+          requireHeld(this.#s, basis);
+          this.#s.setMeta(`task_requests:${id}`, JSON.stringify([basis]));
+          this.#s.setMeta(`pr_review:${id}`, JSON.stringify(review));
+          this.#s.setMeta(`pr_review_after:${id}`, String(Math.max(...actor.said.map((m) => m.ref))));
         }
         if (then && then.tools.length > 0 && requestedBy !== null) this.#s.sql.exec("INSERT OR IGNORE INTO task_then (task_id, request, tools, events, repository) VALUES (?, ?, ?, ?, ?)", id, run.id, JSON.stringify(then.tools), JSON.stringify(then.events), on);
         // (What follows the work goes by the hand-over call's acting basis (RFC #257 §24.4): frozen if it was not, and
@@ -1792,6 +1822,14 @@ export class Tasks implements Wakes {
   async event(taskId: string, seq: number, kind: WorkerEventKind, report: Record<string, unknown>): Promise<{ ok: boolean }> {
     let body = report;
     let gone = false;
+    const review = taskReview(this.#s, taskId);
+    let reviewOutcome: ReviewOutcome | undefined;
+    if (review && kind === "progress") body = { text: "Review in progress." };
+    if (review && kind === "needs_input") {
+      kind = "failed";
+      body = { error: "The review could not finish using the frozen diff alone." };
+      this.#b.waitUntil(this.#b.env.TASKS.getByName(taskId).cancel().catch(() => undefined));
+    }
     let letGo: (() => void) | undefined;
     const bound = this.#lendOf(taskId).lend;
     // What work says that goes on into the conversation (its end, good or bad, and a question it
@@ -1844,6 +1882,16 @@ export class Tasks implements Wakes {
     // work, and what goes into the conversation of it is only that it reported, in fixed words. A run
     // reads it by asking how the work stands, as text from outside read under that condition is.
     // (Found out before anything is written; where it cannot be, the report is not taken yet, and comes again.)
+    if (review && (kind === "result" || kind === "lost" || kind === "failed")) {
+      const existing = this.#s.meta(`pr_review_receipt:${taskId}`);
+      if (!existing) {
+        reviewOutcome = kind === "result" && !gone && notSteered(this.#s, taskId, review)
+          ? await postCheckedReview(this.#b.env, taskId, review, body.text)
+          : { state: "incomplete" };
+      }
+      // Raw findings are only for the authorized PR. The group's channel receives its independently guarded receipt.
+      body = { ...(body.usage ? { usage: body.usage } : {}), text: "Review processing finished." };
+    }
     const guards = gone ? [] : await this.guardsOf(taskId);
     const guard = guards[0];
     // Of notes that were not read, only which and when is kept and told: never their words, whatever a worker sends.
@@ -1977,6 +2025,13 @@ export class Tasks implements Wakes {
       }
 
       const spent = spend();
+      if (review && reviewOutcome) {
+        const where = this.#s.rows<{ target: string }>("SELECT target FROM task_where WHERE task_id = ?", taskId)[0]?.target;
+        const session = this.#s.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", task.session_key)[0];
+        this.#s.setMeta(`pr_review_receipt:${taskId}`, JSON.stringify(reviewOutcome));
+        if (where && session) this.#b.enqueue(`pr_review_receipt:${taskId}`, session.id, null, "已处理", undefined, undefined, { target: where });
+        return { known: true, wake: true, terminal: true, spent };
+      }
       if (kind === "lost" || kind === "failed") this.#s.log(`task_${kind}`, { task: taskId, error: String(body.error ?? "").slice(0, 300) });
 
       this.#s.insertEvent({

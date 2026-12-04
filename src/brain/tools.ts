@@ -18,7 +18,7 @@ export interface ToolHost {
   /** A tool that is not one of the Brain's own: a connector's, if this run may use it. */
   connectorTool(callId: string, name: string, args: Record<string, unknown>): Promise<unknown>;
   sendMessage(callId: string, text: string, notify?: string[], proposal?: string): unknown;
-  sendReview(callId: string, summary: string, commit: string | null, comments: { path: string; line: number; body: string }[]): unknown;
+  sendReview(callId: string, summary: string, commit: string | null, comments: { path: string; line: number; body: string }[], work?: string, undoInline?: number): unknown;
   memoryList(): unknown;
   memoryRead(path: string): unknown;
   memoryWrite(path: string, content: string): unknown;
@@ -133,8 +133,10 @@ export const TOOLS: ToolDefinition[] = [
   ),
   tool(
     "send_review",
-    "Post a code review on the pull request this conversation is about: a summary, and comments attached to lines of the change. Use it instead of send_message when findings point at particular lines. It comments only; it neither approves nor requests changes. Where comments cannot be attached to lines, the same review is sent as one message.",
+    "In a GitHub PR conversation, post a COMMENT review with a summary and inline findings. In Feishu, use the existing review work_id to retrieve its verified receipt or remove a specified inline comment. For an initial Feishu review use hand_over with review_pr.",
     {
+      work_id: { ...nullable("string"), description: "For a Feishu PR review handed over with review_pr, its existing work ID to check the GitHub receipt. The frozen worker findings are used. Use null in a GitHub conversation." },
+      undo_inline: { type: ["integer", "null"], description: "Only when the requester explicitly asks to remove a particular inline review comment: its GitHub comment ID. Requires its work_id. Otherwise null." },
       summary: { type: "string", description: "The verdict and anything not tied to a line, including what was and was not checked." },
       commit: { ...nullable("string"), description: "The full SHA of the commit that was reviewed, or null if you do not know it. Without it no comment is attached to a line." },
       comments: {
@@ -305,7 +307,10 @@ function route(host: ToolHost, call: ToolCall, a: Record<string, any>): unknown 
       if (comments.some((c) => c.line < 1 || !/^[^\s\\][^\n\\]*$/.test(c.path) || c.path.startsWith("/") || c.path.split("/").includes(".."))) throw new Error("each comment needs a path inside the repository and a line number of at least 1");
       const commit = a.commit == null ? null : text(a.commit, "commit", 40);
       if (commit !== null && !/^[0-9a-f]{40}$/.test(commit)) throw new Error("commit must be a full 40-character SHA, or null");
-      return host.sendReview(call.call_id, text(a.summary, "summary", 4_000), commit, comments);
+      const work = a.work_id == null ? undefined : text(a.work_id, "work_id", 64);
+      const undo = a.undo_inline == null ? undefined : integer(a.undo_inline, "undo_inline");
+      if ((work && !/^[a-f0-9-]{36}$/i.test(work)) || (undo !== undefined && (!work || undo < 1))) throw new Error("undo_inline needs a review work ID and a positive inline comment ID");
+      return host.sendReview(call.call_id, work && !a.summary ? "" : text(a.summary, "summary", 4_000), commit, comments, work, undo);
     }
     case "memory_list":
       return host.memoryList();

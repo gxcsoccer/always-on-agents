@@ -68,7 +68,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (url.protocol !== "https:") return this.#refuse(request, url, `${url.hostname} is reachable only over HTTPS`);
     // A finished task keeps its container for inspection, and something may still be running in it.
     // Nothing leaves on its behalf any more, with or without credentials.
-    if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
+    if (!(await this.#task.isActive(url.origin === "https://github.com" || url.origin === "https://api.github.com"))) return new Response("this task has ended\n", { status: 403 });
 
     // Credentials are for an exact origin: scheme, host and port. The same host on another port is
     // a different service and gets neither a credential nor a route.

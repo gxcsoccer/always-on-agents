@@ -12,6 +12,7 @@
  * What it does not guarantee: that the worker's own summary is true. Its reports are the guest's
  * word and are passed on as such.
  */
+import { reviewSha, type ReviewTarget } from "../../connectors/github-pr-review";
 import {
   DirectoryBackup,
   type DirectoryBackupGatewayBinding,
@@ -131,6 +132,7 @@ interface Run {
 }
 
 interface ResultSummary {
+  read_review_patch?: boolean;
   text?: string;
   stop_reason?: string;
   turns: number;
@@ -147,6 +149,8 @@ interface InboxItem {
 }
 
 export interface TaskState {
+  publicReviewCheckout?: true;
+  review?: ReviewTarget;
   id: string;
   /** Sent by the container with every report. Only valid for this task. */
   token: string;
@@ -311,6 +315,8 @@ export interface TaskState {
 
 
 export interface StartInput {
+  publicReviewCheckout?: true;
+  review?: ReviewTarget;
   /** Scope name of the Brain to report to. Without it the task runs but reports to nobody. */
   brain?: string;
   /** The one person the Brain established asked for this, where there is one. */
@@ -605,6 +611,7 @@ export class TaskSandbox extends DurableObject<Env> {
     const kept = input.seed?.others ?? [];
     const others = input.seed ? onceEach(input.seed.repository ?? "", [...kept, ...(input.repositories ?? [])]) : input.repository && input.repositories ? onceEach(input.repository, input.repositories) : [];
     const state: TaskState = {
+      ...(input.review ? { review: input.review, ...(input.publicReviewCheckout ? { publicReviewCheckout: true } : {}) } : {}),
       id: input.id,
       token: crypto.randomUUID(),
       phase: "starting",
@@ -618,7 +625,7 @@ export class TaskSandbox extends DurableObject<Env> {
       ...((input.seed?.published ?? input.published) ? { published: input.seed?.published ?? input.published } : {}),
       branches: branchesFor(input, readPlan(input.plan, [input.seed ? input.seed.repository : input.repository, ...others])),
       ...(pullsOf(input.seed?.pulls ?? input.pulls) ? { pulls: pullsOf(input.seed?.pulls ?? input.pulls) } : {}),
-      cwd: input.seed ? input.seed.cwd : input.repository ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
+      cwd: input.seed ? input.seed.cwd : input.repository && !input.review ? REPOSITORY_DIRECTORY : SCRATCH_DIRECTORY,
       ...(input.seed ? { follows: input.seed.from } : {}),
       // Written down from the first, before anything is brought here or run: what this task comes to keep may hold them.
       ...(input.material !== undefined || input.seed?.material ? { material: true as const } : {}),
@@ -735,6 +742,14 @@ export class TaskSandbox extends DurableObject<Env> {
           const beside = await this.#run(["git", "clone", "--depth", "1", "--no-single-branch", "--", other, besideDirectory(other)], WORKSPACE_DIRECTORY, TRUST_ENV);
           if (beside.exitCode !== 0) throw new Error(`git clone of ${repositoryNamed(other)} failed: ${beside.stderr.slice(-1_000)}`);
         }
+      } else if (input.review) {
+        const t = input.review;
+        if (input.seed || input.material || input.repositories?.length || repositoryNamed(input.repository) !== t.repo || !reviewSha(t.base.sha) || !reviewSha(t.head.sha) || !Number.isSafeInteger(t.number) || t.number < 1) throw new Error("invalid review checkout");
+        // Only the host sees the object database. The reviewing process sees the patch of these two commits alone.
+        await this.#files.mkdir(SCRATCH_DIRECTORY);
+        const prepare = await this.#run(["sh", "/opt/agent/prepare-review.sh", input.repository!, t.base.sha, t.head.sha, String(t.number)], WORKSPACE_DIRECTORY, TRUST_ENV);
+        if (prepare.exitCode !== 0) throw new Error("could not verify the checkout and complete patch for the requested commits");
+        this.ctx.storage.kv.put("review_checkout", { base: t.base.sha, head: t.head.sha });
       } else if (input.repository) {
         const t1 = Date.now();
         const branch = input.ref ? ["--branch", input.ref] : [];
@@ -792,7 +807,9 @@ export class TaskSandbox extends DurableObject<Env> {
         }
         this.ctx.storage.kv.put("start_input", null);
       }
-      await this.#launch(state, input.seed ? "follow_up" : "first", input.material?.text);
+      const patch = input.review ? await this.#readTail(SCRATCH_DIRECTORY + "/review.patch", 48_000) : undefined;
+      if (input.review && !patch) throw new Error("no complete reviewed diff was available");
+      await this.#launch(state, input.seed ? "follow_up" : "first", patch ? "Frozen PR diff:\n" + patch : input.material?.text);
       // Re-read: the agent is running now and may already have reported.
       const fresh = this.#state() ?? state;
       // Started: nothing of its first start is to be done again, whatever becomes of it later (a recovery is from its own checkpoint).
@@ -839,7 +856,7 @@ export class TaskSandbox extends DurableObject<Env> {
     // What it worked on was lent for that work alone: it is said so, with what it was on (and what it pushed, which is
     // GitHub's and anyone's who can see the repository), and not that it is no longer kept.
     if (state?.lend) return { lent: true, repositories: [state.repository, ...(state.others ?? [])].filter((each): each is string => typeof each === "string"), ...(state.published ? { published: state.published } : {}), ...(state.branches ? { branches: state.branches } : {}), ...(state.pulls ? { pulls: state.pulls } : {}), ...(state.plan ? { plan: state.plan } : {}) };
-    if (!state || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
+    if (!state || state.review || state.phase !== "succeeded" || !state.checkpoint?.final) return null;
     const until = (state.finished_at ?? state.checkpoint.at) + PURGE_AFTER_MS;
     // Not handed out in its last minutes: whoever takes it needs time to read it before it is removed.
     if (Date.now() > until - 5 * 60_000) return null;
@@ -917,6 +934,16 @@ export class TaskSandbox extends DurableObject<Env> {
     return standsUnder(this.env, state.brain, repo, under === "unknown" ? "repo" : under);
   }
 
+  /** Host evidence for publication. The guest's callback and the model's proposed SHA cannot certify a checkout. */
+  async checkedReview() {
+    const state = this.#state();
+    const checkout = this.ctx.storage.kv.get<{ base: string; head: string }>("review_checkout");
+    const run = state?.runs.at(-1);
+    if (!state?.review || state.phase !== "succeeded" || !checkout || checkout.base !== state.review.base.sha || checkout.head !== state.review.head.sha ||
+        run?.exit_code !== 0 || !run.result?.text || !run.result.read_review_patch || !state.model_calls) return null;
+    return { task: state.id, base: checkout.base, head: checkout.head, text: run.result.text };
+  }
+
   async status(): Promise<TaskState | { error: string }> {
     const state = this.#state();
     if (!state) return { error: "no such task" };
@@ -933,6 +960,7 @@ export class TaskSandbox extends DurableObject<Env> {
    */
   async tell(note: { id: string; text: string }): Promise<{ state: "taken" } | { state: "closed" } | { state: "refused"; error: string }> {
     const state = this.#state();
+    if (state?.review) return { state: "refused", error: "A published review only takes its frozen diff. Request a new review for different instructions." };
     if (!state) return { state: "closed" };
     if (state.notes?.some((each) => each.id === note.id)) return { state: "taken" };
     if (state.notes_refused?.includes(note.id)) return { state: "closed" };
@@ -1128,8 +1156,9 @@ export class TaskSandbox extends DurableObject<Env> {
   }
 
   /** Whether the task is still entitled to reach the outside world. */
-  async isActive(): Promise<boolean> {
+  async isActive(forGithub = false): Promise<boolean> {
     const state = this.#state();
+    if (forGithub && state?.review && this.ctx.storage.kv.get("review_checkout")) return false;
     return Boolean(state) && (ACTIVE.has(state!.phase) || state!.phase === "starting" || state!.phase === "idle");
   }
 
@@ -1383,6 +1412,12 @@ export class TaskSandbox extends DurableObject<Env> {
    * same rule today.
    */
   async githubFetchToken(repo?: string): Promise<string | false | undefined> {
+    const state = this.#state();
+    if (state?.review && state.publicReviewCheckout) {
+      const t = state.review;
+      if (repo !== t.repo || this.ctx.storage.kv.get("review_checkout")) return false;
+      return (await githubTokenFor(this.env, t.tenant, t.repo, "public", t.installation, t.repoId))?.token ?? false;
+    }
     return this.#readWith(repo ?? (await this.repository()), "git");
   }
 
@@ -1831,7 +1866,7 @@ export class TaskSandbox extends DurableObject<Env> {
   async #checkpoint(): Promise<void> {
     const before = this.#state();
     // (Nothing of what a person's own authorisation was lent to read is copied anywhere.)
-    if (before?.lend) return;
+    if (before?.lend || before?.review) return;
     if (!before || this.#checkpointing || this.#leaving === TaskSandbox.#round(before) || !ACTIVE.has(before.phase) || !this.#container.running) return;
     if (before.checkpoint && Date.now() - before.checkpoint.at < CHECKPOINT_MIN_INTERVAL_MS) return;
     // If old checkpoints cannot be deleted, stop making new ones rather than pile them up: every
@@ -2132,6 +2167,7 @@ export class TaskSandbox extends DurableObject<Env> {
       PI_SKIP_VERSION_CHECK: "1",
       PI_TELEMETRY: "0",
       TASK_ID: state.id,
+      ...(state.review ? { REVIEW_PATCH_PATH: SCRATCH_DIRECTORY + "/review.patch" } : {}),
       TASK_PASS: state.token,
       // Which process this is, for the fetching of notes (see `run`).
       TASK_RUN: state.run ?? "",
@@ -2168,6 +2204,7 @@ export class TaskSandbox extends DurableObject<Env> {
       // The gate. It runs inside the pi process; if it throws, pi blocks the tool call.
       "--extension",
       "/opt/agent/gate.ts",
+      ...(state.review ? ["--tools", "read"] : []),
       // A cloned repository must not be able to load its own extensions or settings.
       "--no-approve",
       // Sessions are kept so a later round can test resuming after a container is lost.
@@ -2270,7 +2307,7 @@ export class TaskSandbox extends DurableObject<Env> {
       still.notes_closed = still.run;
       this.#save(still);
     }
-    if (!lost && exitCode === 0 && !before.lend && (before.stale_checkpoints?.length ?? 0) < MAX_STALE_CHECKPOINTS) {
+    if (!lost && exitCode === 0 && !before.lend && !before.review && (before.stale_checkpoints?.length ?? 0) < MAX_STALE_CHECKPOINTS) {
       const started = Date.now();
       this.#leaving = mine;
       try {
@@ -2320,6 +2357,7 @@ export class TaskSandbox extends DurableObject<Env> {
         stop_reason: summary.stop_reason,
         turns: summary.turns,
         tool_calls: summary.tool_calls,
+        ...(state.review ? { read_review_patch: summary.successful_read && (summary.text?.length ?? 0) <= MAX_RESULT_TEXT } : {}),
         duration_ms: run.ended_at - run.started_at,
         usage: summary.usage,
       };
@@ -2399,6 +2437,7 @@ function summarize(jsonl: string) {
   const summary = {
     session_id: undefined as string | undefined,
     settled: false,
+    successful_read: false,
     text: undefined as string | undefined,
     stop_reason: undefined as string | undefined,
     error: undefined as string | undefined,
@@ -2417,7 +2456,10 @@ function summarize(jsonl: string) {
     else if (event?.type === "agent_settled") summary.settled = true;
     else if (event?.type === "turn_end") {
       summary.turns += 1;
-      summary.tool_calls += Array.isArray(event.toolResults) ? event.toolResults.length : 0;
+      if (Array.isArray(event.toolResults)) {
+        summary.tool_calls += event.toolResults.length;
+        if (event.toolResults.some((r: any) => r?.role === "toolResult" && r.toolName === "read" && r.isError === false)) summary.successful_read = true;
+      }
     } else if (event?.type === "message_end" && event.message?.role === "assistant") {
       const message = event.message;
       summary.stop_reason = message.stopReason;

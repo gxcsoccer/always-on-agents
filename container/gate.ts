@@ -11,6 +11,7 @@
 // Durable Object and is fetched over brain.internal; nothing in the container's filesystem decides.
 // If this handler throws, pi blocks the tool call, so every failure here fails closed.
 import { appendFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 const TASK_DIRECTORY = process.env.TASK_DIRECTORY ?? "/workspace/job/task";
 const WAIT_SECONDS = Number(process.env.GATE_WAIT_SECONDS ?? 3300);
@@ -108,6 +109,10 @@ export default function (pi: any) {
   pi.on("agent_before_settle", (event: any, ctx: any) => notes(event, ctx, true));
 
   pi.on("tool_call", async (event: any) => {
+    const patch = process.env.REVIEW_PATCH_PATH;
+    if (patch && (event.toolName !== "read" || typeof event.input?.path !== "string" || resolve(event.input.path) !== patch)) {
+      return { block: true, reason: "This review can only read the frozen PR diff." };
+    }
     const command = event.toolName === "bash" ? String(event.input?.command ?? "") : "";
     const risky = RISKY !== undefined && RISKY.test(command);
     const entry = {

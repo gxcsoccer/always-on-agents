@@ -121,6 +121,7 @@ export interface OutboxHost {
    * shown (still open, the setter still there, the chat the organisation's own); "plain" where only the
    * detail-free fixed line may go, and nothing can be confirmed by it; "void" where it is no longer to go at all.
    */
+  reviewReceipt(task: string): Promise<string>;
   confirmGate(idem: string): Promise<{ text: string } | "plain" | "void">;
   /** Only the line without details goes for this notice (whatever the guard could find out): it confirms nothing. */
   noticeRedacted(idem: string): void;
@@ -364,6 +365,12 @@ export class Outbox implements Wakes {
         // drop a repeat: it may have arrived, and a second copy could not be told from the first.
         // A reminder's notice that shows details: who may see it, and whether it still stands, looked at again before
         // every attempt (it may wait, or be tried again). Otherwise only the fixed line without details, answering nothing.
+        if (String(row.idem).startsWith("pr_review_receipt:")) {
+          const task = String(row.idem).slice("pr_review_receipt:".length);
+          const text = await this.#b.reviewReceipt(task).catch(() => "已处理");
+          this.#s.sql.exec("UPDATE outbox SET text = ? WHERE id = ? AND status = 'pending'", text, row.id);
+          row.text = text;
+        }
         if (String(row.idem).startsWith("reminder_confirm:")) {
           const how = await this.#b.confirmGate(String(row.idem)).catch(() => "plain" as const);
           if (how === "void") {
