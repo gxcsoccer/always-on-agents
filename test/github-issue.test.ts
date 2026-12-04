@@ -13117,11 +13117,27 @@ describe("a Feishu request to review a frozen PR", () => {
     } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
   });
 
+  // An attempt limit in rest() cannot help when the alarm RPC itself stays pending.
+  async function reviewStep<T>(phase: string, action: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Guided PR review timed out after 3s while " + phase)), 3000);
+    });
+    try {
+      console.log("GUIDED PHASE BEGIN", phase);
+      const result = await Promise.race([timeout, action()]);
+      console.log("GUIDED PHASE END", phase);
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   it.each(["post","notify","head moved","expired","lost response"])("guided review completes locally and resumes the frozen request: %s", async (variant) => {
     (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
     try {
-      const s = await scenario(PRIVATE,{readOnlyInstallation:true,instruction:(variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7"});
-      await s.finish();
+      const s = await reviewStep("starting the review", () => scenario(PRIVATE,{readOnlyInstallation:true,instruction:(variant === "notify" ? "请审阅" : "请审阅并发表到 PR") + " https://github.com/acme/core/pull/7"}));
+      await reviewStep("delivering the local review", () => s.finish());
       expect(s.writes).toHaveLength(0);
       expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
       const wake = async () => {
@@ -13133,13 +13149,13 @@ describe("a Feishu request to review a frozen PR", () => {
       s.flags.readOnly = false;
       if (variant === "head moved") s.flags.head = "3".repeat(40);
       if (variant === "lost response") s.flags.loseResponse = true;
-      await wake();
-      await wake();
+      await reviewStep("resuming the original request", wake);
+      await reviewStep("checking for duplicate delivery", wake);
       const posted = variant === "post" || variant === "lost response";
       expect(s.writes).toHaveLength(posted ? 1 : 0);
       expect(s.group.heard().filter(m => m.includes(posted ? "条行内意见" : variant === "expired" ? "等待已到期" : variant === "notify" ? "现在可以" : "PR 已变化"))).toHaveLength(1);
     } finally { delete (env as any).GITHUB_CAPABILITY_GUIDANCE; }
-  });
+  }, 15_000);
 
   it("posts one COMMENT for review 下 in an unbound group with a Feishu link preview and the requester’s attachment", async () => {
     const repo = "gxcsoccer/always-on-agents";
