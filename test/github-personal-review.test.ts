@@ -1,0 +1,240 @@
+import { env } from "cloudflare:workers";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { approvedRoute, sendApprovedWrite } from "../src/connectors/github-approved-write";
+import { reviewSourcesVisible } from "../src/connectors/github-personal-review";
+import { receiveFeishu } from "../src/connectors/feishu";
+import type { OperationRequest } from "../src/connectors/github-operation";
+import {
+  APP,
+  ORG,
+  PUBLIC,
+  TENANT,
+  authorised,
+  rest,
+  rowsOf,
+  setupGithubWorld,
+  someone,
+  world,
+} from "./github-world";
+import { call, model, say, wake } from "./helpers";
+
+afterEach(() => vi.unstubAllGlobals());
+const head = "a".repeat(40);
+function proposal(): OperationRequest {
+  return {
+    id: "gh-op:" + "1".repeat(64),
+    repo: PUBLIC,
+    repoId: 11,
+    number: 19,
+    op: {
+      kind: "review",
+      id: 71,
+      head,
+      verdict: "REQUEST_CHANGES",
+      body: "Please document the timeout.",
+    },
+    personal: { account: 35, generation: 1, mark: "mark", grant: "a".repeat(64) },
+    origin: {
+      brain: "gh:user:ou_r",
+      session: "s",
+      basis: [],
+      person: "ou_r",
+      app: "cli",
+      org: "org",
+      target: { connector: "feishu", address: {} },
+      call: "c",
+    },
+  };
+}
+
+describe("formal review can only use the original person's grant", () => {
+  it.each(["APPROVE", "REQUEST_CHANGES"])("routes %s only on the create endpoint", (verdict) => {
+    const path = "/repos/" + PUBLIC + "/pulls/19/reviews",
+      body = { event: verdict, body: "requested", commit_id: head };
+    expect(approvedRoute("POST", path, body)).toEqual({
+      number: 19,
+      asked: { kind: "review", verdict, body: "requested", sha: head },
+    });
+    expect(approvedRoute("POST", path + "/3/events", body)).toBeUndefined();
+    expect(approvedRoute("POST", path, { ...body, comments: [] })).toBeUndefined();
+    expect(approvedRoute("POST", path, { event: "COMMENT", body: "hello" })).toBeUndefined();
+    expect(approvedRoute("POST", path, { event: "REQUEST_CHANGES", body: "  " })).toBeUndefined();
+  });
+  it("keeps restricted or foreign reads out of a formal review body", () => {
+    const source = (repo: string, path: string) => ({
+      connector: "github",
+      tool: "github_api",
+      args: JSON.stringify({ repo, what: "api", path: "/repos/" + repo + path }),
+    });
+    expect(reviewSourcesVisible(PUBLIC, [source(PUBLIC, "/pulls/19/files")])).toBe(true);
+    for (const path of [
+      "/security-advisories",
+      "/releases/2",
+      "/pulls/19/reviews",
+      "/environments",
+      "/anything-unknown",
+    ])
+      expect(reviewSourcesVisible(PUBLIC, [source(PUBLIC, path)])).toBe(false);
+    expect(reviewSourcesVisible(PUBLIC, [source("acme/other", "/pulls/19")])).toBe(false);
+    expect(reviewSourcesVisible(PUBLIC, [{ connector: "docs", tool: "read", args: "{}" }])).toBe(
+      false,
+    );
+  });
+  it.each([
+    "own",
+    "different author",
+    "different head",
+    "different text",
+    "two matches",
+    "app identity",
+  ])("reconciles a lost response without a second vote: %s", async (mode) => {
+    const r = proposal(),
+      at = Date.now(),
+      op = r.op as Extract<OperationRequest["op"], { kind: "review" }>;
+    let posted = 0;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === "POST") {
+        posted++;
+        expect(JSON.parse(String(init.body))).toEqual({
+          event: op.verdict,
+          body: op.body,
+          commit_id: head,
+        });
+        throw new Error("reply lost");
+      }
+      if (path === "/repos/" + PUBLIC) return Response.json({ id: 11, full_name: PUBLIC });
+      if (path.endsWith("/pulls/19")) return Response.json({ id: 71, base: { repo: { id: 11 } } });
+      const row = {
+        id: 123,
+        user: { id: mode === "different author" ? 999 : 35 },
+        submitted_at: new Date(at).toISOString(),
+        body: mode === "different text" ? "other" : op.body,
+        state: "CHANGES_REQUESTED",
+        commit_id: mode === "different head" ? "b".repeat(40) : head,
+        pull_request_url: "https://api.github.com/repos/" + PUBLIC + "/pulls/19",
+      };
+      return Response.json(mode === "two matches" ? [row, { ...row, id: 124 }] : [row]);
+    });
+    const receipt = await sendApprovedWrite("personal", r, {
+      account: 35,
+      credential: mode === "app identity" ? "installation" : "personal",
+      started: at,
+      until: at + 30000,
+    });
+    expect(posted).toBe(mode === "app identity" ? 0 : 1);
+    expect(receipt.state).toBe(
+      mode === "own" ? "done" : mode === "app identity" ? "refused" : "unknown",
+    );
+  });
+});
+
+describe("an explicit formal review request from Feishu", () => {
+  beforeEach(setupGithubWorld);
+  it.each(["APPROVE", "REQUEST_CHANGES", "self review", "changed head"])("%s", async (mode) => {
+    const person = someone();
+    world.repos.get(PUBLIC)!.members.push(person.account);
+    const alone = await authorised(person),
+      old = globalThis.fetch,
+      repoId = world.repos.get(PUBLIC)!.id;
+    let current = head,
+      votes = 0,
+      actor = mode === "self review" ? person.account : 9527;
+    const verdict = mode === "REQUEST_CHANGES" ? "REQUEST_CHANGES" : "APPROVE",
+      words = verdict === "APPROVE" ? "Looks good." : "Please fix the retry count.";
+    vi.stubGlobal("fetch", async (input: any, init?: RequestInit) => {
+      const u = new URL(input instanceof Request ? input.url : String(input)),
+        data = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      if (u.host === "model.test" && data?.text?.format?.name === "requested_github_operation")
+        return Response.json({
+          status: "completed",
+          output: [say(JSON.stringify({ requested: true }))],
+        });
+      if (u.host === "api.github.com" && u.pathname === "/repos/" + PUBLIC + "/pulls/19")
+        return Response.json({
+          id: 71,
+          number: 19,
+          state: "open",
+          merged: false,
+          base: { repo: { id: repoId } },
+          head: { sha: current },
+          user: { id: actor },
+        });
+      if (
+        u.host === "api.github.com" &&
+        u.pathname.endsWith("/pulls/19/reviews") &&
+        init?.method === "POST"
+      ) {
+        const token = new Headers(init.headers).get("authorization")!.slice(7);
+        expect(world.tokens.get(token)?.account).toBe(person.account);
+        expect(data).toEqual({ event: verdict, body: words, commit_id: head });
+        votes++;
+        return Response.json({
+          id: 123,
+          user: { id: person.account },
+          submitted_at: new Date().toISOString(),
+          state: verdict === "APPROVE" ? "APPROVED" : "CHANGES_REQUESTED",
+          body: words,
+          commit_id: head,
+          pull_request_url: "https://api.github.com/repos/" + PUBLIC + "/pulls/19",
+        });
+      }
+      return old(input, init);
+    });
+    model.replies(
+      [
+        call("github_api", {
+          method: "POST",
+          repo: PUBLIC,
+          path: "/repos/" + PUBLIC + "/pulls/19/reviews",
+          body: JSON.stringify({ event: verdict, body: words }),
+        }),
+      ],
+      [say("")],
+    );
+    await alone.saysViaFeishu(
+      "Please submit a formal " + verdict + " review for " + PUBLIC + "#19: " + words,
+    );
+    const cards = await rowsOf(
+      alone.stub,
+      "SELECT idem,receipt,ask FROM outbox WHERE idem LIKE 'gh-op:%' AND ask IS NOT NULL",
+    );
+    if (mode === "self review") {
+      expect(cards).toHaveLength(0);
+      expect(votes).toBe(0);
+      return;
+    }
+    expect(cards).toHaveLength(1);
+    const card = cards[0],
+      id = card.idem;
+    const repoBrain = (env as any).BRAIN.getByName(TENANT + ":repo:" + PUBLIC);
+    const stored = JSON.parse(
+      (await rowsOf(repoBrain, "SELECT proposal FROM github_operations WHERE id=?", id))[0]
+        .proposal,
+    );
+    expect(stored.installation).toBeUndefined();
+    expect(stored.personal.account).toBe(person.account);
+    expect(votes).toBe(0);
+    const msg = JSON.parse(card.receipt).subject.slice("feishu:message:".length);
+    const event = {
+      header: { event_type: "card.action.trigger", event_id: "review", tenant_key: ORG },
+      event: {
+        operator: { tenant_key: ORG, open_id: person.openId },
+        action: { value: { aoa: "github_operation", decision: "approve", q: id, to: "user" } },
+        context: { open_chat_id: "oc_" + person.openId, open_message_id: msg },
+      },
+    };
+    expect(((await receiveFeishu(env as any, APP, event)) as any).toast.content).toContain("同意");
+    if (mode === "changed head") current = "b".repeat(40);
+    await wake(repoBrain);
+    await wake(repoBrain);
+    await rest(alone.stub);
+    expect(votes).toBe(mode === "changed head" ? 0 : 1);
+    const result = JSON.parse(
+      (await rowsOf(repoBrain, "SELECT result FROM github_operation_jobs WHERE id=?", id))[0]
+        .result,
+    );
+    expect(result.state).toBe(mode === "changed head" ? "refused" : "done");
+    if (votes) expect(result.reviewId).toBe(123);
+  });
+});

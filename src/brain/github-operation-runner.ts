@@ -38,7 +38,7 @@ export class OperationRunner {
     readonly approvals: GitHubOperations,
   ) {}
   track(r: OperationRequest) {
-    if (r.op.kind === "close" || r.op.kind === "merge")
+    if (r.op.kind === "close" || r.op.kind === "merge" || r.op.kind === "review")
       this.store.sql.exec(
         "INSERT OR IGNORE INTO github_operation_jobs(id,due) VALUES (?,?)",
         r.id,

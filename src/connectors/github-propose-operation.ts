@@ -108,7 +108,10 @@ export async function proposeOperation(
     !context.unsteered ||
     (await context.unsteered(true)) !== true
   )
-    return { error: "a current, unchanged request from its original Feishu speaker is required; nothing was sent" };
+    return {
+      error:
+        "a current, unchanged request from its original Feishu speaker is required; nothing was sent",
+    };
   const refs = context.said.map((s) => s.data.message_id);
   if (
     !refs.length ||
@@ -154,7 +157,10 @@ export async function proposeOperation(
   const link = identity.kind === "chat-bound" ? identity.link.under : undefined;
   if (privateRepo && !link && !reader)
     return { error: "this requester cannot read the original private repository here" };
-  const installation = typeof repository === "object" ? repository.installation : undefined;
+  if (asked.kind === "review" && !personal)
+    return { error: "a formal review requires the requester's own current GitHub write grant" };
+  const installation =
+    asked.kind !== "review" && typeof repository === "object" ? repository.installation : undefined;
   if (!personal && !installation) return { error: "no eligible approval route for this operation" };
   const brain = scopeName(scope),
     owner = env.BRAIN.getByName(brain);
@@ -170,18 +176,20 @@ export async function proposeOperation(
   const place = { private: privateRepo, ...(link ? { link } : {}), ...(reader ? { reader } : {}) };
   // Read with the identity chosen for this place. A failed personal read is never repeated as the App.
   const frozen =
-    identity.kind === "personal" && reader
-      ? await broker.freezeOperation(reader, repo, repoId, number, asked)
-      : identity.kind === "public"
-        ? await freezeWrite(getWith(undefined), repo, repoId, number, asked)
-        : await (async () => {
-            const token =
-              installation &&
-              (await githubTokenFor(env, scope.tenant, repo, "read", installation, repoId));
-            return token && token.installation === installation
-              ? freezeWrite(getWith(token.token), repo, repoId, number, asked)
-              : { not: "the bound installation is unavailable" };
-          })();
+    asked.kind === "review" && personal
+      ? await broker.freezeOperation(personal, repo, repoId, number, asked)
+      : identity.kind === "personal" && reader
+        ? await broker.freezeOperation(reader, repo, repoId, number, asked)
+        : identity.kind === "public"
+          ? await freezeWrite(getWith(undefined), repo, repoId, number, asked)
+          : await (async () => {
+              const token =
+                installation &&
+                (await githubTokenFor(env, scope.tenant, repo, "read", installation, repoId));
+              return token && token.installation === installation
+                ? freezeWrite(getWith(token.token), repo, repoId, number, asked)
+                : { not: "the bound installation is unavailable" };
+            })();
   if ("not" in frozen) return { error: frozen.not };
   const id = "gh-op:" + (await hex(JSON.stringify([brain, context.callId])));
   const r: OperationRequest = {
