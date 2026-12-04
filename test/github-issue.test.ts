@@ -7085,6 +7085,78 @@ describe("public GitHub reads in a DM or group", () => {
     expect(seen.filter((r) => r.path === path).map((r) => r.token)).toEqual([mode === "linked" ? "ghs_77" : ""]);
   });
 
+  it.each(["installed", "outside", "no grant", "external", "not a member", "unknown", "steered", "unverified link"] as const)("selects the reader in an unbound group: %s", async (mode) => {
+    const ann = someone();
+    if (mode !== "no grant") await authorised(ann);
+    const chat = "oc_unbound";
+    const ctx = { ...dm(ann), scope: { tenant: TENANT, kind: "chat" as const, id: chat } };
+    const repo = mode === "installed" ? PUBLIC : outside;
+    if (mode === "external") world.external.add(chat);
+    if (mode === "not a member") world.gone.add(`${chat}:${ann.openId}`);
+    if (mode === "unknown") world.membersDown = true;
+    if (mode === "steered") ctx.unsteered.mockResolvedValue(false);
+    if (mode === "unverified link") {
+      await registry().linkChatRepo(TENANT, chat, repo, { repo_id: 307, installation: "88", app_id: CHAT_APP, tenant_key: ORG });
+    }
+    const personal = mode === "installed" || mode === "outside";
+    const path = `/repos/${repo}/issues/7`;
+    const seen = observe((url, token) => {
+      if (personal && !token) return new Response(null, { status: 429 });
+      if (url.pathname === path) return Response.json({ title: "public" });
+    });
+    expect(await githubApi.run(ctx as any, { method: "GET", repo, path })).toMatchObject({ by: personal ? "person" : "anonymous", body: { title: "public" } });
+    const actual = seen.filter((r) => r.path === path);
+    expect(actual).toHaveLength(1);
+    if (!personal) {
+      expect(actual[0].token).toBe("");
+      expect(seen.some((r) => world.tokens.get(r.token)?.account === ann.account)).toBe(false);
+      expect(ctx.identified).not.toHaveBeenCalled();
+      return;
+    }
+    expect(world.tokens.get(actual[0].token)?.account).toBe(ann.account);
+    const { condition, generation } = ctx.identified.mock.calls[0][2];
+    expect((await grantHolds(env as any, ctx.scope, condition, generation))?.state).toBe("holds");
+    for (const elsewhere of [{ ...ctx.scope, id: "oc_another" }, { ...ctx.scope, kind: "user" as const, id: ann.openId }]) {
+      expect((await grantHolds(env as any, elsewhere, condition, generation))?.state).toBe("gone");
+    }
+  });
+
+  it("shows only submitted reviews to the unbound group and reads inline comments anonymously", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const ctx = { ...dm(ann), scope: { tenant: TENANT, kind: "chat" as const, id: "oc_public_reviews" } };
+    const review = { state: "COMMENTED", submitted_at: "2026-12-01T12:00:00Z", body: "published" };
+    const path = `/repos/${outside}/pulls/8`;
+    const seen = observe((url) => {
+      if (url.pathname === path) return Response.json({ number: 8, permissions: { push: true }, download_url: "signed", head: { ref: "hidden", repo: { private: true } }, base: { ref: "main", repo: { visibility: "public" } } });
+      if (url.pathname === path + "/reviews") return Response.json([{ state: "PENDING", body: "draft" }, review]);
+      if (url.pathname === path + "/comments") return Response.json([]);
+    });
+    expect(await githubApi.run(ctx as any, { method: "GET", repo: outside, path })).toEqual({ by: "person", status: 200, body: { number: 8, head: null, base: { ref: "main", repo: { visibility: "public" } } } });
+    expect(await githubApi.run(ctx as any, { method: "GET", repo: outside, path: path + "/reviews" })).toMatchObject({ by: "person", body: [review] });
+    expect(await githubApi.run(ctx as any, { method: "GET", repo: outside, path: path + "/comments" })).toMatchObject({ by: "anonymous", body: [] });
+    expect(seen.filter((read) => read.path === path + "/comments").map((read) => read.token)).toEqual([""]);
+  });
+
+  it.each(["leaves", "becomes external"])("withholds a queued unbound group answer when the requester leaves or the group becomes external: %s", async (change) => {
+    const ann = someone();
+    await authorised(ann);
+    const chat = "oc_unbound_send";
+    const group = ann.at(chat);
+    world.messagesHeld = true;
+    model.replies([call("github_read", file)], [call("send_message", { text: "group-read-result" })], [say("")]);
+    await group.says(`看下 ${outside} 的 README`);
+    const pending = await rowsOf(group.stub, "SELECT id FROM outbox WHERE status = 'pending' AND guard LIKE '%public-read%'");
+    expect(pending.length).toBeGreaterThan(0);
+    if (change === "leaves") world.gone.add(`${chat}:${ann.openId}`);
+    else world.external.add(chat);
+    world.messagesHeld = false;
+    await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await rest(group.stub);
+    expect(group.heard().join("\n")).not.toContain("group-read-result");
+    expect(await rowsOf(group.stub, "SELECT id FROM outbox WHERE id = ? AND status IN ('pending', 'sent')", pending[0].id)).toEqual([]);
+  });
+
   it("stops when the installation token names a different repository number", async () => {
     const existing = globalThis.fetch;
     let askedForContent = false;

@@ -21,7 +21,34 @@ export function publicContentPath(path: string): boolean {
 
 /** What GitHub says of issues, with the values of their fields taken out, however deep they are listed: those can be for some to see and not for others. */
 export function withoutIssueFields(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutIssueFields);
+  return publicFields(value, false);
+}
+
+/** Inline review comments can belong to an unsubmitted review. Their REST records have no submission state. */
+export function inlineReviewComments(path: string): boolean {
+  return /^\/repos\/[^/]+\/[^/]+\/pulls\/(?:\d+\/)?comments(?:\/|$)/i.test(path.split("?")[0]!);
+}
+
+/** A personal API response may include the viewer's draft reviews, private fork details and download credentials. */
+export function groupPublicBody(path: string, body: unknown): unknown {
+  if (/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/reviews$/i.test(path.split("?")[0]!)) {
+    if (!Array.isArray(body)) return null;
+    body = body.filter((review) => typeof review?.submitted_at === "string" && review.submitted_at.length > 0 && review.state !== "PENDING");
+  }
+  return publicFields(body, true);
+}
+
+function nonPublic(value: unknown): boolean {
+  const repo = value as { private?: boolean; visibility?: string } | null;
+  return repo?.private === true || repo?.visibility === "private" || repo?.visibility === "internal";
+}
+
+function publicFields(value: unknown, group: boolean): unknown {
+  if (Array.isArray(value)) return value.map((item) => publicFields(item, group));
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !/^issue_field/i.test(key)).map(([key, each]) => [key, withoutIssueFields(each)]));
+  const row = value as Record<string, unknown>;
+  // A PR head includes its fork's label and branch alongside the repository object.
+  if (group && (nonPublic(row) || nonPublic(row.repo))) return null;
+  const entries = Object.entries(row).filter(([key]) => !/^issue_field/i.test(key) && !(group && ["permissions", "download_url", "temp_clone_token"].includes(key)));
+  return Object.fromEntries(entries.map(([key, field]) => [key, publicFields(field, group)]));
 }
