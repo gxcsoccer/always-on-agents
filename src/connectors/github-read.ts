@@ -420,11 +420,18 @@ async function read(context: ToolContext, args: Record<string, unknown>): Promis
     // A metadata-only installation token can see privileged metadata even on a public repository.
     // Use it only for content routes shared by public readers. Generic API reads keep their anonymous response elsewhere.
     const installed = typeof identity.repository === "object" ? identity.repository.installation : undefined;
-    const useInstallation = dm && installed && publicContent;
+    // An installation covering a repository does not connect it to every group in the tenant.
+    // Use the current link only after the chat service and GitHub confirm its audience, number and installation.
+    const link = scope.kind === "chat" && installed && publicContent
+      ? await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const)
+      : undefined;
+    const linked = typeof link === "object" && link.repo_id === pinId && link.installation === installed;
+    const useInstallation = publicContent && installed && (dm || linked);
     const token = useInstallation ? await githubTokenFor(env, scope.tenant, repo, "public", installed, pinId).catch(() => undefined) : undefined;
     if (useInstallation && !token) return later("installation token");
     const by = token ? "installation" : "anonymous";
-    const answers = await readWith(token?.token, paths, { credential: by, ...(dm ? { context: { place: { kind: "dm" as const }, facts: { visibility: "public" as const, covered: Boolean(installed), publicContent }, repo } } : {}) });
+    const place: Place | undefined = dm ? { kind: "dm" } : linked ? { kind: "internal_group", linked: [repo] } : undefined;
+    const answers = await readWith(token?.token, paths, { credential: by, ...(place ? { context: { place, facts: { visibility: "public", covered: Boolean(installed), publicContent }, repo } } : {}) });
     if (answers === "unreachable") return later("public read");
     if (token && asked.what === "api") for (const answer of answers) answer.body = withoutIssueFields(answer.body);
     return bounded(shaped(repo, asked, answers, by));

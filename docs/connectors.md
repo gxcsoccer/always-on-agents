@@ -40,6 +40,8 @@ What it reacts to:
 
 In a direct chat, reading public issues, pull requests and files uses a metadata-only installation token for that public repository where the tenant has installed the App. Outside its installations, the requester's existing GitHub grant can read public content. The repository number and visibility are checked again before the answer is delivered. Without a grant, public content is read anonymously. A rate-limited read reports when GitHub allows another request if that time is known. It does not open an authorisation card.
 
+An internal group can use that public installation token when its current repository link identifies the same repository number and installation. A group whose link or internal membership cannot be verified reads public content anonymously.
+
 ### As a GitHub App (recommended)
 
 1. Create a GitHub App.
