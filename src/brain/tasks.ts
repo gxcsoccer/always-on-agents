@@ -10,8 +10,9 @@
 import { ciRepairRollout } from "../connectors/github-ci-config";
 import type { CiTask } from "../connectors/github-ci-approval";
 import { repositoryNamed } from "../connectors/github-app";
-import { notSteered, postCheckedReview, taskReview, type ReviewOutcome } from "./pr-review";
-import { freezeReview, type ReviewBinding } from "../connectors/github-review-access";
+import { reposOf } from "../connectors/github-lend";
+import { notSteered, postCheckedReview, reviewRefusalKey, taskReview, type ReviewOutcome } from "./pr-review";
+import { freezeReview, ReviewRefusal, type ReviewBinding } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
@@ -540,6 +541,25 @@ export class Tasks implements Wakes {
     // Messages to be attached are looked at before anyone is asked anything, so that what cannot be
     // attached is said at once: only a worker that gives its agent such words apart from the brief
     // takes any, and every one named has to be attachable here now. (Looked at again as the task is written.)
+    if (!task && offered?.name === "sandbox") {
+      if (options.review_pr == null) {
+        const repos = reposOf(options);
+        const notices = this.#s.rows<{ idem: string; text: string }>(
+          "SELECT idem, text FROM outbox WHERE run_id = ? AND idem GLOB ?", run.id, reviewRefusalKey(run.id, "*"),
+        );
+        const refusal = notices.find(row => !repos.length || repos.some(repo => row.idem === reviewRefusalKey(run.id, repo)));
+        if (refusal) throw new Error(refusal.text + " Do not silently retry this request with review_pr: null.");
+      } else if (attach.length) {
+        // These references are discarded. Only the requester's words in the verified request form the brief.
+        const owned = actor?.connector === "feishu" && !actor.delegated && this.#s.rows<{ n: number }>(
+          `SELECT count(*) n FROM inbox WHERE source='feishu' AND kind='message' AND session_key=?
+           AND json_extract(principal,'$.id')=? AND ('m' || id) IN (SELECT value FROM json_each(?))`,
+          sessionKey, actor.person, JSON.stringify(attach),
+        )[0].n === new Set(attach).size;
+        if (!owned) throw new ReviewRefusal("发到 PR 的审阅不能附带其他人的消息或来源无法确认的附件，这次没有发表审阅。");
+        attach = [];
+      }
+    }
     if (!task && attach.length > 0) {
       if (!offered?.start || !offered.takes_material) throw new Error(`messages cannot be attached to work handed to "${offered?.name ?? name}"; nothing was handed over. Put what the work needs in the brief`);
       this.#a.look(run, sessionKey, attach);
@@ -610,11 +630,10 @@ export class Tasks implements Wakes {
         }
       }
       if (mine.review_pr != null) {
-        if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || attach.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new Error("A published PR review requires one repository and a fresh, isolated task.");
+        if (name !== "sandbox" || !Number.isSafeInteger(mine.review_pr) || Number(mine.review_pr) < 1 || typeof mine.repository !== "string" || from || then?.tools.length || mine.link_chat || (Array.isArray(mine.repositories) && mine.repositories.length) || (Array.isArray(mine.publish) && mine.publish.length)) throw new ReviewRefusal("发表审阅需要单独的沙箱任务，只能指定一个仓库和一个 PR。");
         const repo = mine.repository.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "").toLowerCase();
         review = await freezeReview(this.#b.env, scope, actor, repo, Number(mine.review_pr));
-        if (!review) throw new Error("I could not verify this request to post a review or access to the PR. Nothing was posted.");
-        const original = actor!.said[0]!.text.trim();
+        const original = actor!.said[0]!.text;
         if (!brief.includes(original)) brief = original + "\n\n" + brief;
       }
       const who = asked();

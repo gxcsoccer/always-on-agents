@@ -5,8 +5,8 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
-import { taskReview } from "./pr-review";
-import { reviewStanding } from "../connectors/github-review-access";
+import { reviewRefusalKey, taskReview } from "./pr-review";
+import { ReviewRefusal, reviewStanding } from "../connectors/github-review-access";
 import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
@@ -1368,7 +1368,7 @@ export class RunTools {
         // conversation whose record can be read back: said here, before anything else is looked at or anyone is
         // asked. (Which messages, and whether each may be had, is settled where the work is written: see Tasks.dispatch.)
         if (attach.length > 0 && (worker.tool !== undefined || !worker.takes_material)) throw new Error(`messages cannot be attached to work handed to "${name}"; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief`);
-        if (attach.length > 0 && !readsHistory(this.#s.scope(), String(session?.session_key ?? ""))) throw new Error("messages cannot be attached to work handed over from this conversation; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief");
+        if (options.review_pr == null && attach.length > 0 && !readsHistory(this.#s.scope(), String(session?.session_key ?? ""))) throw new Error("messages cannot be attached to work handed over from this conversation; nothing was handed over. Hand it over with attach null, and put what the work needs in the brief");
         // Each worker has its own options and no other's.
         const foreign = Object.entries(options).filter(([key, value]) => value != null && !(key in (worker.options ?? {})));
         if (foreign.length > 0) throw new Error(`the worker "${name}" has no option ${foreign.map(([key]) => key).join(", ")}; leave it null`);
@@ -1475,6 +1475,12 @@ export class RunTools {
               ? this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor, undefined, undefined, attach)
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
+          if (own.review_pr != null && name === "sandbox" && acting?.connector === "feishu" && !carried && !acting.delegated) {
+            const reason = err instanceof ReviewRefusal ? err.message : "暂时无法启动这个 PR 的审阅，这次没有发表。";
+            const repo = reposOf(own)[0] ?? "";
+            this.#b.outbox.enqueue(reviewRefusalKey(run.id, repo), run.session_id, run.id, reason);
+            throw new Error(reason + " The reason is queued for the person. Do not silently retry with review_pr: null or promise feedback in this chat.");
+          }
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
           if (err instanceof ItemPaused && acting?.delegated) {
             const feedback = await this.#pauseFeedback(run, acting.delegated.timer, err.paused);
