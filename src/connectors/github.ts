@@ -47,7 +47,11 @@ export const githubConnector: Connector = {
   wanted: (env, event) => event.kind !== "github.pull_request" || reviewsByItself(env),
   // Also plugged into the chat connector: what a person there can have done on GitHub in their own name.
   serves: ["feishu"],
-  tools: [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo, githubCiFollow],
+  // The grant and review modules also use this connector. Resolve their exports when the registry
+  // asks for tools, after module initialization, whichever module was imported first.
+  get tools() {
+    return [githubRead, githubApi, githubCreateIssue, githubComment, githubUndo, githubReadyPr, githubRequestReviewers, githubDisconnect, githubUnlinkChat, githubWatchRepo, githubCiFollow];
+  },
   // (What a request waits on is one of two things of this connector's: a person's authorisation, or its chat being linked to a repository.)
   holds: (env, scope, condition, generation) => {
     const under = /^github\|under\|([\w.-]+\/[\w.-]+)\|(link:[\w-]+|unknown)$/.exec(condition);

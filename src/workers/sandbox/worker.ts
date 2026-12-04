@@ -1,5 +1,5 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
-import { githubReviewOptions } from "../../connectors/github-pr-review";
+import { githubReviewOptions } from "../../connectors/github-review-targets";
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
 import { registry } from "../../registry";
 import { publicNumber, strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
