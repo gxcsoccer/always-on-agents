@@ -57,10 +57,12 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     if (record.setupVersion && !guidanceEnabled(env)) return stopPlanned("refused");
     // A repeated worker report cannot claim a delayed publication before the Brain records the wait.
     if (record.setupVersion && !resuming) return { state: "waiting_setup" };
+    let setupVersion = record.setupVersion;
     if (guidanceEnabled(env)) {
       const { tenant, repo, repoId, installation } = b.target;
       const version = await registry(env).githubSetupVersion(tenant,installation);
       if (!version || (record.setupVersion && version !== record.setupVersion)) return stopPlanned("refused");
+      setupVersion = version;
       const requester = resuming ? undefined : { scope: b.brain, person: b.who, app: b.app, org: b.org };
       const setup = await registry(env).githubSetupFor({tenant, repo, id:repoId, installation, version}, ["review"], requester);
       if (!setup.review) return stopPlanned("refused");
@@ -78,7 +80,7 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
     let last: Awaited<ReturnType<typeof reviewStanding>> = "same";
     const result = await claim({
       grant: reviewExecutorName(b), brain: b.brain, call: "pr-review:" + task,
-      check: async () => { last = await reviewStanding(env, b); return reviewEnabled(env) && last === "same" && (!record.setupVersion || record.setupVersion === await registry(env).githubSetupVersion(b.target.tenant,b.target.installation)); },
+      check: async () => { last = await reviewStanding(env, b); return reviewEnabled(env) && last === "same" && (!setupVersion || setupVersion === await registry(env).githubSetupVersion(b.target.tenant,b.target.installation)); },
       claim: async (txn) => {
         const current = await txn.get<RecordOfReview>(key);
         if (current?.phase !== "planned" || !reviewEnabled(env)) return false;

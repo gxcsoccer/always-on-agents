@@ -123,6 +123,7 @@ const world = {
   duringWrite: undefined as undefined | (() => unknown),
   /** Something that happens while GitHub is asked about a repository. */
   duringRepo: undefined as undefined | (() => unknown),
+  duringBranchRead: undefined as undefined | (() => unknown),
   renewals: 0,
   /** How long an access token lasts, in seconds. */
   lasts: 28_800,
@@ -245,6 +246,7 @@ function installWorld() {
   world.renewalsDown = false;
   world.duringWrite = undefined;
   world.duringRepo = undefined;
+  world.duringBranchRead = undefined;
   world.renewals = 0;
   world.lasts = 28_800;
   world.external.clear();
@@ -593,6 +595,7 @@ function installWorld() {
       const repo = world.repos.get(name);
       if (!repo || (repo.private && !tenant && world.hiddenFrom.has(`${name}:${user!.account}`))) return Response.json({ message: "Not Found" }, { status: 404 });
       if (pulled![3]) {
+        await world.duringBranchRead?.();
         const sha = world.branches.get(`${name}:${decodeURIComponent(pulled![3])}`);
         return sha ? Response.json({ ref: `refs/heads/${decodeURIComponent(pulled![3])}`, object: { sha } }) : Response.json({ message: "Not Found" }, { status: 404 });
       }
@@ -4399,6 +4402,31 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
 
     const undo = (url: string) => call("github_undo", { url });
 
+    it.each(["open", "edit"].flatMap(act => ["task", "lease", "head"].map(lapse => [act, lapse])))("checks a planned draft %s after its %s changes", async (act, lapse) => {
+      const { ann, work } = await ready();
+      if (act === "edit") expect((await work.open()).status).toBe(201);
+      const taskObject = work.stub.id.toString();
+      let invalidated = false;
+      world.duringBranchRead = async () => {
+        const planned = await runInDurableObject(await ann.grant(), async (_, state) =>
+          [...(await state.storage.list<{ kind: string; log: string }>({ prefix: "op:" })).values()]
+            .some(row => row.kind === (act === "open" ? "pull" : "pull_edit") && row.log === "planned"));
+        if (!planned) return;
+        world.duringBranchRead = undefined;
+        invalidated = true;
+        if (lapse === "head") world.branches.set(`${PRIVATE}:${BRANCH}`, M);
+        if (lapse === "lease") world.repos.get(PRIVATE)!.members = [];
+        if (lapse === "task") await runInDurableObject((env as any).GATE_TASKS.get((env as any).GATE_TASKS.idFromString(taskObject)), (_, state) => {
+          state.storage.kv.put("state", { ...state.storage.kv.get<any>("state"), phase: "cancelled" });
+        });
+      };
+      const before = world.pullWrites.length;
+      const answer = act === "open" ? await work.open() : await work.edit(500, { title: "New title", body: "Updated body" });
+      expect(invalidated, lapse).toBe(true);
+      expect(answer.status, lapse).toBeGreaterThanOrEqual(400);
+      expect(world.pullWrites.length, lapse).toBe(before);
+    });
+
     it("opens it as a draft, in their name, from the work's branch at the commit it pushed; once; and keeps it with the work", async () => {
       const { ann, work } = await ready();
       const answer = await work.open({ draft: false, head: `acme:${BRANCH}` });
@@ -5423,6 +5451,28 @@ describe("lending a person's own GitHub authorisation to sandbox work they asked
       it("has a fixture for every writer listed, and lists every tool that acts in the asker's name", () => {
         expect(Object.keys(FIXTURES).sort()).toEqual(PERSONAL_WRITERS.map((each) => each.name).sort());
         expect(githubConnector.tools.filter((each) => each.asAsker && each.effect === "act").map((each) => each.name).sort()).toEqual(PERSONAL_WRITERS.map((each) => each.name).sort());
+      });
+
+      it.each(["github_create_issue", "github_comment"])("%s rechecks the frozen target after the final basis check", async name => {
+        const { ann } = await ready();
+        reported(PUBLIC, 7, "target");
+        let checks = 0;
+        const callId = "target-before-claim-" + name;
+        const context = {
+          env, scope: { tenant: TENANT, kind: "user", id: ann.openId }, person: ann.openId,
+          origin: { app_id: CHAT_APP, tenant_key: ORG }, said: [{ text: "照我说的做", data: {} }], recent: [],
+          callId, sessionKey: SESSION, run: "run-" + callId, outcome: () => {}, pin: () => "ok",
+          unsteered: async () => {
+            if (++checks === 2) world.repos.get(PUBLIC)!.id++;
+            return true;
+          },
+        };
+        const args = name === "github_comment" ? { repo: PUBLIC, number: 7, body: "comment" } : { repo: PUBLIC, title: "title", body: "issue" };
+        const before = world.mutations.length;
+        expect(await tool(name).run(context as any, args)).toHaveProperty("error");
+        expect(checks).toBeGreaterThanOrEqual(2);
+        expect(await (await ann.grant()).op(callId)).toMatchObject({ stage: "failed", why: "moved" });
+        expect(world.mutations).toHaveLength(before);
       });
 
       for (const { name } of PERSONAL_WRITERS) {
@@ -13286,6 +13336,27 @@ describe("a Feishu request to review a frozen PR", () => {
     await yes.finish();
     expect(yes.reads.some((r) => r.path.endsWith("/pulls/7") && r.token?.includes("ghu_"))).toBe(true);
     expect(yes.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it("checks task liveness after the App's last target read", async () => {
+    const s = await scenario();
+    const brainId = s.group.stub.id.toString();
+    const original = globalThis.fetch;
+    let planning = false, checked = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (path.endsWith("/pulls/7/files")) planning = true;
+      if (planning && path.endsWith("/pulls/7") && ++checked === 2)
+        await rowsOf((env as any).BRAIN.get((env as any).BRAIN.idFromString(brainId)), "UPDATE tasks SET status='cancelled' WHERE id=?", s.task);
+      return original(input, init);
+    });
+    try {
+      await s.finish();
+      expect(checked).toBeGreaterThanOrEqual(2);
+      expect(s.writes).toEqual([]);
+    } finally {
+      vi.stubGlobal("fetch", original);
+    }
   });
 
   it("retries the same report when the Brain was unreachable before the claim", async () => {
