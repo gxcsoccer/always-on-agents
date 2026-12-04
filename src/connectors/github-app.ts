@@ -23,7 +23,7 @@ const API = "https://api.github.com";
  * back to a broader credential. The deployment-wide GITHUB_TOKEN is used only when no App is
  * configured at all, which is the local-development setup.
  */
-export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write", only?: string): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
+export async function githubTokenFor(env: Env, tenant: string, repo: string, to: TokenUse = "write", only?: string, repoId?: number): Promise<{ token: string; expires_at: number; installation?: string } | undefined> {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return undefined;
   // One that can only read is never the deployment's own token, which can do whatever it was made for.
   if (!env.GITHUB_APP_ID && !env.GITHUB_APP_PRIVATE_KEY) return env.GITHUB_TOKEN && to === "write" ? { token: env.GITHUB_TOKEN, expires_at: Date.now() + 60 * 60_000 } : undefined;
@@ -50,11 +50,12 @@ export async function githubTokenFor(env: Env, tenant: string, repo: string, to:
     // 422 means this installation does not cover a repository of that name; another one might.
     if (response.status === 422 || response.status === 404) continue;
     if (!response.ok) throw new Error(`GitHub refused to issue a token: ${response.status}`);
-    const body = (await response.json()) as { token: string; expires_at: string; repositories?: { full_name?: string; private?: unknown; visibility?: unknown }[] };
+    const body = (await response.json()) as { token: string; expires_at: string; repositories?: { id?: number; full_name?: string; private?: unknown; visibility?: unknown }[] };
     // The request names the repository without its owner. Check the token is for the one we mean:
     // two owners can each have a repository of the same name.
     // and it must be for that repository alone.
     if (body.repositories?.length !== 1 || body.repositories[0].full_name?.toLowerCase() !== repo.toLowerCase()) continue;
+    if (repoId !== undefined && body.repositories[0].id !== repoId) continue;
     // One for what anyone may read is for a repository anyone may read: GitHub says with the token
     // whether it is. Of one that is not public it would be given nothing of the issues anyway, but
     // how it is turned away (and against which count) would tell a private repository that is

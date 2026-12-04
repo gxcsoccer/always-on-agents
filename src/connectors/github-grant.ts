@@ -28,6 +28,7 @@ import { WRITE_TIMEOUT_MS } from "./github-pulls";
 import { type Ours, type PullFacts, type PullState, type Why, type Wrote, bodyWith, differences, draftPull, fromBranch, judge, owned, patchPull, postPull, readPull, stateOf, whyNot } from "./github-pulls";
 import { challengeOf, grantsKey, lifetime, open, random, seal } from "./feishu-grant";
 import { inert, retryAt } from "./github";
+import { publicRepoId } from "./github-public";
 import { githubTokenFor } from "./github-app";
 import { ciFacts } from "./github-ci";
 import { type Attributed, type Get, type Standing, type Targets, MAX_TARGETS, SKEW_MS, attribute, eventsSince, getWith, lower, presentOf, pullOf, reviewerFacts, sendReviewers, standingOf, takeBack } from "./github-reviewers";
@@ -409,7 +410,7 @@ export function undoStopped(code: string): string | undefined {
 }
 
 /** One answer of a read, as both ways of reading give it (see github-read.ts shaped): its status, its body, and whether GitHub was holding it off. */
-export type ReadAnswer = { status: number; body: unknown; limited?: true };
+export type ReadAnswer = { status: number; body: unknown; limited?: true; retryAt?: number };
 
 /**
  * Whether GitHub is holding a request off (the one classifier of every read path, and of an undo's look at its
@@ -428,7 +429,9 @@ export function heldOff(response: Response, body?: unknown): boolean {
 /** One answer of a read, read once: its status, its JSON body, and whether it was held off. */
 export async function readAnswer(response: Response): Promise<ReadAnswer> {
   const body = await response.json().catch(() => null);
-  return { status: response.status, body, ...(heldOff(response, body) ? { limited: true as const } : {}) };
+  if (!heldOff(response, body)) return { status: response.status, body };
+  const until = retryAt(response, "");
+  return { status: response.status, body, limited: true, ...(until ? { retryAt: until } : {}) };
 }
 
 /** Until when GitHub's answer holds it off (a rate limit, by GitHub's own word), whatever its status; undefined where it does not. */
@@ -2714,12 +2717,26 @@ export class GithubGrant extends DurableObject<Env> {
     });
   }
 
+  /** Only the public repository number can leave this probe. A token that can see private metadata cannot turn that into a public read. */
+  async publicRepository(repo: string): Promise<{ id: number } | { limited: true; retryAt?: number } | "not_public" | "unauthorised" | "later"> {
+    const held = await this.#token();
+    if (!held || held === "later") return held ?? "unauthorised";
+    const response = await github(held.token, `/repos/${repo}`);
+    if (response.status === 401) return await this.#refused(held.version), "unauthorised";
+    const answer = await readAnswer(response);
+    if (answer.limited) return { limited: true, retryAt: answer.retryAt };
+    if (response.status === 403 || response.status === 404 || response.status === 410 || (response.status >= 300 && response.status < 400)) return "not_public";
+    if (!response.ok) return "later";
+    const id = publicRepoId(answer.body, repo);
+    return id === undefined ? "not_public" : { id };
+  }
+
   /**
    * Whether this person, with their own token, can see a repository now, and that it is the one
    * meant (by GitHub's number for it). Where they can: under which authorisation, for a record of
    * something lent on the strength of it. The token stays here.
    */
-  async sees(repo: string, repoId: number, includeLogin = false): Promise<{ account: number; login?: string; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
+  async sees(repo: string, repoId: number, includeLogin = false, publicOnly = false): Promise<{ account: number; login?: string; generation: number; mark: string; push: boolean } | "unauthorised" | "later" | "no_access" | "unreachable"> {
     const held = await this.#token();
     if (!held || held === "later") return held ?? "unauthorised";
     let seen: Response;
@@ -2733,7 +2750,7 @@ export class GithubGrant extends DurableObject<Env> {
     if (await limited(seen)) return "unreachable";
     const found = seen.ok ? ((await seen.json().catch(() => null)) as { id?: unknown; permissions?: { push?: unknown } } | null) : null;
     if (!found) return seen.status === 404 || seen.status === 403 || (seen.status >= 300 && seen.status < 400) ? "no_access" : "unreachable";
-    if (found.id !== repoId) return "no_access";
+    if (found.id !== repoId || (publicOnly && publicRepoId(found, repo) !== repoId)) return "no_access";
     // (Whether they may write there too, as GitHub says now: what is pushed with their token asks it each time.)
     const push = found.permissions?.push === true;
     // As it stands now: taken away, or replaced, while GitHub was asked, it is not this one any more.
@@ -2752,8 +2769,8 @@ export class GithubGrant extends DurableObject<Env> {
    * asked, of that repository alone, after GitHub has said the name is still the repository of that number. Said
    * with it: the giving of the authorisation it was read under, to tie what was read to (see readHolds).
    */
-  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number }): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
-    const sees = await this.sees(repo, repoId);
+  async read(repo: string, repoId: number, asked: ReadAsked, expect?: { account: number }, publicOnly = false): Promise<{ answers: ReadAnswer[]; account: number; generation: number; mark: string } | "unauthorised" | "later" | "no_access" | "unreachable" | "other_account"> {
+    const sees = await this.sees(repo, repoId, false, publicOnly);
     if (typeof sees === "object" && expect && sees.account !== expect.account) return "other_account";
     if (typeof sees !== "object") return sees;
     const held = await this.#token();
@@ -2769,7 +2786,9 @@ export class GithubGrant extends DurableObject<Env> {
         return "unreachable";
       }
       if (answer.status === 401) return await this.#refused(held.version), "unauthorised";
-      answers.push(await readAnswer(answer));
+      const result = await readAnswer(answer);
+      answers.push(result);
+      if (result.limited) break;
     }
     // Read under the giving it was asked under: one taken away or replaced meanwhile, and nothing of it is given back.
     const stored = await this.#load();
@@ -4011,7 +4030,7 @@ export const githubDisconnect: ConnectorTool = {
 export async function grantHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds | undefined> {
   const part = condition.split("|");
   if (part[0] !== "github") return undefined;
-  if (part[1] === "read") return readHolds(env, scope, condition, generation);
+  if (part[1] === "read" || part[1] === "public-read") return readHolds(env, scope, condition, generation);
   // (A request that waited on a confirmation card, from before they were done away with, waits on nothing that can come: over.)
   if ((scope.kind !== "user" && scope.kind !== "chat") || part[1] !== "auth" || part.length !== 4 || !/^[0-9a-f]{64}$/.test(part[2])) return { state: "gone" };
   return env.GITHUB_GRANTS.getByName(part[2]).covers(generation, part[3]);
@@ -4022,20 +4041,26 @@ export async function grantHolds(env: Env, scope: Scope, condition: string, gene
  * of the repository of that number as one of this organisation's, and, where several people talk, in a chat that is
  * the organisation's own with them still in it. Asked afresh each time. Throws where that cannot be found out.
  */
-export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string): string {
-  return `github|read|${grant}|${repo}|${repoId}|${account}|${mark}`;
+export function readCondition(grant: string, repo: string, repoId: number, account: number, mark: string, publicDM = false): string {
+  return `github|${publicDM ? "public-read" : "read"}|${grant}|${repo}|${repoId}|${account}|${mark}`;
 }
 
 async function readHolds(env: Env, scope: Scope, condition: string, generation: number): Promise<Holds> {
-  const found = /^github\|read\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)$/.exec(condition);
+  const found = /^github\|(?:public-read|read)\|([0-9a-f]{64})\|([\w.-]+\/[\w.-]+)\|(\d+)\|(\d+)\|([A-Za-z0-9_-]+)$/.exec(condition);
   if (!found || (scope.kind !== "user" && scope.kind !== "chat")) return { state: "gone" };
   const [, name, repo, repoId, account, mark] = found;
   const grant = env.GITHUB_GRANTS.getByName(name);
   if (!(await grant.holds({ generation, mark, account: Number(account) }))) return { state: "gone" };
+  const publicDM = condition.startsWith("github|public-read|");
+  if (publicDM) {
+    const who = await grant.whose();
+    if (scope.kind !== "user" || who?.tenant !== scope.tenant || who.open_id !== scope.id) return { state: "gone" };
+  }
   // And they can still read it themselves: that the organisation may, and their authorisation stands, does not say so.
-  const sees = await grant.sees(repo, Number(repoId));
+  const sees = await grant.sees(repo, Number(repoId), false, publicDM);
   if (sees === "later" || sees === "unreachable") throw new Error("whether the person can still read that repository could not be found out just now");
   if (typeof sees !== "object" || sees.account !== Number(account) || sees.generation !== generation || sees.mark !== mark) return { state: "gone" };
+  if (publicDM) return { state: "holds", since: 0 };
   const repository = await repositoryOf(env, scope.tenant, repo, env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY ? "read" : "write");
   if (repository === "unknown") throw new Error("whether that repository is still the organisation's could not be found out just now");
   if (repository === "not_connected" || repository.id !== Number(repoId)) return { state: "gone" };
