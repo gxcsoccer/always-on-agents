@@ -9899,6 +9899,29 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
     });
 
+    it("withholds a worker report during the baseline wait and discards it once the original can no longer be verified", async () => {
+      const { group } = await member("oc_res_legacy");
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      const message = await group.saysViaFeishu("看看今天的 issue");
+      const task = (await rowsOf(group.stub, "SELECT id FROM tasks LIMIT 1"))[0].id;
+      const basis = JSON.parse((await rowsOf(group.stub, "SELECT value FROM meta WHERE key = ?", `task_requests:${task}`))[0].value)[0];
+      const key = `basis:${basis}`;
+      await rowsOf(group.stub, "UPDATE meta SET value = json_remove(value, '$.marks[0].snapshot') WHERE key = ?", key);
+      world.received.get(message)!.updated = true;
+      const report = () => group.stub.taskEvent(task, 1, "result", { text: "worker report that should stay private" });
+      expect(await report().then(() => "taken", (err: Error) => err.message)).toMatch(/report is to come again/);
+      await rowsOf(group.stub, "UPDATE meta SET value = json_set(value, '$.missingBaselineSince', ?) WHERE key = ?", Date.now() - 300_000, key);
+      model.replies([say("")]);
+      await report();
+      await rest(group.stub);
+      const result = (await rowsOf(group.stub, "SELECT status, result FROM tasks WHERE id = ?", task))[0];
+      expect(result.status).toBe("failed");
+      expect(JSON.parse(result.result)).toMatchObject({ error: expect.stringContaining("Please ask again") });
+      expect(result.result).not.toContain("worker report that should stay private");
+      world.received.get(message)!.updated = false;
+      expect(await group.stub.delegationLive(task)).toBe(false);
+    });
+
     it("an edit made in place on the chat service after the work started, which no event reports: no token once it is asked again, no result taken, nothing said (RFC #257 §24.4)", async () => {
       for (const edited of [false, true]) {
         const { group } = await member(edited ? "oc_res_silent_edit" : "oc_res_silent_same");
@@ -12325,9 +12348,9 @@ describe("one acting basis per request, every path through the same scenarios (R
 
   }
 
-  it("takes an answer of the chat service that says neither whether a message was edited nor when, or one it cannot ask through, as not known", async () => {
+  it("distinguishes an inconclusive legacy message from an app it cannot ask through", async () => {
     const scope = { tenant: TENANT, kind: "chat" as const, id: "oc_bare" };
-    expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_bare_1")).toBe("unknown");
+    expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_bare_1")).toBe("no baseline");
     expect(await currentRevisionFeishu(env as any, scope, { data: {} }, "feishu:message:om_plain_1")).toBe("unknown");
     expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_plain_1")).toMatchObject({ edited: false });
   });
@@ -12365,13 +12388,65 @@ describe("one acting basis per request, every path through the same scenarios (R
     world.received.set(id, { message_id: id, create_time: "1000", update_time: "5000", updated: true, msg_type: "text", body: { content: "{}" }, mentions: [] });
     const check = (data: Record<string, unknown>) => currentRevisionFeishu(env as any, scope, { data: { origin, ...data } }, `feishu:message:${id}`);
     const digest = await contentDigest(APP, "text", '{"text":"hello"}');
-    expect(await check({ message_id: id, content_digest: digest })).toBe("unknown");
-    world.received.get(id)!.body.content = '{"text":"hello"}';
-    expect(await check({ message_id: id })).toBe("unknown");
-    expect(await check({ message_id: "om_other", content_digest: digest })).toBe("unknown");
-    expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: false, revision: 5000 });
-    world.received.get(id)!.body.content = '{"text":"corrected"}';
-    expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: true, revision: 5000 });
+    const log = vi.spyOn(console, "log");
+    try {
+      expect(await check({ message_id: id, content_digest: digest })).toBe("unknown");
+      world.received.get(id)!.body.content = '{"text":"hello"}';
+      expect(await check({ message_id: id })).toBe("no baseline");
+      expect(await check({ message_id: "om_other", content_digest: digest })).toBe("no baseline");
+      expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: false, revision: 5000 });
+      world.received.get(id)!.body.content = '{"text":"corrected"}';
+      expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: true, revision: 5000 });
+      const diagnostics = log.mock.calls.map(([line]) => String(line)).filter((line) => line.includes("feishu_content_mismatch"));
+      expect(diagnostics.map((line) => JSON.parse(line))).toEqual([{ event: "feishu_content_mismatch", type: "text", updated: true, delta_ms: 4000 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each(["expires", "recovers", "unavailable"])("bounds a missing Feishu baseline after OAuth and only proceeds with explicit unchanged evidence (%s)", async (outcome) => {
+    const ann = someone();
+    const alone = ann.at();
+    const title = `旧消息核实 ${outcome}`;
+    model.replies([opens(PUBLIC, title)], [say("")]);
+    const message = await alone.saysViaFeishu(`在 ${PUBLIC} 提个 issue：${title}`);
+    const request = (await rowsOf(alone.stub, "SELECT id FROM continuations LIMIT 1"))[0].id;
+    // Re-create a held request saved before receipt digests existed. The current inbox row still has its digest.
+    const key = `basis:${request}`;
+    await rowsOf(alone.stub, "UPDATE meta SET value = json_remove(value, '$.marks[0].snapshot') WHERE key = ?", key);
+    const current = world.received.get(message)!;
+    current.updated = true;
+    // A successful response without the requested item is also an unavailable read.
+    if (outcome === "unavailable") current.message_id = "om_unrelated";
+    model.replies(...done("好"));
+    await consent(linkOn(alone.cards().at(-1)), ann.account);
+    await alone.settle();
+    const status = async () => (await rowsOf(alone.stub, "SELECT status, check_at FROM continuations WHERE id = ?", request))[0];
+    expect(await status()).toMatchObject({ status: "waiting", check_at: expect.any(Number) });
+    const since = (await basisAt(alone.stub, request)).missingBaselineSince;
+    if (outcome === "unavailable") expect(since).toBeUndefined();
+    else expect(since).toBeGreaterThan(0);
+    expect(world.writes.filter((write) => write.body?.title === title)).toHaveLength(0);
+
+    if (outcome === "expires") {
+      await rowsOf(alone.stub, "UPDATE meta SET value = json_set(value, '$.missingBaselineSince', ?) WHERE key = ?", Date.now() - 5 * 60_000, key);
+    } else {
+      current.message_id = message;
+      current.updated = false;
+      current.update_time = current.create_time;
+    }
+    await rowsOf(alone.stub, "UPDATE continuations SET check_at = 1 WHERE id = ?", request);
+    model.replies(...done("好"));
+    await wake(alone.stub);
+    await alone.settle();
+    await wake(alone.stub);
+    await alone.settle();
+    expect((await status()).status).toBe(outcome === "expires" ? "unverified" : "done");
+    expect(world.writes.filter((write) => write.body?.title === title)).toHaveLength(outcome === "expires" ? 0 : 1);
+    const notices = await rowsOf(alone.stub, "SELECT text, status FROM outbox WHERE idem = ?", `unverified_message:${request}`);
+    if (outcome === "expires") {
+      expect(notices).toEqual([{ text: expect.stringMatching(/请重新发一次请求|Please ask again/), status: "sent" }]);
+    } else expect(notices).toEqual([]);
   });
 
   it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {

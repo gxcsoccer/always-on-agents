@@ -17,7 +17,7 @@ import { personalProof, readingIdentity, reminderGrant } from "../connectors/git
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
 import { answered, openHere, queueNotice, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
-import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
@@ -54,7 +54,7 @@ export interface RunToolsHost {
   /** Tells the registry where this conversation stands on the messages it holds something of, as far as it can now (see syncHolders). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[], cacheMs?: number): Promise<PlatformStanding>;
   /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
   settleSending(request: string): Promise<"settled" | "unknown">;
   /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's showableItem). */
@@ -87,7 +87,7 @@ export interface RunToolsHost {
   workers(): Worker[];
   /** Whether a piece of work done in a person's name still stands under what it was done under. */
   workStands(work: { id: string; state: string; condition: string | null; generation: number | null }): Promise<boolean>;
-  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "againAt" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
+  readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "originalUnverified" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "againAt" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice" | "whereTo">;
   /** What a group watches, to be said there by the system (see Watch.list). */
   watchList(name: string, dest: { connector: string; app_id: string; chat: string }): void;
@@ -744,6 +744,11 @@ export class RunTools {
       // done in the person's name.)
       if (!live) {
         const platform = await this.#b.platformStands([request]);
+        if (platform === "unverifiable") {
+          const carried = this.#b.requests.continuationOf(run.id);
+          if (carried) this.#b.requests.originalUnverified(carried.id);
+          throw new Error(UNVERIFIABLE_REQUEST);
+        }
         if (platform !== "yes") return platform === "later" ? "later" : false;
       }
       // (And what it went by from before, kept with it: each anchor's messages as taken, the registry having them held.)

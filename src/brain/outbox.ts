@@ -7,6 +7,7 @@
  * rest of the Brain it is handed (OutboxHost).
  */
 import { type ApprovalQuestion, type CodeReview, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Receipt, dedupeWindow, placeKind, settled, under } from "../connectors";
+import { UNVERIFIABLE_REQUEST } from "./basis";
 import { type Target, isPrivateSession } from "../events";
 import { type Continuation, type Requests, toldOf } from "./requests";
 import type { BrainStore, Row, Wakes } from "./store";
@@ -35,6 +36,7 @@ const NOTICES = {
   retired: { en: "I stopped before finishing: this rested on an earlier answer of mine that is no longer kept. Please ask again.", zh: "我在完成之前停下了：这件事依据的是我之前的一份答复，那份答复已经不再保存。请再问一次。" },
   notSent: { en: "I did not send what I had written for you: the authorisation for what I had read has ended, or too much time had passed. Please ask again.", zh: "我写好的内容没有发给你：读取所依据的授权已经结束，或者已经过了太久。请再问一次。" },
   undelivered: { en: "An answer could not be delivered. If it is still needed, please ask again where it was asked.", zh: "有一条答复未能送达；如仍需要，请在原会话重新询问。" },
+  originalUnverified: { en: UNVERIFIABLE_REQUEST, zh: "我没能核实原消息，请重新发一次请求。" },
   notAnswered: { en: "I could not finish what you asked for earlier. Please ask again.", zh: "你之前让我做的事我没能完成，请再问一次。" },
   limit: { en: "I have reached today's usage limit here and could not finish what you asked for earlier. Please ask again tomorrow.", zh: "我今天的用量已经用完，没能完成你之前让我做的事。请明天再问一次。" },
   which: { en: "More than one of your requests could be meant. Which one?", zh: "你指的可能不止一件事，是哪一件？" },

@@ -28,7 +28,7 @@ import { grantOf } from "./feishu-grant";
 import { allowListening, chatEvent, listenedChats, turnOff, turnOn } from "./feishu-ambient";
 import { listeningCommand } from "../brain/side-chat";
 import { MAX_OWN_TEXT } from "../brain/reply-scope";
-import { type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
+import { type CurrentRevision, type PlaceKind, markOf, type ApprovalQuestion, type Connector, type Ended, type Invitation, DeliveryDeferred, DeliveryGone, DeliveryRejected, DeliveryVoid, type OutboundMessage, type Outcome, type Picture, type PictureRef, type Pressed, type Presser, type Quoted, type Receipt, type Shows } from "./types";
 
 /**
  * A choice pressed on a card a plugged-in connector had shown, put to those connectors. Reached
@@ -578,7 +578,7 @@ export function directFeishu(origin: Record<string, string>, person: string): Ta
 }
 
 /** Re-read the held message through its original app. Only comparable evidence can settle a reported update. */
-export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown"> {
+export async function currentRevisionFeishu(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision> {
   const origin = event.data?.origin as { app_id?: unknown } | undefined;
   const messageId = /^feishu:message:([A-Za-z0-9_-]{1,100})$/.exec(subject)?.[1];
   if (!messageId || typeof origin?.app_id !== "string") return "unknown";
@@ -604,14 +604,23 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const timestamp = (v: unknown) => (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) ? Number(v) : NaN;
   const updated = timestamp(found.update_time);
   const created = timestamp(found.create_time);
-  if (!Number.isSafeInteger(created) || created <= 0 || !Number.isSafeInteger(updated) || updated < created) return "unknown";
+  const validTimes = Number.isSafeInteger(created) && created > 0 && Number.isSafeInteger(updated) && updated >= created;
   const original = event.data?.message_id === messageId ? event.data.content_digest : undefined;
   if (typeof original !== "string") {
     // Older inbox rows and unfetched reply anchors have no content baseline. Never adopt today's body as yesterday's.
-    return found.updated === false && updated === created ? { edited: false, revision: updated } : "unknown";
+    return validTimes && found.updated === false && updated === created ? { edited: false, revision: updated } : "no baseline";
   }
+  if (!validTimes) return "unknown";
   const current = await contentDigest(app, found.msg_type, found.body?.content, found.mentions);
-  return current === undefined ? "unknown" : { edited: original !== current, revision: updated };
+  if (current === undefined) return "unknown";
+  const edited = current !== original;
+  if (edited) console.log(JSON.stringify({
+    event: "feishu_content_mismatch",
+    type: ["text", "post", "image"].includes(found.msg_type) ? found.msg_type : "other",
+    updated: typeof found.updated === "boolean" ? found.updated : null,
+    delta_ms: updated - created,
+  }));
+  return { edited, revision: updated };
 }
 
 /** How much of a quoted message is kept. */

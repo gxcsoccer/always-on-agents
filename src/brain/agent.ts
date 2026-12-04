@@ -43,7 +43,7 @@ import { Watch } from "./watch";
 import type { Dest, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
-import { basisHolds, basisHoldsNow, basisOf, collectBases, pinsOf, resolveBasis } from "./basis";
+import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
 import { Runner } from "./runner";
 import { limitsFrom } from "../limits";
 
@@ -801,15 +801,22 @@ export class BrainAgent extends DurableObject<Env> {
   // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
   readonly #platformSeen = new Map<string, { key: string; at: number }>();
 
-  async #platformStands(ids: string[], cacheMs = 0): Promise<"yes" | "no" | "later"> {
-    const observations = new Map<string, Mark>();
-    for (const id of ids) {
-      const basis = basisOf(this.#store, resolveBasis(this.#store, id));
+  async #platformStands(ids: string[], cacheMs = 0): Promise<PlatformStanding> {
+    const observations = new Map<string, { mark: Mark; bases: string[] }>();
+    const bases = new Set(ids.map((id) => resolveBasis(this.#store, id)));
+    for (const id of bases) {
+      const basis = basisOf(this.#store, id);
+      if (basis.unverifiable) return "unverifiable";
       if (!basis.held) continue;
-      for (const mark of basis.marks ?? []) observations.set(JSON.stringify([mark.subject, mark.snapshot]), mark);
+      for (const mark of basis.marks ?? []) {
+        const key = JSON.stringify([mark.subject, mark.snapshot]);
+        const existing = observations.get(key);
+        if (existing) existing.bases.push(id);
+        else observations.set(key, { mark, bases: [id] });
+      }
     }
     let later = false;
-    for (const [key, { subject, snapshot }] of observations) {
+    for (const [key, { mark: { subject, snapshot }, bases: owners }] of observations) {
       const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
       if (!named) continue;
       const seen = this.#platformSeen.get(subject);
@@ -824,6 +831,13 @@ export class BrainAgent extends DurableObject<Env> {
       }
       const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject);
       if (now === "unsupported") continue;
+      if (now === "no baseline") {
+        for (const owner of owners) {
+          if (missingBaseline(this.#store, owner, Date.now()) === "unverifiable") return "unverifiable";
+        }
+        later = true;
+        continue;
+      }
       if (now === "unknown") {
         later = true;
         continue;
@@ -838,6 +852,8 @@ export class BrainAgent extends DurableObject<Env> {
       }
       this.#platformSeen.set(subject, { key, at: Date.now() });
     }
+    // Another boundary may have ended this same request while the platform was being asked.
+    if ([...bases].some((id) => basisOf(this.#store, id).unverifiable)) return "unverifiable";
     return later ? "later" : "yes";
   }
 
@@ -869,6 +885,10 @@ export class BrainAgent extends DurableObject<Env> {
     // read below with everything else. Not to be asked just now: put off.)
     const platform = await this.#platformStands([basisId]);
     if (platform === "later") return "held";
+    if (platform === "unverifiable") {
+      this.#requests.originalUnverified(call);
+      return "withdrawn";
+    }
     // — From here on nothing is waited on. —
     const now = basisHoldsNow(this.#store, basisId);
     const holds = asked === "no" || now === "no" ? "no" : asked === "none" || now === "none" ? "none" : asked === "later" || now === "later" ? "later" : "yes";
