@@ -685,6 +685,7 @@ describe("timers and memory", () => {
     const after = await runInDurableObject(stub, async (_instance: unknown, state: DurableObjectState) => {
       const sql = state.storage.sql;
       // Put the store back to version 18: what a deployment of main has, with its rows in place.
+      sql.exec("DROP TRIGGER withheld_one_shot_notice");
       sql.exec("DROP INDEX continuations_open");
       sql.exec("DROP TABLE continuations");
       for (const column of ["continuation", "interaction", "first_attempt_at", "uncertain", "unasked", "source", "guard"]) sql.exec(`ALTER TABLE outbox DROP COLUMN ${column}`);
@@ -1643,6 +1644,7 @@ describe("tasks and approvals", () => {
     const rows = await runInDurableObject(scope.stub, (_instance: unknown, state: DurableObjectState) => {
       const sql = state.storage.sql;
       // Put the store back to how version 9 left it, with two questions waiting to go out.
+      sql.exec("DROP TRIGGER withheld_one_shot_notice");
       sql.exec("ALTER TABLE outbox DROP COLUMN started");
       sql.exec("DROP TABLE unsettled");
       sql.exec("ALTER TABLE outbox DROP COLUMN review");
