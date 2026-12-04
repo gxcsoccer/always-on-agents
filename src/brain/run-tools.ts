@@ -16,7 +16,7 @@ import { reposOf } from "../connectors/github-lend";
 import { personalProof, readingIdentity, reminderGrant } from "../connectors/github-read";
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
-import { answered, openHere, ask as askConfirm, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, noticeText as confirmText, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
+import { answered, openHere, queueNotice, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
 import { basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
@@ -57,7 +57,7 @@ export interface RunToolsHost {
   platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
   /** Where what follows work was let go to be sent only provisionally, asks its executor whether that attempt was claimed (see BrainAgent.settleSending). */
   settleSending(request: string): Promise<"settled" | "unknown">;
-  /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's noticeShowable). */
+  /** Whether a reminder notice's details may be shown here now (the one guard: see BrainAgent's showableItem). */
   noticeShowable(id: string): Promise<boolean>;
   /** Calls in this invocation whose result came from a connector's tool, until they are recorded. */
   readonly outside: Set<string>;
@@ -309,15 +309,26 @@ export class RunTools {
     const item = await reminderGrant(this.#b.env, this.#s.scope(), d.origin, d.person, d.place, paused.repo, identity);
     if (typeof item !== "object") return;
     const firing = this.#b.requests.basis(run.id)[0]?.source_id;
-    const note = this.#s.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", timer)[0]?.note ?? "";
     if (!firing) return;
     this.#s.transaction(() => {
       // (As it stands after those waits: the reminder not called off nor set again, and what it was set with standing.)
       if (openConfirm(this.#s, timer, paused.repo)) return;
       if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", timer)[0]?.status === "cancelled" || delegationOf(this.#s, timer)?.created_at !== d.created_at || delegationStands(this.#s, timer, d.created_at) !== "live") return;
-      const asked = askConfirm(this.#s, { timer, made: d.created_at, setter: d.person, session_id: run.session_id, place: d.place, item, firing });
-      this.#b.outbox.notify(confirmIdem(asked.id), run.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, item, paused.why), undefined, d.place ? { target: d.place } : undefined);
+      queueNotice(this.#s, this.#b.outbox, { timer, made: d.created_at, setter: d.person, session_id: run.session_id, place: d.place, item, firing }, paused.why);
     });
+  }
+
+  async #pauseFeedback(run: RunRow, timer: string, paused: { repo: string; why: string }): Promise<string> {
+    await this.#pauseItem(run, timer, paused).catch(() => undefined);
+    const pending = openConfirm(this.#s, timer, paused.repo);
+    const status = pending && this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", confirmIdem(pending.id))[0]?.status;
+    if (!pending || (!pending.delivered && status !== "pending" && status !== "sent")) {
+      return "No notice is queued or known to have been delivered. Give one neutral status line about what could be read. If nothing was read, say the scheduled check could not run. Omit repository and account details and do not ask for confirmation.";
+    }
+    let notice = "The system has already queued a confirmation notice for the setter.";
+    if (pending.state === "redacted") notice = "The system is handling this with a notice that omits the details.";
+    else if (pending.delivered || status === "sent") notice = "The system has already asked the setter to confirm.";
+    return `${notice} Do not repeat the notice, ask for confirmation, or send a failure summary. Report only what was actually read in one line. If nothing was read, say nothing.`;
   }
 
   /**
@@ -363,12 +374,13 @@ export class RunTools {
     if (now === "later") return { ok: false, note: `It could not be found out just now how it would be read; ${nothing}. They can confirm again in a little while.` };
     if (now === "no" || !sameItem(found.item, now)) {
       if (typeof now === "object") {
-        const note = this.#s.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", found.timer)[0]?.note ?? "";
         const asked_ = this.#s.transaction(() => {
           // (As it stands after that wait: still the one open, and the reminder not called off meanwhile.)
           if (this.#s.rows<{ status: string }>("SELECT status FROM timers WHERE id = ?", found.timer)[0]?.status === "cancelled" || openConfirm(this.#s, found.timer, found.item.repo)?.id !== found.id) return false;
-          const asked = askConfirm(this.#s, { timer: found.timer, made: found.made, setter: found.setter, session_id: found.session_id, place: found.place, item: now, firing: found.firing });
-          this.#b.outbox.notify(confirmIdem(asked.id), found.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, now, "how it would be read changed since the last notice"), undefined, found.place ? { target: found.place } : undefined);
+          let why = "how it would be read changed since the last notice";
+          if (now.repo_id !== found.item.repo_id) why = "name moved";
+          else if (now.basis.kind === "personal" && found.item.basis.kind === "personal" && now.basis.account !== found.item.basis.account) why = "another account";
+          queueNotice(this.#s, this.#b.outbox, { timer: found.timer, made: found.made, setter: found.setter, session_id: found.session_id, place: found.place, item: now, firing: found.firing }, why);
           return true;
         });
         if (!asked_) return { ok: false, note: `That notice no longer counts (answered, out of date, or the reminder called off meanwhile); ${nothing}.` };
@@ -917,8 +929,8 @@ export class RunTools {
               const granted = grantedFor(acting, item.repo);
               if (!granted) return { error: OUT_OF_SCOPE };
               if (granted.repo_id !== item.repo_id) {
-                await this.#pauseItem(run, acting.delegated.timer, { repo: item.repo, why: "would be read another way" }).catch(() => undefined);
-                return { error: "that name now means another repository than the one this reminder was set to read; nothing was proposed, and whoever set it has been asked by the system: do not repeat it" };
+                const feedback = await this.#pauseFeedback(run, acting.delegated.timer, { repo: item.repo, why: "name moved" });
+                return { error: `That name now means another repository. ${feedback}` };
               }
               const made = proposeItem(item, key);
               // (Noted with the firing's acting basis, as granted: what carries the proposal goes out only while it stands.)
@@ -934,11 +946,11 @@ export class RunTools {
           // (The model is told it was said, so it says nothing of it itself.)
           // (By what a timer was given to do: what it was to read is not among what it was set to read. Said the same way.)
           // (By what a timer was given to do: one of its items no longer holds as it was bound. Paused, and its setter asked,
-          // once, in fixed words, to confirm it again (RFC #257 §24.5.4). The model is told only that it was paused.)
+          // once, in fixed words, to confirm it again (RFC #257 §24.5.4). Tell the model whether a notice covers it.)
           if (acting.delegated && typeof result === "object" && result !== null && "paused" in result) {
             const { paused, ...rest } = result as Record<string, unknown> & { paused: { repo: string; why: string } };
-            result = rest;
-            await this.#pauseItem(run, acting.delegated.timer, paused).catch(() => undefined);
+            const feedback = await this.#pauseFeedback(run, acting.delegated.timer, paused);
+            result = { ...rest, error: `${rest.error} ${feedback}` };
           }
           if (acting.delegated && typeof result === "object" && result !== null && (result as { scope?: unknown }).scope === "outside") {
             sayOnScope(this.#s, this.#b.outbox, run.session_id, acting.delegated.timer, "timerOutOfScope");
@@ -1406,7 +1418,10 @@ export class RunTools {
               : this.#b.tasks.dispatch(run, session.session_key, key, name, title, brief, own, continueFrom, following, actor))) as typeof started;
         } catch (err) {
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
-          if (err instanceof ItemPaused && acting?.delegated) await this.#pauseItem(run, acting.delegated.timer, err.paused).catch(() => undefined);
+          if (err instanceof ItemPaused && acting?.delegated) {
+            const feedback = await this.#pauseFeedback(run, acting.delegated.timer, err.paused);
+            throw new Error(`${err.message}. ${feedback}`);
+          }
           // (Not read, from a run a timer started that acts for nobody because the timer was set before timers kept who
           // set them: said so, so that it can be set again.)
           const old = firingOf(this.#b.requests.basis(run.id));

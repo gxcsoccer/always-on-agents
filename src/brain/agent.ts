@@ -22,9 +22,9 @@ import type { Env } from "../env";
 import { type InboundEvent, type Principal, isPrivateSession, type Target, type WorkerEventKind } from "../events";
 import { messageText, respond } from "../model/openai";
 import { standsInChat } from "../connectors/feishu-docs";
-import { stillShowable } from "../connectors/github-read";
+import { showableReminderGrant } from "../connectors/github-read";
 import { collectAnchors, delegationOf, sayOnScope, delegationStands, type Mark, markOf, sayLapsed, syncHolders, timersGone, toSync, usedWell, keptAnchorsHold, keptAnchorsNow } from "./delegation";
-import { UNDELIVERED_FOR_MS, ask as askConfirm, calledOff as confirmCalledOff, noticeIdem as confirmIdem, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
+import { UNDELIVERED_FOR_MS, queueNotice, calledOff as confirmCalledOff, noticeText as confirmText, stranded as strandedOf, strandedWake, delivered as confirmDelivered, pendingOf as confirmPending, redact as confirmRedact, undeliverable as confirmUndeliverable } from "./reminder-confirm";
 import { reposIn } from "../connectors/repos-in";
 import { AMBIENT_RETENTION_MS, type WatchNotice, registry } from "../registry";
 import { firstWorker, guidance, workerKnown, workerNamed, workers } from "../workers";
@@ -205,7 +205,7 @@ export class BrainAgent extends DurableObject<Env> {
       settleSending: (request) => this.settleSending(request),
       noticeShowable: async (id) => {
         const pending = confirmPending(this.#store, `reminder_confirm:${id}`);
-        return pending ? this.#noticeShowable(pending) : false;
+        return pending ? Boolean(await this.#showableItem(pending)) : false;
       },
       outside: this.#outside,
       actingFor: (runId) => this.#runner.actingFor(runId),
@@ -902,11 +902,9 @@ export class BrainAgent extends DurableObject<Env> {
   #reminderStrands(now: number): void {
     const { asks, ends } = strandedOf(this.#store, now);
     for (const last of asks) {
-      const note = this.#store.rows<{ note: string }>("SELECT note FROM timers WHERE id = ?", last.timer)[0]?.note ?? "";
       this.#store.transaction(() => {
-        const again = askConfirm(this.#store, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing });
         const why = (last as { perhaps_arrived?: boolean }).perhaps_arrived ? "it could not be verified that its earlier notice got there" : "its earlier notice did not get there";
-        this.#outbox.notify(confirmIdem(again.id), last.session_id, null, confirmText(/[\u4e00-\u9fff]/.test(note), note, last.item, why), undefined, last.place ? { target: last.place } : undefined);
+        queueNotice(this.#store, this.#outbox, { timer: last.timer, made: last.made, setter: last.setter, session_id: last.session_id, place: last.place, item: last.item, firing: last.firing }, why);
       });
     }
     for (const end of ends) {
@@ -920,7 +918,7 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   /** See OutboxHost.confirmGate. */
-  async #confirmGate(idem: string): Promise<"send" | "plain" | "void"> {
+  async #confirmGate(idem: string): Promise<{ text: string } | "plain" | "void"> {
     // Whether the reminder and what it was set with still stand, as they are now (read again after any wait).
     const standing = (): ReturnType<typeof confirmPending> | undefined => {
       const pending = confirmPending(this.#store, idem);
@@ -936,11 +934,11 @@ export class BrainAgent extends DurableObject<Env> {
     if (pending.state !== "asked") return "void";
     // (Waited too long to be delivered: given up, and asked again at the next firing.)
     if (!pending.delivered && Date.now() >= pending.at + UNDELIVERED_FOR_MS) return "void";
-    const show = await this.#noticeShowable(pending);
+    const item = await this.#showableItem(pending);
     // (As it stands after those waits: called off, answered or given up meanwhile, it does not go.)
     const after = standing();
     if (!after || (after.state !== "asked" && after.state !== "redacted")) return "void";
-    if (show && after.state === "asked") return "send";
+    if (item && after.state === "asked") return { text: confirmText(this.#store, after, item) };
     return "plain";
   }
 
@@ -951,12 +949,12 @@ export class BrainAgent extends DurableObject<Env> {
    * organisation's own with them still in it, now); and what it shows (the item still read as it was shown). Anything not
    * to be found out: not shown.
    */
-  async #noticeShowable(pending: NonNullable<ReturnType<typeof confirmPending>>): Promise<boolean> {
+  async #showableItem(pending: NonNullable<ReturnType<typeof confirmPending>>) {
     const d = delegationOf(this.#store, pending.timer);
-    if (!d || !d.place || !pending.place) return false;
+    if (!d || !d.place || !pending.place) return undefined;
     const now = this.#store.scope().kind !== "chat" ? "yes" : d.connector === "feishu" && d.origin.app_id && d.origin.tenant_key ? await standsInChat(this.env, d.origin.app_id, this.#store.scope().id, d.person, d.origin.tenant_key).catch(() => "unknown" as const) : "unknown";
-    if (now !== "yes") return false;
-    return (await stillShowable(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => "unknown" as const)) === "yes";
+    if (now !== "yes") return undefined;
+    return showableReminderGrant(this.env, this.#store.scope(), d.origin, d.person, d.place, pending.item).catch(() => undefined);
   }
 
   /**

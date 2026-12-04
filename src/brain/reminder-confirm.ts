@@ -15,6 +15,7 @@ import { type Mark, delegationOf, delegationStands } from "./delegation";
 import { firingBasisOf, firingHolds } from "./basis";
 import { placeOf } from "./reminders";
 import { standingOfMark } from "./revisions";
+import type { Outbox } from "./outbox";
 import type { BrainStore } from "./store";
 
 /** How long a notice may be answered, from when it was delivered. */
@@ -34,6 +35,8 @@ export type PendingConfirm = {
   place: string | null;
   /** The item as it is to be granted, exactly as shown. */
   item: ReminderGrant;
+  /** The notice reason. Older notices use the reason saved with the paused item. */
+  why?: string;
   /** The firing it was paused in (for a reminder that is over: made up for once). */
   firing: string;
   at: number;
@@ -285,11 +288,70 @@ export function stillOwed(store: BrainStore, timer: string): boolean {
   return store.rows("SELECT 1 FROM meta WHERE key >= ? AND key < ?", `${PAUSE}${timer}:`, `${PAUSE}${timer}:\uffff`).length > 0 || pendings(store).some((each) => each.timer === timer && (each.state === "asked" || each.state === "redacted")) || store.rows("SELECT 1 FROM inbox WHERE source = 'timer' AND status = 'pending' AND json_extract(principal, '$.id') = ? AND source_id LIKE '%:redo:%'", timer).length > 0;
 }
 
-/** The notice, in fixed words: the reminder, the repository by name and number, how it would be read, and why it stopped. */
-export function noticeText(zh: boolean, note: string, item: ReminderGrant, why: string): string {
-  const how = item.basis.kind === "anonymous" ? (zh ? "作为任何人读（公开仓库）" : "as anyone (a public repository)") : item.basis.kind === "chat-bound" ? (zh ? "用本群对它的绑定读" : "under this chat's link to it") : zh ? `用设置人自己的 GitHub 授权（账号 ${item.basis.account}）读` : `with the setter's own GitHub authorisation (account ${item.basis.account})`;
-  const short = note.split("\n")[0]!.slice(0, 80);
-  return zh
-    ? `定时提醒「${short}」这次没有读 ${item.repo}（编号 ${item.repo_id}）：设置时的读取方式现在不成立了（${why}）。如果还要它以后${how}，请设置人直接回复这条消息确认；7 天内有效。`
-    : `The reminder "${short}" did not read ${item.repo} (number ${item.repo_id}) this time: the way it was set to read it no longer holds (${why}). If it should from now on read it ${how}, whoever set it can reply to this message to confirm, within 7 days.`;
+/** Only the guarded send fills in the text, including for notices queued by an older version. */
+export function queueNotice(store: BrainStore, outbox: Pick<Outbox, "notify">, details: Parameters<typeof ask>[1], why: string): void {
+  const pending = ask(store, { ...details, why });
+  outbox.notify(noticeIdem(pending.id), pending.session_id, null, "", undefined, pending.place ? { target: pending.place } : undefined);
+}
+
+const reasons = new Map<string, [string, string]>([
+  ["set before its items were kept", ["这个提醒是在新规则上线前设的，需要你确认一次", "This reminder was set before the new rules took effect and needs a one-time confirmation"]],
+  ["its confirmation was taken back", ["上次的确认已撤回", "The previous confirmation was withdrawn"]],
+  ["waiting to be confirmed", ["这个仓库还在等你确认", "This repository is still waiting for your confirmation"]],
+  ["no longer public", ["现在无法公开读取这个仓库", "This repository can no longer be read publicly"]],
+  ["name moved", ["这个名字现在指向另一个仓库", "This name now points to a different repository"]],
+  ["chat link gone", ["本群与仓库的绑定已失效", "This chat is no longer linked to the repository"]],
+  ["chat link changed", ["本群与仓库的绑定已变更", "This chat’s link to the repository has changed"]],
+  ["not the organisation's", ["组织原先连接的仓库已不可用", "The repository previously connected to your organisation is no longer available"]],
+  ["another account", ["现在连接的 GitHub 账号和设置提醒时不同", "The connected GitHub account has changed since this reminder was set"]],
+  ["cannot read it now", ["原来的 GitHub 账号现在无法读取这个仓库", "The previous GitHub account can no longer read this repository"]],
+  ["authorisation refused", ["GitHub 已不再接受之前的授权", "GitHub no longer accepts the previous authorisation"]],
+  ["would be read another way", ["读取这个仓库的方式已变更", "The way this repository can be read has changed"]],
+  ["how it would be read changed since the last notice", ["读取方式与上次通知时不同", "The way this repository can be read has changed since the last notice"]],
+  ["it could not be verified that its earlier notice got there", ["无法确认上次的通知是否送达", "Delivery of the previous notice could not be verified"]],
+  ["its earlier notice did not get there", ["上次的通知未送达", "The previous notice could not be delivered"]],
+]);
+
+function scheduleLabel(zh: boolean, due: number, every: number | null): string {
+  // Timers keep an instant and an interval, not a local time zone. Name the displayed zone explicitly.
+  const zone = zh ? "Asia/Shanghai" : "UTC";
+  const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(zh ? "zh-CN" : "en-GB", { timeZone: zone, ...options }).format(due);
+  const time = format({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const at = zh ? `北京时间 ${time}` : `${time} UTC`;
+  if (every === 86_400) return zh ? `每日提醒（${at}）` : `daily reminder (${at})`;
+  if (every === 604_800) {
+    const day = format({ weekday: "long" });
+    return zh ? `每周提醒（${day}，${at}）` : `weekly reminder (${day}, ${at})`;
+  }
+  if (every === null) return zh ? `一次性提醒（${format({ month: "long", day: "numeric" })}，${at}）` : `one-time reminder (${format({ day: "numeric", month: "short" })}, ${at})`;
+  if (every % 3600 === 0) return zh ? `每 ${every / 3600} 小时的提醒` : `${every / 3600}-hour reminder`;
+  if (every % 60 === 0) return zh ? `每 ${every / 60} 分钟的提醒` : `${every / 60}-minute reminder`;
+  return zh ? `每 ${every} 秒的提醒` : `${every}-second reminder`;
+}
+
+/** The checked item is the only repository the delivery gate cleared for this audience. */
+export function noticeText(store: BrainStore, pending: PendingConfirm, item: ReminderGrant): string {
+  const timer = store.rows<{ note: string; due_at: number; every_s: number | null }>("SELECT note, due_at, every_s FROM timers WHERE id = ?", pending.timer)[0];
+  const zh = /[\u4e00-\u9fff]/.test(timer?.note ?? "");
+  const label = timer ? scheduleLabel(zh, timer.due_at, timer.every_s) : zh ? "提醒" : "reminder";
+  const why = pending.why ?? JSON.parse(store.meta(pauseKey(pending.timer, item.repo)) ?? "{}").why;
+  const reason = reasons.get(why)?.[zh ? 0 : 1] ?? (zh ? "这个仓库的读取权限需要重新确认" : "Access to this repository needs to be confirmed again");
+  const before = delegationOf(store, pending.timer)?.grants?.find((grant) => grant.repo === item.repo);
+  const moved = why === "name moved" || (before !== undefined && before.repo_id !== item.repo_id);
+  const target = moved ? (zh ? `${item.repo}（当前仓库编号 ${item.repo_id}）` : `${item.repo} (current repository ID ${item.repo_id})`) : item.repo;
+  let read: string;
+  if (item.basis.kind === "personal") {
+    const account = item.basis.login ? `@${item.basis.login}` : "";
+    read = zh ? `用你的 GitHub 账号${account ? `（${account}）` : ""}` : `using your GitHub account${account ? ` (${account})` : ""}`;
+  } else if (item.basis.kind === "chat-bound") {
+    read = zh ? "通过本群与仓库的绑定" : "through this chat’s repository link";
+  } else {
+    read = zh ? "通过公开访问" : "using public access";
+  }
+  if (zh) {
+    const question = timer?.every_s === null ? `可以${read}补读一次这个仓库吗？` : `以后${read}读取这个仓库吗？`;
+    return `你设的${label}这次跳过了 ${target}。${reason}。${question}请在 7 天内直接回复这条消息确认。`;
+  }
+  const when = timer?.every_s === null ? "once to complete this check" : "from now on";
+  return `Your ${label} skipped ${target}. ${reason}. Should it read this repository ${read} ${when}? Reply directly to this message within 7 days to confirm.`;
 }

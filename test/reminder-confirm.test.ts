@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
 import { BrainStore } from "../src/brain/store";
-import { CONFIRM_FOR_MS, answered, ask, confirm, delivered, noticeIdem, pause, pendings, stranded, undeliverable } from "../src/brain/reminder-confirm";
+import { CONFIRM_FOR_MS, answered, ask, confirm, delivered, noticeIdem, noticeText, pause, pendings, stranded, undeliverable } from "../src/brain/reminder-confirm";
 
 /** A reminder's notice and its confirmation (RFC #257 §24.5.4), on a real Brain's storage. */
 let scopes = 0;
@@ -18,6 +18,33 @@ function reminder(store: BrainStore, every: number | null, status: string): void
 }
 
 describe("a reminder's notice and its confirmation", () => {
+  it.each([
+    ["set before its items were kept", "新规则上线前设的", "one-time confirmation"],
+    ["name moved", "这个名字现在指向另一个仓库", "points to a different repository"],
+    ["another account", "现在连接的 GitHub 账号和设置提醒时不同", "GitHub account has changed"],
+    ["unrecognised internal reason", "读取权限需要重新确认", "Access to this repository needs to be confirmed"],
+  ])("renders the scheduled notice in either language for %s", async (why, chinese, english) => {
+    await on((store) => {
+      reminder(store, 86_400, "active");
+      const item = { ...ITEM, repo_id: 13579, basis: { kind: "personal" as const, account: 24680, login: "octo-reader", generation: 1, mark: "grant" } };
+      const pending = ask(store, { timer: "tmr_1", made: 1, setter: ITEM.setter, session_id: "s1", place: PLACE, item, firing: "f1", why });
+      for (const [note, schedule, reason] of [
+        ["内部说明 github_read secret/repo", "每日提醒（北京时间 10:00）", chinese],
+        ["internal note github_read secret/repo", "daily reminder (02:00 UTC)", english],
+      ]) {
+        store.sql.exec("UPDATE timers SET note = ?, due_at = ? WHERE id = ?", note, Date.UTC(2026, 11, 4, 2), pending.timer);
+        const text = noticeText(store, pending, item);
+        expect(text).toContain(schedule);
+        expect(text).toContain(reason);
+        expect(text).toContain("acme/core");
+        expect(text).toContain("@octo-reader");
+        expect(text).not.toContain(why);
+        expect(text).not.toMatch(/github_read|secret\/repo|内部说明|internal note|24680/);
+        expect(text.includes("13579")).toBe(why === "name moved");
+      }
+    });
+  });
+
   it("counts its seven days from when it was delivered, not from when it was asked", async () => {
     await on((store) => {
       reminder(store, 86_400, "active");
