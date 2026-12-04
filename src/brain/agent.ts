@@ -1,3 +1,4 @@
+import { reviewSourcesVisible } from "../connectors/github-personal-review";
 /**
  * The Brain: one Durable Object per scope (a user, a group chat, a repository).
  *
@@ -382,6 +383,7 @@ export class BrainAgent extends DurableObject<Env> {
   }
 
   async githubBasisStands(r: OperationRequest, winner?: OperationDecision): Promise<boolean> {
+    if (r.op.kind==="review" && r.op.body && (!r.origin.run || !reviewSourcesVisible(r.repo,JSON.parse(this.#store.meta("sources:"+r.origin.run) ?? "[]")))) return false;
     return this.#operationChat.stands(r,winner);
   }
 
@@ -405,13 +407,13 @@ export class BrainAgent extends DurableObject<Env> {
     if(r.origin.brain!==this.#store.scopeName())return;
     const visible=await operationPlaceStands(this.env,r);
     const detail=result.state==="done"?"操作已完成":result.state==="reached"?"目标状态已达成，归属未确认":result.state==="refused"?"操作未执行":"操作结果未知";
-    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
+    const text=visible?[r.repo+(r.number ? " #"+r.number : ""),detail,result.status?"GitHub HTTP "+result.status:"",r.op.kind==="merge" && result.state==="done"?"合并无法撤销。":"",result.oid??"",result.reviewId?"review #"+result.reviewId:""].filter(Boolean).join(" · "):"GitHub 操作已处理，当前对话无法核对详情。";
     this.#sayFixed(r.id+":result",r.origin.target,text);
     await this.#wakeBy(Date.now());
   }
 
   async githubShowOperation(r: OperationRequest, expires: number): Promise<boolean> {
-    if (!await this.#operationChat.stands(r) || !await operationPlaceStands(this.env,r)) return false;
+    if (!await this.githubBasisStands(r) || !await operationPlaceStands(this.env,r)) return false;
     this.#store.sql.exec("INSERT OR IGNORE INTO github_operation_origins(id,proposal,expires) VALUES (?,?,?)",r.id,JSON.stringify(r),expires);
     const shown = !r.personal || this.#operationChat.register(r,expires);
     if (shown) await this.#wakeBy(Date.now());

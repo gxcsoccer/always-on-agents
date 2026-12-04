@@ -2248,7 +2248,7 @@ export class GithubGrant extends DurableObject<Env> {
     if(route.grant!==this.ctx.id.name)return {not:"personal binding mismatch"} as const;
     const held=await this.#acting(route);
     if(typeof held!=="object")return {not:"personal authorization changed"} as const;
-    return freezeWrite(getWith(held.token),repo,repoId,number,asked);
+    return freezeWrite(getWith(held.token),repo,repoId,number,asked,route.account);
   }
 
   async operationStands(r:OperationRequest):Promise<boolean>{

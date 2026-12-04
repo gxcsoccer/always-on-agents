@@ -1,3 +1,4 @@
+import { reviewReadback, sendPersonalReview, type ReviewArgs } from "./github-personal-review";
 import { isCommitId } from "../git-object-id";
 import { githubFetch } from "./github-call";
 import { getWith, type Get } from "./github-reviewers";
@@ -6,12 +7,14 @@ import type { WriteDecision } from "./github-prewrite";
 
 type Merge = Extract<GitHubOperation, { kind: "merge" }>;
 export type RequestedWrite =
+  | ReviewArgs
   | { kind: "close"; object: "issue" | "pull" }
   | { kind: "merge"; method: Merge["method"]; sha?: string };
 export type OperationReceipt = {
   state: "done" | "reached" | "refused" | "unknown";
   why: string;
   oid?: string;
+  reviewId?: number;
   status?: number;
 };
 export interface WriteTicket {
@@ -31,10 +34,34 @@ export function approvedRoute(
   path: string,
   body: Record<string, unknown>,
 ): { number: number; asked: RequestedWrite } | undefined {
-  const parts = /^\/repos\/[\w.-]+\/[\w.-]+\/(issues|pulls)\/([1-9]\d*)(\/merge)?$/i.exec(path);
+  const parts = /^\/repos\/[\w.-]+\/[\w.-]+\/(issues|pulls)\/([1-9]\d*)(\/merge|\/reviews)?$/i.exec(
+    path,
+  );
   if (!parts || !Number.isSafeInteger(Number(parts[2]))) return;
   const number = Number(parts[2]),
     keys = Object.keys(body);
+  if (method === "POST" && parts[1].toLowerCase() === "pulls" && parts[3] === "/reviews") {
+    const verdict = body.event,
+      text = body.body ?? "";
+    if (
+      keys.some((key) => !["event", "body", "commit_id"].includes(key)) ||
+      (verdict !== "APPROVE" && verdict !== "REQUEST_CHANGES") ||
+      typeof text !== "string" ||
+      text.length > 10000 ||
+      (verdict === "REQUEST_CHANGES" && !text.trim()) ||
+      (body.commit_id !== undefined && !isCommitId(body.commit_id))
+    )
+      return;
+    return {
+      number,
+      asked: {
+        kind: "review",
+        verdict,
+        body: text,
+        ...(typeof body.commit_id === "string" ? { sha: body.commit_id } : {}),
+      },
+    };
+  }
   if (method === "PATCH" && !parts[3] && keys.length === 1 && body.state === "closed")
     return {
       number,
@@ -74,6 +101,7 @@ export async function freezeWrite(
   repoId: number,
   number: number,
   asked: RequestedWrite,
+  reviewer?: number,
   phase: "proposal" | "claim" = "proposal",
 ): Promise<WriteDecision<GitHubOperation, string>> {
   const base = "/repos/" + repo;
@@ -107,6 +135,27 @@ export async function freezeWrite(
     return { not: "the original target is unavailable or no longer open" };
   if (object === "pull" && item.base?.repo?.id !== repoId)
     return { not: "pull request belongs to another repository" };
+  if (asked.kind === "review") {
+    if (
+      !Number.isSafeInteger(reviewer) ||
+      !reviewer ||
+      !Number.isSafeInteger(item.user?.id) ||
+      item.user.id === reviewer ||
+      !isCommitId(item.head?.sha) ||
+      (asked.sha && asked.sha !== item.head.sha) ||
+      item.merged !== false
+    )
+      return { not: "the personal reviewer or PR head is ineligible" };
+    return {
+      ok: {
+        kind: "review",
+        id: item.id,
+        head: item.head.sha,
+        verdict: asked.verdict,
+        body: asked.body,
+      },
+    };
+  }
   if (asked.kind === "close") return { ok: { kind: "close", object, id: item.id, state: "open" } };
   if (
     item.draft !== false ||
@@ -143,6 +192,18 @@ export async function freezeWrite(
 
 export async function targetStands(get: Get, r: OperationRequest): Promise<boolean> {
   const op = r.op;
+  if (op.kind === "review") {
+    if (!r.personal || r.installation) return false;
+    const live = await freezeWrite(
+      get,
+      r.repo,
+      r.repoId,
+      r.number,
+      { kind: "review", verdict: op.verdict, body: op.body, sha: op.head },
+      r.personal.account,
+    );
+    return "ok" in live && JSON.stringify(live.ok) === JSON.stringify(op);
+  }
   if (op.kind !== "close" && op.kind !== "merge") return false;
   const latest = await freezeWrite(
     get,
@@ -152,6 +213,7 @@ export async function targetStands(get: Get, r: OperationRequest): Promise<boole
     op.kind === "close"
       ? { kind: "close", object: op.object }
       : { kind: "merge", method: op.method, sha: op.head },
+    undefined,
     "claim",
   );
   return "ok" in latest && JSON.stringify(latest.ok) === JSON.stringify(op);
@@ -164,6 +226,7 @@ export async function operationReadback(
 ): Promise<OperationReceipt> {
   const op = r.op,
     merge = op.kind === "merge";
+  if (op.kind === "review") return reviewReadback(get, r, op, t);
   if (!merge && op.kind !== "close") return { state: "unknown", why: "unsupported receipt" };
   const base = "/repos/" + r.repo,
     isPull = merge || op.object === "pull";
@@ -229,6 +292,7 @@ export async function sendApprovedWrite(
   t: WriteTicket,
 ): Promise<OperationReceipt> {
   const op = r.op;
+  if (op.kind === "review") return sendPersonalReview(token, r, op, t);
   if (op.kind !== "close" && op.kind !== "merge")
     return { state: "refused", why: "unsupported operation" };
   const merge = op.kind === "merge";

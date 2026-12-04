@@ -160,7 +160,7 @@ export function validOperation(r: OperationRequest) {
       !r.installation &&
       !!r.personal &&
       isCommitId(op.head) &&
-      ["APPROVE", "REQUEST_CHANGES"].includes(op.verdict)
+      typeof op.body==="string" && op.body.length<=10000 && (op.verdict==="APPROVE" || op.verdict==="REQUEST_CHANGES" && !!op.body.trim())
     );
   if (op.kind === "close") return op.state === "open" && ["issue", "pull"].includes(op.object);
   return (
