@@ -109,7 +109,7 @@ export const sandboxWorker: Worker = {
     const outside = (on: string[]) => publish.filter((each) => !on.map(repositoryNamed).includes(repositoryNamed(each)));
     let plan = handedOver({ repositories: asked, lend: work.lend, brain: work.brain, publish });
     // Going on from an earlier task: what it left is asked of it, and handed to the new one.
-    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> } | undefined;
+    let seed: { from: string; record: unknown; cwd: string; repository?: string; others?: string[]; under?: string; material?: true; signedAudiences?:string[]; published?: Record<string, Published>; branches?: Record<string, string>; pulls?: Record<string, Pulled> } | undefined;
     /** What earlier work this goes on from anew had pushed, and the branch it was given in each repository: this one's too. */
     let published: Record<string, Published> | undefined;
     let branches: Record<string, string> | undefined;
@@ -171,7 +171,7 @@ export const sandboxWorker: Worker = {
         plan = merge(readPlan(left.plan, earlier), planFor(added, [], undefined, publish));
         // Under what the earlier one came to hold what it holds goes with what it left, to the next and every one after.
         // (And that it holds attached messages goes with what it left, too, to the next and every one after.)
-        seed = { from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}), ...(left.pulls ? { pulls: left.pulls } : {}) };
+        seed = { signedAudiences:left.signedAudiences, from: work.continue_from, record: left.record, cwd: left.cwd, ...(left.repository ? { repository: left.repository } : {}), ...(left.others && left.others.length > 0 ? { others: left.others } : {}), ...(now !== undefined ? { under: now } : {}), ...(left.material || work.material !== undefined ? { material: true as const } : {}), ...(left.published ? { published: left.published } : {}), ...(left.branches ? { branches: left.branches } : {}), ...(left.pulls ? { pulls: left.pulls } : {}) };
       }
     }
     // Handed over by what a timer was given to do in someone's name (RFC #228): only while that stands, only on what they

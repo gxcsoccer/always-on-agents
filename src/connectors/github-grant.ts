@@ -1,3 +1,4 @@
+import { signedPayload } from "./github-signed-commit";
 import { freezeWrite, operationReadback, sendApprovedWrite, targetStands, type OperationReceipt, type RequestedWrite, type WriteTicket } from "./github-approved-write";
 import type { OperationRequest, PersonalRoute } from "./github-operation";
 import { recheckAndClaim } from "./github-prewrite";
@@ -2255,7 +2256,7 @@ export class GithubGrant extends DurableObject<Env> {
     if(!r.personal || r.personal.grant!==this.ctx.id.name)return false;
     const held=await this.#acting(r.personal);
     return typeof held==="object" && await this.#writable(held,r.repo,r.repoId)==="yes" &&
-      await targetStands(getWith(held.token),r) && this.#same(await this.#load(),r.personal);
+      await targetStands(getWith(held.token),r,await signedPayload(this.env,r)) && this.#same(await this.#load(),r.personal);
   }
 
   async readOperationResult(r:OperationRequest,ticket:WriteTicket):Promise<OperationReceipt>{
@@ -2274,7 +2275,8 @@ export class GithubGrant extends DurableObject<Env> {
     if(!r.personal || r.personal.grant!==this.ctx.id.name || r.personal.account!==ticket.account ||
        scopeName({tenant:parseScope(r.origin.brain).tenant,kind:"repo",id:r.repo})!==repoBrain || Date.now()>=ticket.until)return denied;
     const held=await this.#acting(r.personal);
-    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await targetStands(getWith(held.token),r))return denied;
+    const input=await signedPayload(this.env,r);
+    if(typeof held!=="object" || await this.#writable(held,r.repo,r.repoId)!=="yes" || !await targetStands(getWith(held.token),r,input))return denied;
     const credential = r.personal;
     const consumed=await this.ctx.storage.transaction(async tx=>{
       const uses=await tx.get<Record<string,number>>("operation_sends") ?? {};
@@ -2284,7 +2286,7 @@ export class GithubGrant extends DurableObject<Env> {
       await tx.put("operation_sends",{...currentUses,[id]:ticket.until});
       return true;
     });
-    return consumed?sendApprovedWrite(held.token,r,ticket):this.readOperationResult(r,ticket);
+    return consumed?sendApprovedWrite(held.token,r,ticket,input,async()=>!!await signedPayload(this.env,r) && this.#same(await this.#load(),credential)):this.readOperationResult(r,ticket);
   }
 
   async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {

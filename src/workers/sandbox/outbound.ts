@@ -80,13 +80,13 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (url.origin === upstream.origin) return this.#model(request, url, upstream);
     if (url.origin === "https://github.com") {
       if (mode === "review" && classifyGit(url, request.method)?.push) return this.#refuse(request, url, WRITES_ELSEWHERE);
-      return this.#github(request, url, mode === "review");
+      return this.#github(request, url, mode);
     }
     if (url.origin === "https://api.github.com") {
       const read = request.method === "GET" || request.method === "HEAD" || (request.method === "POST" && url.pathname === "/graphql");
       if ((mode === "review" || mode === "ci") && !read) return this.#refuse(request, url, WRITES_ELSEWHERE);
       let evidence: ReviewRead | undefined;
-      const response = await this.#githubApi(request, url, mode === "review" ? source => { evidence = source; } : undefined);
+      const response = await this.#githubApi(request, url, mode === "review" ? source => { evidence = source; } : undefined, mode==="work");
       if (mode === "review" && response.ok) await this.#task.noteReviewSource(url.pathname, evidence);
       return response;
     }
@@ -141,7 +141,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     return fetch(url, { method: "POST", headers, body, redirect: "manual" });
   }
 
-  async #github(request: Request, url: URL, review: boolean): Promise<Response> {
+  async #github(request: Request, url: URL, mode: "work"|"ci"|"review"): Promise<Response> {
     const git = classifyGit(url, request.method);
     // Only git's smart-HTTP endpoints. The rest of github.com is not needed and not offered.
     if (!git) return this.#refuse(request, url, "only git over HTTPS is allowed on github.com");
@@ -175,7 +175,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (!git.push) {
       const denied = await credited(() => this.#task.githubFetchToken(repo));
       if (denied) return denied;
-      if (review && !own && headers.has("authorization")) {
+      if (mode==="review" && !own && headers.has("authorization")) {
         // For a public cross-repo clone use anonymous Git itself. A public repo name alone
         // cannot attest to refs or bytes obtained using a privileged credential.
         const discovery = await fetch("https://github.com/" + git.repo + ".git/info/refs?service=git-upload-pack", { redirect: "manual" }).catch(() => undefined);
@@ -183,7 +183,8 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
         await discovery?.body?.cancel();
       }
       const result = await fetch(new Request(reading, new Request(request, { headers, redirect: "manual" })));
-      if (review && !own && result.ok) await this.#task.noteReviewSource("git-upload-pack", { repo, anonymous: !headers.has("authorization") });
+      if (mode==="review" && !own && result.ok) await this.#task.noteReviewSource("git-upload-pack", { repo, anonymous: !headers.has("authorization") });
+      if(mode==="work" && result.ok)await this.#task.noteSignedSource("git-upload-pack",{repo,anonymous:!headers.has("authorization")});
       return result;
     }
     // Pushed only where its plan says (the one repository of work under a tenant's right, or one the person asked to
@@ -230,7 +231,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    * Never a write. The credential is one that can only read, lent by the same rule as the one for
    * git, and with none the read is anonymous: nothing is seen here that was not given to the task.
    */
-  async #githubApi(request: Request, url: URL, review?: (read: ReviewRead) => void): Promise<Response> {
+  async #githubApi(request: Request, url: URL, review?: (read: ReviewRead) => void, signedWork=false): Promise<Response> {
     // A draft pull request opened, or its title and text changed, from the work's own branch: by the task, in the name
     // of the person who asked, with what it is to be read here (nothing else the guest sent goes out).
     const pull = classifyPull(url, request.method);
@@ -252,7 +253,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // Anything else that writes is not made from here (RFC #257 §8.2): every write goes through the agent's own executor,
     // in the person's name, with its receipt and its undo. Said so, with what to do instead.
     if (request.method !== "GET" && request.method !== "HEAD") {
-      if (url.pathname === "/graphql" && request.method === "POST") return this.#graphql(request, url);
+      if (url.pathname === "/graphql" && request.method === "POST") return this.#graphql(request, url,signedWork);
       return this.#refuse(request, url, WRITES_ELSEWHERE);
     }
     const api = classifyApi(url, request.method);
@@ -400,13 +401,16 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       await note(answer.status, {});
       return new Response("GitHub answers this with a download address somewhere else, which is not passed into this sandbox; use git for the files of the repository\n", { status: 403 });
     }
-    if (review && answer.ok) {
+    if ((review || signedWork) && answer.ok) {
       const source = { repo: own, anonymous: !headers.has("authorization") };
-      review(await attestReviewRead(target.pathname, source, () => reviewJson(answer), async parent => {
+      const evidence=await attestReviewRead(target.pathname, source, () => reviewJson(answer), async parent => {
+        if(!review)return undefined;
         const response = await githubFetch(parent, { headers, redirect: "manual", signal: AbortSignal.timeout(5000) },
           { entry: "sandbox", credential: lentToPerson ? "personal" : "installation" });
         return response.ok ? reviewJson(response) : undefined;
-      }));
+      });
+      if(review)review(evidence);
+      if(signedWork)await this.#task.noteSignedSource(target.pathname,evidence);
     }
     if (!("search" in api) || !answer.ok || request.method === "HEAD") {
       // A file or a directory of the repository comes with an address to download it from, which
@@ -485,11 +489,11 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
    */
   /**
    * A GraphQL query, as `gh` makes them (RFC #257 §8.2, the user's decision of 2026-12-03): a query only, never a
-   * mutation; only under this task's own installation token, which GitHub narrowed to the one repository it was
+   * general mutation. Signed commits use their own approval and executor. Queries run only under this task's own installation token, which GitHub narrowed to the one repository it was
    * started on (so no other private repository can be read); never under a person's lent authorisation, and never as
    * no one. What it reads of public repositories elsewhere is the risk that decision accepted.
    */
-  async #graphql(request: Request, url: URL): Promise<Response> {
+  async #graphql(request: Request, url: URL,signedWork:boolean): Promise<Response> {
     // (Only the one endpoint, as it is: nothing the guest adds to its address goes out.)
     if (url.search !== "" || url.hash !== "") return this.#refuse(request, url, "a GraphQL request is made to https://api.github.com/graphql itself, with nothing added to its address; nothing was sent");
     const raw = await readBounded(request, MAX_GRAPHQL_BYTES);
@@ -502,6 +506,42 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     }
     if (!asked || typeof asked !== "object" || Array.isArray(asked)) return json({ message: "the request is not a JSON object" }, 400);
     const found = classifyGraphql(asked.query);
+    if (found.ok && found.op.kind === "commit.signed") {
+      if ((await this.#task.outboundMode()) !== "work")
+        return this.#refuse(request, url, WRITES_ELSEWHERE);
+      const result = await this.#task.prepareSigned(asked);
+      if ("error" in result) return this.#refuse(request, url, result.error + "; nothing was sent");
+      const owner = this.env.BRAIN.getByName(result.repoBrain);
+      const deadline = Date.now() + HOLD_MS;
+      let delay = HOLD_POLL_MS;
+      for (;;) {
+        const receipt = await owner.githubSignedResult(result.id);
+        if (receipt) {
+          if (receipt.state === "done")
+            return json(
+              {
+                data: { createCommitOnBranch: { commit: { oid: receipt.oid } } },
+                extensions: { signature: receipt.signature, request: result.id },
+              },
+              200,
+            );
+          return json(
+            { errors: [{ message: receipt.why }], extensions: { receipt, request: result.id } },
+            receipt.state === "refused" ? 403 : 409,
+          );
+        }
+        if (Date.now() >= deadline || !(await this.#task.isActive()))
+          return json(
+            {
+              errors: [{ message: "no confirmed commit receipt" }],
+              extensions: { request: result.id },
+            },
+            408,
+          );
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(15_000, delay * 2);
+      }
+    }
     if (!found.ok || found.op.tier !== "read") return this.#refuse(request, url, found.ok ? WRITES_ELSEWHERE : `that GraphQL request is not one query this sandbox can let through (${found.why}); nothing was sent`);
     if (asked.variables !== undefined && asked.variables !== null && (typeof asked.variables !== "object" || Array.isArray(asked.variables))) return json({ message: "variables must be an object" }, 400);
     if (asked.operationName !== undefined && asked.operationName !== null && typeof asked.operationName !== "string") return json({ message: "operationName must be a string" }, 400);
@@ -529,6 +569,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     } catch {
       return new Response("GitHub could not be reached just now; nothing was read\n", { status: 502 });
     }
+    if(signedWork && answer.ok)await this.#task.noteSignedSource(url.pathname);
     // Passed on as it comes, never held whole here: an answer cut off on the way arrives cut off, as a broken stream, and is not completed.
     return passed(answer, answer.body);
   }
@@ -586,7 +627,7 @@ export function oneKind(query: string): boolean {
 
 /** Why a write to GitHub's API is not sent from the sandbox, and what to do instead (RFC #257 §8.2). */
 export const WRITES_ELSEWHERE =
-  "nothing is written to GitHub from this sandbox (no comment, label, issue, review or merge): say in your report exactly what should be written, and where, and the agent that handed you this work makes it in the person's name. Pushing your branch with git, and the draft pull request of this work, are the exceptions";
+  "nothing is written to GitHub from this sandbox (no comment, label, issue, review or merge): say in your report exactly what should be written, and where, and the agent that handed you this work makes it in the person's name. The exceptions are pushing the assigned branch, its individually approved signed commit, and this work’s draft pull request";
 const PR_REST_READS = "use gh api repos/OWNER/REPO/pulls/N/reviews --paginate and gh api repos/OWNER/REPO/pulls/N/files --paginate.";
 /** Why a GraphQL query is not sent for this task: only its own installation's token reads with GraphQL. */
 export const GRAPHQL_HERE =
