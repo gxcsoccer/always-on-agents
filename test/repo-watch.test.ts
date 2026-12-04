@@ -1753,6 +1753,29 @@ describe("a watch that waits for GitHub's events to be turned on (#223)", () => 
     await registry().setOperatorContacts([]);
   });
 
+  it("activates a pre-guidance waiting row once without a webhook or a new watch version", async () => {
+    lacking();
+    const chat = newChat();
+    await watch(chat, "acme/board", ["issue"]);
+    await settleAll(chat);
+    const [before] = await registry().repoWatches(TENANT, chat);
+    expect(before.status).toBe("waiting");
+    const former = (env as any).GITHUB_CAPABILITY_GUIDANCE;
+    try {
+      (env as any).GITHUB_CAPABILITY_GUIDANCE = "1";
+      ticked();
+      await dueNow();
+      await settleAll(chat);
+      const [after] = await registry().repoWatches(TENANT, chat);
+      expect(after).toMatchObject({ watch_id: before.watch_id, status: "active" });
+      await dueNow();
+      await settleAll(chat);
+      expect(textsTo(chat).filter(text => text.includes("已开始关注"))).toHaveLength(1);
+    } finally {
+      (env as any).GITHUB_CAPABILITY_GUIDANCE = former;
+    }
+  });
+
   it("waits where the App is not sent the events, says in the chat what is missing and who can turn it on, and starts by itself once they are", async () => {
     lacking();
     const chat = newChat();
