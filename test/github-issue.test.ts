@@ -12,7 +12,7 @@ import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
 import { contentDigest } from "../src/connectors/feishu-content";
-import { MAX_CARD_BYTES, currentRevisionFeishu, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
+import { MAX_CARD_BYTES, currentRevisionFeishu, normalize, normalizeCardAction, quotedBy, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -12817,36 +12817,41 @@ describe("a Feishu request to review a frozen PR", () => {
     return { ann, chat, group, task, flags, reads, writes, issuance, msg, finish, comments: () => allComments.get(number) ?? [] };
   }
 
-  it.each(["DM", "group"] as const)("validates the live Responses tool table across feature switches in a Feishu %s", async place => {
-    const ann = someone();
-    const chat = "oc_tools_" + ann.openId;
-    const here = ann.at(place === "DM" ? undefined : chat);
-    for (const review of ["0", "1"]) for (const github of [true, false]) {
-      const saved = { reviews: (env as any).GITHUB_FEISHU_PR_REVIEWS, off: (env as any).CONNECTORS_OFF };
+  describe.each(["DM", "group"] as const)("live Responses tool table in a Feishu %s", place => {
+    it.each([
+      [true, true, true], [true, true, false], [false, true, true], [false, true, false],
+      [true, false, true], [true, false, false], [false, false, true], [false, false, false],
+    ])("validates the live Responses tool table (reviews=%s, GitHub=%s, CI follow-up=%s)", async (review, github, follow) => {
+      const ann = someone();
+      const here = ann.at(place === "DM" ? undefined : "oc_tools_" + ann.openId);
+      const flags = { GITHUB_FEISHU_PR_REVIEWS: review ? "1" : "0", CONNECTORS_OFF: github ? "" : "github", GITHUB_CI_FOLLOWUP: follow ? "1" : "" };
+      const saved = Object.entries(flags).map(([key]) => [key, (env as any)[key]] as const);
       try {
-        Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: review, CONNECTORS_OFF: github ? "" : "github" });
+        Object.assign(env, flags);
         model.replies([say("")]);
-        const start = modelCalls.length;
         await here.saysViaFeishu("review 下 https://github.com/acme/site/pull/65");
-        const tables = modelCalls.slice(start).filter(req => req.tools).map(req => req.tools);
+        const tables = modelCalls.filter(req => req.tools).map(req => req.tools);
         expect(tables.length).toBeGreaterThan(0);
         for (const table of tables) {
           expect(toolTableProblems(table)).toEqual([]);
           const names = table.map((tool: any) => tool.name);
           expect(names).toContain("hand_over");
-          expect(names.includes("resolve_review_targets"), "resolve_review_targets: " + names).toBe(review === "1" && (place === "DM" || github));
-          expect(names.includes("github_read"), "github_read: " + names).toBe(github);
-          expect(names.includes("list_repo_watches"), "list_repo_watches: " + names).toBe(place === "group" && github);
+          expect(names.includes("resolve_review_targets")).toBe(review && (place === "DM" || github));
+          expect(names.includes("github_read")).toBe(github);
+          expect(names.includes("github_api")).toBe(github);
+          expect(names.includes("github_ci_follow")).toBe(github && follow);
+          expect(names.includes("list_repo_watches")).toBe(place === "group" && github);
         }
       } finally {
-        (env as any).GITHUB_FEISHU_PR_REVIEWS = saved.reviews;
-        if (saved.off === undefined) delete (env as any).CONNECTORS_OFF;
-        else (env as any).CONNECTORS_OFF = saved.off;
+        for (const [key, value] of saved) {
+          if (value === undefined) delete (env as any)[key];
+          else (env as any)[key] = value;
+        }
       }
-    }
+    });
   });
 
-  it.each(["ambiguous", "tied order", "above", "bot reply", "restricted bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
+  it.each(["ambiguous", "tied order", "above", "bot reply", "restricted bot reply", "updated bot reply", "unmentioned"] as const)("resolves Feishu review targets in an unbound group: %s", async mode => {
     const repo = "acme/two-pulls";
     world.repos.set(repo, { id: 65001, full_name: repo, installation, private: false, members: [] });
     const reply = mode.endsWith("bot reply");
@@ -12893,7 +12898,16 @@ describe("a Feishu request to review a frozen PR", () => {
           await ann.at(chat).saysViaFeishu("上面两个是哪两个？");
           const row = (await rowsOf(group.stub, "SELECT outbox_id, receipt_subject FROM group_answers WHERE text LIKE '%#65%' ORDER BY outbox_id DESC LIMIT 1"))[0]!;
           if (mode === "restricted bot reply") await rowsOf(group.stub, "UPDATE said SET restricted = 1, text = text || ' secret #63' WHERE outbox_id = ?", row.outbox_id);
-          return String(row.receipt_subject).replace("feishu:message:", "");
+          const id = String(row.receipt_subject).replace("feishu:message:", "");
+          expect(group.heard().some(text => text.includes(`[aoa #65](https://github.com/${repo}/pull/65)`))).toBe(true);
+          // messages.get renders the bot's Markdown links as rich nodes. It is still the
+          // receipt for this delivered answer that binds the reply to the approved targets.
+          const updated = mode === "updated bot reply";
+          const richAnswer = { message_id: id, chat_id: chat, msg_type: "post", create_time: "1000", update_time: updated ? "5000" : "1000", updated, mentions: [],
+            sender: { sender_type: "app", id_type: "app_id", id: CHAT_APP, tenant_key: ORG },
+            body: { content: JSON.stringify({ zh_cn: { title: "", content: [[65, 64].map(n => ({ tag: "a", text: "aoa #" + n, href: `https://github.com/${repo}/pull/${n}` }))] } }) } };
+          world.received.set(id, richAnswer);
+          return id;
         }
       },
     });
@@ -12917,9 +12931,19 @@ describe("a Feishu request to review a frozen PR", () => {
       expect(s.writes).toEqual([]);
       return;
     }
+    if (mode === "updated bot reply") {
+      // Delivered bot receipts have no original content digest. Its identifiers can be
+      // resolved, but an unverifiable revision must never authorize a GitHub write.
+      const id = String((await rowsOf(s.group.stub, "SELECT receipt_subject FROM group_answers WHERE text LIKE '%#65%' LIMIT 1"))[0].receipt_subject);
+      expect(await currentRevisionFeishu(env as any, { tenant: TENANT, kind: "chat", id: s.chat },
+        { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, id)).toBe("no baseline");
+      for (const task of tasks) await s.finish(true, task.id);
+      expect(s.writes).toEqual([]);
+      return;
+    }
     expect(tasks, JSON.stringify(modelCalls.slice(-4).flatMap(req => toolOutputs(req)))).toHaveLength(2);
     for (const task of tasks) await s.finish(true, task.id);
-    expect(s.writes.map(w => [w.path, w.body.event]).sort()).toEqual([64,65].map(n => [`/repos/${repo}/pulls/${n}/reviews`, "COMMENT"]));
+    expect(s.writes.map(w => [w.path, w.body.event]).sort(), JSON.stringify(s.group.heard())).toEqual([64,65].map(n => [`/repos/${repo}/pulls/${n}/reviews`, "COMMENT"]));
     for (const n of [64, 65]) expect(s.group.heard().filter(m => m.includes("已审阅 " + repo + "#" + n))).toHaveLength(1);
   });
 
@@ -12983,7 +13007,7 @@ describe("a Feishu request to review a frozen PR", () => {
     const changed = "https://github.com/" + repo + "/pull/66";
     const id = "om_contract_parent";
     const parentPost = (href: string, user: string) => ({ title: "", content: [[{ tag: "at", user_id: user }, { tag: "text", text: " 看下 " }, { tag: "a", text: "PR", href }]] });
-    const s = await scenario(repo, { number: 65, instruction: "review 下", beforeRequest: async (group, _, chat) => {
+    const s = await scenario(repo, { number: 65, instruction: "review 下", beforeRequest: async (group, ann, chat) => {
       const author = someone();
       const time = String(Date.now());
       const stored = {
@@ -13011,6 +13035,11 @@ describe("a Feishu request to review a frozen PR", () => {
         stored.body.content = JSON.stringify({ zh_cn: parentPost(changed, "@_user_8") });
         expect(await check()).toEqual({ edited: true, revision: Number(stored.update_time) });
       }
+      const quoted = await quotedBy("t-app", APP, chat, id, { open_id: ann.openId, tenant_key: ORG }, undefined, true);
+      expect(quoted).toHaveProperty("snapshot.content_digest");
+      if (quoted === "lapsed") throw new Error("Feishu rejected the fixture credential");
+      expect(quoted.snapshot!.content_digest === data.content_digest).toBe(variant !== "human edit");
+      expect(pullMentions(quoted.text!)).toEqual([{ repo, number: variant === "human edit" ? 66 : 65 }]);
       return id;
     } });
     if (variant === "human edit") {
