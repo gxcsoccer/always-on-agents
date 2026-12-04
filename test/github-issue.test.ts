@@ -7029,7 +7029,7 @@ function useGithubInstallation(installation: string) {
   });
 }
 
-describe("public GitHub reads in a DM", () => {
+describe("public GitHub reads in a DM or group", () => {
   useGithubInstallation("77");
   const outside = "outside/demo";
   beforeEach(() => {
@@ -7067,6 +7067,22 @@ describe("public GitHub reads in a DM", () => {
     expect(seen.filter((r) => r.path.endsWith("/access_tokens")).map((r) => JSON.parse(r.body!).permissions)).toContainEqual({ metadata: "read" });
     await githubApi.run(ctx as any, { method: "GET", repo: PUBLIC, path: `/repos/${PUBLIC}/dependabot/alerts` });
     expect(seen.at(-1)?.token).toBe("");
+  });
+
+  it.each(["linked", "unlinked", "external", "unknown", "legacy", "sensitive"] as const)("chooses a public content credential for a %s group read", async (mode) => {
+    const chat = `oc_public_${mode}`;
+    if (mode !== "unlinked") await registry().linkChatRepo(TENANT, chat, PUBLIC, {
+      repo_id: 101, ...(mode === "legacy" ? {} : { installation: "77" }), app_id: CHAT_APP, tenant_key: ORG,
+    });
+    if (mode === "external") world.external.add(chat);
+    if (mode === "unknown") world.chatsDown = true;
+    const ann = someone();
+    const ctx = { ...dm(ann), scope: { tenant: TENANT, kind: "chat", id: chat } };
+    const path = mode === "sensitive" ? `/repos/${PUBLIC}/dependabot/alerts` : `/repos/${PUBLIC}/pulls/256`;
+    const seen = observe((url) => url.pathname === path ? Response.json({ number: 256 }) : undefined);
+    const result = await githubApi.run(ctx as any, { repo: PUBLIC, method: "GET", path });
+    expect(result).toMatchObject({ by: mode === "linked" ? "installation" : "anonymous", body: { number: 256 } });
+    expect(seen.filter((r) => r.path === path).map((r) => r.token)).toEqual([mode === "linked" ? "ghs_77" : ""]);
   });
 
   it("stops when the installation token names a different repository number", async () => {
