@@ -763,17 +763,20 @@ const isWaitingFor = (result: unknown) => typeof result === "object" && result !
  * GitHub's API as `gh api` is (RFC #257 §8.1), step 2. Every request is classified by the one policy first (§4.1).
  * Reads of one repository go by the same rules as `github_read` (as anyone, under this chat's link, or as the person;
  * within what a reminder was given). Low-impact writes go through the one executor (§5), in the person's name, each by
- * the same path as its own tool: once for a call, a receipt, and how to take it back. High-impact writes wait for the
- * approval of §6 (a later step); anything the policy cannot classify is not sent.
+ * the same path as its own tool: once for a call, a receipt, and how to take it back. Supported high-impact writes go through the
+ * approval flow (§6) before the executor can send them.
  */
 export const githubApi: ConnectorTool = {
   name: "github_api",
   outcomes: OUTCOMES,
   description:
-    "Calls GitHub's REST API like `gh api`, for one repository: anything to read there as JSON (check runs, workflow runs and jobs with their steps, labels, milestones, commits, branches, releases, reviews, files at a ref, and the like), and low-impact writes in the person's own name: a comment (POST /repos/o/n/issues/N/comments {body}), an issue (POST /repos/o/n/issues {title, body}), labels (POST /repos/o/n/issues/N/labels {labels: [names]}; DELETE /repos/o/n/issues/N/labels/NAME, one at a time) and assignees (POST or DELETE /repos/o/n/issues/N/assignees {assignees: [logins]}). Writes only when the person asked for them. `method` is GET, POST, PATCH, PUT or DELETE; `path` the API path beginning with /repos/owner/name/ (with any query string, for reading); `repo` that owner/name; `body` the JSON body of a write as a JSON-encoded string, e.g. '{\"body\":\"...\"}' (null for a read). Merging, approving, closing and the like are not done here yet. Prefer github_read for searching, reading an issue or pull request with its comments, a file, or a pull request's checks.",
+    "Calls GitHub’s REST API for one repo (owner/name). Paths start with /repos/owner/name. GET reads JSON with body null. For writes, body is a JSON-encoded string. " +
+    "In the requester’s name, POST /issues {title, body} or /issues/N/comments {body}, add labels with POST /issues/N/labels {labels}, remove one with DELETE /issues/N/labels/NAME, or POST/DELETE /issues/N/assignees {assignees}. " +
+    'Propose closing an issue or PR (PATCH /issues/N or /pulls/N {state: "closed"}), merging a PR (PUT /pulls/N/merge with merge_method and optional sha), or a formal review in the requester’s own name (POST /pulls/N/reviews with event APPROVE or REQUEST_CHANGES, optional commit_id and a body required for REQUEST_CHANGES). ' +
+    "The system asks for confirmation by card or reply and sends the proposed change only after approval. Signed commits are proposed by the sandbox through createCommitOnBranch on its assigned work branch. " +
+    "Prefer github_read for search, an issue or PR with its comments, a file, or a PR’s checks.",
   effect: "act",
-  // (Writes only as the person who asked, with their own authorisation, checked again as it is used. Which it is, a read
-  // or a write, is told apart per call by its method: a read goes by github_read's rules, a write by the executor's.)
+  // The requester supplies the intent. For high-impact writes the approval binds the execution identity.
   asAsker: true,
   optional: true,
   shared: true,
@@ -879,7 +882,7 @@ export function routeWrite(method: string, repoGiven: string, pathGiven: unknown
   if (op.repo !== repo) return { error: "the path has to be of the repository named; nothing was sent" };
   const approved = op.tier === "high" ? approvedRoute(method,path,body) : undefined;
   if (approved) return {kind:"high",repo,...approved};
-  if (op.tier === "high") return { error: `this is a high-impact write (${op.kind}), which needs an approval this cannot ask for yet; nothing was sent. Tell the person they can do it on GitHub themselves` };
+  if (op.tier === "high") return { error: `github_api does not support this high-impact request (${op.kind}) with the given method, path and body; nothing was sent` };
   if (op.tier !== "low") return { error: "this is not a write; nothing was sent" };
   // (The number of the issue or pull request as the route has it, right after the repository: never a part of the repository's own name.)
   const number = Number(/^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)\/(\d+)(?:\/|$)/.exec(path)?.[1]);
