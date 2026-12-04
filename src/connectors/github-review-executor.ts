@@ -4,7 +4,7 @@ import { headersFor } from "./github-grant";
 import { reviewEnabled, reviewStanding, type ReviewBinding } from "./github-review-access";
 import { createdReview, ownInline, pullPath, reviewPages, reviewPost, verifyReview, type Findings, type ReviewApi, type ReviewPost, type ReviewReceipt } from "./github-pr-review";
 
-export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
+export type PublishedReview = { state: "posted"; receipt: ReviewReceipt } | { state: "retryable" | "pending" | "moved" | "refused" | "write_unavailable" | "conflict" };
 type RecordOfReview = { binding: ReviewBinding; findings: Findings; nonce: string; phase: "planned" | "sending" | "refused" | "write_unavailable" | "moved"; login: string; post?: ReviewPost; receipt?: ReviewReceipt; responseId?: number; undo?: Record<number, "sending" | "removed"> };
 export const reviewExecutorName = (b: ReviewBinding) => ["pr-review", b.target.tenant, b.target.installation, b.target.repoId].join(":");
 export type InstallationClaim = (input: { grant: string; brain: string; call: string; check: () => Promise<boolean>; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> }, send: () => Promise<Response>) => Promise<{ sent: Response } | { not: string }>;
@@ -70,8 +70,8 @@ export async function publishReview(env: Env, storage: DurableObjectStorage, b: 
       },
     }, () => write(pullPath(b.target) + "/reviews", { method: "POST", body: JSON.stringify(post) }));
     if ("not" in result) {
-      if (result.not !== "claimed") return stopPlanned(String(last) === "moved" ? "moved" : "refused");
-      return { state: "pending" };
+      if (result.not === "not_yet" || result.not === "claimed") return reconcileAppReview(env, storage, b, task);
+      return stopPlanned(String(last) === "moved" ? "moved" : "refused");
     }
     if (!result.sent.ok) {
       if ([400, 401, 403, 404, 422].includes(result.sent.status)) {
@@ -98,7 +98,7 @@ export async function reconcileAppReview(env: Env, storage: DurableObjectStorage
   const op = await storage.get<RecordOfReview>(key);
   if (!op || JSON.stringify(op.binding) !== JSON.stringify(b)) return { state: "refused" };
   if (op.receipt) return { state: "posted", receipt: op.receipt };
-  if (op.phase !== "sending") return { state: op.phase === "planned" ? "refused" : op.phase };
+  if (op.phase !== "sending") return { state: op.phase === "planned" ? "retryable" : op.phase };
   if (!op.post) return { state: "refused" };
   const read = await apiFor(env, b, false);
   const receipt = read && await verifyReview(read, b.target, op.post, op.login, op.responseId);
