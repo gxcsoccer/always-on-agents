@@ -9,6 +9,9 @@ import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { githubCiFollow } from "../src/connectors/github-ci-chat";
+import { normalize } from "../src/connectors/feishu";
+import { grantName } from "../src/connectors/github-grant";
+import { call, installFakeModel, model, modelCalls, say } from "./helpers";
 import { githubUnlinkChat } from "../src/connectors/github-lend";
 import { judged } from "../src/connectors/github-link";
 import { githubConnector } from "../src/connectors/github";
@@ -38,6 +41,11 @@ const world = {
   foreign: new Set<string>(),
   chatsDown: false,
   githubDown: false,
+  people: new Set<string>(),
+  privateTokens: new Set<string>(),
+  deniedItems: new Set<string>(),
+  personalReads: [] as string[],
+  sourceMessages: new Map<string, Record<string, unknown>>(),
   /** GitHub holds every read off with its rate limit. */
   rateLimited: false,
   /** The chat service says, of each message, not now (429); or takes it and the answer is lost. */
@@ -99,6 +107,11 @@ function installWorld() {
   world.mintDown = "";
   forgetAppSetup();
   world.items.clear();
+  world.people.clear();
+  world.privateTokens.clear();
+  world.deniedItems.clear();
+  world.personalReads.length = 0;
+  world.sourceMessages.clear();
   world.repos.clear();
   const old = iso(Date.now() - 400 * 24 * HOUR);
   world.repos.set("acme/site", { id: 501, full_name: "Acme/site", private: false, owner: 7, created_at: old, installation: INSTALLATION });
@@ -121,6 +134,9 @@ function installWorld() {
       // (As Feishu does: of a chat the bot is not in, only whether it is in it is answered; its information is refused.)
       if (chat && method === "GET" && !chat[2] && world.left.has(chat[1])) return Response.json({ code: 232025, msg: "bot is not in the chat" }, { status: 400 });
       if (chat && method === "GET") return Response.json({ code: 0, data: chat[2] ? { is_in_chat: !world.left.has(chat[1]) } : { external: world.external.has(chat[1]), tenant_key: world.foreign.has(chat[1]) ? "elsewhere" : ORG, chat_mode: "group", chat_status: "normal", name: "team" } });
+      if (url.pathname.endsWith("/members")) return Response.json({ code: 0, data: { items: [...world.people].map((member_id) => ({ member_id })), has_more: false } });
+      const source = world.sourceMessages.get(url.pathname.split("/").at(-1)!);
+      if (method === "GET" && source) return Response.json({ code: 0, data: { items: [source] } });
       const patch = /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname);
       if (patch && method === "PATCH" && world.patchDown) return Response.json({ code: 99991400, msg: "busy" }, { status: 500 });
       if (patch && method === "PATCH") {
@@ -178,6 +194,16 @@ function installWorld() {
       return repo?.installation ? Response.json({ id: Number(repo.installation), account: { id: repo.owner, login: repo.full_name.split("/")[0], type: "Organization" } }) : Response.json({ message: "Not Found" }, { status: 404 });
     }
     // What a token may read: a repository's own token reads it; anyone (no token) reads only what is public.
+    const personal = /^\/repos\/([^/]+\/[^/]+)(?:\/(issues|pulls)\/(\d+))?$/.exec(url.pathname);
+    if (personal && world.privateTokens.has(bearer)) {
+      const repo = covering(personal[1]);
+      if (!repo) return Response.json({}, { status: 404 });
+      if (!personal[2]) return Response.json({ id: repo.id, full_name: repo.full_name, private: true });
+      world.personalReads.push(bearer);
+      const item = world.items.get(`${repo.id}#${personal[3]}`);
+      if (!item || world.deniedItems.has(bearer)) return Response.json({}, { status: 404 });
+      return Response.json({ id: item.id, number: item.number, title: item.title });
+    }
     const byId = /^\/repositories\/(\d+)(?:\/(issues|pulls)\/(\d+))?$/.exec(url.pathname);
     const byName = /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname);
     if (byId || byName) {
@@ -367,6 +393,244 @@ describe("CI round cards", () => {
     } finally {
       delete (env as any).GITHUB_CI_FOLLOWUP;
     }
+  });
+});
+
+describe("private watches authorised by their setter", () => {
+  const repo = "acme/vault";
+  const audience = "此仓库的更新摘要将对本群所有成员可见";
+  let personNumber = 0;
+  function person() {
+    const account = ++personNumber + 60000;
+    const id = "ou_setter_" + account;
+    return { account, id, token: "fixture-" + account };
+  }
+
+  async function authorise(who: ReturnType<typeof person>) {
+    const identity = { tenant: TENANT, chat_app_id: APP, tenant_key: ORG, open_id: who.id };
+    const grant = (env as any).GITHUB_GRANTS.getByName(await grantName(identity));
+    const generation = (await grant.standing()).generation;
+    const invite = await grant.invite(identity, "https://example.test/oauth", generation, { brain: "test", call: "test", text: "test", where: "private" });
+    await grant.redeem(invite.nonce);
+    const confirm = await grant.hold(invite.nonce, generation, { access_token: who.token }, { id: who.account, login: "fixture" + who.account });
+    expect(await grant.install(invite.nonce, confirm)).toBe("done");
+    world.people.add(who.id);
+    world.privateTokens.add(who.token);
+    return grant;
+  }
+
+  const rows = (chat: string, sql: string, ...args: (number|string)[]): Promise<any[]> =>
+    runInDurableObject(brainOf(chat), async (_obj, state) => state.storage.sql.exec(sql,...args).toArray());
+
+  async function request(chat: string, setter: string, action = "watch", kinds = ["pr"], updates: string[] = []) {
+    const chatFetch = globalThis.fetch;
+    installFakeModel();
+    const modelFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith("https://model.test/") ? modelFetch(input,init) : chatFetch(input,init));
+    const message_id = 'om_setter_' + ++numbers;
+    const create_time = String(Date.now());
+    const text = `@_user_1 ${action} ${repo}`;
+    const mentions = [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot", mentioned_type: "bot" }];
+    world.sourceMessages.set(message_id, { message_id, create_time, update_time: create_time, updated: false, msg_type: "text", body: { content: JSON.stringify({ text }) } });
+    const normalized = normalize(await registry().feishuApp(APP), {
+      schema: "2.0", header: { event_type: "im.message.receive_v1", tenant_key: ORG, app_id: APP },
+      event: { sender: { sender_type: "user", tenant_key: ORG, sender_id: { open_id: setter } }, message: {
+        message_id, create_time, chat_id: chat, chat_type: "group", message_type: "text", content: JSON.stringify({ text }), mentions,
+      } },
+    })!;
+    model.replies([call("github_watch_repo", { action, repository: repo, kinds, updates })],[say("")]);
+    await brainOf(chat).ingest(normalized.event);
+    for (let i = 0; i < 5; i++) await runDurableObjectAlarm(brainOf(chat));
+    return message_id;
+  }
+
+  function newest() {
+    const delivery = opened(repo, "pr");
+    delivery.payload.pull_request!.created_at = new Date(Date.now()).toISOString();
+    return delivery;
+  }
+
+  async function queue(chat: string) {
+    const delivery = newest();
+    await signed(delivery.event, delivery.payload);
+    await runDurableObjectAlarm(registry());
+    const waiting = await rows(chat,"SELECT text FROM outbox WHERE idem LIKE 'watch:%' AND status = 'pending'");
+    expect(waiting).toEqual([{ text: "…" }]);
+    return delivery;
+  }
+
+  it("activates only on the group's disclosure receipt, skips earlier events and explicitly reports missing Issues events", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    world.appEvents = ["issue_comment","pull_request","check_run"];
+    world.appLevel.events = world.appEvents;
+    world.busy = true;
+    await request(chat,setter.id,"watch",["pr","issue"]);
+    expect(await rows(chat,"SELECT active_at FROM setter_watches")).toEqual([{ active_at: null }]);
+    expect(JSON.stringify(modelCalls)).toContain("issues");
+    const old = newest();
+    await signed(old.event,old.payload);
+    await runDurableObjectAlarm(registry());
+    expect(world.personalReads).toEqual([]);
+    world.busy = false;
+    await rows(chat,"UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await settle(chat);
+    expect(textsTo(chat)).toContainEqual(expect.stringContaining(audience));
+    expect(textsTo(chat)).toContainEqual(expect.stringContaining("issues"));
+    await signed(old.event,old.payload);
+    const next = await queue(chat);
+    await signed(next.event,next.payload);
+    await settle(chat);
+    const sent = textsTo(chat);
+    expect(sent.filter(text => text.includes(next.item.title))).toHaveLength(1);
+    expect(sent.findIndex(text => text.includes(audience))).toBeLessThan(sent.findIndex(text => text.includes(next.item.title)));
+    expect(sent.join(" ")).not.toContain(old.item.title);
+    expect(world.personalReads.every(token => token === setter.token)).toBe(true);
+  });
+
+  it.each(["leave", "external", "reauthorise", "reused name", "source recalled"])("invalidates queued material after %s and sends one anonymous stop", async (change) => {
+    const chat = newChat(), setter = person();
+    const grant = await authorise(setter);
+    const source = await request(chat,setter.id);
+    const event = await queue(chat);
+    if (change === "leave") world.people.delete(setter.id);
+    if (change === "external") world.external.add(chat);
+    if (change === "reauthorise") { await grant.drop(); await authorise(setter); }
+    if (change === "reused name") world.repos.get(repo)!.id++;
+    if (change === "source recalled") world.sourceMessages.get(source)!.deleted = true;
+    await settle(chat);
+    const sent = textsTo(chat);
+    expect(sent.filter(text => text.includes("关注已停止"))).toHaveLength(1);
+    expect(sent.join(" ")).not.toContain(event.item.title);
+    expect(sent.join(" ")).not.toContain(repo);
+    expect(await rows(chat,"SELECT 1 FROM setter_watches WHERE ended = 0")).toHaveLength(0);
+  });
+
+  it("rechecks a transient failure at the same grant and sends once", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter); await request(chat,setter.id);
+    const event = await queue(chat);
+    world.chatsDown = true;
+    await settle(chat);
+    expect(textsTo(chat).join(" ")).not.toContain(event.item.title);
+    expect(await rows(chat,"SELECT 1 FROM setter_watches WHERE ended = 0")).toHaveLength(1);
+    world.chatsDown = false;
+    await rows(chat,"UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await signed(event.event,event.payload); await settle(chat);
+    expect(textsTo(chat).filter(text => text.includes(event.item.title))).toHaveLength(1);
+  });
+
+  it("defers an update to working hours and rechecks the setter after a group binding is added", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id, "watch", ["pr"], ["state"]);
+    const hour = (new Date().getUTCHours() + 2) % 24;
+    const days = [1,2,3,4,5,6,7];
+    await registry().setWatchHours(TENANT, { zone: "UTC", days, from: hour, to: hour + 1 });
+    const event = newest();
+    await signed("pull_request", { ...event.payload, action: "closed", pull_request: { ...event.payload.pull_request, updated_at: new Date(Date.now()).toISOString() } });
+    await settle(chat);
+    expect(await rows(chat,"SELECT text FROM outbox WHERE idem LIKE 'watch-setter-event:%' AND status = 'pending'")).toEqual([{ text: "…" }]);
+    await registry().linkChatRepo(TENANT,chat,repo,{ repo_id: 503, installation: INSTALLATION, app_id: APP, tenant_key: ORG });
+    await registry().setWatchHours(TENANT, { zone: "UTC", days, from: 0, to: 24 });
+    world.people.delete(setter.id);
+    await rows(chat,"UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+    await settle(chat);
+    expect(textsTo(chat).join(" ")).not.toContain(event.item.title);
+    expect(textsTo(chat)).toContainEqual(expect.stringContaining("关注已停止"));
+  });
+
+  it("keeps source revisions beyond the request, voids the replaced version and releases its hold", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    const source = await request(chat,setter.id);
+    const first = await queue(chat);
+    const subject = "feishu:message:" + source;
+    expect(await registry().holdersOf(subject)).toContain(`${TENANT}:chat:${chat}`);
+    // The old outbox must still be pending at replacement, even if this Brain drains before its next model call.
+    await rows(chat,"UPDATE outbox SET next_at = ? WHERE idem LIKE 'watch:%' AND status = 'pending'", Date.now() + HOUR);
+    await rows(chat, "DELETE FROM inbox WHERE source_id = ?", source);
+    await request(chat,setter.id);
+    await signed(first.event,first.payload); await settle(chat);
+    expect(textsTo(chat).join(" ")).not.toContain(first.item.title);
+    expect(await rows(chat,"SELECT active_at FROM setter_watches WHERE ended = 0")).toHaveLength(1);
+    expect(await registry().holdersOf(subject)).not.toContain(`${TENANT}:chat:${chat}`);
+    const next = await queue(chat);
+    await settle(chat);
+    expect(textsTo(chat)).toContainEqual(expect.stringContaining(next.item.title));
+  });
+
+  it("never creates a private watch for a bystander, a missing grant, or an absent installation", async () => {
+    const chat = newChat(), setter = person(), bystander = person();
+    await request(chat,bystander.id);
+    expect(await rows(chat,"SELECT 1 FROM setter_watches")).toHaveLength(0);
+    await authorise(setter);
+    await request(chat,setter.id);
+    await request(chat,bystander.id,"unwatch");
+    expect(await rows(chat,"SELECT 1 FROM setter_watches WHERE ended = 0")).toHaveLength(1);
+    world.repos.get(repo)!.installation = undefined;
+    const other = newChat();
+    await request(other,setter.id);
+    expect(await rows(other,"SELECT 1 FROM setter_watches")).toHaveLength(0);
+  });
+  it("accepts only installation ingress even when the repository webhook delivers first", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id);
+    const { webhook_secret } = await registry().linkGithubRepo(repo, TENANT);
+    const delivery = newest();
+    const { installation: _installation, ...bare } = delivery.payload;
+    await signed(delivery.event, bare, webhook_secret);
+    await settle(chat);
+    expect(world.personalReads).toEqual([]);
+    await signed(delivery.event, delivery.payload);
+    await settle(chat);
+    await signed(delivery.event, bare, webhook_secret);
+    await settle(chat);
+    expect(textsTo(chat).filter(text => text.includes(delivery.item.title))).toHaveLength(1);
+  });
+
+  it("drops expired work before reading content again, even during an outage", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter);
+    await request(chat, setter.id);
+    const delivery = await queue(chat);
+    await rows(chat, "UPDATE watch_out SET item = json_set(item, '$.event.deadline', 0) WHERE kind = 'setter-event'");
+    const reads = world.personalReads.length;
+    world.chatsDown = true;
+    await settle(chat);
+    expect(await rows(chat, "SELECT status,text FROM outbox WHERE idem LIKE 'watch:%'")).toEqual([{ status: "void", text: "" }]);
+    expect(world.personalReads).toHaveLength(reads);
+    expect(textsTo(chat).join(" ")).not.toContain(delivery.item.title);
+  });
+  it("drops an unreadable item permanently and never substitutes installation content", async () => {
+    const chat = newChat(), setter = person();
+    await authorise(setter); await request(chat,setter.id);
+    world.deniedItems.add(setter.token);
+    const event = newest();
+    await signed(event.event,event.payload); await settle(chat);
+    world.deniedItems.clear();
+    await signed(event.event,event.payload); await settle(chat);
+    expect(world.personalReads).toContain(setter.token);
+    expect(textsTo(chat).join(" ")).not.toContain(event.item.title);
+    expect(textsTo(chat).join(" ")).not.toContain(repo);
+  });
+
+  it("keeps different setters independent and never transfers a queued notification", async () => {
+    const chat = newChat(), first = person(), second = person();
+    await authorise(first); await request(chat,first.id);
+    await authorise(second); await request(chat,second.id);
+    expect(await rows(chat,"SELECT 1 FROM setter_watches WHERE ended = 0")).toHaveLength(2);
+    const previous = await queue(chat);
+    world.people.delete(first.id);
+    await settle(chat);
+    expect(textsTo(chat).join(" ")).not.toContain(previous.item.title);
+    const next = await queue(chat);
+    await settle(chat);
+    expect(textsTo(chat).filter(text => text.includes(next.item.title))).toHaveLength(1);
+    expect(world.personalReads.at(-1)).toBe(second.token);
+    await request(chat,second.id,"unwatch");
+    expect(await rows(chat,"SELECT 1 FROM setter_watches WHERE ended = 0")).toHaveLength(0);
   });
 });
 

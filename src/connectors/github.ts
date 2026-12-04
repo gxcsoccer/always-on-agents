@@ -530,11 +530,11 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
     direct.reply_to!.address.installation = covered.installation;
   }
   const opened = openedOf(type, payload);
-  if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(direct ? { mention: direct.reply_to!.address } : {}) });
+  if (opened) await registry(env).takeOpened(tenant, opened, { ...opened, ...(installation ? { installation } : {}), ...(direct ? { mention: direct.reply_to!.address } : {}) });
   // Updates of what is there (RFC #231): comments, state changes, review requests and reviews; none of their words kept,
   // and nothing of what we did ourselves. And words an update was told from that were taken back.
   const update = updateOf(type, payload, env.GITHUB_APP_ID || undefined);
-  if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(direct ? { mention: direct.reply_to!.address } : {}) });
+  if (update) await registry(env).takeUpdate(tenant, update, { ...update, ...(installation ? { installation } : {}), ...(direct ? { mention: direct.reply_to!.address } : {}) });
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
 

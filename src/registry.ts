@@ -6,13 +6,21 @@
 import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "./env";
-import type { Mentioned } from "./connectors/github-watch";
+import type { Mentioned, Opened, SetterEvent, Update } from "./connectors/github-watch";
 import { forgetAppSetup } from "./connectors/github-app";
 import { linkNotice } from "./connectors/link-notice";
 import { giveBack, openForVisit } from "./connectors/link-token";
 import { type Limits, MOST, changed, limitsFrom, overridesFrom } from "./limits";
 import { DEFAULT_WORK_HOURS, type WorkHours, dueBy, validHours } from "./watch-hours";
 
+/** The group receives only routing identifiers until the person's own read succeeds. */
+function setterEvent(item: Opened | Update, installation: string, received_at: number, deadline: number): SetterEvent {
+  const { repo, repo_id, kind, number } = item;
+  const dest = { repo, repo_id, kind, number, installation, received_at, deadline };
+  if ("opened_at" in item) return { ...dest, object_id: item.object_id, opened_at: item.opened_at };
+  const material = item.material ?? (item.watch === "pr.review" ? /:(review:\d+)$/.exec(item.event_key)?.[1] : undefined);
+  return { ...dest, watch: item.watch, aspect: item.aspect, event_key: item.event_key, at: item.at, ...(material ? { material } : {}) };
+}
 /** Which Doubao app a chat app's people are served with, and how a person is known to be the same on both sides. */
 export interface DoubaoApp {
   chat_connector: string;
@@ -366,6 +374,9 @@ export class Registry extends DurableObject<Env> {
       if (this.ctx.storage.sql.exec("SELECT 1 FROM watch_update_checks LIMIT 1").toArray().length > 0) void this.ctx.storage.getAlarm().then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 5_000) : undefined));
     }
     // What is taken in for the chats that watch a repository: what was opened, or an update (RFC #231).
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS setter_routes (tenant TEXT NOT NULL, chat TEXT NOT NULL, version TEXT NOT NULL, repo_id INTEGER NOT NULL, installation TEXT NOT NULL, kinds TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (tenant, chat, version));
+      CREATE INDEX IF NOT EXISTS setter_routes_by_repo ON setter_routes (tenant, repo_id, installation, chat);
+      CREATE TABLE IF NOT EXISTS watch_routes (key TEXT NOT NULL, chat TEXT NOT NULL, versions TEXT, PRIMARY KEY (key,chat));`);
     this.#addColumn("watch_intake", "what TEXT NOT NULL DEFAULT 'opened'");
     // A tenant's working hours, within which updates are said (RFC #231 §8): none kept is the default.
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS tenant_watch_hours (tenant TEXT PRIMARY KEY, hours TEXT NOT NULL)");
@@ -1783,6 +1794,23 @@ export class Registry extends DurableObject<Env> {
     if (/^[\w.-]+\/[\w.-]+$/.test(name)) this.ctx.storage.sql.exec("UPDATE chat_repo_watches SET repo = ? WHERE tenant = ? AND repo_id = ? AND repo != ?", name.toLowerCase(), tenant, repoId, name.toLowerCase());
   }
 
+  /** Routing hints only. The destination owns the subscription and its disclosure receipt. */
+  async registerSetterRoute(tenant: string, chat: string, version: string, repoId: number, installation: string, kinds: WatchKind[], since: number): Promise<void> {
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO setter_routes VALUES (?, ?, ?, ?, ?, ?, ?)", tenant, chat, version, repoId, installation, JSON.stringify(kinds), since);
+  }
+
+  async removeSetterRoute(tenant: string, chat: string, version: string): Promise<void> {
+    this.ctx.storage.sql.exec("DELETE FROM setter_routes WHERE tenant = ? AND chat = ? AND version = ?", tenant, chat, version);
+  }
+
+  /** A repository webhook may arrive first. Only authenticated App ingress additionally opens routing to personal subscriptions. */
+  #intake(key: string, tenant: string, repoId: number, whole: Record<string, unknown>, now: number, what: string): void {
+    this.ctx.storage.sql.exec(`INSERT INTO watch_intake (key,tenant,repo_id,opened,received_at,what) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET opened = json_set(watch_intake.opened, '$.installation', json_extract(excluded.opened,'$.installation')), done = 0, cursor = ''
+      WHERE json_type(watch_intake.opened,'$.installation') IS NULL AND json_type(excluded.opened,'$.installation') = 'text'
+        AND EXISTS (SELECT 1 FROM setter_routes WHERE tenant = excluded.tenant AND repo_id = excluded.repo_id AND since <= watch_intake.received_at)`, key,tenant,repoId,JSON.stringify(whole),now,what);
+  }
+
   /**
    * Takes in what GitHub said was opened, once: kept before anything is answered, and handed on to the chats that
    * watch it afterwards (see #handOn). The same thing said again, by either hook, is the same row.
@@ -1792,7 +1820,7 @@ export class Registry extends DurableObject<Env> {
     const now = Date.now();
     // (Only what was opened within the last day: anything older, delivered again or late, is not said anywhere.)
     if (now - opened.opened_at > WATCH_DEADLINE_MS) return;
-    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at) VALUES (?, ?, ?, ?, ?)", key, tenant, opened.repo_id, JSON.stringify(whole), now);
+    this.#intake(key, tenant, opened.repo_id, whole, now, "opened");
     await this.#seeTo(now);
   }
 
@@ -1803,7 +1831,7 @@ export class Registry extends DurableObject<Env> {
   async takeUpdate(tenant: string, update: { repo_id: number; watch: WatchKind; event_key: string; at: number }, whole: Record<string, unknown>): Promise<void> {
     const now = Date.now();
     if (!WATCH_KINDS.includes(update.watch) || !update.watch.includes(".") || now > dueBy(update.at, await this.watchHours(tenant))) return;
-    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO watch_intake (key, tenant, repo_id, opened, received_at, what) VALUES (?, ?, ?, ?, ?, 'update')", `${tenant}:${update.repo_id}:u:${update.event_key}`, tenant, update.repo_id, JSON.stringify(whole), now);
+    this.#intake(`${tenant}:${update.repo_id}:u:${update.event_key}`, tenant, update.repo_id, whole, now, "update");
     await this.#seeTo(now);
   }
 
@@ -1880,24 +1908,33 @@ export class Registry extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM watch_intake WHERE done = 1 AND received_at < ?", now - WATCH_KEPT_MS);
     sql.exec("DELETE FROM watch_handoffs WHERE key NOT IN (SELECT key FROM watch_intake)");
+    sql.exec("DELETE FROM watch_routes WHERE key NOT IN (SELECT key FROM watch_intake)");
     let pages = 0;
     // (An update is for the chats that watch its kind of update, "issue.comment" and so on.)
-    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string; mention: number; at: number; repo: string }>("SELECT key, tenant, repo_id, CASE what WHEN 'update' THEN json_extract(opened, '$.watch') ELSE json_extract(opened, '$.kind') END AS kind, cursor, json_type(opened, '$.mention') IS NOT NULL AS mention, COALESCE(json_extract(opened, '$.opened_at'), json_extract(opened, '$.at')) AS at, json_extract(opened, '$.repo') AS repo FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
+    for (const intake of sql.exec<{ key: string; tenant: string; repo_id: number; kind: string; cursor: string; mention: number; at: number; repo: string; installation: string | null; received_at: number }>("SELECT received_at, json_extract(opened, '$.installation') AS installation, key, tenant, repo_id, CASE what WHEN 'update' THEN json_extract(opened, '$.watch') ELSE json_extract(opened, '$.kind') END AS kind, cursor, json_type(opened, '$.mention') IS NOT NULL AS mention, COALESCE(json_extract(opened, '$.opened_at'), json_extract(opened, '$.at')) AS at, json_extract(opened, '$.repo') AS repo FROM watch_intake WHERE done = 0 ORDER BY received_at LIMIT 20").toArray()) {
       // (No more pages this time; what was handed already is still tried below.)
       if (pages >= WATCH_PAGES_AT_ONCE) break;
       pages++;
       // (Only the chats that watch this kind: no other is woken for it.)
       const page = sql.exec<{ chat: string }>(`SELECT chat FROM chat_repo_watches WHERE tenant = ?1 AND repo_id = ?2 AND kind = ?3 AND status = 'active' AND chat > ?4
         UNION SELECT chat FROM chat_repo_links WHERE ?6 AND tenant = ?1 AND repo_id = ?2 AND repo = ?7 AND chat > ?4 AND linked_at <= ?8 AND installation IS NOT NULL AND app_id IS NOT NULL AND tenant_key IS NOT NULL AND repo_id_source = 'verified'
-        ORDER BY chat LIMIT ?5`, intake.tenant, intake.repo_id, intake.kind, intake.cursor, WATCH_PAGE, intake.mention, intake.repo, intake.at).toArray();
+        UNION SELECT chat FROM setter_routes WHERE tenant = ?1 AND repo_id = ?2 AND installation = ?9 AND chat > ?4 AND since <= MIN(?8, ?10) AND ?3 IN (SELECT value FROM json_each(kinds))
+        ORDER BY chat LIMIT ?5`, intake.tenant, intake.repo_id, intake.kind, intake.cursor, WATCH_PAGE, intake.mention, intake.repo, intake.at, intake.installation, intake.received_at).toArray();
       this.ctx.storage.transactionSync(() => {
-        for (const each of page) sql.exec("INSERT OR IGNORE INTO watch_handoffs (key, chat, next_at) VALUES (?, ?, ?)", intake.key, each.chat, now);
+        for (const { chat } of page) {
+          const candidates = intake.installation ? sql.exec<{ version: string }>("SELECT version FROM setter_routes WHERE tenant = ? AND repo_id = ? AND chat = ? AND installation = ? AND since <= ? AND ? IN (SELECT value FROM json_each(kinds)) ORDER BY since,version", intake.tenant, intake.repo_id, chat, intake.installation, Math.min(intake.at, intake.received_at), intake.kind).toArray() : [];
+          const personallyRouted = candidates.length > 0 && !sql.exec(`SELECT 1 FROM chat_repo_watches WHERE tenant = ?1 AND chat = ?2 AND repo_id = ?3 AND kind = ?4 AND status = 'active' AND enabled_at <= ?5
+            UNION ALL SELECT 1 FROM chat_repo_links WHERE ?6 AND tenant = ?1 AND chat = ?2 AND repo_id = ?3 AND repo = ?7 AND linked_at <= ?5 AND installation IS NOT NULL AND app_id IS NOT NULL AND tenant_key IS NOT NULL AND repo_id_source = 'verified' LIMIT 1`, intake.tenant, chat, intake.repo_id, intake.kind, intake.at, intake.mention, intake.repo).toArray().length;
+          // Freeze candidate versions once. A retry or a second copy from another webhook cannot select a new authority.
+          const first = sql.exec("INSERT OR IGNORE INTO watch_routes (key,chat,versions) VALUES (?,?,?) RETURNING key", intake.key, chat, personallyRouted ? JSON.stringify(candidates.map((row) => row.version)) : null).toArray();
+          if (first.length) sql.exec("INSERT OR IGNORE INTO watch_handoffs (key, chat, next_at) VALUES (?, ?, ?)", intake.key, chat, now);
+        }
         if (page.length < WATCH_PAGE) sql.exec("UPDATE watch_intake SET done = 1, cursor = ? WHERE key = ?", page.at(-1)?.chat ?? intake.cursor, intake.key);
         else sql.exec("UPDATE watch_intake SET cursor = ? WHERE key = ?", page.at(-1)!.chat, intake.key);
       });
     }
-    for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number; what: string }>("SELECT h.key, h.chat, h.tries, i.tenant, i.opened, i.received_at, i.what FROM watch_handoffs h JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
-      const item = JSON.parse(due.opened) as Mentioned;
+    for (const due of sql.exec<{ key: string; chat: string; tries: number; tenant: string; opened: string; received_at: number; what: string; versions: string | null }>("SELECT h.key, h.chat, h.tries, r.versions, i.tenant, i.opened, i.received_at, i.what FROM watch_handoffs h LEFT JOIN watch_routes r ON r.key = h.key AND r.chat = h.chat JOIN watch_intake i ON i.key = h.key WHERE h.next_at <= ? ORDER BY h.next_at LIMIT 100", now).toArray()) {
+      const item = JSON.parse(due.opened) as Mentioned & { installation?: string };
       const link = item.mention && sql.exec<{ app_id: string; version: string }>("SELECT app_id, version FROM chat_repo_links WHERE tenant = ? AND chat = ? AND repo_id = ? AND repo = ? AND linked_at <= ? AND installation IS NOT NULL AND app_id IS NOT NULL AND tenant_key IS NOT NULL AND repo_id_source = 'verified'", due.tenant, due.chat, item.repo_id, item.repo, "opened_at" in item ? item.opened_at : item.at).toArray()[0];
       const dest = link ? { connector: "feishu", app_id: link.app_id } : sql.exec<{ connector: string; app_id: string }>("SELECT connector, app_id FROM chat_repo_watches WHERE tenant = ? AND chat = ? AND repo_id = ? LIMIT 1", due.tenant, due.chat, item.repo_id).toArray()[0];
       // (With when it was taken in here: everything said of it, by itself or in a summary, is held to a day from then.)
@@ -1905,10 +1942,19 @@ export class Registry extends DurableObject<Env> {
       const brain = this.env.BRAIN.getByName(`${due.tenant}:chat:${due.chat}`);
       const to = dest ? { connector: dest.connector, app_id: dest.app_id, chat: due.chat } : undefined;
       // (Past its time, nothing of it is said: not handed on. An update's time is its working day, as at every step: see dueBy.)
-      const pastDue = due.what === "update" ? now > dueBy(due.received_at, await this.watchHours(due.tenant)) : now - due.received_at > WATCH_DEADLINE_MS;
-      const handed = !to || pastDue ? true : await (link ? brain.watchMention(to, { ...item, received_at: due.received_at }, link.version) : due.what === "update" ? brain.watchUpdate(to, { ...JSON.parse(due.opened), received_at: due.received_at }) : brain.watchOpened(to, { ...JSON.parse(due.opened), received_at: due.received_at })).then(() => true, () => false);
-      if (handed || due.tries + 1 >= WATCH_HANDOFF_TRIES) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
-      else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** due.tries, due.key, due.chat);
+      const deadline = due.what === "update" ? dueBy(due.received_at, await this.watchHours(due.tenant)) : due.received_at + WATCH_DEADLINE_MS;
+      const pastDue = now > deadline;
+      let handed = true;
+      if (!pastDue && due.versions && item.installation) {
+        const event = setterEvent(item, item.installation, due.received_at, deadline);
+        handed = await brain.watchFromSetters(event, JSON.parse(due.versions)).catch(() => false);
+      } else if (!pastDue && !due.versions && to) {
+        const event = { ...item, received_at: due.received_at };
+        const send = link ? brain.watchMention(to, event, link.version) : "event_key" in event ? brain.watchUpdate(to, event) : brain.watchOpened(to, event);
+        handed = await send.then(() => true, () => false);
+      }
+      if (handed || (!due.versions && due.tries + 1 >= WATCH_HANDOFF_TRIES)) sql.exec("DELETE FROM watch_handoffs WHERE key = ? AND chat = ?", due.key, due.chat);
+      else sql.exec("UPDATE watch_handoffs SET tries = tries + 1, next_at = ? WHERE key = ? AND chat = ?", now + 30_000 * 2 ** Math.min(due.tries, 5), due.key, due.chat);
     }
     return sql.exec("SELECT 1 FROM watch_intake WHERE done = 0 LIMIT 1").toArray().length > 0 && pages >= WATCH_PAGES_AT_ONCE;
   }

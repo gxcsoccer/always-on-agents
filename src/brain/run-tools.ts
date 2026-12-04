@@ -20,7 +20,7 @@ import { personalProof, readDiscussion, readingIdentity, reminderGrant } from ".
 import { standsInChat } from "../connectors/feishu-docs";
 import { firingItemOf, noteFiringItem } from "./basis";
 import { answered, openHere, queueNotice, calledOff, confirm as confirmItem, pause as pauseItem, noticeIdem as confirmIdem, openFor as openConfirm, pendingKey, sameItem, stillOwed } from "./reminder-confirm";
-import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, pinsAt, pinsOf, resolveBasis } from "./basis";
 import { AS_HEARD, type Delegation, type Mark, delegationOf, delegationStands, firingOf, firingStands, heldNow, markNow, markNowOf, markOf, noteMarks, sayLapsed, sayOnScope, syncing, tellOnce, toSync, usedWell, writesStand, keptAnchorsHold } from "./delegation";
 import { standingOfMark } from "./revisions";
 import { type WorkEnd, workIs } from "./work";
@@ -93,6 +93,9 @@ export interface RunToolsHost {
   readonly requests: Pick<Requests, "continuationOf" | "mayCancel" | "cancel" | "basis" | "originalUnverified" | "endRequest" | "noteSource" | "wait" | "draft" | "record" | "indexed" | "promised" | "putOff" | "againAt" | "mayNotDisclose" | "owed" | "waitsOn" | "mayReplaceAfterRead" | "isWaiting">;
   readonly outbox: Pick<Outbox, "enqueue" | "notify" | "notice" | "isNotice" | "whereTo">;
   /** What a group watches, to be said there by the system (see Watch.list). */
+  setterWatchKinds(setter: string, repoId: number): import("../registry").WatchKind[] | undefined;
+  setterWatch(spec: import("../connectors/github-watch").SetterWatchSpec, version: string, basis: string, marks: Mark[]): boolean;
+  cancelSetterWatch(setter: string, repoId: number): boolean;
   watchList(name: string, dest: { connector: string; app_id: string; chat: string }): void;
   readonly history: Pick<History, "read">;
   /** Who a message may remind: see Reminders. */
@@ -940,7 +943,18 @@ export class RunTools {
           };
           let result: unknown;
           try {
-            result = await found.run({ ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), ...(acting.delegated.legacy ? { legacy: true as const } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(carried || after ? {} : { proposeScope: (repo: string) => (acting.delegated && !grantedFor(acting, repo) ? OUT_OF_SCOPE : undefined), propose: async (item: Parameters<typeof proposeItem>[0]) => {
+            result = await found.run({
+              ...(name === "github_watch_repo" && !acting.delegated ? { setterWatches: {
+                set: (spec) => {
+                  const basis = resolveBasis(this.#s, key);
+                  const own = basisOf(this.#s, basis);
+                  if (own.gone || !own.marks?.length || spec.setter !== acting.person) return false;
+                  return this.#b.setterWatch(spec, key, basis, [...own.marks, ...legacyOf(acting).flatMap((anchor) => anchor.marks)]);
+                },
+                cancel: (repoId) => this.#b.cancelSetterWatch(acting.person, repoId),
+                kinds: (repoId) => this.#b.setterWatchKinds(acting.person, repoId),
+              } } : {}),
+              ...work, env: this.#b.env, scope: this.#s.scope(), person: acting.person, origin: acting.origin, said: acting.said, recent: acting.recent, pointed: acting.delegated ? [] : this.#pointed(after ? after.made : this.#b.requests.basis(run.id)), ...(acting.delegated ? { delegated: { names: acting.delegated.names, ...(acting.delegated.grants ? { grants: acting.delegated.grants } : {}), ...(acting.delegated.legacy ? { legacy: true as const } : {}), timer: acting.delegated.timer, stands: () => ((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) ? delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" : firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), live: () => firingStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live" && (((acting.delegated!.names.length > 0 || (acting.delegated!.grants ?? []).length > 0) && delegationStands(this.#s, acting.delegated!.timer, acting.delegated!.made) === "live") || writesStand(this.#s, acting.delegated!.timer, acting.delegated!.made).length > 0), used: () => (usedWell(this.#s, acting.delegated!.timer, "lapse"), usedWell(this.#s, acting.delegated!.timer, "scope")) } } : {}), ...this.#answering(run, acting, carried !== undefined), ...(carried || after ? {} : (pinsAt(this.#s, key, `run:${run.id}`), {})), ...(acting.delegated ? {} : { unsteered: unsteeredFor(acting, resolveBasis(this.#s, key), carried || after ? undefined : this.#b.requests.basis(run.id), named) }), pin: (repo: string, id: number) => pinBasis(this.#s, resolveBasis(this.#s, key), repo, id), ...writesContext(acting), ...(carried || after ? {} : { proposeScope: (repo: string) => (acting.delegated && !grantedFor(acting, repo) ? OUT_OF_SCOPE : undefined), propose: async (item: Parameters<typeof proposeItem>[0]) => {
               if (!acting.delegated) return proposeItem(item, key);
               // (A reminder's: on the item it was granted, as it was granted, by its number: a name that has come to mean
               // another repository proposes nothing there, and the item is paused and its setter asked, as for a read.)
