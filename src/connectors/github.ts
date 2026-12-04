@@ -12,6 +12,8 @@
 import { githubFetch } from "./github-call";
 import { MENTION, prose } from "./markdown";
 import type { Env } from "../env";
+import { ciSignal, ciPull, CI_EVENTS, CI_PR_ACTIONS } from "./github-ci-events";
+import { ciRollout } from "./github-ci-config";
 import { type InboundEvent, NOT_FOR_THE_AGENT, type Principal, type Scope, type Target, scopeName } from "../events";
 import { registry } from "../registry";
 import { githubTokenFor } from "./github-app";
@@ -469,6 +471,20 @@ export async function handleGithubWebhook(request: Request, env: Env): Promise<R
   if (update) await registry(env).takeUpdate(tenant, update, update);
   const gone = materialGoneOf(type, payload);
   if (gone) await registry(env).watchMaterialGone(tenant, gone.repo_id, gone.ref);
+
+  if (typeof repoName === "string" && ciRollout(env, tenant, repoName, payload.repository.id)) {
+    const scope = scopeName({tenant,kind:"repo",id:repoName.toLowerCase()});
+    const brain = env.BRAIN.getByName(scope);
+    if (CI_EVENTS.has(type)) {
+      const signal = ciSignal(type,payload);
+      if (!signal) return json({ignored:"not a supported CI revision"},202);
+      return json({...(await brain.ciEvent(signal)),scope,kind:"github.ci_signal"},202);
+    }
+    if (type === "pull_request" && CI_PR_ACTIONS.has(payload.action)) {
+      const pull = ciPull(payload.pull_request,payload.repository.id);
+      await brain.ciPullChanged(payload.repository.id,payload.pull_request?.number,pull?.head ?? null,payload.action === "ready_for_review");
+    }
+  }
 
   const normalized = normalize(type, payload, env.GITHUB_BOT_HANDLE || DEFAULT_HANDLE);
   if (!normalized) return json({ ignored: `nothing to do for ${type}.${payload.action ?? ""}` }, 202);

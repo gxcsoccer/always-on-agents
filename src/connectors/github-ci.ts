@@ -28,7 +28,7 @@ function unavailableDetails(answer: Awaited<ReturnType<Get>>) {
 
 // Treat the check author's link as data. Only numeric IDs from a GitHub Actions link for this
 // exact repository can be used to construct API requests with the reader's credential.
-function actionsIds(details: unknown, repo: string) {
+export function actionsIds(details: unknown, repo: string) {
   if (typeof details !== "string") return;
   const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/([1-9]\d*)(?:\/attempts\/([1-9]\d*))?(?:\/job\/([1-9]\d*))?\/?(?:[?#].*)?$/i.exec(details);
   if (!match || match[1].toLowerCase() !== repo.toLowerCase()) return;
