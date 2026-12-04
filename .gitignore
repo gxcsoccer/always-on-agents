@@ -9,3 +9,5 @@ node_modules
 .deploy.*
 .secrets.json
 .DS_Store
+
+/apps/console/dist/
