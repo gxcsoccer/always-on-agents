@@ -6,7 +6,11 @@ import {
   PUBLIC,
   TENANT,
   authorised,
+  consent,
+  linkOn,
+  loginOf,
   rest,
+  registry,
   rowsOf,
   setupGithubWorld,
   someone,
@@ -348,6 +352,9 @@ describe("a signed commit from delegated sandbox work", () => {
   useGithubInstallation("73");
   it.each([
     "confirm",
+    "first grant",
+    "task ended during auth",
+    "link removed during auth",
     "moved head",
     "other branch",
     "restricted source",
@@ -357,7 +364,20 @@ describe("a signed commit from delegated sandbox work", () => {
   ])("binds the approved route and work branch: %s", async (mode) => {
     const person = someone();
     world.repos.get(PUBLIC)!.members.push(person.account);
-    const alone = await authorised(person);
+    const firstGrant = [
+      "first grant",
+      "task ended during auth",
+      "link removed during auth",
+    ].includes(mode);
+    const room = "oc_signed_" + person.openId;
+    if (firstGrant)
+      await registry().linkChatRepo(TENANT, room, PUBLIC, {
+        repo_id: world.repos.get(PUBLIC)!.id,
+        app_id: APP.app_id,
+        tenant_key: ORG,
+        installation: "73",
+      });
+    const alone = firstGrant ? person.at(room) : await authorised(person);
     model.replies(
       [
         call("hand_over", {
@@ -426,6 +446,15 @@ describe("a signed commit from delegated sandbox work", () => {
     if (handoff.author)
       expected.message.body +=
         "\n\nCo-authored-by: " + handoff.author.name + " <" + handoff.author.email + ">";
+    if (firstGrant)
+      expected.message.body +=
+        "\n\nCo-authored-by: " +
+        loginOf(person.account) +
+        " <" +
+        person.account +
+        "+" +
+        loginOf(person.account) +
+        "@users.noreply.github.com>";
     const installationTokens = new Map<string, any>(),
       comments: any[] = [];
     let writer = true;
@@ -535,6 +564,35 @@ describe("a signed commit from delegated sandbox work", () => {
     expect(prepare).toMatchObject({ repoBrain: TENANT + ":repo:" + PUBLIC });
     const rb = (env as any).BRAIN.getByName(prepare.repoBrain);
     await rest(alone.stub);
+    if (firstGrant) {
+      expect(
+        await rowsOf(rb, "SELECT id FROM github_operations WHERE id=?", prepare.id),
+      ).toHaveLength(0);
+      expect(g.s.writes).toBe(0);
+      const url = linkOn(person.onlyIn(room).at(-1));
+      if (mode === "link removed during auth")
+        await registry().unlinkChatRepo(TENANT, room, PUBLIC);
+      if (mode === "task ended during auth") {
+        model.replies([say("")]);
+        await alone.stub.taskEvent(id, 99, "failed", { error: "ended while waiting" });
+        await rest(alone.stub);
+      }
+      expect((await consent(url, person.account)).status).toBe(200);
+      await alone.settle();
+      if (mode === "task ended during auth" || mode === "link removed during auth") {
+        expect(
+          await rowsOf(rb, "SELECT id FROM github_operations WHERE id=?", prepare.id),
+        ).toHaveLength(0);
+        expect(
+          await rowsOf(
+            alone.stub,
+            "SELECT id FROM outbox WHERE idem LIKE 'settled:%' AND status='sent'",
+          ),
+        ).toHaveLength(1);
+        expect(g.s.writes).toBe(0);
+        return;
+      }
+    }
     const row = (
       await rowsOf(alone.stub, "SELECT receipt FROM outbox WHERE idem=?", prepare.id)
     )[0];
@@ -552,9 +610,17 @@ describe("a signed commit from delegated sandbox work", () => {
       event: {
         operator: { tenant_key: ORG, open_id: person.openId },
         action: {
-          value: { aoa: "github_operation", decision: "approve", q: prepare.id, to: "user" },
+          value: {
+            aoa: "github_operation",
+            decision: "approve",
+            q: prepare.id,
+            to: firstGrant ? "chat" : "user",
+          },
         },
-        context: { open_chat_id: "oc_" + person.openId, open_message_id: message },
+        context: {
+          open_chat_id: firstGrant ? room : "oc_" + person.openId,
+          open_message_id: message,
+        },
       },
     };
     if (viaGitHub) {
@@ -617,7 +683,7 @@ describe("a signed commit from delegated sandbox work", () => {
         body: JSON.stringify(envelope),
       }),
     );
-    const done = mode === "confirm" || mode === "GitHub writer";
+    const done = mode === "first grant" || mode === "confirm" || mode === "GitHub writer";
     expect(reply.status).toBe(done ? 200 : 403);
     expect(g.s.writes).toBe(done ? 1 : 0);
     if (done) {

@@ -1,5 +1,5 @@
 import { approvedRoute, type RequestedWrite } from "./github-approved-write";
-import { proposeOperation } from "./github-propose-operation";
+import { proposeOperation, resumeOperation } from "./github-propose-operation";
 /**
  * Reading a repository's issues, pull requests and files for whoever asks (RFC #170).
  *
@@ -790,6 +790,11 @@ export const githubApi: ConnectorTool = {
     body: { type: ["string", "null"] },
   },
   async run(context, args) {
+    if (context.resuming?.githubOperation) {
+      const result = await resumeOperation(context, context.resuming.githubOperation);
+      context.outcome?.(result.settled.say ? "error" : "waiting: operation approval");
+      return result;
+    }
     const method = String(args.method ?? "GET").toUpperCase();
     if (method === "GET") {
       const result = (await read(context, { repo: args.repo, what: "api", path: args.path })) as Record<string | symbol, unknown>;
@@ -816,7 +821,7 @@ export const githubApi: ConnectorTool = {
     }
     if (routed.kind === "high") {
       const result=await proposeOperation(context,routed.repo,routed.number,routed.asked);
-      context.outcome?.("error" in result ? "error" : "waiting: operation approval");
+      context.outcome?.("error" in result ? "error" : isWaitingFor(result) ? "waiting: authorisation" : "waiting: operation approval");
       return result;
     }
     const result = await writeThrough(routed.kind, context, routed.args);

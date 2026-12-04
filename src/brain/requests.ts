@@ -349,7 +349,7 @@ export class Requests implements Wakes {
           acting.person,
           id,
           run.session_id,
-          JSON.stringify({ ...acting.events, ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
+          JSON.stringify({ ...acting.events, ...(waiting.githubOperation ? { githubOperation: waiting.githubOperation } : {}), ...(here && directly ? { directly } : {}), ...(here ? { here: JSON.stringify(here) } : {}), on: waiting.on }),
           acting.connector,
           tool,
           // What to call again, as the tool itself put it: never what the model wrote.
@@ -728,6 +728,11 @@ export class Requests implements Wakes {
     const id = String((JSON.parse(event.data ?? "{}") as { request?: string }).request ?? "");
     const before = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ?", id)[0];
     if (!before || before.status !== "waiting") return drop();
+    const operation = before.tool === "github_api" && !!JSON.parse(before.events).githubOperation;
+    if (operation && before.until <= Date.now()) {
+      this.endRequest(id, "expired", "the operation authorisation wait expired");
+      return drop();
+    }
     let answer: Holds;
     try {
       answer = await holds(this.#b.env, before.connector, this.#s.scope(), before.condition, before.generation);
@@ -755,11 +760,16 @@ export class Requests implements Wakes {
       const promised = () => this.promised(id);
       const say = (which: NoticeKey) => void this.#b.enqueueMessage(`over:${id}`, now.session_id, null, this.#b.notice(which, now.session_id), undefined, undefined, { target: now.target });
       const tell = (which: "underWayOver" | "underWayGone" | "underWayRefused") => void (promised() && say(which));
+      if (operation && now.until <= Date.now()) {
+        this.endRequest(id, "expired", "the operation authorisation wait expired");
+        return drop();
+      }
       if (answer.state === "gone") {
         this.endRequest(id, "void", "what it waited for was taken away");
         tell(answer.refused ? "underWayRefused" : "underWayGone");
+        if (operation && !answer.refused && !promised()) say("operationAuthChanged");
         // The way in they were shown did not work: said once for that way in, however many requests waited on it.
-        if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice("notAuthorised", now.session_id), undefined, undefined, { target: now.target });
+        if (answer.refused && now.interaction && !promised()) this.#b.enqueueMessage(`refused:${now.interaction}`, now.session_id, null, this.#b.notice(operation && answer.anotherAccount ? "operationWrongAccount" : "notAuthorised", now.session_id), undefined, undefined, { target: now.target });
         return drop();
       }
       // (Taken up on the tool's look only while it is still in time as it is taken up: the look may have taken a while.)

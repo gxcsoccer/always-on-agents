@@ -47,6 +47,8 @@ const NOTICES = {
   which: { en: "More than one of your requests could be meant. Which one?", zh: "你指的可能不止一件事，是哪一件？" },
   unchecked: { en: "I did not send what I had written for you: I could not confirm that the authorisation for what I had read still stands. Please ask again.", zh: "我写好的内容没有发给你：我没能确认读取所依据的授权是否仍然有效。请再问一次。" },
   invite: { en: "I need you to authorise this before I can go on.", zh: "需要你先授权，我才能继续。" },
+  operationWrongAccount: { en: "That GitHub account could not be bound to the original requester. The operation was stopped before approval.", zh: "这个 GitHub 账号无法绑定给原提问人。这次操作已停止，未进入审批。" },
+  operationAuthChanged: { en: "The original request, its target or the access it needed could no longer be verified. I stopped before asking for approval. No GitHub change was made.", zh: "原请求、目标或所需权限已经无法核实。我已停止，未提交 GitHub 操作。" },
   notAuthorised: { en: "The authorisation did not go through, so what you asked for has not been done. If you still want it, ask me again.", zh: "授权没有完成，你要我做的事还没有做。还需要的话，请再跟我说一遍。" },
   underWayRefused: { en: "The new authorisation did not go through, so I have stopped waiting for what I handed over earlier. It may still be going on over there; you can look at it there.", zh: "重新授权没有完成，我不再等之前交出去处理的那件事了。它可能还在那边继续，你可以直接去那边看。" },
   underWayOver: { en: "What I handed over earlier was not finished in time, so I have stopped waiting for it. It may still be going on over there; you can look at it there, or ask me again.", zh: "之前交出去处理的那件事没有在时限内完成，我不再等了。那边可能还在继续，你可以直接去那边看结果，或者再让我做一次。" },

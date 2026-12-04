@@ -1,9 +1,9 @@
 import { parseScope, scopeName } from "../events";
 import { structured } from "../model/openai";
 import { registry } from "../registry";
-import type { ToolContext } from "./types";
-import { type OperationRequest, type PersonalRoute } from "./github-operation";
-import { grantName, hex } from "./github-grant";
+import type { ToolContext, Waiting, Settled } from "./types";
+import { type OperationAuth, type OperationRequest, type PersonalRoute } from "./github-operation";
+import { grantName, hex, redirectUri, setUp } from "./github-grant";
 import { readingIdentity } from "./github-read";
 import { getWith } from "./github-reviewers";
 import { githubTokenFor } from "./github-app";
@@ -127,14 +127,22 @@ export async function operationRoutes(
   const personal = typeof access === "object" && access.push ? reader : undefined;
   const privateRepo = typeof repository === "object" && repository.private;
   const link = identity.kind === "chat-bound" ? identity.link.under : undefined;
-  if (privateRepo && !link && !reader)
-    return { error: "this requester cannot read the original private repository here" };
-  if (personalOnly && !personal)
-    return { error: "a formal review requires the requester's own current GitHub write grant" };
   const installation =
     allowInstallation && !personalOnly && typeof repository === "object"
       ? repository.installation
       : undefined;
+  if (access === "unauthorised" && (personalOnly || !installation || (privateRepo && !link))) {
+    return {
+      needsGrant: true as const,
+      repoId,
+      identity,
+      place: { private: privateRepo, ...(link ? { link } : {}) },
+    };
+  }
+  if (privateRepo && !link && !reader)
+    return { error: "this requester cannot read the original private repository here" };
+  if (personalOnly && !personal)
+    return { error: "a formal review requires the requester's own current GitHub write grant" };
   if (!personal && !installation) return { error: "no eligible approval route for this operation" };
   const place = { private: privateRepo, ...(link ? { link } : {}), ...(reader ? { reader } : {}) };
   return {
@@ -199,7 +207,7 @@ export async function proposeOperation(
     true,
   );
   if ("error" in routes) return { error: routes.error };
-  const { identity, repoId, broker, reader, personal, installation, place } = routes;
+
   const brain = scopeName(scope),
     owner = env.BRAIN.getByName(brain);
   const originProof = await owner.githubRequestOrigin(
@@ -212,6 +220,72 @@ export async function proposeOperation(
   );
   if (!originProof) return { error: "the original Feishu request is no longer current" };
 
+  const originRecord = {
+    ...originProof,
+    brain,
+    run: context.run,
+    session: context.sessionKey,
+    person,
+    app: origin.app_id,
+    org: origin.tenant_key,
+    call: context.callId,
+  };
+  if (routes.needsGrant) {
+    const { identity, repoId, place } = routes;
+    // Before OAuth, read only what this conversation can already read. For an unlinked
+    // private repo the repository number, item number and any caller-supplied SHA are the anchor.
+    let target: OperationAuth["target"];
+    if (identity.kind === "public" || identity.kind === "chat-bound") {
+      const token =
+        identity.kind === "chat-bound"
+          ? await githubTokenFor(
+              env,
+              scope.tenant,
+              repo,
+              "read",
+              identity.repository.installation,
+              repoId,
+            )
+          : undefined;
+      if (
+        identity.kind === "chat-bound" &&
+        (!token || token.installation !== identity.repository.installation)
+      )
+        return { error: "the original chat link is unavailable" };
+      const first = await freezeWrite(
+        getWith(token?.token),
+        repo,
+        repoId,
+        number,
+        asked,
+        undefined,
+        "before_authorisation",
+      );
+      if ("not" in first) return { error: first.not };
+      target = first.ok;
+    }
+    if ((await context.unsteered(true)) !== true) return { error: "the original request changed" };
+    const id =
+      "gh-op:" +
+      (await hex(
+        JSON.stringify([
+          brain,
+          originRecord.session,
+          person,
+          originProof.basis,
+          repoId,
+          number,
+          asked,
+        ]),
+      ));
+    return operationInvitation(
+      env,
+      scope,
+      { id, origin: { ...originRecord, call: id }, repo, repoId, number, asked, target, place },
+      context.said.map((s) => s.text).join(" "),
+    );
+  }
+  const { identity, repoId, broker, reader, personal, installation, place } = routes;
   // Read with the identity chosen for this place. A failed personal read is never repeated as the App.
   const frozen =
     asked.kind === "review" && personal
@@ -237,16 +311,7 @@ export async function proposeOperation(
     number,
     op: frozen.ok,
     place,
-    origin: {
-      ...originProof,
-      brain,
-      run: context.run,
-      session: context.sessionKey,
-      person,
-      app: origin.app_id,
-      org: origin.tenant_key,
-      call: context.callId,
-    },
+    origin: originRecord,
     ...(personal ? { personal } : {}),
     ...(installation ? { installation } : {}),
   };
@@ -258,4 +323,136 @@ export async function proposeOperation(
   )
     return { error: "the frozen operation or its request changed" };
   return { state: "pending_approval", request: id, operation: r.op.kind, expires_in_hours: 24 };
+}
+
+/** Uses the same recipient-scoped invitation and continuation as all personal GitHub tools. */
+export async function operationInvitation(
+  env: Env,
+  scope: ToolContext["scope"],
+  draft: OperationAuth,
+  text: string,
+): Promise<Waiting | { error: string }> {
+  const redirect = redirectUri(env);
+  if (!redirect || !setUp(env)) return { error: "personal GitHub authorisation is unavailable" };
+  const { person, app, org, brain } = draft.origin;
+  const who = { tenant: scope.tenant, open_id: person, chat_app_id: app, tenant_key: org };
+  const name = await grantName(who),
+    broker = env.GITHUB_GRANTS.getByName(name);
+  const standing = await broker.standing();
+  if (standing.authorised !== false)
+    return { error: "the requester's authorisation changed while preparing this request" };
+  const action = {
+    review: "提交正式评审",
+    close: "关闭事项",
+    merge: "合并拉取请求",
+    signed: "提交签名变更",
+  }[draft.asked.kind];
+  const invite = await broker.invite(who, redirect, standing.generation, {
+    brain,
+    call: draft.id,
+    text,
+    where: scope.kind === "chat" ? "chat" : "private",
+    action,
+  });
+  if (typeof invite === "string")
+    return { error: "the authorisation invitation is no longer available" };
+  return {
+    waiting: {
+      on: "authorisation",
+      subject: name,
+      condition: `github|auth|${name}|${invite.nonce}`,
+      generation: invite.generation,
+      interaction: `github.${name}.${invite.nonce}`,
+      until: invite.expires_at,
+      privately: true,
+      request: { repo: draft.repo, operation: draft.id },
+      githubOperation: draft,
+    },
+  };
+}
+
+/** Only run from a continuation with connector-owned evidence. OAuth is never a §27 decision. */
+export async function resumeOperation(
+  context: ToolContext,
+  draft: OperationAuth,
+): Promise<Settled> {
+  const { env, scope, resuming } = context;
+  const { repo, repoId, number, origin, asked } = draft;
+  const stopped = { settled: { say: "operationAuthChanged" } };
+  if (!resuming || Date.now() >= resuming.notAfter) return { settled: {} };
+  if (
+    scopeName(scope) !== origin.brain ||
+    context.person !== origin.person ||
+    context.sessionKey !== origin.session ||
+    context.origin.app_id !== origin.app ||
+    context.origin.tenant_key !== origin.org
+  )
+    return stopped;
+  // A request that needed this person's grant cannot switch to the installation while it waits.
+  const routes = await operationRoutes(
+    env,
+    scope,
+    origin.app,
+    origin.org,
+    origin.person,
+    repo,
+    true,
+    false,
+    asked.kind === "signed",
+  );
+  if (
+    !routes.personal ||
+    routes.repoId !== repoId ||
+    routes.personal.generation !== resuming.generation ||
+    routes.place.private !== draft.place.private ||
+    routes.place.link !== draft.place.link
+  )
+    return stopped;
+  const personal = routes.personal;
+  let op;
+  if (asked.kind === "signed") {
+    if (!origin.task) return stopped;
+    const active = await env.BRAIN.getByName(origin.brain).githubSignedOrigin(origin.task);
+    if (
+      !active ||
+      active.run !== origin.run ||
+      active.person !== origin.person ||
+      active.session !== origin.session
+    )
+      return stopped;
+    op = await env.TASKS.getByName(origin.task).resumeSignedOperation(
+      draft,
+      personal,
+      routes.login,
+    );
+  } else {
+    const latest = await routes.broker.freezeOperation(personal, repo, repoId, number, asked);
+    if (
+      "not" in latest ||
+      (draft.target && JSON.stringify(draft.target) !== JSON.stringify(latest.ok))
+    )
+      return stopped;
+    op = latest.ok;
+  }
+  if (!op) return stopped;
+  const request: OperationRequest = {
+    id: draft.id,
+    repo,
+    repoId,
+    number,
+    origin,
+    place: routes.place,
+    personal,
+    op,
+  };
+  const owner = env.BRAIN.getByName(origin.brain);
+  if (!(await owner.githubBasisStands(request)) || !(await operationPlaceStands(env, request)))
+    return stopped;
+  if (Date.now() >= resuming.notAfter) return { settled: {} };
+  const repoBrain = scopeName({ tenant: scope.tenant, kind: "repo", id: repo });
+  const shown = await env.BRAIN.getByName(repoBrain).githubPrepareOperation(
+    request,
+    resuming.notAfter,
+  );
+  return shown || Date.now() >= resuming.notAfter ? { settled: {} } : stopped;
 }

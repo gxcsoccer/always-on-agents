@@ -67,6 +67,17 @@ export interface OperationRequest {
   personal?: PersonalRoute;
   installation?: string;
 }
+/** A first-authorisation wait holds only the original proposal. It confers no right to execute it. */
+export interface OperationAuth {
+  id: string;
+  repo: string;
+  repoId: number;
+  number: number;
+  origin: OperationRequest["origin"];
+  place: { private: boolean; link?: string };
+  target?: GitHubOperation;
+  asked: import("./github-approved-write").RequestedWrite | { kind: "signed" };
+}
 export type OperationDecision =
   | { via: "feishu"; account: number; event: string }
   | { via: "github"; account: number; reply: CiComment };

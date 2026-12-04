@@ -1,3 +1,4 @@
+import { registry } from "../registry";
 import type { Env } from "../env";
 import { parseScope, scopeName, type Target, type InboundEvent } from "../events";
 import type { ApprovalQuestion, Receipt } from "../connectors/types";
@@ -92,6 +93,9 @@ export class OperationChat {
   async stands(r: OperationRequest, winner?: OperationDecision) {
     const o = r.origin;
     if (o.brain !== this.store.scopeName() || !o.basis.length) return false;
+    // A recall can already be registered while its notification to this conversation is still in flight.
+    const recalled = await registry(this.env).recalledOf(o.basis).catch(() => undefined);
+    if (!recalled || recalled.length) return false;
     if(o.run && this.store.rows("SELECT 1 FROM inbox WHERE run_id=? AND kind='message' AND (source!='feishu' OR json_extract(principal,'$.id')!=?) LIMIT 1",o.run,o.person).length)return false;
     let sameDestination = false;
     const marks: { subject: string; revision: number; holder: string }[] = [];
