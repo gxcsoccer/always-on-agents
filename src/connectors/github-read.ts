@@ -9,6 +9,7 @@ import { proposeOperation } from "./github-propose-operation";
  * for a repository they named themselves. What is read is said where it was asked, and only while
  * what it was read under stands (see `identified`, and readHolds in github-grant.ts).
  */
+import { bindingVerdict, membershipVerdict, personalVerdict, repositoryVerdict, type AuthoritySource } from "./github-scheduled-authority";
 import { type CallMeta, githubFetch } from "./github-call";
 import { type Scope, scopeName } from "../events";
 import type { Env } from "../env";
@@ -635,7 +636,7 @@ export const NOT_GRANTED = "This reminder reads only the repositories confirmed 
  */
 async function readForReminder(context: ToolContext, repo: string, asked: ReadAsked, paths: string[], reminderOver: () => boolean): Promise<unknown> {
   const { env, scope, origin } = context;
-  const paused = (why: string, item?: ReminderGrant) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why }, [ENDED]: `unreadable: paused` });
+  const paused = (why: string, item?: ReminderGrant, source?: AuthoritySource) => ({ error: PAUSED, paused: { repo, ...(item ? { repo_id: item.repo_id, basis: item.basis.kind } : {}), why, ...(source ? { source } : {}) }, [ENDED]: `unreadable: paused` });
   const grants = context.delegated!.grants;
   // (Set before items were kept: only a repository named on its own list then may be asked to be confirmed; any other is not its.)
   if (grants === undefined) return context.delegated!.names.includes(repo) ? paused("set before its items were kept") : { error: NOT_GRANTED, [ENDED]: "unreadable: not granted", scope: "outside" };
@@ -658,9 +659,10 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
     if (probe === "unreachable") return later("public probe");
     const [seen] = probe;
     const body = seen.status === 200 ? (seen.body as { id?: unknown; private?: unknown } | null) : null;
-    if (seen.status === 404 || seen.status === 401 || body?.private === true) return paused("no longer public", item);
+    if (seen.status === 404 || seen.status === 401 || body?.private === true) return paused("no longer public", item, "repository");
     if (seen.status !== 200 || typeof body?.id !== "number") return later("public probe");
-    if (body.id !== item.repo_id) return paused("name moved", item);
+    const identity = repositoryVerdict(item.repo_id, body.id);
+    if (identity.state === "no") return paused(identity.why, item, identity.source);
     if (asked.what === "reviewers" || asked.what === "ci") {
       const facts = await pullFacts(getWith(undefined), repo, asked.number);
       return facts === "unreachable" ? later("public read") : bounded(facts);
@@ -671,9 +673,9 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   if (basis.kind === "chat-bound") {
     // Under the chat's link: that very link (its version), of that installation, for that number, by the link's own record.
     const link = await linkedNow(env, scopeName(scope), repo).catch(() => "unknown" as const);
-    if (link === "unknown") return later("chat link");
-    if (link === "none" || link === "no") return paused("chat link gone", item);
-    if (link.under !== basis.under || link.installation !== basis.installation || link.repo_id !== item.repo_id) return paused("chat link changed", item);
+    const verdict = bindingVerdict(item.repo_id, basis, link);
+    if (verdict.state === "later") return later(verdict.source);
+    if (verdict.state === "no") return paused(verdict.why, item, verdict.source);
     // (A token of that installation alone, never of another found by the name.)
     const token = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", basis.installation).catch(() => "unreachable" as const);
     if (token === "unreachable") return later("installation token");
@@ -701,12 +703,13 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   // (The number by what the organisation's installation says of the name now: another number, and it is another repository.)
   const repository = await repositoryOf(env, scope.tenant, repo, "read").catch(() => "unknown" as const);
   if (repository === "unknown") return later("repository");
-  if (repository === "not_connected") return paused("not the organisation's", item);
-  if (repository.id !== item.repo_id) return paused("name moved", item);
+  if (repository === "not_connected") return paused("not the organisation's", item, "installation");
+  const identity = repositoryVerdict(item.repo_id, repository.id);
+  if (identity.state === "no") return paused(identity.why, item, identity.source);
   if (scope.kind === "chat") {
-    const now = await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key);
-    if (now === "unknown") return later("chat");
-    if (now !== "yes") return refuse("place");
+    const membership = membershipVerdict(await standsInChat(env, app.app_id, scope.id, context.person, origin.tenant_key));
+    if (membership.state === "later") return later(membership.source);
+    if (membership.state === "no") return refuse("place");
   }
   const grant = env.GITHUB_GRANTS.getByName(await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person }));
   const standing = await grant.standing().catch(() => undefined);
@@ -715,9 +718,11 @@ async function readForReminder(context: ToolContext, repo: string, asked: ReadAs
   if (standing.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
   const done = (await (asked.what === "reviewers" || asked.what === "ci" ? grant.readPullFacts(repo, item.repo_id, asked, { account: basis.account }) : grant.read(repo, item.repo_id, asked, { account: basis.account })).catch(() => "unreachable" as const)) as Awaited<ReturnType<GithubGrant["read" | "readPullFacts"]>>;
   if (done === "later" || done === "unreachable") return later(`grant ${done}`);
-  if (done === "other_account") return paused("another account", item);
+
   if (done === "unauthorised" && (await grant.standing().catch(() => undefined))?.authorised === false) return { error: "the GitHub authorisation of whoever set this reminder has lapsed; nothing was read", lapsed: "authorisation" };
-  if (done === "no_access" || done === "unauthorised") return paused(done === "no_access" ? "cannot read it now" : "authorisation refused", item);
+  const verdict = personalVerdict({ account: basis.account }, done);
+  if (verdict.state === "no") return paused(verdict.why, item, verdict.source);
+  if (typeof done !== "object") return later("authorisation");
   context.delegated?.used?.();
   const name = await grantName({ tenant: scope.tenant, chat_app_id: app.app_id, tenant_key: origin.tenant_key, open_id: context.person });
   context.identified?.({ repo, ...asked }, `github:${item.repo_id}`, { condition: readCondition(name, repo, item.repo_id, done.account, done.mark), generation: done.generation });

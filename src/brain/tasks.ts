@@ -17,6 +17,7 @@ import { guidanceEnabled } from "../connectors/github-capabilities";
 import { freezeReview, reviewInput, ReviewRefusal, type ReviewBinding, type ReviewInput } from "../connectors/github-review-access";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf, firingItemOf } from "./basis";
+import type { ItemChange } from "../connectors/github-scheduled-authority";
 import type { ReminderGrant } from "../connectors/types";
 import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
@@ -106,7 +107,8 @@ export interface TasksHost {
   workers(): Worker[];
   /** The worker the tool from before there were several was for, if the deployment says which and still offers it. */
   firstWorker(): Worker | undefined;
-  /** That the authorisation of whoever set a timer that has ended lapsed, as work it handed over found: said once where it was set (see sayLapsed). */
+  pauseItem(run: Pick<RunRow, "id" | "session_id">, timer: string, change: ItemChange): Promise<string>;
+  /** A lapsed setter grant is announced once where the timer was set. */
   lapsed(sessionKey: string, timer: string): void;
   /** That work a timer handed over before what it reads was kept item by item no longer stands: said once where it was set (in fixed words: set it again). */
   unbound(sessionKey: string, timer: string): void;
@@ -414,6 +416,26 @@ export class Tasks implements Wakes {
     if (record && typeof record.repo === "string" && typeof record.repo_id === "number") found.push([record.repo, record.repo_id]);
     for (const each of record?.others ?? []) if (typeof each.repo === "string" && typeof each.repo_id === "number") found.push([each.repo, each.repo_id]);
     return found.every(([repo, id]) => pinBasis(this.#s, callId, repo, id) === "ok");
+  }
+
+  // A worker can discover a change after preparation. A later confirmation or replacement
+  // of this item must not be undone by a response to its old start.
+  async #pauseChangedItem(taskId: string, change: ItemChange): Promise<string | undefined> {
+    const basisId = this.#s.meta(`task_basis:${taskId}`);
+    if (!basisId) return;
+    const plan = firingBasisOf(this.#s, basisId);
+    const frozen = plan?.items.find((each) => each.repo === change.repo && !each.disclosure);
+    if (!plan || !frozen || delegationStands(this.#s, plan.timer, plan.made) !== "live") return;
+    const grant = delegationOf(this.#s, plan.timer)?.grants?.find((each) => each.repo === change.repo);
+    if (!grant) return;
+    const current = firingItemOf(grant);
+    if (current.repo_id !== frozen.repo_id || current.kind !== frozen.kind || current.under !== frozen.under || current.account !== frozen.account) return;
+    const confirmation = current.confirmed_by;
+    if (confirmation?.subject !== frozen.confirmed_by?.subject || confirmation?.revision !== frozen.confirmed_by?.revision || confirmation?.holder !== frozen.confirmed_by?.holder) return;
+    const run = this.#s.rows<Pick<RunRow, "id" | "session_id">>(
+      "SELECT t.run_id AS id, s.id AS session_id FROM task_run t JOIN tasks w ON w.id = t.task_id JOIN sessions s ON s.session_key = w.session_key WHERE t.task_id = ?", taskId
+    )[0];
+    if (run) return this.#b.pauseItem(run, plan.timer, change);
   }
 
   #lendOf(taskId: string): { ci?: CiTask; review?: ReviewInput; lend?: unknown; delegation?: { names: string[]; live: boolean; items?: { repo: string; repo_id: number; kind: "anonymous" | "chat-bound" | "personal"; under?: string }[] } } {
@@ -1015,7 +1037,9 @@ export class Tasks implements Wakes {
     }
     if (started?.state === "refused") {
       this.#set(task.id, "failed", { result: JSON.stringify({ error: started.error }) });
+      const paused = started.itemChange && await this.#pauseChangedItem(task.id, started.itemChange);
       await this.#b.registry().releaseTaskSlot(task.id);
+      if (paused && started.itemChange) throw new ItemPaused(started.error, started.itemChange, paused);
       throw new Error(`the worker did not start: ${this.#whyNot(task.id, started.error)}`);
     }
     // Answered, or heard from in the meantime: it began.
@@ -1331,9 +1355,10 @@ export class Tasks implements Wakes {
         continue;
       }
       if (answer?.state === "refused") {
+        const feedback = answer.itemChange && await this.#pauseChangedItem(row.task_id, answer.itemChange);
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false, `the worker did not start: ${answer.error}`);
+        await this.#ended(task, "failed", feedback ?? `the worker did not start: ${this.#whyNot(String(task.id), answer.error)}`, false, `the worker did not start: ${answer.error}`);
         await giveBack(row.task_id);
       } else if (answer || heard()) {
         this.#s.sql.exec("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'dispatching'", Date.now(), row.task_id);
@@ -2399,7 +2424,7 @@ export class NotKnownYet extends Error {}
 
 /** Work a reminder hands over refused because one of its items does not hold as it was granted: paused, as a read pauses it. */
 export class ItemPaused extends Error {
-  constructor(message: string, readonly paused: { repo: string; why: string }) {
+  constructor(message: string, readonly paused: { repo: string; why: string; source?: string }, readonly feedback?: string) {
     super(message);
   }
 }

@@ -86,8 +86,8 @@ const PAUSE = "reminder_pause:";
 const pauseKey = (timer: string, repo: string) => `${PAUSE}${timer}:${repo}`;
 
 /** Keeps an item paused (see the table above). */
-export function pause(store: BrainStore, timer: string, repo: string, why: string): void {
-  store.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", pauseKey(timer, repo), JSON.stringify({ why, at: Date.now() }));
+export function pause(store: BrainStore, timer: string, repo: string, why: string, source?: string): void {
+  store.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", pauseKey(timer, repo), JSON.stringify({ why, source, at: Date.now() }));
 }
 
 /** How an item stands, by the one table. */

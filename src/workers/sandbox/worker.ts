@@ -1,6 +1,7 @@
 /** The sandbox as a worker: a coding agent in a container of its own, one for each piece of work. */
 import { githubReviewOptions } from "../../connectors/github-review-targets";
 import { repositoryNamed, standsUnder } from "../../connectors/github-app";
+import { repositoryVerdict, type ItemChange } from "../../connectors/github-scheduled-authority";
 import { registry } from "../../registry";
 import { publicNumber, strangerCannotRead, chatLendCondition, chatLendHolds, handedOf, lendForStart, lendHolds, lendUse, lentCondition, lentRepos, readChatLend, readLend } from "../../connectors/github-lend";
 import { handedOver, merge, narrow, planFor, readPlan, unpublished } from "./plan";
@@ -95,12 +96,12 @@ export const sandboxWorker: Worker = {
     const person = readLend(work.lend);
     // Said not to have started only where it truly was not: a start already taken (by an earlier call of this very start,
     // or one on its way meanwhile) answers with what it was; one that never was has its id closed first (see claimed).
-    const notStarted = async (error: string): Promise<Started> => {
+    const notStarted = async (error: string, itemChange?: ItemChange): Promise<Started> => {
       if ((await child.claimed()) === "there") {
         const now = await child.status();
         if ("phase" in now) return told(now as { phase: string; error?: string });
       }
-      return { state: "refused", error };
+      return { state: "refused", error, ...(itemChange ? { itemChange } : {}) };
     };
     // What it is on (the first first) and how each is read (see plan.ts): decided here, once.
     let repos = asked;
@@ -123,14 +124,7 @@ export const sandboxWorker: Worker = {
       const left = await env.TASKS.getByName(work.continue_from).snapshot();
       // Before saying that nothing was started, the new task's id is closed, so that an earlier attempt at this start
       // still on its way cannot begin after this answer; if it has begun meanwhile, that is what happened.
-      const refused = async (error: string): Promise<Started> => {
-        if ((await child.claimed()) === "there") {
-          const now = await child.status();
-          if ("phase" in now) return told(now as { phase: string; error?: string });
-        }
-        return { state: "refused", error };
-      };
-      if (!left) return refused("what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief");
+      if (!left) return notStarted("what that earlier piece of work left is no longer kept (it is kept for a day after it ends): hand this over as something new, and put what it needs to know in the brief");
       // Every repository it was on, then those newly asked for: never fewer.
       const earlier = "lent" in left ? left.repositories : [left.repository, ...(left.others ?? [])].filter((each): each is string => typeof each === "string");
       const union = [...earlier, ...asked.filter((each) => !earlier.some((one) => repositoryNamed(one) === repositoryNamed(each)))];
@@ -159,12 +153,15 @@ export const sandboxWorker: Worker = {
         // and asks again itself before it brings anything in, waiting until it can be found out; see TaskSandbox.)
         const expected = left.under === "unknown" ? "repo" : left.under;
         const now = expected !== undefined && on ? await standsUnder(env, work.brain, on, expected).then((said) => (said === "holds" ? expected : undefined), () => expected) : undefined;
-        if (left.under !== undefined && now === undefined) return refused("what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief");
+        if (left.under !== undefined && now === undefined) {
+          const item = work.delegation?.items?.find((each) => each.repo === on && each.kind === "chat-bound" && each.under === expected);
+          return notStarted("what that earlier piece of work left cannot be gone on from here: it was on a repository, and this conversation is no longer let work on it as it was then (or it cannot be shown that it is). Nothing was started; hand this over as something new, and put what it needs to know in the brief", item ? { state: "no", repo: item.repo, source: "chat link", why: "chat link changed" } : undefined);
+        }
         // What the earlier one left holds messages of the conversation that were attached to it, or to work before it: gone
         // on from only as work the Brain itself says carries them (it then answers for whether they still stand, asked
         // by the new task as those files are about to be brought to it). Where the Brain says nothing of the kind of
         // this work, it cannot be shown that they may still be had, and what was left is not brought anywhere.
-        if (left.material && work.material === undefined) return refused("what that earlier piece of work left holds messages of the conversation that were attached to it, and it cannot be shown here that they still stand: it is not gone on from. Nothing was started; hand this over as something new, and put what it needs to know in the brief");
+        if (left.material && work.material === undefined) return notStarted("what that earlier piece of work left holds messages of the conversation that were attached to it, and it cannot be shown here that they still stand: it is not gone on from. Nothing was started; hand this over as something new, and put what it needs to know in the brief");
         // How each is read: as the earlier work's was, and those newly asked for as anyone would; never less strict.
         added = union.slice(earlier.length);
         repos = union;
@@ -196,7 +193,7 @@ export const sandboxWorker: Worker = {
           // (Carried on from what earlier work left, set up another way: that workspace cannot be gone on from as this
           // reminder reads it. Otherwise: not as it was set to read it.)
           const carried = seed ? [seed.repository ?? "", ...(seed.others ?? [])].map(repositoryNamed).includes(repo) : false;
-          if (!same) return notStarted(carried ? `what that earlier piece of work left was set up to read ${repo} another way than this reminder reads it, so it cannot be gone on from; nothing was started` : `${repo} would be read another way than this reminder was set to read it, so nothing was started`);
+          if (!same) return notStarted(carried ? `what that earlier piece of work left was set up to read ${repo} another way than this reminder reads it, so it cannot be gone on from; nothing was started` : `${repo} would be read another way than this reminder was set to read it, so nothing was started`, item ? { state: "no", repo, source: "sandbox plan", why: "would be read another way" } : undefined);
         }
       }
     }
@@ -211,14 +208,12 @@ export const sandboxWorker: Worker = {
       // (A reminder's item: the repository by the very number it was granted for, as a stranger finds it now, before
       // anything is fetched. Another number: not started; not to be found out just now: not started, to be asked again.)
       const expected = work.delegation?.items?.find((each) => each.repo === repo)?.repo_id;
-      if (expected !== undefined) {
-        const number = await publicNumber(repo);
-        if (number === "unknown") return notStarted("it could not be confirmed just now which repository this is; nothing was started. It can be handed over again in a little while");
-        if (number !== expected) return notStarted(`${repo} now means a different repository than this reminder was set to read; nothing was started`);
+      const identity = expected !== undefined ? repositoryVerdict(expected, await publicNumber(repo)) : undefined;
+      if (identity?.state === "no") return notStarted(`${repo} now means a different repository than this reminder was set to read; nothing was started`, { ...identity, repo });
+      if (await strangerCannotRead(repo) === true) {
+        return notStarted("这次未能读取，工作没有开始。(It could not be read as anyone, and nothing here lends it anyone's authorisation.)", expected !== undefined ? { state: "no", repo, source: "repository", why: "no longer public" } : undefined);
       }
-      // (Only a plain no stops it here: a limit, a move, anything else not known, and it is started as ever.)
-      if ((await strangerCannotRead(repo)) !== true) continue;
-      return notStarted("这次未能读取，工作没有开始。(It could not be read as anyone, and nothing here lends it anyone's authorisation.)");
+      if (identity?.state === "later") return notStarted("it could not be confirmed just now which repository this is; nothing was started. It can be handed over again in a little while");
     }
     if (outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).length > 0) return { state: "refused", error: `publish names only repositories the work is on (${outside(seed ? [seed.repository ?? "", ...(seed.others ?? []), ...added] : repos).join(", ")} is not)` };
     const others = seed ? added : repos.slice(1);

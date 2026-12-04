@@ -155,6 +155,7 @@ export class BrainAgent extends DurableObject<Env> {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayLapsed(this.#store, this.#outbox, session, timer);
       },
+      pauseItem: (run, timer, change) => this.#tools.pauseFeedback(run, timer, change),
       unbound: (sessionKey, timer) => {
         const session = this.#store.rows<{ id: string }>("SELECT id FROM sessions WHERE session_key = ?", sessionKey)[0]?.id;
         if (session) sayOnScope(this.#store, this.#outbox, session, timer, "timerNoScope");

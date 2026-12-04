@@ -17,6 +17,7 @@
  * person's authorisation for several repositories, each asked for apart (one token per repository,
  * never one for them all). See docs/design/github-as-the-person.zh-CN.md.
  */
+import { bindingVerdict, repositoryVerdict, type AuthoritySource } from "./github-scheduled-authority";
 import type { ReminderGrant } from "./types";
 import type { Env } from "../env";
 import { privateSessionKey, type Scope, scopeName } from "../events";
@@ -192,7 +193,7 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   // (A reminder's work refused for a definite difference of a repository, found on the way (another link, a name
   // meaning another repository): paused and asked about, as a read is. Not known just now: a skip, as ever.)
   if (prepared.kind === "refused" && about.actor?.delegated && !prepared.paused && prepared.repo && (prepared.reason === MOVED || prepared.reason === NO_LONGER)) {
-    return { ...prepared, paused: { repo: prepared.repo, why: prepared.reason === MOVED ? "name moved" : "chat link gone" } };
+    return { ...prepared, paused: { repo: prepared.repo, why: prepared.reason === MOVED ? "name moved" : "chat link gone", source: prepared.reason === MOVED ? "repository" : "chat link" } };
   }
   if (prepared.kind === "refused" || about.look) return prepared;
   const before = earlierOf(about.earlier);
@@ -201,28 +202,22 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
   // kept; one with none yet is asked of GitHub as a stranger once. A name the request pinned has to be found, and the same.
   const touched = [...new Set([...reposOf(about.options), ...onEarlier].map((each) => each.toLowerCase()))];
   for (const repo of touched) {
-    if (numbers[repo] !== undefined) continue;
-    const number = await publicNumber(repo);
-    if (number !== "unknown") numbers[repo] = number;
-  }
-  // (A reminder's: a repository carried on that only its link, or the setter's own, can tell the number of, found that
-  // way, by the identity its item was granted with, before anything is compared. A definite change (another link, none,
-  // not the organisation's): paused and asked about; not known just now: later.)
-  if (about.actor?.delegated) {
-    for (const repo of touched) {
-      if (numbers[repo] !== undefined) continue;
-      const item = about.actor.delegated.grants?.find((each) => each.repo === repo);
-      if (item?.basis.kind === "chat-bound") {
-        const link = await linkedNow(env, scopeName(about.scope), repo).catch(() => "unknown" as const);
-        if (link === "unknown") return refused(LATER);
-        if (typeof link !== "object" || link.under !== item.basis.under || link.repo_id === undefined) return { kind: "refused", reason: NO_LONGER, repo, paused: { repo, why: typeof link === "object" ? "chat link changed" : "chat link gone" } };
-        numbers[repo] = link.repo_id;
-      } else if (item?.basis.kind === "personal") {
-        const repository = await repositoryOf(env, about.scope.tenant, repo, "read").catch(() => "unknown" as const);
-        if (repository === "unknown") return refused(LATER);
-        if (repository === "not_connected") return { kind: "refused", reason: UNREADABLE, repo, paused: { repo, why: "not the organisation's" } };
-        numbers[repo] = repository.id;
-      }
+    const item = about.actor?.delegated?.grants?.find((each) => each.repo === repo);
+    // A public number can corroborate a name, never the version of a frozen group binding.
+    if (item?.basis.kind === "chat-bound") {
+      const link = await linkedNow(env, scopeName(about.scope), repo).catch(() => "unknown" as const);
+      const verdict = bindingVerdict(item.repo_id, item.basis, link);
+      if (verdict.state === "later") return refused(LATER);
+      if (verdict.state === "no") return { kind: "refused", reason: NO_LONGER, repo, paused: { repo, why: verdict.why, source: verdict.source } };
+      numbers[repo] = item.repo_id;
+    } else if (numbers[repo] === undefined && item?.basis.kind === "personal") {
+      const repository = await repositoryOf(env, about.scope.tenant, repo, "read").catch(() => "unknown" as const);
+      if (repository === "unknown") return refused(LATER);
+      if (repository === "not_connected") return { kind: "refused", reason: UNREADABLE, repo, paused: { repo, why: "not the organisation's", source: "installation" } };
+      numbers[repo] = repository.id;
+    } else if (numbers[repo] === undefined) {
+      const number = await publicNumber(repo);
+      if (number !== "unknown") numbers[repo] = number;
     }
   }
   for (const repo of touched) {
@@ -245,15 +240,16 @@ export async function lendForStart(env: Env, about: { scope: Scope; sessionKey: 
 }
 
 /** Why work handed over by a reminder may not start as prepared (see lendForStart), or nothing where it may. */
-function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: string[], prepared: Prepared, numbers: Record<string, number>, inherited: string[]): string | { why: string; paused: { repo: string; why: string } } | undefined {
+function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: string[], prepared: Prepared, numbers: Record<string, number>, inherited: string[]): string | { why: string; paused: { repo: string; why: string; source: AuthoritySource } } | undefined {
   const nothing = "nothing was started";
   if (grants === undefined) return `this reminder was set before what it reads was kept repository by repository, so no work is started from it; whoever set it is asked to confirm it when it next reads; ${nothing}`;
   for (const repo of touched) {
     const item = grants.find((each) => each.repo === repo);
     if (!item) return `this reminder was not set to read ${repo}; ${nothing}`;
     if (item.paused || item.withdrawn) return `this reminder is not reading ${repo} for now (it waits to be confirmed again by whoever set it); ${nothing}`;
-    if (numbers[repo] === undefined) return LATER;
-    if (numbers[repo] !== item.repo_id) return { why: MOVED, paused: { repo, why: "name moved" } };
+    const identity = repositoryVerdict(item.repo_id, numbers[repo] ?? "unknown");
+    if (identity.state === "later") return LATER;
+    if (identity.state === "no") return { why: MOVED, paused: { repo, why: identity.why, source: identity.source } };
   }
   // Each repository as the work is to be run on it, against the one identity its item was granted with: the very
   // source of the plan (anyone; the chat's link of that version; whoever set it, by the same account). One carried on
@@ -272,7 +268,7 @@ function reminderLendRefusal(grants: ReminderGrant[] | undefined, touched: strin
     const now = actual(repo);
     if (!now) continue;
     const same = now.kind === item.basis.kind && (item.basis.kind !== "chat-bound" || now.under === item.basis.under) && (item.basis.kind !== "personal" || now.account === item.basis.account);
-    if (!same) return { why: `${repo} would be read another way than this reminder was set to read it; ${nothing}`, paused: { repo, why: "would be read another way" } };
+    if (!same) return { why: `${repo} would be read another way than this reminder was set to read it; ${nothing}`, paused: { repo, why: "would be read another way", source: "sandbox plan" } };
   }
   return undefined;
 }

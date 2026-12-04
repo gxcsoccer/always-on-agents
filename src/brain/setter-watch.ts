@@ -89,7 +89,7 @@ export class SetterWatches {
       const platform = await this.host.platform([row.basis]).catch(() => "later" as const);
       ok = platform === "unverifiable" ? "no" : platform;
     }
-    if (ok === "yes") ok = await setterAccess(this.host.env, this.store.scope().tenant, JSON.parse(row.spec)).catch(() => "later" as const);
+    if (ok === "yes") ok = await setterAccess(this.host.env, this.store.scope().tenant, JSON.parse(row.spec)).then(verdict => verdict.state).catch(() => "later" as const);
     if (ok === "yes") ok = this.#local(row);
     if (ok === "no") this.#end(row, true);
     return ok;

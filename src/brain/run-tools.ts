@@ -306,11 +306,11 @@ export class RunTools {
    * would be read now (that is the item a confirmation grants, exactly as shown). Already asked and still open: not
    * again. How it would be read now not to be found out, or it cannot be read at all now: nothing to ask.
    */
-  async #pauseItem(run: RunRow, timer: string, paused: { repo: string; why: string }): Promise<void> {
+  async #pauseItem(run: Pick<RunRow, "id" | "session_id">, timer: string, paused: { repo: string; why: string; source?: string }): Promise<void> {
     const d = delegationOf(this.#s, timer);
     if (!d) return;
     // Kept paused (a definite difference): whatever is or is not asked now, it is not read again until confirmed.
-    pauseItem(this.#s, timer, paused.repo, paused.why);
+    pauseItem(this.#s, timer, paused.repo, paused.why, paused.source);
     if (openConfirm(this.#s, timer, paused.repo)) return;
     const identity = await readingIdentity(this.#b.env, this.#s.scope(), paused.repo);
     const item = await reminderGrant(this.#b.env, this.#s.scope(), d.origin, d.person, d.place, paused.repo, identity);
@@ -325,7 +325,7 @@ export class RunTools {
     });
   }
 
-  async #pauseFeedback(run: RunRow, timer: string, paused: { repo: string; why: string }): Promise<string> {
+  async pauseFeedback(run: Pick<RunRow, "id" | "session_id">, timer: string, paused: { repo: string; why: string; source?: string }): Promise<string> {
     await this.#pauseItem(run, timer, paused).catch(() => undefined);
     const pending = openConfirm(this.#s, timer, paused.repo);
     const status = pending && this.#s.rows<{ status: string }>("SELECT status FROM outbox WHERE idem = ?", confirmIdem(pending.id))[0]?.status;
@@ -1116,7 +1116,7 @@ export class RunTools {
               const granted = grantedFor(acting, item.repo);
               if (!granted) return { error: OUT_OF_SCOPE };
               if (granted.repo_id !== item.repo_id) {
-                const feedback = await this.#pauseFeedback(run, acting.delegated.timer, { repo: item.repo, why: "name moved" });
+                const feedback = await this.pauseFeedback(run, acting.delegated.timer, { repo: item.repo, why: "name moved" });
                 return { error: `That name now means another repository. ${feedback}` };
               }
               const made = proposeItem(item, key);
@@ -1136,7 +1136,7 @@ export class RunTools {
           // once, in fixed words, to confirm it again (RFC #257 §24.5.4). Tell the model whether a notice covers it.)
           if (acting.delegated && typeof result === "object" && result !== null && "paused" in result) {
             const { paused, ...rest } = result as Record<string, unknown> & { paused: { repo: string; why: string } };
-            const feedback = await this.#pauseFeedback(run, acting.delegated.timer, paused);
+            const feedback = await this.pauseFeedback(run, acting.delegated.timer, paused);
             result = { ...rest, error: `${rest.error} ${feedback}` };
           }
           if (acting.delegated && typeof result === "object" && result !== null && (result as { scope?: unknown }).scope === "outside") {
@@ -1671,7 +1671,7 @@ export class RunTools {
           }
           // (A reminder's item found not to hold, by the work's own look: paused and asked about, as a read would.)
           if (err instanceof ItemPaused && acting?.delegated) {
-            const feedback = await this.#pauseFeedback(run, acting.delegated.timer, err.paused);
+            const feedback = err.feedback ?? await this.pauseFeedback(run, acting.delegated.timer, err.paused);
             throw new Error(`${err.message}. ${feedback}`);
           }
           // (Not read, from a run a timer started that acts for nobody because the timer was set before timers kept who
