@@ -27,6 +27,8 @@ on:
       - 'src/brain/*review*.ts'
       - 'src/workers/sandbox/**'
       - 'test/github-issue.test.ts'
+      - 'test/github-frozen-review.test.ts'
+      - 'test/github-world.ts'
       - 'test/helpers.ts'
       - 'test/strict-tool-schemas.ts'
       - 'vitest.config.ts'

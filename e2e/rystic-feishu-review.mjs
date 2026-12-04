@@ -75,7 +75,7 @@ await once(bridge, "listening");
 try {
   const fixture = { repo, repoId: repository.id, number: target.number, head: target.head.sha, base: target.base.sha,
     bridge: "http://127.0.0.1:" + bridge.address().port, comments };
-  const child = spawn("pnpm", ["exec", "vitest", "run", "test/github-issue.test.ts", "-t", "publishes one Rystic inline review"], {
+  const child = spawn("pnpm", ["exec", "vitest", "run", "test/github-frozen-review.test.ts", "-t", "publishes one Rystic inline review"], {
     stdio: "inherit", env: { ...process.env, RYSTIC_REVIEW_FIXTURE: JSON.stringify(fixture) },
   });
   const [code] = await once(child, "exit");
