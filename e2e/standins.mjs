@@ -116,7 +116,7 @@ export async function standins() {
     if (!host && url.pathname === "/fixture/responses" && bearer === "fixture-model") {
       const { input } = JSON.parse(raw_);
       const done = input.some(item => item.type === "function_call_output");
-      return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "reply", name: "send_message", arguments: JSON.stringify({ text: "Received in this discussion." }) }], usage: { input_tokens: 1, output_tokens: 1 } });
+      return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "reply_" + randomBytes(8).toString("hex"), name: "send_message", arguments: JSON.stringify({ text: "Received in this discussion." }) }], usage: { input_tokens: 1, output_tokens: 1 } });
     }
     if (host === "open.feishu.cn") {
       const path = url.pathname.replace(/^\/open-apis/, "");

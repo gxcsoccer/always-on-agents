@@ -21,6 +21,8 @@ export async function mentionLocations(base, chat, stood, adminKey) {
   await chat.installed(installation);
   const group = await verifiedGroup(base, chat, adminKey, repo, repository.id, installation);
 
+  // Seeded time is February 2026. New fixtures must be younger than the watch delivery deadline.
+  await api("/_rystic/clock", { time: new Date().toISOString() });
   const [example] = await api(root + "/pulls?state=open");
   const branch = "mention-" + key;
   await api(root + "/git/refs", { ref: "refs/heads/" + branch, sha: example.head.sha });
@@ -53,6 +55,11 @@ export async function mentionLocations(base, chat, stood, adminKey) {
       // The twin issues its own fixture credentials. Production's scoped token was verified above.
       const response = await request(url.pathname + url.search, method, "ghp_tb_maintainer", method === "GET" ? undefined : raw);
       traffic.push({ method, path: url.pathname.slice(root.length), status: response.status });
+      // 0.0.32 returns 501 for collaborator permission. The known maintainer fixture is the sole
+      // writer in this adapter. Workers tests separately exercise refused and withdrawn permissions.
+      if (response.status === 501 && method === "GET" && url.pathname === root + "/collaborators/" + sender.login + "/permission") {
+        return Response.json({ user: { id: sender.id, login: sender.login }, permission: "write" });
+      }
       return response;
     },
   });
@@ -76,7 +83,7 @@ export async function mentionLocations(base, chat, stood, adminKey) {
       }
       if (added?.length !== 1 || links?.length !== 1) console.log(JSON.stringify({
         event, source_id: source.id, author: source.user.login, association: source.author_association,
-        created_at: source.created_at, replies: added?.length, links: links?.length, traffic,
+        created_at: source.created_at, issue_url: source.issue_url, pull_request_url: source.pull_request_url, review: source.pull_request_review_id, replies: added?.length, links: links?.length, traffic,
       }));
       assert.equal(added?.length, 1, event + ": reply count");
       assert.ok(added[0].body.includes("<!-- always-on-agent:"), event + ": reply authoring marker");
