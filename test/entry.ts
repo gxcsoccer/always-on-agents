@@ -144,6 +144,12 @@ export class FakeTask extends DurableObject {
     return repo === policy.repository || policy.pushTokens?.[repo] !== undefined ? { branch: policy.branch ?? "main" } : undefined;
   }
   /** As the real task: a push to its branch about to be sent, and what became of it as GitHub's report said, kept to be looked at. */
+  async claimPush(requestId: string, repo: string, ref: { new: string }) {
+    const token = await this.pushToken(repo);
+    if (!await this.isActive()) return { not: "this task has ended" };
+    if (!token) return { not: "this task is no longer allowed a credential for " + repo };
+    return { ok: { token, attempt: await this.pushing(repo, ref.new) } };
+  }
   async pushing(repo: string, sha: string) {
     this.#record("pushing", { repo, sha });
     return `try-${sha.slice(0, 4)}`;

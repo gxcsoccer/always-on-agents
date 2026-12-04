@@ -105,7 +105,7 @@ export class BrainAgent extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.#store = new BrainStore(ctx);
-    this.#ciPush = new CiPush(this.#store,env);
+    this.#ciPush = new CiPush(this.#store, env, task => this.delegationLive(task, undefined, true));
     this.#ci = new CiFollowup(this.#store, env);
     this.#side = new SideChat(this.#store);
     this.#watch = new Watch(this.#store, {
@@ -365,8 +365,8 @@ export class BrainAgent extends DurableObject<Env> {
     if(await keepCiControl(this.#store,repoId,number,action,comment,author)) await this.#wakeBy(Date.now());
   }
 
-  async ciPush(task:string,request:string,target:CiTask,patch:CiPatch) {
-    return this.#ciPush.hold(task,request,target,patch);
+  async ciPush(task:string,request:string,target:CiTask,patch:CiPatch,phase?: "prepare" | "claim") {
+    return this.#ciPush.hold(task,request,target,patch,phase);
   }
 
   async ciEvent(signal: CiSignal) {

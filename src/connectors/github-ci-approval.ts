@@ -77,7 +77,7 @@ const headers = (token: string) => ({
   "content-type": "application/json",
   "user-agent": "always-on-agent",
 });
-export async function patchStanding(env: Env, tenant: string, t: CiTask, p: CiPatch) {
+export async function patchStanding(env: Env, tenant: string, t: CiTask, p: CiPatch, final = false) {
   const mode = ciRepairRollout(env, tenant, t.repo, t.repoId);
   if (!mode || mode.epoch !== t.epoch || !mode.push || !validCiPatch(t, p) || !(t.automatic ? mode.automatic : mode.handover)) return;
   if (!t.automatic) {
@@ -100,11 +100,17 @@ export async function patchStanding(env: Env, tenant: string, t: CiTask, p: CiPa
   if (!rules || !rules.max_rounds || (t.automatic && !rules.auto)) return;
   const forbidden = [".aoa/**", ".github/workflows/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ...rules.protected_paths];
   if (forbidden.some((pattern) => p.paths.some(matcher(pattern)))) return;
-  const result = await get("/repos/" + t.repo + "/pulls/" + t.number);
-  if (result === "unreachable" || result.status !== 200) return;
-  const pr = ciPull(result.body, t.repoId);
-  if (!pr || pr.number !== t.number || pr.ref !== t.ref || pr.head !== p.old || (t.automatic && !pr.automatic)) return;
-  return githubTokenFor(env, tenant, t.repo, "review", token.installation, t.repoId);
+  const samePull = async () => {
+    const result = await get("/repos/" + t.repo + "/pulls/" + t.number);
+    if (result === "unreachable" || result.status !== 200) return false;
+    const pr = ciPull(result.body, t.repoId);
+    return !!pr && pr.number === t.number && pr.ref === t.ref && pr.head === p.old && (!t.automatic || pr.automatic);
+  };
+  if (!await samePull()) return;
+  const writer = await githubTokenFor(env, tenant, t.repo, "review", token.installation, t.repoId);
+  if (!writer || (final && !await samePull())) return;
+  const now = ciRepairRollout(env, tenant, t.repo, t.repoId);
+  if (now?.epoch === t.epoch && now.push && (t.automatic ? now.automatic : now.handover)) return writer;
 }
 function questionBody(t: CiTask, p: CiPatch, id: string) {
   return [

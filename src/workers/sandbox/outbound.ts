@@ -1,3 +1,4 @@
+import type { RepoSetup } from "../../connectors/github-guidance";
 /**
  * The sandbox's only way out. The container has no internet and holds no real credential, so every
  * request it makes on port 80 or 443 lands here, which makes this the place where policy is
@@ -197,29 +198,16 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     // the body and waiting for a person both take time, and access may have been withdrawn since.
     const checked = guidanceEnabled(this.env) ? await setup() : undefined;
     if (checked && !checked.ready) return new Response("推送权限暂不可用或等待已到期。",{status:409});
-    const send = async (): Promise<Response> => {
-      const current = await this.#task.pushToken(repo,checked?.target);
-      if (!current) return new Response(`this task is no longer allowed a credential for ${git.repo}\n`, { status: 403 });
-      // (Asking took a moment, and a credential held from before may be handed to a task that has ended since: such a one sends nothing, approved or not.)
-      if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
-      headers.set("authorization", `Basic ${btoa(`x-access-token:${current}`)}`);
-      // Written down before it is sent: a push that went out and was never heard back from is on record as not known,
-      // never as taken (what is done after it, a pull request say, asks GitHub first: see TaskSandbox.pushed).
-      const attempt = await this.#task.pushing(repo, refs[0].new);
-      const answer = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
-      // What GitHub took, by its report of that very ref: "ok" (and the pack unpacked), taken; "ng", refused; anything else
-      // (no report, an answer that is not GitHub's report, a gateway's error), not known (see reportStatus).
-      const report = answer.ok ? reportStatus(new Uint8Array(await answer.clone().arrayBuffer().catch(() => new ArrayBuffer(0)))) : undefined;
-      const said = report?.get(branch);
-      await this.#task.pushed(repo, attempt, said === "ok" && report?.get("unpack") === "ok" ? "ok" : said === "ng" ? "ng" : "unknown");
-      return answer;
-    };
-    const verdict = await this.#authorize(git.repo, refs);
-    if (verdict.state !== "allow") {
-      return new Response(`push to ${git.repo} was not approved: ${verdict.reason}\n`, { status: 403 });
-    }
-    if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
-    return send();
+    const ticket = await this.#claimPush(git.repo, refs, checked?.target);
+    if ("not" in ticket) return new Response(ticket.not + "\n", { status: 403 });
+    headers.set("authorization", `Basic ${btoa(`x-access-token:${ticket.ok.token}`)}`);
+    const answer = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
+    // What GitHub took, by its report of that very ref: "ok" (and the pack unpacked), taken; "ng", refused; anything else
+    // (no report, an answer that is not GitHub's report, a gateway's error), not known (see reportStatus).
+    const report = answer.ok ? reportStatus(new Uint8Array(await answer.clone().arrayBuffer().catch(() => new ArrayBuffer(0)))) : undefined;
+    const said = report?.get(branch);
+    await this.#task.pushed(repo, ticket.ok.attempt, said === "ok" && report?.get("unpack") === "ok" ? "ok" : said === "ng" ? "ng" : "unknown");
+    return answer;
   }
 
   /**
@@ -507,15 +495,20 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     return passed(answer, answer.body);
   }
 
-  async #authorize(repo: string, refs: RefUpdate[]): Promise<{ state: "allow" | "deny" | "timeout"; reason: string }> {
+  async #claimPush(repo: string, refs: RefUpdate[], expected?: RepoSetup): Promise<{ ok: { token: string; attempt: string } } | { not: string }> {
     const requestId = crypto.randomUUID();
     const deadline = Date.now() + HOLD_MS;
     for (;;) {
-      const verdict = await this.#task.authorize(requestId, "git_push", repo, refs);
-      if (verdict.state === "allow" || verdict.state === "deny") return { state: verdict.state, reason: verdict.reason };
+      const verdict = await this.#task.authorize(requestId, "git_push", repo, refs, "prepare");
+      if (verdict.state === "deny") return { not: `push to ${repo} was not approved: ${verdict.reason}` };
+      if (verdict.state === "allow") {
+        const ticket = await this.#task.claimPush(requestId, repo.toLowerCase(), refs[0], expected);
+        if ("ok" in ticket) return ticket;
+        if (typeof ticket.not === "string") return { not: ticket.not };
+      }
       if (Date.now() > deadline) {
         await this.#task.withdraw(requestId);
-        return { state: "timeout", reason: "no reviewer answered in time" };
+        return { not: `push to ${repo} was not approved: no reviewer answered in time` };
       }
       await new Promise((resolve) => setTimeout(resolve, HOLD_POLL_MS));
     }

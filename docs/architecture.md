@@ -85,6 +85,8 @@ Each task gets one `TaskSandbox` Durable Object and one container. The container
 
 GitHub REST writes call `recheckAndClaim` before the executor marks an operation as sent. For a draft pull request, the sandbox verifies the original request, current credential, task lifetime and work branch again after planning. The executor stores one claim and uses the operation’s existing receipt to reconcile an interrupted send.
 
+A sandbox push keeps one held request ID from approval through forwarding. The task rechecks the current write credential, branch head and the approved old and new commits before consuming that approval. CI approval questions reserve their comment only after the PR and task checks pass. A lost comment receipt is recovered from its existing marker.
+
 **Reports.** Progress, requests for approval, results, failures and loss are numbered and delivered to the Brain at least once; the Brain deduplicates by number. Process exit is reported by a wrapper script, not by the model.
 
 **Losing the container.** The task directory is copied to R2 after progress reports and on alarms (at most every 30 seconds). If the container disappears, a new one is started, the copy is restored and the agent continues its session. Work done since the last checkpoint may be redone.

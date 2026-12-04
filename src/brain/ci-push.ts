@@ -1,3 +1,4 @@
+import { recheckAndClaim } from "../connectors/github-prewrite";
 import { stopped } from "./ci-controls";
 import type { Env } from "../env";
 import type { BrainStore } from "./store";
@@ -25,6 +26,7 @@ export class CiPush {
   constructor(
     private db: BrainStore,
     private env: Env,
+    private requestStands: (task: string) => Promise<boolean>,
   ) {}
 
   /** A delivery can change a proposal even while its REST/model readback is in progress. */
@@ -93,7 +95,7 @@ export class CiPush {
     });
   }
 
-  async hold(task: string, held: string, target: CiTask, patch: CiPatch) {
+  async hold(task: string, held: string, target: CiTask, patch: CiPatch, phase: "prepare" | "claim" | "legacy" = "legacy") {
     const { tenant, id: repo, kind } = this.db.scope();
     const binding = () => this.db.rows<{ value: string }>(
       `SELECT m.value FROM tasks t JOIN meta m ON m.key='ci_task:' || t.id
@@ -108,6 +110,8 @@ export class CiPush {
       !validCiPatch(target, patch)
     )
       return deny;
+    const workStands = async () => await this.requestStands(task) &&
+      await this.env.TASKS.getByName(task).ciWriteStanding(held, target, patch).catch(() => false);
     const encoded = JSON.stringify(patch);
     const row = this.db.rows("SELECT * FROM ci_proposals WHERE task=? AND held=?", task, held)[0];
     if (row && !["open", "asking"].includes(row.state)) return deny;
@@ -115,7 +119,8 @@ export class CiPush {
       this.db.sql.exec("UPDATE ci_proposals SET state='void',rev=rev+1 WHERE id=? AND state IN ('open','asking')", row.id);
       return deny;
     }
-    if (row && row.check_at > Date.now()) return wait;
+    if (phase === "claim" && row?.state !== "open") return deny;
+    if (row && phase !== "claim" && row.check_at > Date.now()) return wait;
     const current = () =>
       binding() === recorded &&
       !stopped(this.db, target.repoId, target.number) &&
@@ -127,59 +132,68 @@ export class CiPush {
         target.head,
       ).length > 0;
     if (!current()) return deny;
-    if (
-      this.db.rows("SELECT 1 FROM ci_control_words WHERE repo_id=? AND number=? AND due IS NOT NULL", target.repoId, target.number).length
-    )
-      return wait;
+    const pendingControl = () => this.db.rows("SELECT 1 FROM ci_control_words WHERE repo_id=? AND number=? AND due IS NOT NULL", target.repoId, target.number).length > 0;
+    if (pendingControl()) return wait;
     if (row && this.db.rows("SELECT 1 FROM ci_objections WHERE proposal=? AND decision='pending'", row.id).length) return wait;
     if (!row || row.state === "asking") {
       const id: string = row?.id ?? crypto.randomUUID();
       const at = row?.at ?? Date.now();
-      if (!row) {
-        const reserved = this.db.transaction(() => {
-          if (
-            this.db.rows(
-              "SELECT 1 FROM ci_proposals WHERE repo_id=? AND number=? AND old_sha=? AND state='claimed'",
-              target.repoId,
-              target.number,
-              target.head,
-            ).length
-          )
-            return "used";
-          if (this.db.rows("SELECT 1 FROM ci_proposals WHERE task=? AND held=?", task, held).length) return false;
-          this.db.sql.exec(
-            "UPDATE ci_proposals SET state='void',rev=rev+1 WHERE repo_id=? AND number=? AND state IN ('asking','open')",
-            target.repoId,
-            target.number,
-          );
-          this.db.sql.exec(
-            "INSERT INTO ci_proposals(id,task,held,repo_id,number,old_sha,patch,state,at) VALUES(?,?,?,?,?,?,?,'asking',?)",
-            id,
-            task,
-            held,
-            target.repoId,
-            target.number,
-            target.head,
-            encoded,
-            at,
-          );
-          return true;
-        });
-        if (reserved === "used") return deny;
-        if (!reserved) return wait;
-      } else {
-        this.db.sql.exec("UPDATE ci_proposals SET check_at=? WHERE id=? AND state='asking'", Date.now() + 15_000, id);
-      }
-      const token = await patchStanding(this.env, tenant, target, patch);
       const abandon = () => {
         this.db.sql.exec("UPDATE ci_proposals SET state='void',rev=rev+1 WHERE id=? AND state='asking'", id);
         return deny;
       };
-      if (!token || !current()) return abandon();
-      // Reserve before POST. A lost receipt cannot create another question or release a push.
-      const sent = row ? "uncertain" : await askCiPush(token.token, target, patch, id);
+      let credential: string;
+      let sent: Awaited<ReturnType<typeof askCiPush>> = "uncertain";
+      if (row) {
+        this.db.sql.exec("UPDATE ci_proposals SET check_at=? WHERE id=? AND state='asking'", Date.now() + 15_000, id);
+        const token = await patchStanding(this.env, tenant, target, patch);
+        if (!token || !current()) return abandon();
+        credential = token.token;
+      } else {
+        // The reservation belongs only to the invocation that inserted it. A replay only looks for the question.
+        const ticket = await recheckAndClaim<string, string, typeof wait | typeof deny>({
+          recheck: async () => {
+            const granted = await patchStanding(this.env, tenant, target, patch, true);
+            return granted && await workStands() ? { ok: granted.token } : { not: deny };
+          },
+          claim: credential => this.db.transaction(() => {
+            if (!current()) return { not: deny };
+            if (pendingControl()) return { not: wait };
+            if (
+              this.db.rows(
+                "SELECT 1 FROM ci_proposals WHERE repo_id=? AND number=? AND old_sha=? AND state='claimed'",
+                target.repoId,
+                target.number,
+                target.head,
+              ).length
+            )
+              return { not: deny };
+            if (this.db.rows("SELECT 1 FROM ci_proposals WHERE task=? AND held=?", task, held).length) return { not: wait };
+            this.db.sql.exec(
+              "UPDATE ci_proposals SET state='void',rev=rev+1 WHERE repo_id=? AND number=? AND state IN ('asking','open')",
+              target.repoId,
+              target.number,
+            );
+            this.db.sql.exec(
+              "INSERT INTO ci_proposals(id,task,held,repo_id,number,old_sha,patch,state,at) VALUES(?,?,?,?,?,?,?,'asking',?)",
+              id,
+              task,
+              held,
+              target.repoId,
+              target.number,
+              target.head,
+              encoded,
+              at,
+            );
+            return { ok: credential };
+          }),
+        });
+        if ("not" in ticket) return ticket.not;
+        sent = await askCiPush(ticket.ok, target, patch, id);
+        credential = ticket.ok;
+      }
       if (sent === "refused") return abandon();
-      const comment = sent === "uncertain" ? await findCiQuestion(this.env, token.token, target, patch, id) : sent;
+      const comment = sent === "uncertain" ? await findCiQuestion(this.env, credential, target, patch, id) : sent;
       if (!comment) return Date.now() - at > 60_000 ? abandon() : wait;
       if (!current()) return abandon();
       const q: CiQuestion = { id, task, target, patch, comment, at: Date.now() };
@@ -236,25 +250,27 @@ export class CiPush {
       return deny;
     }
     if (found.state !== "approved") return wait;
-    const [stillPatch, questionLive, approvalLive, writer] = await Promise.all([
-      patchStanding(this.env, tenant, target, patch),
-      pristine(token.token, target, q.comment),
-      pristine(token.token, target, found.approval),
-      liveWriter(token.token, repo, found.approval.login, found.approval.account),
-    ]);
-    if (!stillPatch || !questionLive || !approvalLive || writer !== true) return wait;
-    const still = this.db.transaction(
-      () =>
-        current() &&
-        !this.db.rows("SELECT 1 FROM ci_control_words WHERE repo_id=? AND number=? AND due IS NOT NULL", target.repoId, target.number)
-          .length &&
-        this.db.rows(
+    const allow = { state: "allow" as const, reason: "The PR writer approved this exact patch." };
+    if (phase === "prepare") return allow;
+    const result = await recheckAndClaim<void, typeof allow, typeof wait>({
+      recheck: async () => {
+        const [standing, question, approval, writer] = await Promise.all([
+          patchStanding(this.env, tenant, target, patch, true),
+          pristine(token.token, target, q.comment),
+          pristine(token.token, target, found.approval),
+          liveWriter(token.token, repo, found.approval.login, found.approval.account),
+        ]);
+        return standing && question && approval && writer === true && await workStands() ? { ok: undefined } : { not: wait };
+      },
+      claim: () => this.db.transaction(() => {
+        if (!current() || pendingControl()) return { not: wait };
+        const claimed = this.db.rows(
           "UPDATE ci_proposals SET state='claimed',approved_by=?,rev=rev+1 WHERE id=? AND rev=? AND state='open' RETURNING id",
-          found.approval.account,
-          q.id,
-          row.rev,
-        ).length > 0,
-    );
-    return still ? { state: "allow" as const, reason: "The PR writer approved this exact patch." } : wait;
+          found.approval.account, q.id, row.rev,
+        );
+        return claimed.length ? { ok: allow } : { not: wait };
+      }),
+    });
+    return "not" in result ? result.not : result.ok;
   }
 }
