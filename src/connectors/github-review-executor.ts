@@ -120,14 +120,20 @@ export async function removeReviewComment(env: Env, storage: DurableObjectStorag
   const read = await apiFor(env, b, false);
   const path = "/repos/" + b.target.repo + "/pulls/comments/" + id;
   if (!read) return "refused";
-  const response = await read(path);
-  if (response.status === 404) return "gone";
-  const inline = response.ok ? await response.json() as { id?: number } : undefined;
-  if (inline?.id !== id || !ownInline(inline, b.target, op.receipt.review, op.login, op.post.comments[at]!)) return "refused";
+  const expected = op.post.comments[at]!;
+  const review = op.receipt.review;
+  const owner = async (): Promise<"ours" | "gone" | "refused"> => {
+    const response = await read(path);
+    if (response.status === 404) return "gone";
+    const inline = response.ok ? await response.json() as { id?: number } : undefined;
+    return inline?.id === id && ownInline(inline, b.target, review, op.login, expected) ? "ours" : "refused";
+  };
+  const found = await owner();
+  if (found !== "ours") return found;
   if (op.undo?.[id] === "sending") return "pending";
   const write = await apiFor(env, b, true);
   if (!write) return "refused";
-  const result = await claim({ grant: reviewExecutorName(b), brain: b.brain, call, check: async () => reviewEnabled(env) && await reviewStanding(env, b) === "same",
+  const result = await claim({ grant: reviewExecutorName(b), brain: b.brain, call, check: async () => reviewEnabled(env) && await reviewStanding(env, b) === "same" && await owner() === "ours",
     claim: async (txn) => {
       const current = await txn.get<RecordOfReview>(key);
       if (!current?.receipt || current.undo?.[id]) return false;

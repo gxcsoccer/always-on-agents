@@ -12580,7 +12580,7 @@ describe("a Feishu request to review a frozen PR", () => {
   beforeEach(() => Object.assign(env, { GITHUB_FEISHU_PR_REVIEWS: "1", GITHUB_BOT_HANDLE: "test-app" }));
   afterEach(() => { delete (env as any).GITHUB_FEISHU_PR_REVIEWS; delete (env as any).GITHUB_BOT_HANDLE; });
 
-  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string } = {}) {
+  async function scenario(repo = PRIVATE, options: { linked?: boolean; dm?: boolean; personal?: boolean; instruction?: string; repeat?: boolean } = {}) {
     const existing = globalThis.fetch;
     const ann = someone();
     const chat = "oc_review_" + ann.openId;
@@ -12592,12 +12592,13 @@ describe("a Feishu request to review a frozen PR", () => {
     }
     if (options.linked !== false && !options.dm) await registry().linkChatRepo(TENANT, chat, repo, { repo_id: id, installation, app_id: CHAT_APP, tenant_key: ORG });
     const pull = "/repos/" + repo + "/pulls/7";
-    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false };
+    const flags = { head, closed: false, moveAtFiles: false, loseResponse: false, hideReview: false, denyWrite: false, editDuringUndo: false };
     const writes: { method: string; path: string; body: any; token: string | null }[] = [];
     const reads: { path: string; token: string | null }[] = [];
     const issuance: any[] = [];
     let review: any;
     let comments: any[] = [];
+    let inlineReads = 0;
     const user = { login: "test-app[bot]", type: "Bot" };
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = new URL(input instanceof Request ? input.url : String(input));
@@ -12639,11 +12640,13 @@ describe("a Feishu request to review a frozen PR", () => {
           comments = comments.filter((c) => c.id !== cid);
           return new Response(null, { status: 204 });
         }
+        if (++inlineReads === 2 && flags.editDuringUndo) found.body += " (edited during undo)";
         return Response.json(found);
       }
       return existing(input, init);
     });
-    model.replies([call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: 7, then: null })], [say("")]);
+    const handOver = () => call("hand_over", { worker: "sandbox", title: "审阅", brief: "review", continue_from: null, repository: "https://github.com/" + repo, review_pr: 7, then: null });
+    model.replies([handOver()], ...(options.repeat ? [[handOver()]] : []), [say("")]);
     const msg = await group.saysViaFeishu(options.instruction ?? ("请审阅 https://github.com/" + repo + "/pull/7"));
     const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0]?.id;
     const text = JSON.stringify({ commit: head, summary: "Review of the diff.", comments: [
@@ -12679,6 +12682,22 @@ describe("a Feishu request to review a frozen PR", () => {
     await remove(610, "删除评论 610");
     await remove(610, "删除评论 610");
     expect(s.writes.map((w) => [w.method, w.path])).toEqual([["POST", "/repos/acme/core/pulls/7/reviews"], ["DELETE", "/repos/acme/core/pulls/comments/610"]]);
+  });
+
+  it("rechecks the inline body at the final delete claim", async () => {
+    const s = await scenario();
+    await s.finish();
+    s.flags.editDuringUndo = true;
+    model.replies([call("send_review", { work_id: s.task, undo_inline: 610, commit: null, summary: "", comments: [] })], [say("")]);
+    await s.group.saysViaFeishu("删除评论 610");
+    expect(s.writes.map((r) => r.method)).toEqual(["POST"]);
+  });
+
+  it("two distinct model hand-overs for one human request share one worker and one GitHub review", async () => {
+    const s = await scenario(PRIVATE, { repeat: true });
+    expect(await rowsOf(s.group.stub, "SELECT id FROM tasks")).toHaveLength(1);
+    await s.finish();
+    expect(s.writes).toHaveLength(1);
   });
 
   it.each(["dm", "linked"])("uses an eligible public installation without anonymous reads (%s)", async (place) => {

@@ -308,7 +308,7 @@ describe("a frozen Feishu review", () => {
     const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments: comments.slice(0, 1) }), target.head.sha)!;
     const post = reviewPost(found, patch, true, "once");
     const user = { login: "app[bot]", type: "Bot" };
-    const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: target.head.sha, pull_request_url: "https://api.github.com/repos/acme/demo/pulls/8" };
+    const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: target.head.sha, pull_request_url: "https://api.github.com/repos/Acme/Demo/pulls/8" };
     const inline = { ...post.comments[0], id: 901, user, original_line: 2, original_commit_id: target.head.sha, pull_request_review_id: 900 };
     const api = async (path: string) => Response.json(path.includes("/pulls/comments/") ? inline : path.includes("/comments?") ? [{ id: 901 }] : path.includes("/reviews?") ? [row] : row);
     expect(await verifyReview(api, target, post, "app[bot]")).toEqual({ review: 900, inline: [901] });

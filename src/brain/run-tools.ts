@@ -1162,7 +1162,7 @@ export class RunTools {
           const command = word && /^(?:请)?(?:删除|撤销|移除|delete|remove|undo)\s*(?:这条|第|行内评论|行评|评论|inline comment|comment)?\s*#?([1-9]\d*)[。.!！]?$/i.exec(word);
           if (!command || Number(command[1]) !== undo || !messages.length) return { error: "Ask to remove the exact inline comment by its numeric ID." };
           freeze(this.#s, callId, messages);
-          this.#s.setMeta(`pr_undo:${callId}`, JSON.stringify({ task: work, after: Math.max(...messages.map((m) => m.id)) }));
+          this.#s.setMeta(`pr_undo:${callId}`, JSON.stringify({ task: work, run: run.id, after: Math.max(...messages.map((m) => m.id)) }));
           try {
             return { state: await executor.undoAppReview(b, work, undo, "pr-undo:" + callId) };
           } finally {

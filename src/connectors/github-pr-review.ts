@@ -87,7 +87,9 @@ export function ownInline(row: any, target: ReviewTarget, review: number, login:
 }
 
 function matchesReview(r: any, t: ReviewTarget, post: ReviewPost, login: string) {
-  return reviewNumber(r?.id) && r.state === "COMMENTED" && r.commit_id === t.head.sha && own(r, login) && r.body === post.body && r.pull_request_url === "https://api.github.com" + pullPath(t);
+  const url = typeof r?.pull_request_url === "string" && /^https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)\/pulls\/([1-9]\d*)$/.exec(r.pull_request_url);
+  return url && url[1]!.toLowerCase() === t.repo && url[2] === String(t.number) &&
+    reviewNumber(r.id) && r.state === "COMMENTED" && r.commit_id === t.head.sha && own(r, login) && r.body === post.body;
 }
 
 export function createdReview(row: unknown, t: ReviewTarget, post: ReviewPost, login: string): number | undefined {

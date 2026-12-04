@@ -874,13 +874,13 @@ export class BrainAgent extends DurableObject<Env> {
       const id = call.slice("pr-undo:".length);
       const saved = this.#store.meta("pr_undo:" + id);
       if (!saved) return "withdrawn";
-      const undo = JSON.parse(saved) as { task: string; after: number };
+      const undo = JSON.parse(saved) as { task: string; run: string; after: number };
       const binding = taskReview(this.#store, undo.task);
       if (!binding) return "withdrawn";
       const held = await basisHolds(this.#store, id, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
       const platform = await this.#platformStands([id], 0, true);
       if (held !== "yes" || platform !== "yes") return "withdrawn";
-      const newer = this.#store.rows("SELECT 1 FROM inbox i JOIN tasks t ON t.id = ? AND t.session_key = i.session_key WHERE i.id > ? AND i.source = 'feishu' AND i.kind = 'message' AND json_extract(i.principal, '$.id') = ? LIMIT 1", undo.task, undo.after, binding.who);
+      const newer = this.#store.rows("SELECT 1 FROM inbox i JOIN tasks t ON t.id = ? AND t.session_key = i.session_key WHERE i.id > ? AND i.source = 'feishu' AND i.kind = 'message' AND (json_extract(i.principal, '$.id') = ? OR i.run_id = ?) LIMIT 1", undo.task, undo.after, binding.who, undo.run);
       return !newer.length && basisHoldsNow(this.#store, id) === "yes" ? "go" : "withdrawn";
     }
     if (call.startsWith("pr-review:")) {
