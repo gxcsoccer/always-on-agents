@@ -8,6 +8,7 @@
  */
 import { githubFetch } from "../../connectors/github-call";
 import { classify, classifyGraphql } from "../../connectors/github-policy";
+import { OPEN_TO_ANYONE, withoutIssueFields } from "../../connectors/github-public";
 import { searchOf } from "../../connectors/github-search";
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -393,7 +394,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
           return new Response("GitHub's answer could not be read\n", { status: 502 });
         }
         await note(answer.status, {});
-        return passed(answer, JSON.stringify(withoutFields(listed)));
+        return passed(answer, JSON.stringify(withoutIssueFields(listed)));
       }
       // (Anything else read with that credential is not a description that can be gone through: not passed on, and counted as that.)
       if (optional && answer.ok && request.method === "GET") {
@@ -414,7 +415,7 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
       return new Response("GitHub's answer to this search could not be read; it is not known what there is\n", { status: 502 });
     }
     const mine = rows.filter((each) => (each.repository_url as string).toLowerCase() === `https://api.github.com/repos/${own}`);
-    const items = optional ? (withoutFields(mine) as typeof mine) : mine;
+    const items = optional ? (withoutIssueFields(mine) as typeof mine) : mine;
     // Something of another repository came back: the query was not held to this one after all, so
     // neither the count nor the pages are of this repository alone. Said as not complete; the
     // count is left out rather than made up.
@@ -556,9 +557,6 @@ function passed(answer: Response, body: BodyInit | null): Response {
   return new Response(body, { status: answer.status, headers });
 }
 
-/** What of a public repository's issues and pull requests is read with the credential that is allowed nothing: the list, one of them, the comments on one or on all. */
-const OPEN_TO_ANYONE = /^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)(?:\/\d+(?:\/comments)?|\/comments(?:\/\d+)?)?$/i;
-
 /** Additional REST reads under a person's grant for one pull request. The public credential keeps its own set above. */
 const PERSON_PR_DETAILS = /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/(?:reviews(?:\/\d+(?:\/comments)?)?|files|commits)$/i;
 
@@ -566,12 +564,7 @@ const PERSON_PR_DETAILS = /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/(?:reviews(?:\/\d
 const LISTED_BY = new Set(["state", "labels", "sort", "direction", "since", "per_page", "page", "milestone", "assignee", "creator", "mentioned", "head", "base"]);
 const SEARCHED_BY = new Set(["q", "sort", "order", "per_page", "page", "advanced_search"]);
 
-/** What GitHub says of issues, with the values of their fields taken out, however deep they are listed: those can be for some to see and not for others. */
-function withoutFields(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withoutFields);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !/^issue_field/i.test(key)).map(([key, each]) => [key, withoutFields(each)]));
-}
+
 
 /** A description of a file, a directory or a licence, with every address it could be downloaded from taken out, however deep it is listed. */
 function withoutDownloads(value: unknown): unknown {

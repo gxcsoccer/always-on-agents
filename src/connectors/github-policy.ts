@@ -357,6 +357,8 @@ export type CredentialFacts = {
   visibility?: "public" | "private";
   /** Whether the tenant's installation covers it (the personal path to a private repository needs it). */
   covered?: boolean;
+  /** A DM content read whose route is eligible for public-only authentication. */
+  publicContent?: boolean;
   /** Whether the requester has a live personal grant. */
   personal?: boolean;
   /** Whether the requester's identity may be used now (§4.2: the run was not steered). */
@@ -419,6 +421,10 @@ export function credentialFor(op: Operation, place: Place, facts: CredentialFact
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
     case "dm":
+      if (op.tier === "read" && facts.visibility === "public" && facts.publicContent) {
+        if (facts.covered) return { use: "installation" };
+        if (facts.personal && facts.unsteered) return { use: "personal" };
+      }
       if (op.tier === "read" && (facts.visibility === "public" || (!anyRepo && op.kind === "search"))) return { use: "anonymous" };
       return personal();
   }

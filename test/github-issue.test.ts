@@ -7029,6 +7029,119 @@ function useGithubInstallation(installation: string) {
   });
 }
 
+describe("public GitHub reads in a DM", () => {
+  useGithubInstallation("77");
+  const outside = "outside/demo";
+  beforeEach(() => {
+    world.repos.set(outside, { id: 307, full_name: outside, private: false, members: [] });
+    world.files.set(`${outside}:README.md`, "# public");
+  });
+  function dm(person: ReturnType<typeof someone>) {
+    return { env, scope: { tenant: TENANT, kind: "user" as const, id: person.openId }, origin: { app_id: CHAT_APP, tenant_key: ORG }, person: person.openId,
+      said: [{ text: outside, data: {} }], callId: "public-read", recent: [], identified: vi.fn(), outcome: vi.fn(), unsteered: vi.fn(async () => true) };
+  }
+  function observe(handler?: (url: URL, token: string) => Response | undefined) {
+    const existing = globalThis.fetch;
+    const seen: { path: string; token: string; body?: string }[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.host === "api.github.com") {
+        const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+        seen.push({ path: url.pathname, token, body: typeof init?.body === "string" ? init.body : undefined });
+        const response = handler?.(url, token);
+        if (response) return Promise.resolve(response);
+      }
+      return existing(input, init);
+    });
+    return seen;
+  }
+  const file = { repo: outside, what: "file", path: "README.md" };
+
+  it("reads an installed public issue and PR with the repository's metadata-only token", async () => {
+    const ctx = dm(someone());
+    reported(PUBLIC, 256, "public issue");
+    const seen = observe((url) => url.pathname === `/repos/${PUBLIC}/pulls/256` ? Response.json({ number: 256, issue_fields: ["internal"] }) : undefined);
+    expect(await githubRead.run(ctx as any, { repo: PUBLIC, what: "issue", number: 256 })).toMatchObject({ title: "public issue" });
+    expect(await githubApi.run(ctx as any, { method: "GET", repo: PUBLIC, path: `/repos/${PUBLIC}/pulls/256` })).toEqual({ by: "installation", status: 200, body: { number: 256 } });
+    expect(seen.filter((r) => r.path.includes("/256")).map((r) => r.token)).toEqual(["ghs_77", "ghs_77", "ghs_77"]);
+    expect(seen.filter((r) => r.path.endsWith("/access_tokens")).map((r) => JSON.parse(r.body!).permissions)).toContainEqual({ metadata: "read" });
+    await githubApi.run(ctx as any, { method: "GET", repo: PUBLIC, path: `/repos/${PUBLIC}/dependabot/alerts` });
+    expect(seen.at(-1)?.token).toBe("");
+  });
+
+  it("stops when the installation token names a different repository number", async () => {
+    const existing = globalThis.fetch;
+    let askedForContent = false;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/access_tokens") && JSON.parse(String(init?.body)).permissions.metadata) {
+        return Promise.resolve(Response.json({ token: "wrong-number", repositories: [{ id: 888, full_name: PUBLIC, private: false }] }));
+      }
+      if (url.pathname.endsWith("/issues/256")) askedForContent = true;
+      return existing(input, init);
+    });
+    expect(await githubRead.run(dm(someone()) as any, { repo: PUBLIC, what: "issue", number: 256 })).toMatchObject({ error: expect.any(String) });
+    expect(askedForContent).toBe(false);
+  });
+
+  it("uses the requester's grant for an uninstalled public README, including its delivery check", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const ctx = dm(ann);
+    const seen = observe((_url, token) => !token ? new Response(null, { status: 429 }) : undefined);
+    expect(await githubRead.run(ctx as any, file)).toMatchObject({ text: "# public" });
+    const reads = seen.filter((r) => r.path.startsWith(`/repos/${outside}`));
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every((r) => world.tokens.get(r.token)?.account === ann.account)).toBe(true);
+    const { condition, generation } = ctx.identified.mock.calls[0]![2];
+    expect((await grantHolds(env as any, ctx.scope, condition, generation))?.state).toBe("holds");
+    expect((await grantHolds(env as any, { ...ctx.scope, id: someone().openId }, condition, generation))?.state).toBe("gone");
+    world.repos.get(outside)!.private = true;
+    expect((await grantHolds(env as any, ctx.scope, condition, generation))?.state).toBe("gone");
+    seen.length = 0;
+    expect(await githubRead.run(ctx as any, file)).toMatchObject({ error: expect.any(String) });
+    expect(seen.some((r) => r.path.includes("/contents/"))).toBe(false);
+  });
+
+  it("withholds a personal public answer when visibility changes during the read", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const ctx = dm(ann);
+    observe((url) => {
+      if (!url.pathname.endsWith("/contents/README.md")) return;
+      world.repos.get(outside)!.private = true;
+      return Response.json({ path: "README.md", encoding: "base64", content: btoa("changed") });
+    });
+    expect(await githubRead.run(ctx as any, file)).toMatchObject({ error: expect.any(String) });
+    expect(ctx.identified).not.toHaveBeenCalled();
+  });
+
+  it.each(["metadata", "contents"] as const)("uses anonymous access without a grant and reports a quota on %s without an invitation", async (stage) => {
+    const ann = someone();
+    const ctx = dm(ann);
+    const path = `/repos/${outside}${stage === "metadata" ? "" : "/contents/README.md"}`;
+    expect(await githubRead.run(ctx as any, file)).toMatchObject({ text: "# public" });
+    const seen = observe((url, token) => url.pathname === path && !token ? new Response(null, { status: 403, headers: { "retry-after": "119", "x-ratelimit-remaining": "0" } }) : undefined);
+    model.replies([call("github_read", file)], ...done("稍后再读"));
+    const alone = ann.at();
+    await alone.says(`看一下 ${outside} 的 README`);
+    expect(toolOutputs()[0]).toMatchObject({ error: expect.stringMatching(/rate limited.*about 2 minute/i) });
+    expect(alone.cards()).toEqual([]);
+    expect(seen.filter((r) => r.path.startsWith(`/repos/${outside}`)).every((r) => !r.token)).toBe(true);
+  });
+
+  it("keeps a steered request anonymous and reports a plain 403 as a refusal", async () => {
+    const ann = someone();
+    await authorised(ann);
+    const ctx = dm(ann);
+    ctx.unsteered.mockResolvedValue(false);
+    const seen = observe((url) => url.pathname.endsWith("/contents/README.md") ? Response.json({ message: "Forbidden" }, { status: 403 }) : undefined);
+    expect(await githubRead.run(ctx as any, file)).toMatchObject({ error: expect.stringContaining("GitHub refused this read (403)") });
+    expect(seen.filter((r) => r.path.startsWith(`/repos/${outside}`)).every((r) => !r.token)).toBe(true);
+    expect(ctx.outcome).toHaveBeenCalledWith("refused: answer 403 anonymous");
+  });
+});
+
 describe("CI reads through github_read", () => {
   const installation = "77";
   useGithubInstallation(installation);
@@ -7130,7 +7243,7 @@ describe("CI reads through github_read", () => {
     await authorised(ann);
     world.readHook = (path) => (path === `/repos/${PRIVATE}/dependabot/alerts` ? new Response("", { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "0" } }) : path === `/repos/${PRIVATE}/secret-scanning/alerts` ? Response.json({ message: "Resource not accessible" }, { status: 403 }) : undefined);
     const held = (await githubApi.run(context(ann) as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/dependabot/alerts` })) as any;
-    expect(held.error).toContain("little while");
+    expect(held.error).toContain("rate limited");
     expect(held.error).not.toContain("will not change");
     const refused = (await githubApi.run({ ...context(ann), callId: "refused" } as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/secret-scanning/alerts` })) as any;
     expect(refused.error).toContain("will not change");
@@ -11135,10 +11248,10 @@ describe("github_api: reads of one repository (RFC #257 step 2)", () => {
       // Held off by GitHub's own headers (an empty 403 with Retry-After, nothing left): later, not refused.
       const limited = (await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/dependabot/alerts` })) as any;
       expect(limited.error).not.toContain("will not change");
-      expect(limited.error).toContain("little while");
+      expect(limited.error).toContain("rate limited");
       // GitHub's secondary limit, said in its message only: held off too, by the same classifier.
       const secondary = (await githubApi.run(ctx as any, { method: "GET", repo: PRIVATE, path: `/repos/${PRIVATE}/code-scanning/alerts` })) as any;
-      expect(secondary.error).toContain("little while");
+      expect(secondary.error).toContain("rate limited");
     });
   });
 

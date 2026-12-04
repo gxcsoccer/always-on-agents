@@ -1,0 +1,27 @@
+/** Match GitHub's current public repository by canonical name and immutable number. */
+export function publicRepoId(body: unknown, repo: string): number | undefined {
+  const found = body as { id?: unknown; full_name?: unknown; private?: unknown; visibility?: unknown } | null;
+  if (found?.private !== false || (found.visibility !== undefined && found.visibility !== "public")) return;
+  if (typeof found.full_name !== "string" || found.full_name.toLowerCase() !== repo.toLowerCase()) return;
+  if (typeof found.id === "number" && Number.isSafeInteger(found.id) && found.id > 0) return found.id;
+}
+
+/** What of a public repository's issues and pull requests is read with the credential that is allowed nothing: the list, one of them, the comments on one or on all. */
+export const OPEN_TO_ANYONE = /^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls)(?:\/\d+(?:\/comments)?|\/comments(?:\/\d+)?)?$/i;
+
+/** The named repository's public content. Other API routes can expose account-specific
+ * information even for a public repository. Never use the public-read shortcut for those. */
+export function publicContentPath(path: string): boolean {
+  const url = new URL(path, "https://api.github.com");
+  if (OPEN_TO_ANYONE.test(url.pathname) || /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/(?:reviews|files|commits)$/.test(url.pathname)) {
+    return [...url.searchParams.keys()].every((key) => ["page", "per_page", "state", "sort", "direction"].includes(key));
+  }
+  return /^\/repos\/[^/]+\/[^/]+\/(?:readme|contents(?:\/.*)?)$/.test(url.pathname) && [...url.searchParams.keys()].every((key) => key === "ref");
+}
+
+/** What GitHub says of issues, with the values of their fields taken out, however deep they are listed: those can be for some to see and not for others. */
+export function withoutIssueFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutIssueFields);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !/^issue_field/i.test(key)).map(([key, each]) => [key, withoutIssueFields(each)]));
+}
