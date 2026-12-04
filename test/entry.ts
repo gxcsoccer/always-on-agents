@@ -17,6 +17,8 @@ export { Outbound } from "../src/workers/sandbox/outbound";
 
 /** Stands in for the sandbox worker: records what the Brain asked of it and answers as told. */
 export class FakeTask extends DurableObject {
+  async checkedReview() { return this.ctx.storage.kv.get("checked_review") ?? null; }
+
   async start(input: unknown) {
     this.#record("start", input);
     this.ctx.storage.kv.put("started", true);
@@ -109,6 +111,11 @@ export class FakeTask extends DurableObject {
     this.#record("callback", { kind, token, body });
     return { ok: token === "good" };
   }
+  async outboundMode() {
+    if (!await this.isActive()) return false;
+    return (this.#policy() as { review?: boolean }).review ? "review" : "work";
+  }
+  async noteReviewSource(path: string) { this.#record("review_source", path); }
   async isActive() {
     return this.#policy().ended !== true;
   }

@@ -12,6 +12,9 @@
  * grant object, sealed, and is used there and nowhere else. See
  * docs/design/github-as-the-person.zh-CN.md.
  */
+import { publishReview, reconcileAppReview, removeReviewComment, reviewExecutorName, type InstallationClaim } from "./github-review-executor";
+import type { ReviewBinding } from "./github-review-access";
+import type { Findings } from "./github-pr-review";
 import { githubFetch } from "./github-call";
 import { DurableObject } from "cloudflare:workers";
 
@@ -2147,7 +2150,7 @@ export class GithubGrant extends DurableObject<Env> {
    * now says why).
    */
   async #claimAndSend<T>(
-    step: { recheck: Recheck | "work"; of: { generation: number; mark: string; account: number }; deadline: { of: string } | { none: string }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> },
+    step: { recheck: Recheck | "work"; of: { generation: number; mark: string; account: number } | { installationCheck: () => Promise<boolean>; executor: string }; deadline: { of: string } | { none: string }; brain: { name: string; call: string } | null; claim: (txn: DurableObjectTransaction, at: number) => Promise<boolean> },
     send: () => Promise<T>,
   ): Promise<{ sent: T; at: number } | { not: "not_yet" | "withdrawn" | "changed" | "held" | "late" | "claimed" }> {
     if (step.recheck !== "work") {
@@ -2155,19 +2158,24 @@ export class GithubGrant extends DurableObject<Env> {
       if (still === "later") return { not: "not_yet" };
       if (still === "no") return { not: "withdrawn" };
     }
-    if (!(await this.#stillActing(step.of))) return { not: "changed" };
+    const identity = step.of;
+    if (!("installationCheck" in identity) && !await this.#stillActing(identity)) return { not: "changed" };
     const attempt = crypto.randomUUID();
     if (step.brain) {
-      const self = await this.#load();
-      const say = self ? await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call, { attempt, grant: await grantName(self.who) }).catch(() => "unreachable" as const) : "unreachable";
+      const name = "executor" in identity ? identity.executor : await this.#load().then((self) => self && grantName(self.who));
+      const say = name ? await this.env.BRAIN.getByName(step.brain.name).aboutToSend(step.brain.call, { attempt, grant: name }).catch(() => "unreachable" as const) : "unreachable";
       if (say === "unreachable") return { not: "not_yet" };
       if (say === "withdrawn") return { not: "withdrawn" };
       if (say === "held") return { not: "held" };
     }
+    if ("installationCheck" in identity && !await identity.installationCheck()) {
+      if (step.brain) await this.env.BRAIN.getByName(step.brain.name).sendDeclined(step.brain.call, attempt).catch(() => undefined);
+      return { not: "changed" };
+    }
     // The claim: the giving read again, durably, the attempt not given up meanwhile, the time limit, and the step as it
     // stands now, in one transaction after every wait; the attempt's claim written with it.
     const claimed = await this.ctx.storage.transaction(async (txn): Promise<number | "changed" | "withdrawn" | "late" | false> => {
-      if (!this.#stands(await txn.get<Stored>("grant"), step.of)) return "changed";
+      if (!("installationCheck" in identity) && !this.#stands(await txn.get<Stored>("grant"), identity)) return "changed";
       if (step.brain && (await txn.get<{ given_up?: number }>(`${ATTEMPT}${attempt}`))?.given_up !== undefined) return "withdrawn";
       const at = Date.now();
       if ("of" in step.deadline) {
@@ -2194,6 +2202,28 @@ export class GithubGrant extends DurableObject<Env> {
       await this.#pruneAttempts().catch(() => undefined);
     }
     return { sent, at: claimed };
+  }
+
+  /** App reviews use an object named for their tenant, installation and repo. The claim compares the frozen record in its transaction. */
+  readonly #claimReview: InstallationClaim = (step, send) => this.#claimAndSend({
+    recheck: "work", of: { installationCheck: step.check, executor: step.grant },
+    deadline: { none: "the review is pinned to an open PR and both unchanged commits" },
+    brain: { name: step.brain, call: step.call }, claim: step.claim,
+  }, send);
+
+  async postAppReview(binding: ReviewBinding, task: string, findings: Findings) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const };
+    return publishReview(this.env, this.ctx.storage, binding, task, findings, this.#claimReview);
+  }
+
+  async checkAppReview(binding: ReviewBinding, task: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return { state: "refused" as const };
+    return reconcileAppReview(this.env, this.ctx.storage, binding, task);
+  }
+
+  async undoAppReview(binding: ReviewBinding, task: string, comment: number, call: string) {
+    if (this.ctx.id.name !== reviewExecutorName(binding)) return "refused" as const;
+    return removeReviewComment(this.env, this.ctx.storage, binding, task, comment, call, this.#claimReview);
   }
 
   /** A step whose time was up before it was claimed: recorded as late, by its own kind of record. */
@@ -3042,7 +3072,7 @@ export const setUp = (env: Env) => Boolean(redirectUri(env) && grantsKey(env) &&
  * the tenant by the operator. Asked with the tenant's own credential for it, never the person's:
  * that the person can reach a repository does not make it this tenant's.
  */
-export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
+export async function repositoryOf(env: Env, tenant: string, repo: string, to: "write" | "read" | "cover" = "write"): Promise<{ id: number; private: boolean; name: string; installation?: string } | "not_connected" | "unknown"> {
   const linked = await registry(env).githubRepo(repo);
   if (linked && linked.tenant !== tenant) return "not_connected";
   const app = Boolean(env.GITHUB_APP_ID || env.GITHUB_APP_PRIVATE_KEY);

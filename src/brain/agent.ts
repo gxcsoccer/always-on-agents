@@ -15,6 +15,7 @@
  * Only alarm() executes runs, and alarms never overlap, so there is at most one run at a time.
  * Every write after an await re-checks that the run is still the active one.
  */
+import { notSteered, reviewReceiptText, taskReview } from "./pr-review";
 import { DurableObject } from "cloudflare:workers";
 
 import { placeKind, shows, unshown, amend, aside, closeInvitation, currentRevision, holds, canRevisit, deliver, direct, offeredFor, pictures, quoted, received, standingOf, saysWhoWrites, stillIs, toolsOf, toolsOn, trusts, unreceived, wanted, writes } from "../connectors";
@@ -244,6 +245,7 @@ export class BrainAgent extends DurableObject<Env> {
       watchSent: (row, receipt) => this.#watch.sent(row, receipt),
       noticeSent: (idem, subject, at) => confirmDelivered(this.#store, idem, subject, at),
       confirmGate: (idem) => this.#confirmGate(idem),
+      reviewReceipt: (task) => reviewReceiptText(this.env, this.#store, task),
       noticeRedacted: (idem) => confirmRedact(this.#store, idem),
       noticeEnded: (idem, how) => confirmUndeliverable(this.#store, idem, how),
       watchFailed: (row, how) => this.#watch.failed(row, how),
@@ -801,13 +803,13 @@ export class BrainAgent extends DurableObject<Env> {
   // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
   readonly #platformSeen = new Map<string, { key: string; at: number }>();
 
-  async #platformStands(ids: string[], cacheMs = 0): Promise<PlatformStanding> {
+  async #platformStands(ids: string[], cacheMs = 0, includeImmediate = false): Promise<PlatformStanding> {
     const observations = new Map<string, { mark: Mark; bases: string[] }>();
     const bases = new Set(ids.map((id) => resolveBasis(this.#store, id)));
     for (const id of bases) {
       const basis = basisOf(this.#store, id);
       if (basis.unverifiable) return "unverifiable";
-      if (!basis.held) continue;
+      if (!basis.held && !includeImmediate) continue;
       for (const mark of basis.marks ?? []) {
         const key = JSON.stringify([mark.subject, mark.snapshot]);
         const existing = observations.get(key);
@@ -868,6 +870,28 @@ export class BrainAgent extends DurableObject<Env> {
    * kept of was made in the run of the person's own message, and goes.
    */
   async aboutToSend(call: string, attempt?: { attempt: string; grant: string }): Promise<"go" | "held" | "withdrawn"> {
+    if (call.startsWith("pr-undo:")) {
+      const id = call.slice("pr-undo:".length);
+      const saved = this.#store.meta("pr_undo:" + id);
+      if (!saved) return "withdrawn";
+      const undo = JSON.parse(saved) as { task: string; run: string; after: number };
+      const binding = taskReview(this.#store, undo.task);
+      if (!binding) return "withdrawn";
+      const held = await basisHolds(this.#store, id, () => this.#holdersOwed(), (subjects) => registry(this.env).recalledOf(subjects));
+      const platform = await this.#platformStands([id], 0, true);
+      if (held !== "yes" || platform !== "yes") return "withdrawn";
+      const newer = this.#store.rows("SELECT 1 FROM inbox i JOIN tasks t ON t.id = ? AND t.session_key = i.session_key WHERE i.id > ? AND i.source = 'feishu' AND i.kind = 'message' AND (json_extract(i.principal, '$.id') = ? OR i.run_id = ?) LIMIT 1", undo.task, undo.after, binding.who, undo.run);
+      return !newer.length && basisHoldsNow(this.#store, id) === "yes" ? "go" : "withdrawn";
+    }
+    if (call.startsWith("pr-review:")) {
+      const task = call.slice("pr-review:".length);
+      const binding = taskReview(this.#store, task);
+      if (!binding || binding.brain !== this.#store.scopeName()) return "withdrawn";
+      const held = await this.#tasks.requestsHoldNow(task);
+      if (held === "later") return "held";
+      const active = this.#store.rows("SELECT 1 FROM tasks WHERE id = ? AND status IN ('dispatching','running','needs_input','unconfirmed')", task).length > 0;
+      return active && held === "yes" && notSteered(this.#store, task, binding) && basisHoldsNow(this.#store, binding.basis) === "yes" ? "go" : "withdrawn";
+    }
     // The last check before anything is sent (RFC #257 §24.4): the request's one acting basis, by its id (the call;
     // what follows work, the hand-over's). Taken back or edited: nothing is sent; its hold not confirmed yet: put off.
     // (Asked first: it may wait. Everything after it is read afresh, as it stands once it has answered.)

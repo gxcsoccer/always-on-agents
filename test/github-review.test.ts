@@ -1,3 +1,4 @@
+import { createdReview, findingsOf, reviewPost, sameTarget, verifyReview } from "../src/connectors/github-pr-review";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -279,5 +280,43 @@ describe("a code review on GitHub", () => {
     expect(posted[0].url).toBe("/issues/7/comments");
     // The same review in words, with no note: there is no commit for it to be out of step with.
     expect(posted[0].body.body.startsWith("Two problems.\n\n` src/a.ts:2 `\non a changed line")).toBe(true);
+  });
+});
+
+describe("a frozen Feishu review", () => {
+  const target = { tenant: "t", installation: "5", repo: "acme/demo", repoId: 101, pullId: 97, number: 8,
+    base: { repo: "acme/demo", id: 101, sha: "a".repeat(40) }, head: { repo: "contributor/demo", id: 102, sha: "b".repeat(40) } };
+  const comments = [
+    { path: "a", line: 2, side: "LEFT", body: "removed line" }, { path: "a", line: 2, side: "RIGHT", body: "new @friend" },
+    { path: "a", line: 3, side: "LEFT", body: "unchanged context" }, { path: "old", line: 1, side: "RIGHT", body: "renamed" },
+    { path: "missing", line: 4, side: "RIGHT", body: "missing file" },
+  ];
+  const patch = [{ filename: "a", patch: "@@ -2,2 +2,2 @@\n-removed\n+added\n context" }, { filename: "new", previous_filename: "old", status: "renamed", patch: "@@ -0,0 +1 @@\n+hi" }];
+  it("pins full identities and uses definite old-side deletions only, preserving unplaceable findings", () => {
+    const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments, event: "APPROVE", repo: "elsewhere/else" }), target.head.sha)!;
+    const post = reviewPost(found, patch, false, "once");
+    expect(post).toMatchObject({ event: "COMMENT", commit_id: target.head.sha });
+    expect(post.comments.map((c) => [c.path, c.line, c.side])).toEqual([["a", 2, "LEFT"], ["a", 2, "RIGHT"]]);
+    for (const why of ["no such line on this side", "renamed file", "changed-file list incomplete"]) expect(post.body).toContain(why);
+    expect(post.comments[1]!.body).toContain("`@friend`");
+    expect(findingsOf("truncated", target.head.sha)).toBeUndefined();
+    expect(findingsOf(JSON.stringify({ ...found, complete: false }), target.head.sha)).toBeUndefined();
+    expect(findingsOf(JSON.stringify(found), target.base.sha)).toBeUndefined();
+    expect(sameTarget(target, { ...target, head: { ...target.head, id: 999 } })).toBe(false);
+  });
+
+  it("proves the bot, destination, reviewed SHA and each original inline ID, including short list entries", async () => {
+    const found = findingsOf(JSON.stringify({ commit: target.head.sha, summary: "review", comments: comments.slice(0, 1) }), target.head.sha)!;
+    const post = reviewPost(found, patch, true, "once");
+    const user = { login: "app[bot]", type: "Bot" };
+    const row = { id: 900, user, body: post.body, state: "COMMENTED", commit_id: target.head.sha, pull_request_url: "https://api.github.com/repos/Acme/Demo/pulls/8" };
+    const inline = { ...post.comments[0], id: 901, user, original_line: 2, original_commit_id: target.head.sha, pull_request_review_id: 900 };
+    const api = async (path: string) => Response.json(path.includes("/pulls/comments/") ? inline : path.includes("/comments?") ? [{ id: 901 }] : path.includes("/reviews?") ? [row] : row);
+    expect(await verifyReview(api, target, post, "app[bot]")).toEqual({ review: 900, inline: [901] });
+    for (const override of [{ state: "APPROVED" }, { user: { ...user, type: "User" } }, { commit_id: target.base.sha }, { pull_request_url: row.pull_request_url + "9" }, { body: "some other operation" }]) {
+      expect(createdReview({ ...row, ...override }, target, post, "app[bot]")).toBeUndefined();
+    }
+    inline.original_line = 3;
+    expect(await verifyReview(api, target, post, "app[bot]", 900)).toBeUndefined();
   });
 });

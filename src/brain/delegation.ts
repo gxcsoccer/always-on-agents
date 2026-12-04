@@ -182,6 +182,13 @@ export function anchorsStand(store: BrainStore, key: string, missing: "stands" |
  * (a guard). Also what was left by earlier passes. What a guard names stays, so that it is asked as it was taken.
  */
 export function collectAnchors(store: BrainStore): void {
+  // The group's receipt can outlive its task. Keep its disclosure basis until the outbox is done with it.
+  store.sql.exec(`DELETE FROM meta WHERE (key GLOB 'pr_review:*' OR key GLOB 'pr_review_after:*' OR key GLOB 'pr_review_receipt:*')
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = substr(meta.key, instr(meta.key, ':') + 1))
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE idem = 'pr_review_receipt:' || substr(meta.key, instr(meta.key, ':') + 1) AND status IN ('pending','draft'))`);
+  store.sql.exec(`DELETE FROM meta WHERE key GLOB 'pr_review_request:*'
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = meta.value)
+    AND NOT EXISTS (SELECT 1 FROM inbox WHERE id = CAST(substr(meta.key, instr(meta.key, ':') + 1) AS INTEGER))`);
   const named = new Set(
     store.rows<{ guard: string }>("SELECT guard FROM outbox WHERE status IN ('pending', 'draft') AND guard LIKE '%anchors|%'").flatMap((row) => (JSON.parse(row.guard) as { condition?: string }[]).flatMap((each) => /^anchors\|((?:anchors|task_anchors):.+)$/.exec(each.condition ?? "")?.[1] ?? [])),
   );

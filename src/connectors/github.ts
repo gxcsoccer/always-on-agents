@@ -145,16 +145,24 @@ function ownWords(body: string): string {
  * as context, numbered as in the new version of the file. GitHub refuses a comment anywhere else,
  * and with it the whole review. Only the files in `wanted` are looked at, when it is given.
  */
-export function commentableLines(files: { filename?: string; patch?: string }[], wanted?: Set<string>): Map<string, Set<number>> {
+export function commentableLines(files: { filename?: string; patch?: string }[], wanted?: Set<string>, side: "RIGHT" | "LEFT" = "RIGHT"): Map<string, Set<number>> {
   const lines = new Map<string, Set<number>>();
   for (const file of files) {
     if (!file.filename || !file.patch || (wanted && !wanted.has(file.filename))) continue;
     const set = new Set<number>();
     let at = 0;
+    let remaining = 0;
     for (const line of file.patch.split("\n")) {
-      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (hunk) at = Number(hunk[1]);
-      else if (at > 0 && (line.startsWith("+") || line.startsWith(" "))) set.add(at++);
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hunk) {
+        at = Number(side === "LEFT" ? hunk[1] : hunk[3]);
+        remaining = Number((side === "LEFT" ? hunk[2] : hunk[4]) ?? 1);
+      } else if (at > 0 && remaining > 0 && (line.startsWith(" ") || line.startsWith(side === "LEFT" ? "-" : "+"))) {
+        // Context always belongs on RIGHT. LEFT is only for a removed line with an old-side hunk coordinate.
+        if (side === "RIGHT" || line.startsWith("-")) set.add(at);
+        at++;
+        remaining--;
+      }
     }
     lines.set(file.filename, set);
   }

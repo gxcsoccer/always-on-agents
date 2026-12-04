@@ -68,14 +68,24 @@ export class Outbound extends WorkerEntrypoint<Env, { taskId: string }> {
     if (url.protocol !== "https:") return this.#refuse(request, url, `${url.hostname} is reachable only over HTTPS`);
     // A finished task keeps its container for inspection, and something may still be running in it.
     // Nothing leaves on its behalf any more, with or without credentials.
-    if (!(await this.#task.isActive())) return new Response("this task has ended\n", { status: 403 });
+    const mode = await this.#task.outboundMode();
+    if (!mode) return new Response("this task has ended\n", { status: 403 });
 
     // Credentials are for an exact origin: scheme, host and port. The same host on another port is
     // a different service and gets neither a credential nor a route.
     const upstream = new URL(this.env.OPENAI_BASE_URL);
     if (url.origin === upstream.origin) return this.#model(request, url, upstream);
-    if (url.origin === "https://github.com") return this.#github(request, url);
-    if (url.origin === "https://api.github.com") return this.#githubApi(request, url);
+    if (url.origin === "https://github.com") {
+      if (mode === "review" && classifyGit(url, request.method)?.push) return this.#refuse(request, url, WRITES_ELSEWHERE);
+      return this.#github(request, url);
+    }
+    if (url.origin === "https://api.github.com") {
+      const read = request.method === "GET" || request.method === "HEAD" || (request.method === "POST" && url.pathname === "/graphql");
+      if (mode === "review" && !read) return this.#refuse(request, url, WRITES_ELSEWHERE);
+      const response = await this.#githubApi(request, url);
+      if (mode === "review" && response.ok) await this.#task.noteReviewSource(url.pathname);
+      return response;
+    }
     return this.#refuse(request, url, `${url.hostname} is not reachable from this sandbox`);
   }
 

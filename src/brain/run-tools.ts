@@ -5,6 +5,9 @@
  * whether it may still use a tool, what it has read from outside). See tools.ts for how the model
  * is told about them and how a call is dispatched.
  */
+import { taskReview } from "./pr-review";
+import { reviewStanding } from "../connectors/github-review-access";
+import { reviewExecutorName } from "../connectors/github-review-executor";
 import type { SideChat } from "./side-chat";
 import { askScope, scopeChangeOf, scopeLine } from "./reply-scope";
 import { registry } from "../registry";
@@ -1144,7 +1147,28 @@ export class RunTools {
       // A piece of work handed to a worker is called off as that, whichever of the two tools named it:
       // what is said of it then (stopped, or only no longer waited for) is the same either way.
       cancelRequest: (callId, requestId, ask) => (this.#s.rows("SELECT 1 FROM work WHERE id = ?", requestId).length > 0 ? host.cancelWork(callId, requestId) : callOff(callId, requestId, ask)),
-      sendReview: (callId, summary, commit, comments) => {
+      sendReview: (callId, summary, commit, comments, work, undo) => {
+        if (work) return (async () => {
+          const b = taskReview(this.#s, work);
+          const acting = this.#b.actingFor(run.id);
+          const same = this.#s.rows("SELECT 1 FROM tasks WHERE id = ? AND session_key = ?", work, session?.session_key);
+          if (!b || !same.length || !acting || acting.delegated || acting.connector !== "feishu" || acting.person !== b.who || acting.origin.app_id !== b.app || acting.origin.tenant_key !== b.org || await reviewStanding(this.#b.env, b) === "hidden") return { error: "This review is unavailable here." };
+          if (comments.length || summary || (commit && commit !== b.target.head.sha)) return { error: "This operation is bound to the original reviewed findings and commit. Leave summary empty and comments empty to retrieve its receipt." };
+          const executor = this.#b.env.GITHUB_GRANTS.getByName(reviewExecutorName(b));
+          if (undo === undefined) return executor.checkAppReview(b, work);
+          // The new human request must identify the single comment to remove; the earlier hand-over alone cannot authorize undo.
+          const messages = this.#b.requests.basis(run.id);
+          const word = acting.said.length === 1 && acting.said[0]?.text.trim();
+          const command = word && /^(?:请)?(?:删除|撤销|移除|delete|remove|undo)\s*(?:这条|第|行内评论|行评|评论|inline comment|comment)?\s*#?([1-9]\d*)[。.!！]?$/i.exec(word);
+          if (!command || Number(command[1]) !== undo || !messages.length) return { error: "Ask to remove the exact inline comment by its numeric ID." };
+          freeze(this.#s, callId, messages);
+          this.#s.setMeta(`pr_undo:${callId}`, JSON.stringify({ task: work, run: run.id, after: Math.max(...messages.map((m) => m.id)) }));
+          try {
+            return { state: await executor.undoAppReview(b, work, undo, "pr-undo:" + callId) };
+          } finally {
+            this.#s.sql.exec("DELETE FROM meta WHERE key = ?", "pr_undo:" + callId);
+          }
+        })();
         // The same review in words, for wherever comments cannot be attached to lines.
         const said = [summary, ...comments.map((c) => `${c.path}:${c.line}\n${c.body}`)].join("\n\n");
         if (said.length > MAX_MESSAGE_TEXT) throw new Error(`the review is too long: summary and comments together must stay within ${MAX_MESSAGE_TEXT} characters`);
