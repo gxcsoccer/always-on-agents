@@ -95,7 +95,6 @@ interface Stored {
   ops: Record<string, Op>;
 }
 
-const ENDED: Op["stage"][] = ["answered", "lost", "failed"];
 /** Which stage may follow which. Nothing follows one that has ended. */
 const NEXT: Record<Op["stage"], Op["stage"][]> = { asked: ["submitting"], submitting: ["submitted", "lost", "failed"], submitted: ["answered"], answered: [], lost: [], failed: [] };
 const MAX_OPS = 50;

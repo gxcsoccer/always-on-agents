@@ -3866,7 +3866,7 @@ async function undoAct(context: ToolContext, args: Record<string, unknown>): Pro
   const grant = env.GITHUB_GRANTS.getByName(await grantName(who));
   // Asked again just before anything is taken back: the request still stands (§4.3), the place, and the person still there (§2 I3b).
   const recheck = lastCheck(context, "nothing was taken back");
-  const { state, op, why, detail, check, kind, removed, kept, items, verb, steps, stopped: stoppedCode } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
+  const { state, op, why, detail, check, kind, removed, kept, verb, steps, stopped: stoppedCode } = await grant.undo(url, scopeName(scope), context.sessionKey ?? "", scope.kind === "user", context.callId, recheck);
   // A change of labels or assignees (RFC #257 §5): only what GitHub's events showed as its own, and still as it left it.
   if (kind === "labels" || kind === "assignees" || /#change-[0-9a-f]{12}$/.test(url)) {
     if (steps) return { url, ...undoReply(steps, { verb, already: state === "already", stopped: stoppedCode ? undoStopped(stoppedCode) : undefined }) };

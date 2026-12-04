@@ -20,7 +20,7 @@ import { chatMembers } from "./feishu-api";
 import { chatFactsFor } from "./feishu-api";
 import { appSetup, covers as installationCovers, githubTokenFor, installAddress, installationOver, installationState, linkedNow } from "./github-app";
 import { discussionStands, personAs, retryAt } from "./github";
-import { type GithubGrant, grantName, reposIn } from "./github-grant";
+import { type GithubGrant, grantName } from "./github-grant";
 import { standsInChat } from "./feishu-docs";
 import type { ConnectorTool, ToolContext } from "./types";
 

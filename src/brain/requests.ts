@@ -14,7 +14,6 @@ import { type WorkEnd, workIs } from "./work";
 import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } from "./delegation";
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf } from "./basis";
-import { standingOfMark } from "./revisions";
 import { type PlatformStanding, UNVERIFIABLE_REQUEST, freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
