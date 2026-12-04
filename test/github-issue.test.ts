@@ -12948,11 +12948,9 @@ describe("a Feishu request to review a frozen PR", () => {
       expect(s.writes).toHaveLength(0);
       expect(s.group.heard().some(m => m.includes("发表权限待开通"))).toBe(true);
       const wake = async () => {
-        await runInDurableObject(s.group.stub, async (_,state) => {
-          state.storage.sql.exec("UPDATE review_setup_waits SET next_at=0");
-          if (variant === "expired") state.storage.sql.exec("UPDATE review_setup_waits SET expires=0");
-          await state.storage.setAlarm(Date.now());
-        });
+        await rowsOf(s.group.stub, "UPDATE review_setup_waits SET next_at=0");
+        if (variant === "expired") await rowsOf(s.group.stub, "UPDATE review_setup_waits SET expires=0");
+        // rest runs the registered alarm directly. Scheduling a second immediate alarm races the test driver.
         await rest(s.group.stub);
       };
       s.flags.readOnly = false;
