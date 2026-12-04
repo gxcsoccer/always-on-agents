@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
 import { contentDigest } from "../src/connectors/feishu-content";
-import { currentRevisionFeishu, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
+import { currentRevisionFeishu, feishuConnector, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
 import { sealForVisit } from "../src/connectors/link-token";
@@ -9323,6 +9323,26 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       }
     });
 
+    it.each([false, true])("checks the original after accepting the result and before delivering its queued reply (edited=%s)", async edited => {
+      const { group } = await member("oc_queued_revision_" + edited);
+      model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "查一下", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
+      const message = await group.saysViaFeishu("查看今天的 issue 并告诉本群结果");
+      const [{ id }] = await rowsOf(group.stub, "SELECT id FROM tasks");
+      const result = "本次测试的私有结果";
+      world.messagesHeld = true;
+      model.replies([call("work_status", { work_id: id })], [call("send_message", { text: result })], [say("")]);
+      await group.stub.taskEvent(id, 1, "result", { text: result });
+      await rest(group.stub);
+      expect(await rowsOf(group.stub, "SELECT status FROM tasks WHERE id = ?", id)).toEqual([{ status: "succeeded" }]);
+      expect(await rowsOf(group.stub, "SELECT status FROM outbox WHERE text = ?", result)).toEqual([{ status: "pending" }]);
+      if (edited) world.received.get(message)!.body.content = JSON.stringify({ text: "取消发送" });
+      world.messagesHeld = false;
+      await rowsOf(group.stub, "UPDATE outbox SET next_at = 0 WHERE status = 'pending'");
+      await wake(group.stub);
+      await rest(group.stub);
+      expect(group.heard().filter(text => text.includes(result))).toHaveLength(edited ? 0 : 1);
+    });
+
     it("lends a token to write only on a fresh asking of the chat service: an in-place edit inside the short window a read may go by stops it (RFC #257 §24.4)", async () => {
       for (const edited of [false, true]) {
         const chat = edited ? "oc_res_write_edit" : "oc_res_write_same";
@@ -9359,7 +9379,8 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       expect(parent).toBeDefined();
       // (The very revision its words were had at, kept with them, not whatever it is later.)
       const quoted = (await rowsOf(group.stub, "SELECT data FROM inbox WHERE json_extract(data, '$.quoted_mark') IS NOT NULL ORDER BY id DESC LIMIT 1")).map((row: any) => JSON.parse(row.data).quoted_mark)[0];
-      expect(parent).toEqual(quoted);
+      expect(parent).toEqual({ ...quoted, role: "reference" });
+      expect(marks).toEqual(expect.arrayContaining([expect.objectContaining({ role: "request" })]));
       await group.stub.revise(parent!.subject, Number.MAX_SAFE_INTEGER, false, "");
       expect(await group.stub.delegationLive(task)).toBe(false);
     });
@@ -11819,6 +11840,30 @@ describe("one acting basis per request, every path through the same scenarios (R
     if (outcome === "expires") {
       expect(notices).toEqual([{ text: expect.stringMatching(/请重新发一次请求|Please ask again/), status: "sent" }]);
     } else expect(notices).toEqual([]);
+  });
+
+  it("asks once at the original destination if the held message's connector cannot verify revisions", async () => {
+    const ann = someone();
+    const alone = ann.at();
+    const title = "等待后重新确认";
+    model.replies([opens(PUBLIC, title)], [say("")]);
+    await alone.saysViaFeishu(`在 ${PUBLIC} 提个 issue：${title}`);
+    const [{ id }] = await rowsOf(alone.stub, "SELECT id FROM continuations LIMIT 1");
+    const channel = feishuConnector.channel!;
+    const check = channel.currentRevision;
+    try {
+      delete channel.currentRevision;
+      model.replies(...done("好"));
+      await consent(linkOn(alone.cards().at(-1)), ann.account);
+      await alone.settle();
+      await wake(alone.stub);
+      await alone.settle();
+    } finally {
+      channel.currentRevision = check;
+    }
+    expect(await rowsOf(alone.stub, "SELECT status FROM continuations WHERE id = ?", id)).toEqual([{ status: "unverified" }]);
+    expect(world.writes.filter(write => write.body?.title === title)).toHaveLength(0);
+    expect(await rowsOf(alone.stub, "SELECT text, status FROM outbox WHERE idem = ?", `unverified_message:${id}`)).toEqual([{ text: expect.stringMatching(/请重新发一次请求|Please ask again/), status: "sent" }]);
   });
 
   it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {

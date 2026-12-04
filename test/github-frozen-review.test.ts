@@ -539,6 +539,8 @@ describe("a Feishu request to review a frozen PR", () => {
         expect(await check()).toEqual({ edited: true, revision: Number(stored.update_time) });
       }
       const quoted = await quotedBy("t-app", APP, chat, id, { open_id: ann.openId, tenant_key: ORG }, undefined, true);
+      const ancestor = await quotedBy("t-app", APP, chat, id, { open_id: author.openId, tenant_key: ORG }, undefined, "ancestor");
+      expect(ancestor).toMatchObject({ text: (quoted as { text: string }).text, snapshot: (quoted as { snapshot: unknown }).snapshot });
       expect(quoted).toHaveProperty("snapshot.content_digest");
       if (quoted === "lapsed") throw new Error("Feishu rejected the fixture credential");
       expect(quoted.snapshot!.content_digest === data.content_digest).toBe(variant !== "human edit");

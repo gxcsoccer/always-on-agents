@@ -437,6 +437,7 @@ export class Runner {
       if (level.cut || typeof level.subject !== "string") return void (level.cut && found.push({ kind: "cut" }));
       const words = this.#s.rows<{ outbox_id: number }>(`SELECT outbox_id FROM ${this.#s.answers} WHERE receipt_subject = ? AND session_id = ? ORDER BY outbox_id DESC LIMIT 1`, level.subject, sessionId)[0];
       if (words) return void found.push({ kind: "said", id: words.outbox_id });
+      if (level.snapshot && typeof level.text === "string") return void found.push({ kind: "fetched", event: event.id, level: index + 2, by });
       const parent = this.#parentOf(event, level.subject);
       const who = parent ? (JSON.parse(parent.principal) as Principal) : undefined;
       if (parent && parent.text !== null && who?.kind === "human" && who.id === by) return void found.push({ kind: "inbox", id: parent.id, by });
@@ -527,7 +528,7 @@ export class Runner {
         next = here.next;
         if (level > 1) chain.push({ subject });
       } else {
-        const found: Quoted | "late" | undefined = await Promise.race([this.#b.quoted(event.source, { principal, data: { ...data, replies_to: subject, replied_directly: level === 1 ? data.replied_directly : undefined }, signal }), late]).catch((): Quoted => ({}));
+        const found: Quoted | "late" | undefined = await Promise.race([this.#b.quoted(event.source, { principal, data: { ...data, replies_to: subject, ancestor: level > 1, replied_directly: level === 1 ? data.replied_directly : undefined }, signal }), late]).catch((): Quoted => ({}));
         // One that is on record here (a colleague's, asked about so that its words might be shown)
         // and could not be had from the connector, for whatever reason: it is treated as it was
         // before its words were ever asked for. It stands in the conversation already, and the
@@ -555,7 +556,7 @@ export class Runner {
         const mark = level === 1 && own ? markNowOf(this.#s, { subject, revision: 0, holder: AS_HEARD }) : undefined;
         if (level === 1) quoted = { ...kept, ...(own && others ? { other: true } : {}), ...(own && next ? { replies_to: next } : {}) };
         if (level === 1 && mark) quotedMark = found.snapshot ? { ...mark, snapshot: found.snapshot } : mark;
-        else chain.push({ subject, ...(own ? kept : { hidden: true }) });
+        else if (level > 1) chain.push({ subject, ...(own ? { ...kept, ...(found.snapshot ? { snapshot: found.snapshot } : {}) } : { hidden: true }) });
       }
       subject = next;
     }
@@ -2111,7 +2112,7 @@ function sizeOf(event: InboxRow): number {
   let data = event.data?.length ?? 0;
   if (event.data && (event.data.includes('"quoted_mark"') || event.data.includes('"content_digest"'))) {
     const { quoted_mark: _mark, content_digest: _digest, ...shown } = JSON.parse(event.data) as Record<string, unknown>;
-    data = JSON.stringify(shown).length;
+    data = JSON.stringify(shown, (key, value) => key === "snapshot" ? undefined : value).length;
   }
   return (event.text?.length ?? 0) + data + 300;
 }

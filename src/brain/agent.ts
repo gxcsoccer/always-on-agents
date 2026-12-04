@@ -850,8 +850,7 @@ export class BrainAgent extends DurableObject<Env> {
   /**
    * Whether the messages a request that waited rests on stand on their platform now, asked of each one's connector
    * (RFC #257 §24.4): an edit the platform sends no event for, or a recall not heard of, is found here and recorded, so
-   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot say is
-   * gone by as its events say. Only bases that waited (held): a request acting at once goes by what it was sent.
+   * that every check after goes by it. "later" where a platform could not be asked; a connector that cannot verify the revision requires a fresh request. Only bases that waited (held): a request acting at once goes by what it was sent.
    */
   // (Positive answers, by message, for a short while: asked only where what was lent is used, which may be often.)
   readonly #platformSeen = new Map<string, { key: string; at: number }>();
@@ -864,16 +863,30 @@ export class BrainAgent extends DurableObject<Env> {
       if (basis.unverifiable) return "unverifiable";
       if (!basis.held && !includeImmediate) continue;
       for (const mark of basis.marks ?? []) {
-        const key = JSON.stringify([mark.subject, mark.snapshot]);
+        const key = JSON.stringify([mark.subject, mark.revision, mark.holder, mark.snapshot]);
         const existing = observations.get(key);
         if (existing) existing.bases.push(id);
         else observations.set(key, { mark, bases: [id] });
       }
     }
     let later = false;
-    for (const [key, { mark: { subject, snapshot }, bases: owners }] of observations) {
+    for (const [key, { mark, bases: owners }] of observations) {
+      const { subject, snapshot } = mark;
       const named = /^([A-Za-z0-9_-]+):message:(.+)$/.exec(subject);
-      if (!named) continue;
+      if (!named) {
+        const connector = subject.split(":", 1)[0]!;
+        if (!canRevisit(connector)) return "unverifiable";
+        try {
+          const live = await standingOf(this.env, connector, this.#store.scope(), subject);
+          if (!live) return "unverifiable";
+          if (!Number.isSafeInteger(live.revision) || (!live.deleted && !live.holder)) return "later";
+          this.#revisions.revise(subject, live.revision, live.deleted, live.holder);
+          if (live.deleted || live.revision !== mark.revision || live.holder !== mark.holder) return "no";
+        } catch {
+          later = true;
+        }
+        continue;
+      }
       const seen = this.#platformSeen.get(subject);
       if (cacheMs > 0 && seen?.key === key && Date.now() - seen.at < cacheMs) continue;
       // Without a frozen snapshot, an inbox row can route the check, but cannot supply an earlier version.
@@ -885,7 +898,7 @@ export class BrainAgent extends DurableObject<Env> {
         data = { origin: JSON.parse(row?.data ?? "{}").origin };
       }
       const now = await currentRevision(this.env, named[1], this.#store.scope(), { data }, subject);
-      if (now === "unsupported") continue;
+      if (now === "unsupported") return "unverifiable";
       if (now === "no baseline") {
         for (const owner of owners) {
           if (missingBaseline(this.#store, owner, Date.now()) === "unverifiable") return "unverifiable";
@@ -964,6 +977,7 @@ export class BrainAgent extends DurableObject<Env> {
     // read below with everything else. Not to be asked just now: put off.)
     const platform = await this.#platformStands([basisId]);
     if (platform === "later") return "held";
+    if (platform === "no") return "withdrawn";
     if (platform === "unverifiable") {
       this.#requests.originalUnverified(call);
       return "withdrawn";

@@ -21,7 +21,7 @@ export const UNVERIFIABLE_REQUEST = "I could not verify the original message. Pl
 const BASELINE_WAIT_MS = 5 * 60_000;
 
 export type Basis = {
-  marks?: Mark[];
+  marks?: (Mark & { role?: "request" | "reference" })[];
   gone?: true;
   held?: true;
   missingBaselineSince?: number;
@@ -84,9 +84,14 @@ export function freeze(store: BrainStore, id: string, own: InboxRow[]): Basis {
       const arrived = subject.startsWith(prefix) ? store.rows<InboxRow>("SELECT * FROM inbox WHERE source = ? AND source_id = ? LIMIT 1", each.source, subject.slice(prefix.length))[0] : undefined;
       parents.push(kept && kept.subject === subject ? (standingOfMark(store, kept) === "stands" ? kept : undefined) : arrived ? receivedMark(store, arrived) : markNowOf(store, { subject, revision: 0, holder: AS_HEARD }));
     }
-    const marks = [...own.map((each) => receivedMark(store, each)), ...parents];
+    // Only the requester's own turns confer authority. A direct reference constrains the
+    // meaning of those turns. Earlier ancestors are conversation context only.
+    const marks = [...own.map((each) => {
+      const mark = receivedMark(store, each);
+      return mark && { ...mark, role: "request" as const };
+    }), ...parents.map(mark => mark && { ...mark, role: "reference" as const })];
     // (One already taken back or edited past what it was when this froze: kept as gone; nothing is done for it.)
-    const kept = marks.filter((each): each is Mark => each !== undefined);
+    const kept = marks.filter(each => each !== undefined);
     return { ...now, marks: kept, ...(kept.length < marks.length || own.length === 0 ? { gone: true as const } : {}) };
   });
 }
