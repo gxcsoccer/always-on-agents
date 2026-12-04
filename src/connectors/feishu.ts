@@ -570,6 +570,12 @@ export function directFeishu(origin: Record<string, string>, person: string): Ta
 }
 
 /**
+ * How long after a message is written Feishu's own updates to it (link previews, mentions) may land. An edit made within
+ * this window is not told apart from them (RFC #257 §24.7): a request's waits are longer than this.
+ */
+export const EDIT_GRACE_MS = 120_000;
+
+/**
  * How a message stands on Feishu now, asked as the app it came through (RFC #257 §24.4): taken back ("gone"), or
  * edited since it was written (Feishu says `updated`, with its update_time as the revision). Feishu sends no event for
  * an edit, so this is how one made while a request waited is found.
@@ -597,13 +603,15 @@ export async function currentRevisionFeishu(env: Env, scope: Scope, event: { dat
   const found = got.result.data?.items?.find((each) => each?.message_id === messageId);
   if (!found) return "unknown";
   if (found.deleted === true) return "gone";
-  // (Only as Feishu says it: no word of whether it was edited, nor its times, is no answer, not "unedited".)
+  // (Only by its times: Feishu sets `updated` on messages nobody edited, as it fills in link previews and mentions just
+  // after they are sent, so that flag alone says nothing. An update well after the message was written is an edit;
+  // one within EDIT_GRACE_MS of it is Feishu's own. Without both times there is no answer, not "unedited".)
   const updated = Number(found.update_time);
   const created = Number(found.create_time);
   const stated = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value)) || (typeof value === "number" && Number.isFinite(value));
-  if (typeof found.updated !== "boolean" && !(stated(found.update_time) && stated(found.create_time))) return "unknown";
-  const edited = found.updated === true || (Number.isFinite(updated) && Number.isFinite(created) && updated > created);
-  return { edited, revision: Number.isFinite(updated) ? updated : 0 };
+  if (!(stated(found.update_time) && stated(found.create_time))) return "unknown";
+  const edited = updated - created > EDIT_GRACE_MS;
+  return { edited, revision: updated };
 }
 
 /** How much of a quoted message is kept. */
