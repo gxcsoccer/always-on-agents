@@ -11,10 +11,10 @@ import type { BrainStore, InboxRow } from "./store";
 import { standingOfMark } from "./revisions";
 import { NOT_FOR_THE_AGENT } from "../events";
 import { reposIn } from "../connectors/repos-in";
-import type { ReminderGrant, WriteTuple } from "../connectors/types";
+import type { MessageSnapshot, ReminderGrant, WriteTuple } from "../connectors/types";
 
 /** One message a delegation was made from, by its revision's identifiers as its connector gave them. */
-export type Mark = { subject: string; revision: number; holder: string };
+export type Mark = { subject: string; revision: number; holder: string; snapshot?: MessageSnapshot };
 
 export interface Delegation {
   connector: string;

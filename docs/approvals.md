@@ -78,6 +78,8 @@ GitHub comments can be edited and deleted.
 | The question the agent posted is checked too: a maintainer can edit other people's comments. A question that was ever edited, even if put back, cannot be approved, only refused. To go ahead, refuse it (or cancel the task) and make the request again, which produces a new question. | `Tasks.answer` |
 | A mention inside a quotation or code does not address the agent. | `ownWords` in `connectors/github.ts` |
 
+When a GitHub request waits, the agent re-reads its Feishu messages before continuing. It compares the current content with the digest kept at receipt, including links and mention targets. A preview can finish loading while the sender’s words stay the same. A changed instruction stops the original request. If the content cannot be compared, the request waits. For a direct reply, the digest of the quoted message is frozen when its words are read. For older messages and anchors without comparable content, only an explicit unchanged status with equal creation and update times allows the request to continue.
+
 ### Approving for the rest of a task
 
 An approver can approve a push **and later pushes of the same branches in the same task**.

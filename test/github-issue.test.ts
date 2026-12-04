@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
 import { holds } from "../src/connectors";
 import { MIGRATIONS } from "../src/brain/schema";
+import { contentDigest } from "../src/connectors/feishu-content";
 import { MAX_CARD_BYTES, currentRevisionFeishu, normalize, normalizeCardAction, receiveFeishu } from "../src/connectors/feishu";
 import { lendsTo, standsUnder } from "../src/connectors/github-app";
 import { linkCallback } from "../src/connectors/github-link";
@@ -42,9 +43,9 @@ const world = {
   /** Files in repositories, by "owner/name:path". */
   files: new Map<string, string>(),
   /** Messages of a chat the agent was not sent, by id: as the chat service gives them when asked. */
-  messages: new Map<string, { chat: string; by: string; text: string }>(),
-  /** Messages edited in place on the chat service since they were written (no event says so), by id: when. */
-  editedAt: new Map<string, number>(),
+  messages: new Map<string, { chat: string; by: string; text: string; updated?: boolean }>(),
+  /** messages.get responses for requests whose original body went through the Feishu connector. */
+  received: new Map<string, { message_id: string; msg_type: string; create_time: string; update_time: string; updated: boolean; body: { content: string }; mentions: unknown[] }>(),
   /** Every search query asked of GitHub. */
   searches: [] as string[],
   /** How GitHub answers a search of one kind (issue, pull, or none where it names both), where a test says. */
@@ -194,7 +195,7 @@ const loginOf = (account: number) => renamed.get(account) ?? `user${account}`;
 function installWorld() {
   world.files.clear();
   world.messages.clear();
-  world.editedAt.clear();
+  world.received.clear();
   world.searchLeaks = false;
   world.deleted.clear();
   world.hidden.clear();
@@ -305,11 +306,11 @@ function installWorld() {
       if (asked) {
         const kept = world.messages.get(asked[1]);
         // (A message that did reach the agent: as the chat service says of it now, edited in place or not.)
-        if (!kept && world.editedAt.has(asked[1])) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: String(world.editedAt.get(asked[1])), updated: true }] } });
+        if (world.received.has(asked[1])) return Response.json({ code: 0, data: { items: [world.received.get(asked[1])] } });
         if (!kept && asked[1].startsWith("om_bare_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1] }] } });
         if (!kept && asked[1].startsWith("om_")) return Response.json({ code: 0, data: { items: [{ message_id: asked[1], create_time: "1000", update_time: "1000", updated: false }] } });
         if (!kept) return Response.json({ code: 230011, msg: "not found" });
-        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG }, create_time: "1000", update_time: String(world.editedAt.get(asked[1]) ?? 1000), updated: world.editedAt.has(asked[1]) }] } });
+        return Response.json({ code: 0, data: { items: [{ message_id: asked[1], chat_id: kept.chat, msg_type: "text", body: { content: JSON.stringify({ text: kept.text }) }, sender: { sender_type: "user", id: kept.by, id_type: "open_id", tenant_key: ORG }, create_time: "1000", update_time: kept.updated ? "5000" : "1000", updated: !!kept.updated }] } });
       }
       // Who is in a chat: everyone the test has not had leave it, on as many pages as the test says.
       const members = /\/im\/v1\/chats\/([^/]+)\/members$/.exec(url.pathname);
@@ -682,17 +683,30 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
   /** Where they talk to the agent: alone (their own chat), or in a chat several people share. */
   const at = (chatId?: string) => {
     const stub = (env as any).BRAIN.getByName(scopeName(chatId ? { tenant, kind: "chat", id: chatId } : { tenant, kind: "user", id: openId })) as any;
-    const event = (text: string, mentions: unknown[] = [], post?: unknown[][], parent?: string) =>
-      normalize(app, {
-        schema: "2.0",
-        header: { event_type: "im.message.receive_v1", tenant_key: org, app_id: app.app_id },
-        event: {
-          sender: { sender_type: "user", tenant_key: org, sender_id: { open_id: openId } },
-          message: chatId
-            ? { message_id: `om_${chatId}_${openId}_${++n}`, create_time: String(Date.now()), chat_id: chatId, chat_type: "group", ...(parent ? { parent_id: parent } : {}), message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
-            : { message_id: `om_${openId}_${++n}`, create_time: String(Date.now()), chat_id: `oc_${openId}`, chat_type: "p2p", ...(post ? { message_type: "post", content: JSON.stringify({ title: "", content: post }) } : { message_type: "text", content: JSON.stringify({ text }) }), ...(mentions.length ? { mentions } : {}), ...(parent ? { parent_id: parent, root_id: parent } : {}) },
-        },
-      })!.event;
+    const envelope = (text: string, mentions: unknown[] = [], post?: unknown[][], parent?: string) => ({
+      schema: "2.0",
+      header: { event_type: "im.message.receive_v1", tenant_key: org, app_id: app.app_id },
+      event: {
+        sender: { sender_type: "user", tenant_key: org, sender_id: { open_id: openId } },
+        message: chatId
+          ? { message_id: `om_${chatId}_${openId}_${++n}`, create_time: String(Date.now()), chat_id: chatId, chat_type: "group", ...(parent ? { parent_id: parent } : {}), message_type: "text", content: JSON.stringify({ text: `@_user_1 ${text}` }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Agent", mentioned_type: "bot" }, ...mentions] }
+          : { message_id: `om_${openId}_${++n}`, create_time: String(Date.now()), chat_id: `oc_${openId}`, chat_type: "p2p", ...(post ? { message_type: "post", content: JSON.stringify({ title: "", content: post }) } : { message_type: "text", content: JSON.stringify({ text }) }), ...(mentions.length ? { mentions } : {}), ...(parent ? { parent_id: parent, root_id: parent } : {}) },
+      },
+    });
+    const event = (...args: Parameters<typeof envelope>) => normalize(app, envelope(...args))!.event;
+    // Same server metadata for a link preview and a human edit; the latter changes the returned body.
+    const saysViaFeishu = async (text: string, parent?: string) => {
+      const body = envelope(text, [], undefined, parent);
+      const m = body.event.message;
+      world.received.set(m.message_id, {
+        message_id: m.message_id, msg_type: m.message_type, body: { content: m.content },
+        create_time: m.create_time, update_time: String(Number(m.create_time) + 4000), updated: true,
+        mentions: (m.mentions ?? []).map((entry: any) => ({ key: entry.key, id: app.app_id, id_type: "app_id", name: entry.name })),
+      });
+      await receiveFeishu(env as any, app, body);
+      await rest(stub);
+      return m.message_id;
+    };
     const says = async (text: string, mentions: unknown[] = [], post?: unknown[][], parent?: string) => {
       await stub.ingest(event(text, mentions, post, parent));
       await rest(stub);
@@ -714,7 +728,7 @@ function someone(tenant = TENANT, app = APP, org = ORG) {
     const mine = (each: { to: string }) => each.to === to || each.to.startsWith(`reply:om_${chatId ? `${chatId}_` : `${openId}_`}`);
     const heard = () => world.sent.filter((each) => mine(each) && each.type === "text").map((each) => String(each.content.text));
     const cards = () => world.sent.filter((each) => mine(each) && each.type === "interactive").map((each) => each.content);
-    return { stub, event, says, replies, settle, later, heard, cards };
+    return { stub, event, says, saysViaFeishu, replies, settle, later, heard, cards };
   };
   /** What they were sent directly, outside any chat they asked in. */
   const directly = (type: "text" | "interactive") => world.sent.filter((each) => each.to === openId && each.type === type).map((each) => each.content);
@@ -9673,11 +9687,11 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
       for (const edited of [false, true]) {
         const { group } = await member(edited ? "oc_res_silent_edit" : "oc_res_silent_same");
         model.replies([call("hand_over", { worker: "sandbox", title: "看", brief: "看看。", continue_from: null, repository: `https://github.com/${PRIVATE}`, then: null })], [say("")]);
-        const asked = await group.says("把今天的 issue 都看一下，结果发群里");
+        const asked = await group.saysViaFeishu("把今天的 issue 都看一下，结果发群里");
         const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
         expect(((await (env as any).TASKS.getByName(task).calls()) as { method: string }[]).filter((each) => each.method === "start")).toHaveLength(1);
         // "别把结果发群里", typed over it in place while the work runs: Feishu sends nothing for it.
-        if (edited) world.editedAt.set(asked.replace(/^om_/, "om_oc_res_silent_edit_"), Date.now());
+        if (edited) world.received.get(asked)!.body.content = JSON.stringify({ text: "别把结果发群里" });
         // What was lent, asked for again once a short-lived answer is past.
         vi.useFakeTimers({ now: Date.now() + 60_000, toFake: ["Date"] });
         try {
@@ -9703,14 +9717,14 @@ describe("a timer that reads, as whoever set it, the repositories they named (RF
         const chat = edited ? "oc_res_write_edit" : "oc_res_write_same";
         const { group } = await member(chat);
         model.replies([call("hand_over", { worker: "sandbox", title: "改", brief: "改一下，推上去后开个草稿 PR。", continue_from: null, repository: `https://github.com/${PRIVATE}`, publish: [`https://github.com/${PRIVATE}`], then: null })], [say("")]);
-        const asked = await group.says(`改一下 ${PRIVATE} 的 README，推上去后开个草稿 PR`);
+        const asked = await group.saysViaFeishu(`改一下 ${PRIVATE} 的 README，推上去后开个草稿 PR`);
         const task = (await rowsOf(group.stub, "SELECT id FROM tasks ORDER BY created_at DESC LIMIT 1"))[0].id as string;
         const record = JSON.parse((await rowsOf(group.stub, "SELECT record FROM task_lends WHERE task_id = ?", task))[0].record);
         const work = { id: task, brain: scopeName({ tenant: TENANT, kind: "chat", id: chat }), repo: PRIVATE };
         // A read just now: its answer kept for a short while.
         expect(await lentToken(env as any, record, work)).toMatch(/^ghu_/);
         // "推上去就好，先别开 PR", typed over it in place: Feishu sends nothing for it.
-        if (edited) world.editedAt.set(asked.replace(/^om_/, `om_${chat}_`), Date.now());
+        if (edited) world.received.get(asked)!.body.content = JSON.stringify({ text: "先别开 PR" });
         // Within that window: a token to write is asked afresh, and none is lent once it was edited.
         const token = await lentToken(env as any, record, { ...work, write: true });
         if (edited) expect(token).toBeUndefined();
@@ -12102,30 +12116,46 @@ describe("one acting basis per request, every path through the same scenarios (R
     expect(await currentRevisionFeishu(env as any, scope, { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } }, "feishu:message:om_plain_1")).toMatchObject({ edited: false });
   });
 
-  it("does not take Feishu's own update of a message just after it was sent (a link preview, a mention) as an edit", async () => {
-    // As seen live: a message with a link and a mention, never edited, comes back `updated: true` with an update_time a
-    // few seconds after its create_time. Only an update well after it was written is an edit.
+  it("rechecks the quoted parent with a link after OAuth, even when it was never delivered to the inbox", async () => {
+    for (const edited of [false, true]) {
+      const ann = someone();
+      const chat = `oc_held_parent_${edited}`;
+      const group = ann.at(chat);
+      const parent = `om_link_${edited}`;
+      const original = { chat, by: ann.openId, text: `https://github.com/${PUBLIC}/pull/7`, updated: true };
+      world.messages.set(parent, original);
+      const title = `跟进引用的 PR ${edited}`;
+      model.replies([opens(PUBLIC, title)], [say("")]);
+      await group.saysViaFeishu(`在这个仓库提个 issue：${title}`, parent);
+      expect(toolOutputs()[0]).toMatchObject({ waiting: true });
+      expect(await rowsOf(group.stub, "SELECT id FROM inbox WHERE source_id = ?", parent)).toHaveLength(0);
+      const request = (await rowsOf(group.stub, "SELECT id FROM continuations LIMIT 1"))[0].id;
+      expect((await basisAt(group.stub, request)).marks).toEqual(expect.arrayContaining([expect.objectContaining({
+        subject: `feishu:message:${parent}`, snapshot: { origin: { app_id: CHAT_APP, tenant_key: ORG }, message_id: parent, content_digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      })]));
+      if (edited) world.messages.set(parent, { ...original, text: "先等等" });
+      model.replies(...done("好"));
+      expect((await consent(linkOn(ann.onlyIn(chat)[0]), ann.account)).status).toBe(200);
+      await group.settle();
+      expect(world.writes.filter((write) => write.body?.title === title)).toHaveLength(edited ? 0 : 1);
+      if (edited) expect(outputs() + JSON.stringify(group.heard())).toMatch(/taken back or changed/);
+    }
+  });
+
+  it("compares messages with identical timestamps and defers an updated message without comparable content", async () => {
     const scope = { tenant: TENANT, kind: "chat" as const, id: "oc_preview" };
-    const origin = { data: { origin: { app_id: CHAT_APP, tenant_key: ORG } } };
-    const answer = (update: number) =>
-      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-        const url = String(input instanceof Request ? input.url : input);
-        if (url.includes("/im/v1/messages/om_preview_1")) return Response.json({ code: 0, data: { items: [{ message_id: "om_preview_1", create_time: "1796000000000", update_time: String(1796000000000 + update), updated: true }] } });
-        if (url.includes("tenant_access_token")) return Response.json({ code: 0, tenant_access_token: "t-preview", expire: 7200 });
-        return new Response("not mocked", { status: 599 });
-      });
-    let spy = answer(4_000);
-    try {
-      expect(await currentRevisionFeishu(env as any, scope, origin, "feishu:message:om_preview_1")).toMatchObject({ edited: false });
-    } finally {
-      spy.mockRestore();
-    }
-    spy = answer(10 * 60_000);
-    try {
-      expect(await currentRevisionFeishu(env as any, scope, origin, "feishu:message:om_preview_1")).toMatchObject({ edited: true });
-    } finally {
-      spy.mockRestore();
-    }
+    const origin = { app_id: CHAT_APP, tenant_key: ORG };
+    const id = "om_preview_1";
+    world.received.set(id, { message_id: id, create_time: "1000", update_time: "5000", updated: true, msg_type: "text", body: { content: "{}" }, mentions: [] });
+    const check = (data: Record<string, unknown>) => currentRevisionFeishu(env as any, scope, { data: { origin, ...data } }, `feishu:message:${id}`);
+    const digest = await contentDigest(APP, "text", '{"text":"hello"}');
+    expect(await check({ message_id: id, content_digest: digest })).toBe("unknown");
+    world.received.get(id)!.body.content = '{"text":"hello"}';
+    expect(await check({ message_id: id })).toBe("unknown");
+    expect(await check({ message_id: "om_other", content_digest: digest })).toBe("unknown");
+    expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: false, revision: 5000 });
+    world.received.get(id)!.body.content = '{"text":"corrected"}';
+    expect(await check({ message_id: id, content_digest: digest })).toEqual({ edited: true, revision: 5000 });
   });
 
   it("an edit made in place on the chat service while it waited, which no event reports, stops it: found by asking the chat service, as Feishu is asked (RFC #257 §24.4)", async () => {
@@ -12134,10 +12164,10 @@ describe("one acting basis per request, every path through the same scenarios (R
       const alone = ann.at();
       const title = edited ? "改过的请求" : "没改的请求";
       model.replies([opens(PUBLIC, title)], [say("")]);
-      const message = await alone.says(`在 ${PUBLIC} 提个 issue：${title}`);
+      const message = await alone.saysViaFeishu(`在 ${PUBLIC} 提个 issue：${title}`);
       expect(toolOutputs()[0]).toMatchObject({ waiting: true });
       // "先别建", typed over the message in place: Feishu sends nothing for it; only asking it says so.
-      if (edited) world.editedAt.set(message, Date.now());
+      if (edited) world.received.get(message)!.body.content = JSON.stringify({ text: "先别建" });
       model.replies(...done("好"));
       await consent(linkOn(alone.cards().at(-1)), ann.account);
       await alone.settle();
