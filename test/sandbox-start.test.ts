@@ -1196,6 +1196,53 @@ describe("a sandbox task that was lent a person's own authorisation", () => {
   });
 });
 
+describe.each([40, 64])("the final Git push claim with %i-digit IDs", width => {
+  it.each(["unchanged", "new branch", "mixed formats", "zero new ID", "invalid old ID", "history format changed", "request revoked", "lease revoked", "task ended", "task expired", "head moved", "approval withdrawn", "approval expired", "ref changed"])(
+    "checks the same held request after preparation: %s", async mode => {
+      const { task, records } = fixture();
+      const repo = "acme/core";
+      const otherWidth = width === 40 ? 64 : 40;
+      const old = (mode === "new branch" ? "0" : "a").repeat(width), next = "b".repeat(width);
+      const ref = { ref: "refs/heads/topic", old, new: next };
+      await task.start({ id: "fixture", prompt: "work", repository: "https://github.com/" + repo, brain: "t:user:ou_1" });
+      records.set("state", { ...records.get("state"), branches: { [repo]: "topic" } });
+      const held = "one-held-push";
+      expect((await task.authorize(held, "git_push", repo, [ref], "prepare")).state).toBe("pending");
+      expect((await task.answer("allow", "approved", records.get("state").pending.id)).ok).toBe(true);
+      expect((await task.authorize(held, "git_push", repo, [ref], "prepare")).state).toBe("allow");
+
+      // Change the owner after the request was approved, as the last remote read is in flight.
+      let lease = true, basis = true;
+      vi.spyOn(task, "pushToken").mockImplementation(async () => lease ? "fixture-token" : false);
+      Object.assign((task as any).env, { BRAIN: { getByName: () => ({ delegationLive: async () => basis }) } });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+        expect(String(input)).toBe("https://api.github.com/repos/acme/core/git/ref/heads/topic");
+        const state = records.get("state");
+        if (mode === "task ended") state.phase = "cancelled";
+        if (mode === "task expired") state.created_at = 0;
+        if (mode === "approval withdrawn") delete state.grants[held];
+        if (mode === "approval expired" && state.grants[held]) state.grants[held].until = 0;
+        if (mode === "request revoked") basis = false;
+        if (mode === "lease revoked") lease = false;
+        if (mode === "history format changed") state.published = { [repo]: { branch: "topic", sha: "f".repeat(otherWidth) } };
+        records.set("state", state);
+        if (mode === "new branch") return new Response(null, { status: 404 });
+        return Response.json({ ref: ref.ref, object: { sha: mode === "head moved" ? "c".repeat(width) : old } });
+      });
+      const proposed = { ...ref };
+      if (mode === "ref changed") proposed.new = "d".repeat(width);
+      if (mode === "mixed formats") proposed.new = "d".repeat(otherWidth);
+      if (mode === "zero new ID") proposed.new = "0".repeat(width);
+      if (mode === "invalid old ID") proposed.old = "x".repeat(width);
+      const results = await Promise.all([task.claimPush(held, repo, proposed), task.claimPush(held, repo, proposed)]);
+      const tickets = results.filter(r => "ok" in r);
+      const allowed = mode === "unchanged" || mode === "new branch";
+      expect(tickets).toEqual(allowed ? [{ ok: { token: "fixture-token", attempt: held } }] : []);
+      expect(records.get("state").published?.[repo]?.tries ?? {}).toEqual(allowed ? { [held]: next } : {});
+      if (["mixed formats", "zero new ID", "invalid old ID", "history format changed"].includes(mode)) expect(records.get("state").grants[held]).toBeDefined();
+    });
+});
+
 describe("a sandbox task's tally of its searches", () => {
   it("keeps more searches than it can tell apart against the repository they were of: one search of A, then forty of B (review of 9ac9218, 1)", async () => {
     const { task, records } = fixture();

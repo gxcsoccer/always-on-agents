@@ -19,6 +19,15 @@ function fixture(width: number) {
 const cases = [
   "approved",
   "approved sha256",
+  "task ended before question claim",
+  "worker ended before question claim",
+  "request withdrawn before question claim",
+  "head moved before question claim",
+  "control arrived before question claim",
+  "veto after approval check",
+  "head moved after approval check",
+  "writer removed after approval check",
+  "task ended after approval check",
   "lost question receipt",
   "question visible on retry",
   "question from another app",
@@ -55,7 +64,7 @@ describe("claiming one CI patch", () => {
       "different question body", "no question after 502", "veto after recovery"].includes(mode);
     const allowed = ["approved", "approved sha256", "lost question receipt", "question visible on retry"].includes(mode);
     const boundTarget = mode === "prepared before enabling push" ? { ...target, push: false } : target;
-    const tenant = "gate-" + mode.replaceAll(" ", "-");
+    const tenant = "gate-" + cases.indexOf(mode);
     const name = tenant + ":repo:" + repo;
     const reg = (env as any).REGISTRY.getByName("global");
     await reg.createTenant(tenant, tenant);
@@ -72,6 +81,7 @@ describe("claiming one CI patch", () => {
       "\n-----END PRIVATE KEY-----";
     const withApp = {
       ...env,
+      TASKS: { getByName: () => ({ ciWriteStanding: async () => mode !== "worker ended before question claim" }) },
       GITHUB_CI_FOLLOWUP: JSON.stringify([{ tenant, repo, id: 55, epoch: "one", mode: "on" }]),
       GITHUB_CI_REPAIR:
         mode === "intake only"
@@ -98,6 +108,8 @@ describe("claiming one CI patch", () => {
       user: { id: bot ? 40 : 41, login: bot ? "aoa[bot]" : "writer", type: bot ? "Bot" : "User" },
     });
     const comments: ReturnType<typeof raw>[] = [];
+    let beforeQuestionClaim = () => {};
+    let revokedWriter = false;
     let currentHead = head,
       listReads = 0;
     const previous = globalThis.fetch;
@@ -122,7 +134,8 @@ describe("claiming one CI patch", () => {
           usage: { input_tokens: 3, output_tokens: 2 },
         });
       }
-      if (path.endsWith("/access_tokens"))
+      if (path.endsWith("/access_tokens")) {
+        if (payload.permissions?.pull_requests === "write") beforeQuestionClaim();
         return Response.json(
           {
             token: "for-this-repo",
@@ -131,6 +144,7 @@ describe("claiming one CI patch", () => {
           },
           { status: 201 },
         );
+      }
       if (path === "/graphql") {
         const id = payload.variables.id;
         return Response.json({
@@ -138,7 +152,7 @@ describe("claiming one CI patch", () => {
         });
       }
       if (path.includes("/collaborators/"))
-        return Response.json({ permission: mode === "lost access" ? "read" : "write", user: { id: 41 } });
+        return Response.json({ permission: mode === "lost access" || revokedWriter ? "read" : "write", user: { id: 41 } });
       if (path.endsWith("/issues/1/comments") && init?.method === "POST") {
         const q = raw(51, payload.body, true);
         if (mode === "different question body") q.body = q.body.replace(patch.new, "c".repeat(40));
@@ -169,15 +183,21 @@ describe("claiming one CI patch", () => {
       const brain = (env as any).BRAIN.getByName(name);
       await runInDurableObject(brain, async (_i: unknown, s: DurableObjectState) => {
         const db = new BrainStore(s),
-          gate = new CiPush(db, withApp);
+          gate = new CiPush(db, withApp, async () => mode !== "request withdrawn before question claim");
         db.sql.exec("INSERT INTO tasks(id,op_id,worker,title,brief,session_key,status,created_at,updated_at) VALUES('t','op','sandbox','CI','','pr:1','running',0,0)");
         db.setMeta("ci_task:t", JSON.stringify(boundTarget));
         db.sql.exec("INSERT INTO ci_rounds VALUES(55,'one',1,?,'failed','[]','[]',0,0,0,1)", head);
+        beforeQuestionClaim = () => {
+          if (mode === "head moved before question claim") currentHead = "c".repeat(40);
+          if (mode === "task ended before question claim") db.sql.exec("UPDATE tasks SET status='cancelled' WHERE id='t'");
+          if (mode === "control arrived before question claim") db.sql.exec("INSERT OR IGNORE INTO ci_control_words(key,repo_id,number,action,word,due) VALUES('late-stop',55,1,'created','stop',1)");
+        };
         async function answer(held: string, ref: RefUpdate) {
-          const claim = () => gate.hold("t", held, boundTarget, { ...patch, ...ref });
+          const claim = () => gate.hold("t", held, boundTarget, { ...patch, ...ref }, "prepare");
           const opened = await claim();
           if (opened.state === "deny") return opened;
           expect(opened.state).toBe("pending");
+          if (mode === "control arrived before question claim") return { state: "deny" as const, reason: "still held" };
           expect(declared).toBe(1);
           if (lostQuestion) expect(listReads).toBeGreaterThan(0);
           if (mode === "question visible on retry") {
@@ -204,7 +224,7 @@ describe("claiming one CI patch", () => {
             expect(first.state).toBe("deny");
             expect(db.rows("SELECT state FROM ci_proposals")[0].state).toBe("void");
           }
-          expect(first.state === "allow").toBe(allowed);
+          expect(first.state === "allow").toBe(allowed || mode.includes("after approval check"));
           // End the held test request when the evidence does not approve it.
           return first.state === "pending" ? { state: "deny", reason: "test request ended while pending" } : first;
         }
@@ -214,7 +234,18 @@ describe("claiming one CI patch", () => {
           publishing: () => ({ branch: target.ref }),
           isActive: () => true,
           pushToken: () => "contents-for-test",
-          pushing: () => "attempt",
+          claimPush: async (held: string, _repo: string, ref: RefUpdate) => {
+            if (mode === "task ended after approval check") db.sql.exec("UPDATE tasks SET status='cancelled' WHERE id='t'");
+            if (mode === "head moved after approval check") currentHead = "c".repeat(40);
+            if (mode === "writer removed after approval check") revokedWriter = true;
+            if (mode === "veto after approval check") {
+              const veto = raw(53, "别推");
+              comments.push(veto);
+              gate.comment(55, 1, "created", ciComment(veto)!, true);
+            }
+            const verdict = await gate.hold("t", held, boundTarget, { ...patch, ...ref }, "claim");
+            return verdict.state === "allow" ? { ok: { token: "contents-for-test", attempt: held } } : { not: verdict.reason };
+          },
           pushed: () => undefined,
           authorize: (held: string, action: string, resource: string, refs: RefUpdate[]) => {
             expect([action, resource, refs]).toEqual(["git_push", repo, [{ ref: patch.ref, old: patch.old, new: patch.new }]]);
@@ -232,7 +263,7 @@ describe("claiming one CI patch", () => {
         expect((await send()).status).toBe(allowed ? 200 : 403);
         if (allowed) expect((await send()).status).toBe(403);
         expect(forwarded).toBe(allowed ? 1 : 0);
-        expect(declared).toBe(["intake only", "prepare only", "stale epoch", "prepared before enabling push"].includes(mode) ? 0 : 1);
+        expect(declared).toBe(["intake only", "prepare only", "stale epoch", "prepared before enabling push", "task ended before question claim", "control arrived before question claim", "worker ended before question claim", "request withdrawn before question claim", "head moved before question claim"].includes(mode) ? 0 : 1);
       });
     } finally {
       vi.stubGlobal("fetch", previous);

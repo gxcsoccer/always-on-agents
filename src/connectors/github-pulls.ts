@@ -120,8 +120,9 @@ export function owned(pull: PullFacts, ours: Ours): Why | undefined {
 /** What a write came to, before anything is read back: taken (GitHub answered that it was), refused outright, or not known (it may have been). */
 export type Wrote = { state: "accepted"; pull?: PullFacts } | { state: "refused"; why: Why; detail?: string } | { state: "unauthorised" } | { state: "no_access" } | { state: "failed" } | { state: "unknown" };
 
-const api = (held: Held, path: string, init: RequestInit = {}) =>
-  githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) }, { entry: "grant", credential: "personal" });
+type ReadCredential = { token: string; credential?: "personal" | "installation" | "token" };
+const api = (held: ReadCredential, path: string, init: RequestInit = {}) =>
+  githubFetch(`${API}${path}`, { ...init, redirect: "manual", headers: { authorization: `Bearer ${held.token}`, accept: "application/vnd.github+json", "user-agent": "always-on-agent", "x-github-api-version": "2022-11-28", ...(init.body ? { "content-type": "application/json" } : {}) }, signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) }, { entry: "grant", credential: held.credential ?? "personal" });
 
 /** How long any one request to GitHub is waited on. */
 export const WRITE_TIMEOUT_MS = 20_000;
@@ -191,7 +192,7 @@ export async function readPull(held: Held, repo: string, number: number): Promis
 }
 
 /** The commit a branch is at now: null where there is no such branch; undefined where that cannot be found out. */
-export async function branchHead(held: Held, repo: string, branch: string): Promise<string | null | undefined> {
+export async function branchHead(held: ReadCredential, repo: string, branch: string): Promise<string | null | undefined> {
   try {
     const answer = await api(held, `/repos/${repo}/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
     if (answer.status === 404) return null;

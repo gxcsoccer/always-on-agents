@@ -127,7 +127,7 @@ it("an orphan binding cannot open another question during a partially collected 
     db.setMeta("ci_task:gone", JSON.stringify(target));
     db.sql.exec("INSERT INTO ci_rounds VALUES(23,'one',1,?,'failed','[]','[]',0,0,0,1)", head);
     const patch = { old: head, new: "b".repeat(40), ref: "refs/heads/topic", paths: ["src/fix.ts"], summary: "1 file changed" };
-    expect((await new CiPush(db, env).hold("gone", "held", target, patch)).state).toBe("deny");
+    expect((await new CiPush(db, env, async () => false).hold("gone", "held", target, patch)).state).toBe("deny");
     expect(db.rows("SELECT id FROM ci_proposals")).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
-import { isCommitId } from "../../git-object-id";
+import { isCommitId, isGitObjectId, isZeroObjectId } from "../../git-object-id";
+import type { CiPatch, CiTask } from "../../connectors/github-ci-approval";
 import { ciRepairRollout } from "../../connectors/github-ci-config";
 /**
  * The sandbox worker: one Durable Object per task, owning a container that runs a coding agent (pi)
@@ -30,6 +31,7 @@ import { pullWhy, repositoryOf } from "../../connectors/github-grant";
 import { guidanceEnabled } from "../../connectors/github-capabilities";
 import type { RepoSetup } from "../../connectors/github-guidance";
 import { branchHead } from "../../connectors/github-pulls";
+import { recheckAndClaim } from "../../connectors/github-prewrite";
 import { scopeName } from "../../events";
 import { type Plan, publishes, readPlan } from "./plan";
 
@@ -54,6 +56,11 @@ export interface Published {
   tries?: Record<string, string>;
   /** Pushes sent and never settled by a report (the connection dropped, a gateway's error): each commit, not known, until GitHub is asked. */
   unsettled?: string[];
+}
+
+function matchesPublishedFormat(was: Published | undefined, sha: string) {
+  const known = [...(was?.sha ? [was.sha] : []), ...(was?.unsettled ?? []), ...Object.values(was?.tries ?? {})];
+  return isCommitId(sha) && known.every(id => isCommitId(id, sha.length));
 }
 
 /** The draft pull request a line of work opened from its branch in a repository, and the call of that opening (see GithubGrant.pullOpen). */
@@ -202,7 +209,7 @@ export interface TaskState {
     asked_at: number;
   };
   /** Answers for held network actions, keyed by the exact request they were given for. Used once. */
-  grants: Record<string, { state: "allow" | "deny"; reason: string; until: number; holder_seen_at?: number }>;
+  grants: Record<string, { state: "allow" | "deny"; reason: string; until: number; holder_seen_at?: number; resource?: string; refs?: RefUpdate[] }>;
   /** Pushes a person approved for the rest of the task: which branches of which repository. */
   standing?: { resource: string; refs: string[] }[];
   /** Counts approval requests, so each gets its own id. */
@@ -372,6 +379,8 @@ export interface StartInput {
    */
   material?: { text?: string };
 }
+
+type StoredCiPatch = Pick<CiPatch, "paths" | "summary"> & Partial<RefUpdate>;
 
 interface CommandResult {
   exitCode: number;
@@ -1132,6 +1141,8 @@ export class TaskSandbox extends DurableObject<Env> {
         until: Date.now() + GRANT_TTL_MS,
         // The holder must still be there to collect: it is judged by when it was last seen.
         holder_seen_at: state.pending.polled_at ?? state.pending.asked_at,
+        resource: state.pending.resource,
+        refs: state.pending.refs,
       };
       // Approved for the rest of the task as well: later pushes of the same branches to the same
       // repository go through without asking. Never a deletion, and never anything else.
@@ -1306,8 +1317,51 @@ export class TaskSandbox extends DurableObject<Env> {
     return by === "person" ? this.#lentFor(repo, true) : undefined;
   }
 
+  /** The Brain asks again after its GitHub reads, before claiming a CI question or the approved push. */
+  async ciWriteStanding(request: string, target: CiTask, patch: CiPatch): Promise<boolean> {
+    const state = this.#state();
+    const kept = this.ctx.storage.kv.get<StoredCiPatch>(`ci_patch:${request}`);
+    return this.#writeActive(state) && state.phase === "running" && JSON.stringify(state.ci) === JSON.stringify(target) &&
+      !!kept && (kept.ref === undefined || (kept.ref === patch.ref && kept.old === patch.old && kept.new === patch.new)) &&
+      kept.summary === patch.summary && JSON.stringify(kept.paths) === JSON.stringify(patch.paths);
+  }
+
   #writeActive(state: TaskState | undefined): state is TaskState {
     return !!state && ACTIVE.has(state.phase) && Date.now() - state.created_at <= lifetimeOf(state);
+  }
+
+  /** The network caller receives a credential only with the one claim for the same approved old/new ref. */
+  async claimPush(requestId: string, repo: string, ref: RefUpdate, expected?: RepoSetup) {
+    type Ticket = { token: string; attempt: string };
+    const result = await recheckAndClaim<string, Ticket, string | { pending: true }>({
+      recheck: async () => {
+        if (!this.#writeActive(this.#state())) return { not: "this task has ended" };
+        if (!isGitObjectId(ref.old) || !isCommitId(ref.new, ref.old.length)) return { not: "the approved ref has invalid or mixed-format commit IDs" };
+        const token = await this.pushToken(repo, expected);
+        if (!token) return { not: "this task is no longer allowed a credential for " + repo };
+        const branch = this.#state()?.branches?.[repo];
+        if (!branch || ref.ref !== "refs/heads/" + branch) return { not: "the approved branch changed" };
+        const old = await branchHead({ token, credential: "token" }, repo, branch);
+        if (old === undefined || (old === null ? !isZeroObjectId(ref.old) : old !== ref.old)) return { not: "the approved branch head could not be verified" };
+        const state = this.#state();
+        if (state?.brain && !await this.env.BRAIN.getByName(state.brain).delegationLive(state.id, readLend(state.lend)?.delegation, true)) return { not: "the request no longer stands" };
+        const lease = await this.pushToken(repo, expected);
+        return lease ? { ok: lease } : { not: "the write credential was withdrawn before the claim" };
+      },
+      claim: async token => {
+        const before = this.#state();
+        if (!this.#writeActive(before)) return { not: "this task has ended" };
+        if (!matchesPublishedFormat(before.published?.[repo], ref.new)) return { not: "push commit does not match the repository object format" };
+        const approval = await this.authorize(requestId, "git_push", repo, [ref], "claim");
+        if (approval.state === "pending") return { not: { pending: true } };
+        if (approval.state !== "allow") return { not: approval.reason };
+        const state = this.#state();
+        if (!this.#writeActive(state) || ref.ref !== "refs/heads/" + state.branches?.[repo]) return { not: "this task or its branch changed" };
+        if (!this.#recordPush(state, repo, ref.new, requestId)) return { not: "push commit does not match the repository object format" };
+        return { ok: { token, attempt: requestId } };
+      },
+    });
+    return result;
   }
 
   /** Whether one of its repositories may be pushed to at all (see pushToken), and the one branch there: the work's own. */
@@ -1332,12 +1386,17 @@ export class TaskSandbox extends DurableObject<Env> {
     const branch = state?.branches?.[repo];
     const id = crypto.randomUUID();
     if (!state || !branch) return id;
+    if (!this.#recordPush(state, repo, sha, id)) throw new Error("push commit does not match the repository object format");
+    return id;
+  }
+
+  #recordPush(state: TaskState, repo: string, sha: string, id: string) {
+    const branch = state.branches![repo];
     const was = state.published?.[repo];
-    const known = [...(was?.sha ? [was.sha] : []), ...(was?.unsettled ?? []), ...Object.values(was?.tries ?? {})];
-    if (!isCommitId(sha) || known.some(id => !isCommitId(id, sha.length))) throw new Error("push commit does not match the repository object format");
+    if (!matchesPublishedFormat(was, sha)) return false;
     state.published = { ...state.published, [repo]: { ...(was ?? { branch }), branch, tries: { ...was?.tries, [id]: sha } } };
     this.#save(state);
-    return id;
+    return true;
   }
 
   /**
@@ -1750,7 +1809,7 @@ export class TaskSandbox extends DurableObject<Env> {
    * Called by the proxy for a network action that needs approval. Returns the standing answer if
    * there is one, otherwise asks (once) and reports `pending`. No awaits, so it cannot interleave.
    */
-  async authorize(requestId: string, action: string, resource: string, refs: RefUpdate[]): Promise<{ state: "allow" | "deny" | "pending"; reason: string }> {
+  async authorize(requestId: string, action: string, resource: string, refs: RefUpdate[], phase?: "prepare" | "claim"): Promise<{ state: "allow" | "deny" | "pending"; reason: string }> {
     const state = this.#state();
     if (!state) return { state: "deny", reason: "no such task" };
     // An answer is filed under the id of the one held request it was given for, and removed when
@@ -1773,7 +1832,8 @@ export class TaskSandbox extends DurableObject<Env> {
       )
         return { state: "deny", reason: "This is not the proposed CI patch." };
       const key = "ci_patch:" + requestId;
-      let patch = this.ctx.storage.kv.get<{ paths: string[]; summary: string }>(key);
+      let patch = this.ctx.storage.kv.get<StoredCiPatch>(key);
+      if (!patch && phase === "claim") return { state: "deny", reason: "No prepared CI patch." };
       if (!patch) {
         const git = (args: string[]) =>
           this.#run(["/usr/bin/git", "--no-replace-objects", ...args], REPOSITORY_DIRECTORY, { ...TRUST_ENV, GIT_GRAFT_FILE: "/dev/null" });
@@ -1786,19 +1846,28 @@ export class TaskSandbox extends DurableObject<Env> {
         const summary = stat.stdout.trim();
         if (stat.exitCode !== 0 || !summary || summary.length > 280 || /[\x00-\x1f\x7f]/.test(summary))
           return { state: "deny", reason: "Cannot verify the change summary." };
-        patch = { paths: diff.stdout.slice(0, -1).split("\0"), summary };
+        patch = { ...ref, paths: diff.stdout.slice(0, -1).split("\0"), summary };
         this.ctx.storage.kv.put(key, patch);
       }
-      return this.env.BRAIN.getByName(state.brain).ciPush(state.id, requestId, ci, { ...ref, ...patch });
+      if (patch.ref !== undefined && (patch.ref !== ref.ref || patch.old !== ref.old || patch.new !== ref.new))
+        return { state: "deny", reason: "The held CI patch changed." };
+      return this.env.BRAIN.getByName(state.brain).ciPush(state.id, requestId, ci, { ...ref, ...patch }, phase);
     }
     const grant = state.grants[requestId];
     if (grant) {
-      delete state.grants[requestId];
-      this.#save(state);
+      // Older grants were already bound to their private held-request ID. New records also carry the exact ref tuple.
+      const same = (!grant.resource || grant.resource.toLowerCase() === resource.toLowerCase()) && (!grant.refs ||
+        (grant.refs.length === refs.length && grant.refs.every((r, i) => r.old === refs[i].old && r.new === refs[i].new && r.ref === refs[i].ref)));
       const present = Date.now() - (grant.holder_seen_at ?? 0) <= PROXY_ABANDONED_MS;
-      if (grant.until > Date.now() && present && ACTIVE.has(state.phase)) return { state: grant.state, reason: grant.reason };
-      return { state: "deny", reason: "the approval expired before it was used" };
+      const valid = same && grant.until > Date.now() && present && this.#writeActive(state);
+      if (phase !== "prepare" || !valid || grant.state !== "allow") {
+        delete state.grants[requestId];
+        this.#save(state);
+      }
+      if (valid) return { state: grant.state, reason: grant.reason };
+      return { state: "deny", reason: "the approval expired or changed before it was used" };
     }
+    if (phase === "claim") return { state: "deny", reason: "no approval for this held push" };
     if (state.pending?.source === "proxy" && state.pending.key === requestId) {
       this.#expireHold(state);
       if (!state.pending) {
