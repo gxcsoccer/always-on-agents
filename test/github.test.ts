@@ -28,6 +28,24 @@ describe("webhook signature", () => {
 describe("event normalisation", () => {
   const pr = { id: 99, number: 7, title: "Add retry", html_url: "https://github.com/acme/demo/pull/7", head: { ref: "retry", sha: "abc1234" }, base: { ref: "main" }, user: { login: "dana" } };
 
+  it.each(["issues", "pull_request", "issue_comment", "pull_request_review_comment"])("checks authorship and the author's own words for each discussion entry: %s", type => {
+    const author = { id: 17, type: "User", login: "ann" };
+    const opening = type === "issues" || type === "pull_request";
+    const key = opening ? (type === "issues" ? "issue" : "pull_request") : "comment";
+    const base = { repository: { id: 71, full_name: "org/repo" }, sender: author, issue: { number: 4 }, pull_request: { number: 4 } };
+    const source = { id: 55, number: 4, created_at: "2026-12-01T12:00:00Z", user: author, author_association: "MEMBER" };
+    const parse = (body: string, changes = {}, sender = author) => normalize(type, { ...base, sender, action: opening ? "opened" : "created", [key]: { ...source, body, ...changes } });
+    const ask = "@always-on-agent check CI";
+    expect(parse(ask)?.event?.data?.github_discussion).toBe(true);
+    for (const text of ["> " + ask, "`" + ask + "`", "~~~\n" + ask + "\n~~~", "<blockquote><code>" + ask + "</code></blockquote>", "<!-- " + ask + " -->", "<!-- always-on-agent:reply --> " + ask]) {
+      expect(parse(text)?.event?.data?.github_discussion).toBeUndefined();
+    }
+    expect(parse(ask, {}, { ...author, id: 19 })?.event?.data?.github_discussion).toBeUndefined();
+    expect(parse(ask, { performed_via_github_app: { id: 77 } })?.event?.data?.github_discussion).toBeUndefined();
+    expect(parse(ask, {}, { ...author, type: "Bot" })?.event?.data?.github_discussion).toBeUndefined();
+    expect(parse(ask, { updated_at: "unknown" })?.event?.data?.github_discussion).toBeUndefined();
+  });
+
   it("treats an opened pull request as something that happened, not a request", () => {
     const result = normalize("pull_request", { action: "opened", repository, sender: { login: "dana", type: "User" }, pull_request: pr });
     expect(result?.repo).toBe("acme/demo");
@@ -99,14 +117,14 @@ describe("event normalisation", () => {
     const created = { ...base, comment: { ...base.comment, created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z" } };
     expect(normalize("issue_comment", created)?.event?.data).toMatchObject({ subject: "github:comment:5", revision: at("2026-11-19T00:00:00Z"), holder: fingerprint("approve K7PW") });
 
-    // The author edits it into a refusal: a new message, and the earlier revision is superseded.
+    // An edit invalidates the original basis. A fresh request or approval needs a new comment.
     const edited = { ...created, action: "edited", changes: { body: { from: "approve K7PW" } }, comment: { ...created.comment, body: "deny K7PW", updated_at: "2026-11-19T00:00:05Z" } };
     const afterEdit = normalize("issue_comment", edited);
     expect(afterEdit?.revise).toEqual({ subject: "github:comment:5", revision: at("2026-11-19T00:00:05Z"), deleted: false, holder: fingerprint("deny K7PW") });
-    expect(readDecision(afterEdit!.event!.text!, "K7PW")).toBe("deny");
+    expect(afterEdit?.event).toBeUndefined();
     // An edit that takes the code out is no reply; what it said before is not searched.
     const withdrawn = normalize("issue_comment", { ...edited, comment: { ...edited.comment, body: "never mind" } });
-    expect(withdrawn?.onlyIfQuotes).toBe("never mind");
+    expect(withdrawn?.event).toBeUndefined();
     expect(withdrawn?.revise?.holder).toBe(fingerprint("never mind"));
 
     // A moderator edits or deletes someone else's comment: the text is voided, but nobody is quoted.

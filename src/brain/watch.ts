@@ -10,7 +10,7 @@
  * the end of the hour it was set aside in. So an hour has at most WATCH_SINGLES words of one thing each and one
  * summary for each repository, however much arrives at once and however late.
  */
-import { type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, linksTo, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
+import { type Mentioned, mentionLink, type Decision, type Dest, type Opened, type Update, type UpdateFacts, WATCH_SINGLES, factsOnly, linksTo, noticeOf, stateNoticeOf, stillDue, summaryOf, updateFacts, updateNoticeOf, updateSummaryOf, watchListOf, wordsMark } from "../connectors/github-watch";
 import type { Env } from "../env";
 import { structured } from "../model/openai";
 import { type BaseKind, type WatchAspect, type WatchKind, type WatchNotice, registry } from "../registry";
@@ -22,7 +22,7 @@ const HOUR = 3_600_000;
 const SESSION = "system:repo-watch";
 
 /** Whether an outbox row is one of these. */
-export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-list|-summary|-state|-update|-updates)?:/.test(idem);
+export const isWatchWords = (idem: unknown) => typeof idem === "string" && /^watch(-mention|-list|-summary|-state|-update|-updates)?:/.test(idem);
 
 /** Updates (RFC #231): a thing's updates wait this long for more of the same before they are judged together. */
 export const WATCH_BATCH_MS = 60_000;
@@ -96,6 +96,16 @@ export class Watch implements Wakes {
     const idem = `watch:${dest.chat}:${item.repo_id}:${item.kind}:${item.object_id}`;
     this.#s.transaction(() => {
       this.#s.sql.exec("INSERT OR IGNORE INTO watch_out (idem, kind, item, dest) VALUES (?, 'one', ?, ?)", idem, JSON.stringify(item), JSON.stringify(dest));
+      this.#b.enqueue(idem, this.#session(), "…", targetOf(dest));
+    });
+  }
+
+  mention(dest: Dest, item: Mentioned, version: string): void {
+    if (this.#s.scope().kind !== "chat" || dest.chat !== this.#s.scope().id) throw new Error("wrong mention destination");
+    const idem = "event_key" in item ? `watch-mention:${dest.chat}:${item.event_key}` : `watch:${dest.chat}:${item.repo_id}:${item.kind}:${item.object_id}`;
+    this.#s.transaction(() => {
+      if (this.#s.rows("SELECT 1 FROM outbox WHERE idem = ?", idem).length) return;
+      this.#s.sql.exec("INSERT INTO watch_out (idem, kind, item, dest) VALUES (?, 'mention', ?, ?)", idem, JSON.stringify({ item, version }), JSON.stringify(dest));
       this.#b.enqueue(idem, this.#session(), "…", targetOf(dest));
     });
   }
@@ -458,6 +468,15 @@ export class Watch implements Wakes {
     const drop = () => (this.#s.sql.exec("DELETE FROM watch_out WHERE idem = ?", row.idem), "void" as const);
     // (One that may have reached the chat, once the chat service would no longer drop a repeat of it: not sent again.)
     const late = (now: number) => mayHaveArrived && window !== undefined && row.first_attempt_at != null && now - Number(row.first_attempt_at) >= window;
+    if (out.kind === "mention") {
+      const { item, version } = JSON.parse(out.item) as { item: Mentioned; version: string };
+      if (!stillDue(item) || late(Date.now())) return drop();
+      const link = await mentionLink(this.#b.env, tenant, dest, item, version).catch(() => "unknown" as const);
+      if (link === "unknown") return { hold: Date.now() + 60_000 };
+      if (link === "gone" || !stillDue(item) || late(Date.now())) return drop();
+      this.#letGo(row, link.url);
+      return "send";
+    }
     if (out.kind === "one") {
       const item = JSON.parse(out.item) as Opened;
       // Said by itself only while under an hour old, within its day, and within the hour's share; otherwise it waits for
