@@ -30,6 +30,7 @@ pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8798 --persist-to "$E2E_STA
 | 场景 | 走过的路径 | 通过的证据 |
 | --- | --- | --- |
 | `feishu-group-reply` | 群里 @ 机器人，加密签名的 webhook，真实模型作答 | 答复回复在她那条消息下面，带着她给的标记 |
+| `github-mention-ci` | 在模拟 PR 上 @ 助手查 CI，同时重投同一个签名事件 | 真实模型查到随机生成的失败检查名，只在原 PR 回一次，已绑定群只收到一条讨论链接 |
 | `github-issue` | 私聊里要以本人名义建 issue：授权卡片、GitHub 授权页（PKCE）、确认页；授权后直接建，不再弹确认卡 | 替身 GitHub 上以她的账号建了一条，只有一条；链接回到对话里；没有发过确认卡 |
 | `github-two-issues` | 群里一句话要两个 issue（#166）：两个仓库各建一条，都直接建 | 两个仓库各以她的账号建了一条，只有一条；两条链接都回到她提问的那条消息下；没有发过确认卡 |
 
@@ -50,6 +51,8 @@ docker run --rm -p 127.0.0.1:18880:8080 \
 ```sh
 RYSTIC_PORT=18880 pnpm e2e rystic-ci-triage
 ```
+
+同一镜像的独立新实例还能运行 `RYSTIC_PORT=18880 pnpm e2e rystic-mentions`。它创建 issue、PR、普通评论和行内评论，重投每条签名事件，并分别读回原处的答复及群里的链接。CI 在这个场景使用固定模型答复。单独运行 `pnpm e2e github-mention-ci` 使用真实模型和本地替身验证 CI 诊断。
 
 通过需要同时满足三项条件。Agent 从 Actions 读到失败 job 的步骤，以授权用户身份在失败 PR 发出恰好一条含正确检查名和步骤名的评论，成功 PR 的评论保持原样。脚本等待本轮对话、委派和发送结束，直接从模拟 GitHub 读回结果；缺少证据会以非零状态退出。此场景使用真实模型、无沙箱的聊天 Worker 和本地模拟 GitHub。PR 上的 `Rystic GitHub webhook` 检查另行验证签名、路由和重复投递，全程无需模型密钥。
 

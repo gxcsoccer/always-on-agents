@@ -47,7 +47,7 @@ An internal group can use that public installation token when its current reposi
 1. Create a GitHub App.
    - Webhook URL: `$B/v1/github/webhook`, with a webhook secret.
    - Repository permissions: Contents (read and write), Pull requests (read and write), Issues (read and write), Checks (read), Metadata (read). To include failed step names from Actions in a linked private repository, grant Actions (read) on the installation. The chat uses a single-repository Pull requests and Checks read token to list checks, and requests a separate Actions read token when a failed check links to a run. It can still report the check when job details are unavailable. Failed checks that share an Actions link share one set of step details. Each read looks up at most eight distinct targets and uses the specified attempt for rerun links. This query covers GitHub Check Runs and Actions. External CI that publishes only legacy commit statuses is outside its results.
-   - Subscribe to: Pull request, Issue comment, Check run, Issues (for chats watching a repository, below).
+   - Subscribe to Issues, Pull request, Issue comment, Pull request review comment, and Check run.
 2. Set the secrets (see [Operations](operations.md)): `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_BOT_HANDLE` (the App's slug), `GITHUB_BOT_EMAIL` (`<bot user id>+<slug>[bot]@users.noreply.github.com`, so commits are credited to the bot).
 3. Install the App on the repositories it should work in, then link the installation to a tenant:
 
@@ -57,6 +57,8 @@ An internal group can use that public installation token when its current reposi
    ```
 
    Deliveries that arrive before the installation is linked are refused with 401; redeliver them from the App's Advanced page.
+
+Mention the configured App in a new issue or PR body, a conversation comment, or a published inline review comment. The App reads the same repository and replies in the original discussion after verifying the author can still write there. Edits withdraw the old request. A linked internal Feishu group can receive one link to the discussion.
 
 Tokens are issued per installation and narrowed to the one repository a task works on.
 

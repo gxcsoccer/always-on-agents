@@ -14,6 +14,7 @@ import { registry } from "../registry";
 import { standsInChat } from "./feishu-docs";
 import { githubTokenFor, installationAllows, linkedNow } from "./github-app";
 import { chatLendCondition } from "./github-lend";
+import { discussionStands } from "./github";
 import { ciFacts } from "./github-ci";
 import { type Get, getWith, reviewerFacts } from "./github-reviewers";
 import { groupPublicBody, inlineReviewComments, publicContentPath, withoutIssueFields } from "./github-public";
@@ -342,12 +343,12 @@ export async function reminderGrant(env: Env, scope: Scope, origin: Record<strin
 
 // A linked chat needs only Pull requests and Checks to list checks. Ask for its read-only Actions
 // token once, and only if a failed check points to a job. Missing access keeps the check visible.
-function installationJobs(env: Env, tenant: string, repo: string, only?: string): Get {
+function installationJobs(env: Env, tenant: string, repo: string, only?: string, repoId?: number): Get {
   let credential: ReturnType<typeof githubTokenFor> | undefined;
   return async (path) => {
     // (Where the identity it is read with names its installation: a token of that one alone, and seen to be; none, and
     // the jobs are not read: the checks' summary is all there is.)
-    credential ??= githubTokenFor(env, tenant, repo, "actions", only);
+    credential ??= githubTokenFor(env, tenant, repo, "actions", only, repoId);
     const token = await credential.catch(() => "unreachable" as const);
     if (token === "unreachable") return token;
     if (token && only !== undefined && token.installation !== only) return { status: 403, body: null };
@@ -375,6 +376,26 @@ async function readPublicAsPerson(context: ToolContext, repo: string, asked: Rea
   if (own === "later") return later("identity");
   if (own !== true) return { error: STEERED, [ENDED]: "unreadable: withdrawn" };
   return readAsPerson(context, name, repo, found.id, asked, true);
+}
+
+/** A repository conversation reads with its pinned installation. Diagnostic results contain check facts, never raw job logs. */
+export async function readDiscussion(env: Env, scope: Scope, address: Record<string, string>, args: Record<string, unknown>) {
+  const repo = scope.id.toLowerCase();
+  if (scope.kind !== "repo" || String(args.repo).toLowerCase() !== repo || address.repo.toLowerCase() !== repo) return refuse("different repository");
+  const asked = askedOf(args);
+  if (typeof asked === "string" || asked.what === "api" || (asked.what === "search" && !searchOf(asked.query, repo))) return { error: "unsupported repository read" };
+  const bound = Number(address.repo_id);
+  const issued = await githubTokenFor(env, scope.tenant, repo, asked.what === "ci" ? "ci" : "read", address.installation, bound);
+  if (!issued?.installation) return refuse("installation");
+  const headers = { authorization: "Bearer " + issued.token, "user-agent": "always-on-agent" };
+  if (!await discussionStands(headers, address)) return { error: STEERED };
+  if (asked.what === "ci" || asked.what === "reviewers") {
+    const get = getWith(issued.token);
+    const facts = asked.what === "ci" ? await ciFacts(get, repo, asked.number, installationJobs(env, scope.tenant, repo, issued.installation, bound)) : await reviewerFacts(get, repo, asked.number);
+    return facts === "unreachable" ? later("repository read") : bounded(facts);
+  }
+  const answers = await readWith(issued.token, readPaths(repo, asked));
+  return answers === "unreachable" ? later("repository read") : bounded(shaped(repo, asked, answers, "installation"));
 }
 
 async function read(context: ToolContext, args: Record<string, unknown>): Promise<unknown> {

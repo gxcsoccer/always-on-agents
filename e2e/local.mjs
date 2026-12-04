@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { mentionCI } from "./github-mention.mjs";
+import { mentionLocations } from "./rystic-mentions.mjs";
 import { triageWithRystic } from "./rystic-triage.mjs";
 import { APP_WEBHOOK_SECRET, ORG, PERSON_API, standins } from "./standins.mjs";
 
@@ -359,6 +361,19 @@ const scenarios = {
       const asked = await ann.says(`请原样回我这个标记，不要别的：${m}`, { chat: `oc_group_${f.tenant.slice(4)}` });
       const found = await f.sent((each) => each.to === `reply:${asked}` && each.text.includes(m));
       return { ok: Boolean(found), answered: found ? "under her message" : "no" };
+    },
+  },
+  "github-mention-ci": {
+    needs: [], stood: true, app: true, sandbox: false,
+    async run(base, stood) {
+      const chat = await feishu(base, stood);
+      return mentionCI(base, chat, stood, vars.ADMIN_KEY);
+    },
+  },
+  "rystic-mentions": {
+    needs: ["rystic"], stood: true, app: true, sandbox: false,
+    async run(base, stood) {
+      return mentionLocations(base, await feishu(base, stood), stood, vars.ADMIN_KEY);
     },
   },
   "rystic-ci-triage": {
@@ -778,7 +793,7 @@ const scenarios = {
 
 const have = new Set(["docker", ...(process.env.RYSTIC_PORT ? ["rystic"] : []), ...(process.env.E2E_FEISHU_APP ? ["feishu"] : []), ...(process.env.E2E_GITHUB_REPO ? ["github"] : [])]);
 const asked = process.argv.slice(2);
-if (asked.includes("rystic-ci-triage") && !have.has("rystic")) {
+if (asked.some(name => scenarios[name]?.needs.includes("rystic")) && !have.has("rystic")) {
   console.error("Set RYSTIC_PORT to the port of a disposable github-pulls_open_queue simulator.");
   process.exit(2);
 }
@@ -796,6 +811,9 @@ let failed = 0;
 try {
 const stood = runnable.some((name) => scenarios[name].stood) ? await standins() : undefined;
 if (stood) started.push(() => stood.stop());
+if (stood && asked.length === 1 && asked[0] === "rystic-mentions" && process.env.E2E_SCRIPTED_MODEL === "1") {
+  Object.assign(stood.vars, { OPENAI_BASE_URL: stood.origin + "/fixture", OPENAI_API_KEY: "fixture-model" });
+}
 const { base } = runnable.some((name) => !scenarios[name].stood) ? await start() : { base: "" };
 const throughStandins = stood && runnable.some((name) => scenarios[name].stood && !scenarios[name].app) ? await start(stood) : { base: "" };
 // (Lent through the App's installations, with the sandbox container: a Worker of its own.)

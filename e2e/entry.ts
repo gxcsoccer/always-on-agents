@@ -28,4 +28,16 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   return input instanceof Request ? real(new Request(moved, input), { ...init, headers }) : real(moved, { ...init, headers });
 }) as typeof fetch;
 
-export default main;
+// Seed an existing verified binding in the disposable local Registry. The notification must still
+// pass the production GitHub and Feishu checks when it leaves the outbox.
+export default {
+  ...main,
+  async fetch(request: Request, environment: Parameters<typeof main.fetch>[1], ctx: ExecutionContext) {
+    if (new URL(request.url).pathname === "/_e2e/verified-group" && request.method === "POST" && (environment as { E2E_STANDINS?: string }).E2E_STANDINS && environment.ADMIN_KEY && request.headers.get("authorization") === "Bearer " + environment.ADMIN_KEY) {
+      const data = await request.json() as { tenant: string; chat: string; repo: string; repo_id: number; installation: string; app_id: string; tenant_key: string };
+      await environment.REGISTRY.getByName("global").linkChatRepo(data.tenant, data.chat, data.repo, data);
+      return Response.json({ ok: true });
+    }
+    return main.fetch(request, environment, ctx);
+  },
+};

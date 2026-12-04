@@ -41,7 +41,7 @@ import { Marks } from "./marks";
 import { type Listening, SideChat, listeningLine } from "./side-chat";
 import { Timers } from "./timers";
 import { Watch } from "./watch";
-import type { Dest, Opened, Update } from "../connectors/github-watch";
+import type { Dest, Mentioned, Opened, Update } from "../connectors/github-watch";
 import { type Continuation, HAND_OVER, Requests } from "./requests";
 import { RunTools, unheard } from "./run-tools";
 import { type PlatformStanding, basisHolds, basisHoldsNow, basisOf, collectBases, missingBaseline, pinsOf, resolveBasis } from "./basis";
@@ -1081,6 +1081,17 @@ export class BrainAgent extends DurableObject<Env> {
   /** Called by the registry: something was opened in a repository this chat watches (see Watch.opened). */
   async watchOpened(dest: Dest, item: Opened): Promise<{ ok: true }> {
     this.#watch.opened(dest, item);
+    await this.#wakeBy(Date.now());
+    return { ok: true };
+  }
+
+  async discussionCurrent(subject: string, revision: number, holder: string): Promise<"current" | "changed" | "unknown"> {
+    if (!this.#store.rows("SELECT 1 FROM revisions WHERE subject = ?", subject).length) return "unknown";
+    return standingOfMark(this.#store, { subject, revision, holder }) === "stands" ? "current" : "changed";
+  }
+
+  async watchMention(dest: Dest, item: Mentioned, version: string): Promise<{ ok: true }> {
+    this.#watch.mention(dest, item, version);
     await this.#wakeBy(Date.now());
     return { ok: true };
   }

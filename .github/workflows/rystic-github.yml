@@ -78,6 +78,17 @@ jobs:
           done
           node e2e/rystic-github.mjs
 
+      - name: Verify four discussion reply locations with the simulator
+        env:
+          RYSTIC_PORT: '8080'
+          E2E_SCRIPTED_MODEL: '1'
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          trap 'rm -f .dev.vars' EXIT
+          printf '%s\n' 'OPENAI_API_KEY=fixture-model' 'ADMIN_KEY=fixture-admin' >.dev.vars
+          pnpm e2e rystic-mentions
+
       - name: Show recent runtime logs on failure
         if: failure()
         run: |

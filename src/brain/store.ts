@@ -3,7 +3,7 @@
  * per Brain, shared by all of its parts: they work on the same tables and in the same
  * transactions, so a step that touches several tables is still one step.
  */
-import { type InboundEvent, type Scope, parseScope } from "../events";
+import { type InboundEvent, type Scope, type Target, parseScope } from "../events";
 
 export type Row = Record<string, any>;
 
@@ -156,4 +156,11 @@ export class BrainStore {
     );
     return true;
   }
+}
+
+/** A signed GitHub mention is handled alone with its original destination, including its review thread. */
+export function discussionOf(store: BrainStore, runId: string): Target | undefined {
+  if (store.scope().kind !== "repo") return;
+  const row = store.rows<{ reply_to: string }>("SELECT reply_to FROM inbox WHERE run_id = ? AND source = 'github' AND kind = 'message' AND json_extract(data, '$.github_discussion') = 1 LIMIT 1", runId)[0];
+  return row?.reply_to ? JSON.parse(row.reply_to) as Target : undefined;
 }

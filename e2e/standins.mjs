@@ -112,6 +112,12 @@ export async function standins() {
     const bytes = await raw(req);
     const raw_ = bytes.toString();
     const bearer = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+    // CI's Rystic discussion acceptance supplies a fixed model reply and no provider key.
+    if (!host && url.pathname === "/fixture/responses" && bearer === "fixture-model") {
+      const { input } = JSON.parse(raw_);
+      const done = input.some(item => item.type === "function_call_output");
+      return json(res, { status: "completed", output: done ? [] : [{ type: "function_call", call_id: "reply", name: "send_message", arguments: JSON.stringify({ text: "Received in this discussion." }) }], usage: { input_tokens: 1, output_tokens: 1 } });
+    }
     if (host === "open.feishu.cn") {
       const path = url.pathname.replace(/^\/open-apis/, "");
       const given = raw_ ? (() => { try { return JSON.parse(raw_); } catch { return {}; } })() : {};
