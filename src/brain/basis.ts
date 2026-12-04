@@ -16,7 +16,20 @@ import { AS_HEARD, type Mark, followsLive, heldNow, markNow, markNowOf, requests
 import { standingOfMark } from "./revisions";
 import type { BrainStore, InboxRow } from "./store";
 
-export type Basis = { marks?: Mark[]; gone?: true; held?: true; pins: Record<string, number>; /** Where its pins are kept: the run it began in, shared by every call of that run (one request's names mean one repository each). */ pinsRef?: string };
+export type PlatformStanding = "yes" | "later" | "no" | "unverifiable";
+export const UNVERIFIABLE_REQUEST = "I could not verify the original message. Please ask again.";
+const BASELINE_WAIT_MS = 5 * 60_000;
+
+export type Basis = {
+  marks?: Mark[];
+  gone?: true;
+  held?: true;
+  missingBaselineSince?: number;
+  unverifiable?: true;
+  pins: Record<string, number>;
+  /** Pins are shared by every call of the run the request began in. */
+  pinsRef?: string;
+};
 
 const keyOf = (id: string) => `basis:${id}`;
 
@@ -30,6 +43,19 @@ function write(store: BrainStore, id: string, change: (now: Basis) => Basis): Ba
   const next = change(basisOf(store, id));
   store.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", keyOf(id), JSON.stringify(next));
   return next;
+}
+
+/** The clock starts with a successful but inconclusive read, even for a request held long before the upgrade. */
+export function missingBaseline(store: BrainStore, id: string, now: number): "later" | "unverifiable" {
+  const basis = basisOf(store, id);
+  if (!basis.held || basis.unverifiable) return "unverifiable";
+  if (basis.missingBaselineSince === undefined) {
+    write(store, id, (current) => ({ ...current, missingBaselineSince: now }));
+  } else if (now - basis.missingBaselineSince >= BASELINE_WAIT_MS) {
+    write(store, id, (current) => ({ ...current, unverifiable: true }));
+    return "unverifiable";
+  }
+  return "later";
 }
 
 /** Keep the connector's observation with the mark, even if the inbox row later ages out. */

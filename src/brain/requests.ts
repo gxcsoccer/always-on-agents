@@ -15,7 +15,7 @@ import { anchorsStand, delegationOf, delegationStands, firingOf, writesStand } f
 import { firingLive } from "./reminder-confirm";
 import { firingBasisOf } from "./basis";
 import { standingOfMark } from "./revisions";
-import { freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, freeze, requestsHold, requireHeld, resolveBasis, sameBasis } from "./basis";
 
 /** The guards the Brain answers for itself (see Requests.over). */
 const BRAIN_GUARD = "brain";
@@ -106,7 +106,7 @@ export interface RequestsHost {
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[]): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[]): Promise<PlatformStanding>;
   /** Whether a person is still in this chat, and it the organisation's own (as the chat connector says now). */
   standsFor(connector: string, origin: Record<string, string>, person: string): Promise<"yes" | "gone" | "outside" | "unknown">;
   /** Calls under way whose result is outside text not yet recorded as such. */
@@ -866,6 +866,17 @@ export class Requests implements Wakes {
     if (worker) workIs(this.#s, { id, worker, sessionKey: record.session_key ?? "", person: record.person ?? null, under: { condition: record.condition, generation: record.generation }, handed }, as);
   }
 
+  /** A resumed request that exhausted its evidence wait gets one plain answer at its original destination. */
+  originalUnverified(id: string): void {
+    const request = this.#s.rows<Continuation>("SELECT * FROM continuations WHERE id = ? AND status = 'resuming'", id)[0];
+    if (!request) return;
+    this.#s.transaction(() => {
+      this.endRequest(request.id, "unverified", "the original message could not be verified");
+      this.#s.sql.exec("UPDATE runs SET closed = 'settled' WHERE id = ?", request.run_id);
+      this.#b.enqueueMessage(`unverified_message:${request.id}`, request.session_id, null, this.#b.notice("originalUnverified", request.session_id), undefined, undefined, { target: request.target });
+    });
+  }
+
   /** Ends a request, once. What ended it is kept; nothing ended is ever reopened. */
   endRequest(id: string, status: "done" | "failed" | "cancelled" | "expired" | "void" | "unverified", why: string): void {
     const shown = this.#s.rows<{ interaction: string }>("SELECT interaction FROM continuations WHERE id = ?", id)[0]?.interaction;
@@ -1188,6 +1199,7 @@ export class Requests implements Wakes {
           // (And as they stand on their platform now, asked afresh before what it came to goes out.)
           const now = held === "yes" ? await this.#b.platformStands(ids) : held;
           if (now === "later") throw new Error("whether the request it was lent on still stands could not be found out just now");
+          if (now === "unverifiable") return UNVERIFIABLE_REQUEST;
           if (now === "no") return "the request it was lent on was taken back or changed";
           // (An edit found just now is recorded: read again as it stands, with nothing waited on after.)
           if ((await requestsHold(this.#s, ids, async () => undefined)) !== "yes") return "the request it was lent on was taken back or changed";

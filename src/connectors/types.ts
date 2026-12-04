@@ -687,10 +687,11 @@ export interface Channel {
    * How a message stands on the platform now, asked afresh (RFC #257 §24.4): before a request that waited is let do
    * anything in a person's name, so that an edit the platform does not report as an event still stops it. `event` is a
    * message of the same conversation, saying through what to ask. "gone": taken back; `edited`: changed since it was
-   * written, with the platform's revision; "unknown": could not be asked just now. A connector without this goes by
+   * written, with the platform's revision; "no baseline": the message was found but there is no original to compare;
+   * "unknown": could not be checked just now. A connector without this goes by
    * the recalls and edits it reports.
    */
-  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown">;
+  currentRevision?(env: Env, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision>;
   /**
    * Fetches pictures people sent, by the names this connector itself put in a message's
    * `data.pictures` (or a quoted message's `pictures`). `event` is the message the run acts on:
@@ -880,11 +881,8 @@ export interface Picture {
   data: string;
 }
 
-/**
- * A message another was written in reply to: its words where they could be read and are the
- * person's own, or another member's of the same organisation (`other`); empty when there was one
- * that is not shown.
- */
+export type CurrentRevision = { edited: boolean; revision: number } | "gone" | "unknown" | "no baseline";
+
 /** Evidence captured with the original words, so a later check can use the same connector identity. */
 export interface MessageSnapshot {
   message_id: string;
@@ -892,6 +890,11 @@ export interface MessageSnapshot {
   content_digest: string;
 }
 
+/**
+ * A message another was written in reply to: its words where they could be read and are the
+ * person's own, or another member's of the same organisation (`other`); empty when there was one
+ * that is not shown.
+ */
 export interface Quoted {
   snapshot?: MessageSnapshot;
   text?: string;

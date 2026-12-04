@@ -12,7 +12,7 @@ import { firingBasisOf, firingItemOf } from "./basis";
 import type { ReminderGrant } from "../connectors/types";
 import { standingOfMark } from "./revisions";
 import { anchorsStand, delegationOf, delegationStands, keptAnchorsHold, type Mark, usedWell } from "./delegation";
-import { basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
+import { type PlatformStanding, UNVERIFIABLE_REQUEST, basisHolds, basisOf, freeze, pinBasis, referThen, requestsHold, requireHeld, resolveBasis, taskRequests } from "./basis";
 import { type ApprovalQuestion, type Outcome, type Receipt, type Standing, isWaiting } from "../connectors";
 import type { Env } from "../env";
 import type { Principal, Target, WorkerEventKind } from "../events";
@@ -88,7 +88,7 @@ export interface TasksHost {
   /** Settles with the registry which messages this conversation holds, as far as it can now (see basisHolds). */
   settleHolders(): Promise<void>;
   /** Whether the messages requests that waited rest on stand on their platform now (see BrainAgent). */
-  platformStands(ids: string[], cacheMs?: number): Promise<"yes" | "no" | "later">;
+  platformStands(ids: string[], cacheMs?: number): Promise<PlatformStanding>;
   /** Where something can be shown to one person alone, as their connector's channel says (see forAskerAlone). */
   aside(connector: string, origin: Record<string, string>, person: string, from: Target): Target | undefined;
   direct(connector: string, origin: Record<string, string>, person: string): Target | undefined;
@@ -452,7 +452,7 @@ export class Tasks implements Wakes {
    * messages as they stand on their platform now. At a start, as its result comes in and before it goes out, asked
    * afresh; where what was lent is used, a short-lived answer will do (`cacheMs`). "later": withhold.
    */
-  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<"yes" | "no" | "later"> {
+  async requestsHoldNow(taskId: string, options: { expected?: { timer: string; made: number }; cacheMs?: number } = {}): Promise<PlatformStanding> {
     const live = await this.liveNow(taskId, options.expected);
     if (live !== "yes") return live;
     const requests = taskRequests(this.#s, taskId);
@@ -464,7 +464,7 @@ export class Tasks implements Wakes {
   }
 
   /** liveNow, for a start: only work lent a person's own is asked (any other: "yes"); not to be had: "later". */
-  async #liveForStart(taskId: string): Promise<"yes" | "no" | "later"> {
+  async #liveForStart(taskId: string): Promise<PlatformStanding> {
     if (taskRequests(this.#s, taskId) === undefined) return "yes";
     return this.requestsHoldNow(taskId).catch(() => "later" as const);
   }
@@ -879,7 +879,7 @@ export class Tasks implements Wakes {
     // What is attached is read from the record as the worker is asked, each time it is asked: also for a
     // start made again, however long after the first. Where it no longer stands the worker is not asked.
     let withheld = false;
-    let basisNow: "no" | "later" | undefined;
+    let basisNow: Exclude<PlatformStanding, "yes"> | undefined;
     const start = async (): Promise<Started | undefined> => {
       // (Lent a person's own authorisation: the requests it rests on, as frozen, before each asking (RFC #257 §24.4).)
       const live = await this.#liveForStart(String(task.id));
@@ -910,7 +910,7 @@ export class Tasks implements Wakes {
     // Not asked, because a request it rests on no longer stands or cannot be told to just now, and never asked before:
     // nothing began. Ended as that, its place given back.
     if (basisNow && !started && !this.#asked(String(task.id)) && this.#s.rows("SELECT 1 FROM task_events WHERE task_id = ? LIMIT 1", task.id).length === 0) {
-      const why = basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
+      const why = basisNow === "unverifiable" ? UNVERIFIABLE_REQUEST : basisNow === "no" ? WITHDRAWN_BEFORE_START : "it could not be confirmed just now that the request this work was asked in still stands, so it was not started; the person can ask again in a little while";
       this.#set(task.id, "failed", { result: JSON.stringify({ error: why }) });
       await this.#b.registry().releaseTaskSlot(task.id).catch(() => undefined);
       throw new Error(why);
@@ -1148,10 +1148,10 @@ export class Tasks implements Wakes {
           await giveBack(row.task_id);
           continue;
         }
-        if (live === "no") {
+        if (live === "no" || live === "unverifiable") {
           owe(row.task_id);
           done();
-          await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+          await this.#ended(task, "failed", live === "unverifiable" ? UNVERIFIABLE_REQUEST : WITHDRAWN_BEFORE_START, false);
           await giveBack(row.task_id);
           continue;
         }
@@ -1193,7 +1193,7 @@ export class Tasks implements Wakes {
         continue;
       }
       const asked = this.#asked(row.task_id);
-      if (live === "no") {
+      if (live === "no" || live === "unverifiable") {
         if (asked) {
           done();
           this.#unconfirmed(row.task_id);
@@ -1202,7 +1202,7 @@ export class Tasks implements Wakes {
         }
         owe(row.task_id);
         done();
-        await this.#ended(task, "failed", WITHDRAWN_BEFORE_START, false);
+        await this.#ended(task, "failed", live === "unverifiable" ? UNVERIFIABLE_REQUEST : WITHDRAWN_BEFORE_START, false);
         await giveBack(row.task_id);
         continue;
       }
@@ -1816,12 +1816,12 @@ export class Tasks implements Wakes {
         // (As its result comes in: the requests it rests on, asked of their platform afresh too.)
         const live = await this.requestsHoldNow(taskId);
         if (live === "later") throw new Error("whether the request this work was lent on still stands could not be found out just now; the report is to come again");
-        if ((bound !== undefined && !worker) || live === "no" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
+        if ((bound !== undefined && !worker) || live !== "yes" || (worker?.holds && (await worker.holds(this.#b.env, bound, { id: taskId })) !== "holds")) {
           // (Work that asked something is still there, held on its question: it is stopped, since nobody will be asked.)
           if (kind === "needs_input" && worker?.cancel) this.#b.waitUntil(worker.cancel(this.#b.env, taskId).then(() => undefined, () => undefined));
           kind = "failed";
           gone = true;
-          report = { error: "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
+          report = { error: live === "unverifiable" ? UNVERIFIABLE_REQUEST : "what this work was allowed under no longer stands (a person's authorisation was given up or is no longer taken, or this conversation is no longer let work on that repository); what it came to was not taken in", ...(report.usage !== undefined ? { usage: report.usage } : {}), ...(report.model_calls !== undefined ? { model_calls: report.model_calls } : {}), ...(report.notes_not_read !== undefined ? { notes_not_read: report.notes_not_read } : {}) };
           body = report;
         }
         // (Work handed over by what a timer was given to do in someone's name, ending: where their own authorisation was

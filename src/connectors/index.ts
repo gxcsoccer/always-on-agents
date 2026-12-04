@@ -9,7 +9,7 @@ import config from "../agent.config";
 import { TOOLS } from "../brain/tools";
 import type { Env } from "../env";
 import type { InboundEvent, Principal, Scope, Target } from "../events";
-import type { ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
+import type { CurrentRevision, ApprovalQuestion, Connector, ConnectorTool, Holds, OutboundMessage, Outcome, Picture, PictureRef, Pressed, Presser, Quoted, Receipt, Shows, Standing } from "./types";
 import { isOn } from "./off";
 import { DeliveryVoid } from "./types";
 
@@ -263,7 +263,7 @@ export async function quoted(env: Env, name: string, scope: Scope, event: { prin
 }
 
 /** How a message stands on its platform now (see Channel.currentRevision). "unsupported" where the connector cannot say. Never throws. */
-export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<{ edited: boolean; revision: number } | "gone" | "unknown" | "unsupported"> {
+export async function currentRevision(env: Env, name: string, scope: Scope, event: { data?: Record<string, unknown> }, subject: string): Promise<CurrentRevision | "unsupported"> {
   const ask = byName.get(name)?.channel?.currentRevision;
   if (!ask) return "unsupported";
   return ask(env, scope, event, subject).catch(() => "unknown" as const);
