@@ -53,7 +53,7 @@ it("retains the authenticated web actor and inherits admin only through a live l
   } finally {
     stored.mockRestore();
   }
-  expect(await viewer()).toEqual({ tenant, entry: web, linked: link, role: "agentAdmin" });
+  expect(await viewer()).toEqual({ tenant, entry: web, linked: link, role: "agentAdmin", adminViaLink: true });
   lookup.mockResolvedValue(null);
   expect(await viewer()).toEqual({ tenant, entry: web, role: "member" });
   await reg().setConnectorAdmins(tenant, [web]);

@@ -1,4 +1,4 @@
-import type { Affects, GrantImpact, RevokedGrant } from "../workflow-types";
+import { appendImpact, type Affects, type GrantImpact, type RevokedGrant } from "../workflow-types";
 import type { Env } from "../env";
 import { backfillWorkflowIndex } from "../workflow-index";
 import { registry } from "../registry";
@@ -69,7 +69,7 @@ export async function deliverRevocation(env: Env, storage: DurableObjectStorage,
 }
 
 export async function deliveredImpact(
-  storage: DurableObjectStorage, version: string, visible?: (scope: string) => Promise<boolean>,
+  storage: DurableObjectStorage, version: string, visible?: (scope: string) => boolean | Promise<boolean>,
 ) {
   const results = "console-impact:" + version + ":";
   const affects: Affects = { timers: [], workflows: [] };
@@ -82,9 +82,7 @@ export async function deliveredImpact(
     });
     for (const [scope, found] of rows) {
       startAfter = scope;
-      if (visible && !await visible(scope.slice(results.length))) continue;
-      affects.workflows.push(...found.workflows);
-      affects.timers.push(...found.timers);
+      appendImpact(affects, found, !visible || await visible(scope.slice(results.length)));
     }
     if (rows.size < 64) return affects;
   }

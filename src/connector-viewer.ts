@@ -1,12 +1,13 @@
 import type { Entry } from "./connectors/declarations";
 import type { Env } from "./env";
 import { registry } from "./registry";
-import { resolveViewerEntries, type LookupViewerLink, type ViewerIdentity } from "./person-identity";
+import { verifiedGithubEntry } from "./connectors/github-viewer";
+import { actingFor, resolveViewerEntries, type LookupViewerLink, type ViewerIdentity } from "./person-identity";
 import { liveLinkGeneration, viewerLinkLookup } from "./person-links/lookup";
 import { isOn } from "./connectors/off";
 import { SESSION_COOKIE, validWebMutation, webCookie, webOriginConfigured } from "./web/session";
 
-export type ConnectorViewer = ViewerIdentity & { tenant: string; role: "member" | "agentAdmin" | "operator" };
+export type ConnectorViewer = ViewerIdentity & { tenant: string; role: "member" | "agentAdmin" | "operator"; adminViaLink?: true };
 /** The chat account may supply evidence for a read, or ownership for a stop/revoke. */
 export function viewerChatEntry(viewer: ConnectorViewer): Entry | null {
   if (viewer.entry?.issuer === "feishu") return viewer.entry;
@@ -20,10 +21,21 @@ export async function linkIsCurrent(env: Env, viewer: ConnectorViewer): Promise<
 
 export async function liveViewerAdmin(env: Env, viewer: ConnectorViewer): Promise<boolean> {
   if (viewer.role !== "agentAdmin" || !viewer.entry) return false;
-  const db = registry(env);
-  if (await db.isConnectorAdmin(viewer.tenant, viewer.entry)) return true;
-  return !!viewer.linked && await db.isConnectorAdmin(viewer.tenant, viewer.linked.entry) && await linkIsCurrent(env, viewer);
+  const admin = viewer.adminViaLink ? viewer.linked?.entry : viewer.entry;
+  return !!admin && await registry(env).isConnectorAdmin(viewer.tenant, admin) &&
+    (!viewer.adminViaLink || await linkIsCurrent(env, viewer));
 }
+
+export function adminAttribution(viewer: ConnectorViewer, actor: Entry) {
+  return viewer.adminViaLink && viewer.linked ? actingFor(viewer, viewer.linked.entry) : {actor};
+}
+
+/** Construct once for all the places that contribute to one workflow page. */
+export async function workflowViewer(env: Env, viewer: ConnectorViewer) {
+  const chat = viewerChatEntry(viewer);
+  return {viewer, chat, admin:viewer.role === "agentAdmin", who:await verifiedGithubEntry(env, viewer.tenant, chat)};
+}
+export type WorkflowViewer = Awaited<ReturnType<typeof workflowViewer>>;
 
 export const viewerHeader = "X-Aoa-Viewer";
 
@@ -45,8 +57,10 @@ async function webSessionViewer(db: ReturnType<typeof registry>, agent: string, 
   if (!member) return apiError(401, "unauthenticated", "Sign in to the workbench.");
   if (!member.agents.some(a => a.id === agent)) return invisible();
   const [entry, linked] = await resolveViewerEntries(agent, { issuer: "web", realm: agent, subject: member.person }, lookupViewerLink);
-  const isAdmin = await db.isConnectorAdmin(agent, entry) || (linked && await db.isConnectorAdmin(agent, linked.entry));
-  return { tenant: agent, entry, ...(linked && { linked }), role: isAdmin ? "agentAdmin" : "member" };
+  const nativeAdmin = await db.isConnectorAdmin(agent, entry);
+  const inherited = !nativeAdmin && linked && await db.isConnectorAdmin(agent, linked.entry);
+  return { tenant: agent, entry, ...(linked && {linked}), ...(inherited && {adminViaLink:true}),
+    role: nativeAdmin || inherited ? "agentAdmin" : "member" };
 }
 
 /** Tenant keys belong to a trusted backend. It attests the signed-in entry. An

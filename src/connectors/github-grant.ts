@@ -1,4 +1,4 @@
-import { linkedGroupVisible } from "./github-viewer";
+import { workflowPlaceVisible } from "./github-viewer";
 import { liveLinkGeneration } from "../person-links/lookup";
 import type { ViewerAttribution } from "../person-identity";
 import { teamWorkflowsEnabled } from "../env";
@@ -490,7 +490,7 @@ interface Stored {
 const CONSOLE_USE_INTERVAL_MS = 5 * 60_000;
 type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
-type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; attribution: ViewerAttribution; linkGeneration?: number };
+type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding; attribution: ViewerAttribution; linkGeneration?: number; admin: boolean };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
 type RevokeReceipt = { id: string; version: string; former: FormerGrant; attribution?: ViewerAttribution };
 type RevokeOutcome = { affects: Affects; pending?: true } | "missing" | "changed" | "key_conflict";
@@ -768,9 +768,10 @@ export class GithubGrant extends DurableObject<Env> {
       try {
         finished = await Promise.race([complete, new Promise<boolean>(resolve => {timeout = setTimeout(()=>resolve(false),1000);})]);
       } finally { clearTimeout(timeout); }
-      const visible = request.attribution.on_behalf_of
-        ? (scope: string) => linkedGroupVisible(this.env, parseScope(scope), request.who)
-        : undefined;
+      const represented = request.attribution.on_behalf_of;
+      const reader = {entry:request.attribution.actor, ...(represented && request.linkGeneration !== undefined &&
+        {linked:{entry:represented, generation:request.linkGeneration}})};
+      const visible = (scope: string) => workflowPlaceVisible(this.env, parseScope(scope), reader, request.who, request.admin);
       const affects = await deliveredImpact(this.ctx.storage, request.version, visible);
       return finished ? { affects } : {affects,pending:true};
     }

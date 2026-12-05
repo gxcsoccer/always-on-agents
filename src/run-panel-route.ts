@@ -1,4 +1,4 @@
-import { apiError, apiJson, connectorViewer, invisible, linkIsCurrent } from "./connector-viewer";
+import { apiError, apiJson, connectorViewer, invisible } from "./connector-viewer";
 import { digest } from "./connectors/declarations/content";
 import type { Env } from "./env";
 import { parseScope, scopeName } from "./events";
@@ -25,7 +25,7 @@ export async function runPanelRoute(request: Request, env: Env, agent: string, i
     return apiJson(result.panel,result.result === "stale" ? 409 : 200);
   }
   const panel = await brain.readTurnPanel(id,viewer);
-  if (!panel || (viewer.linked && !await linkIsCurrent(env,viewer))) return invisible();
+  if (!panel) return invisible();
   // Reauthorize and hash the admitted representation. Membership and receipt detail can change at the same outcome revision.
   const etag = '"' + panel.revision + "-" + await digest(JSON.stringify(panel)) + '"';
   const headers = {etag, "cache-control":"private, no-cache", vary:"Authorization, Cookie, X-Aoa-Viewer"};

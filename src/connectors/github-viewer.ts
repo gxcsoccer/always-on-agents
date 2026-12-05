@@ -22,8 +22,10 @@ export async function verifiedGithubEntry(env: Env, tenant: string, entry: Entry
 
 /** Stage A uses only group places where the linked chat member still has access. */
 export async function linkedGroupVisible(env: Env, scope: Scope, who: ReturnType<typeof githubEntry>) {
-  return !!who && scope.tenant === who.tenant && scope.kind === "chat" &&
-    await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key) === "yes";
+  if (!who || scope.tenant !== who.tenant || scope.kind !== "chat") return false;
+  const standing = await standsInChat(env, who.chat_app_id, scope.id, who.open_id, who.tenant_key);
+  if (standing === "unknown") throw new Error("Group membership is temporarily unavailable");
+  return standing === "yes";
 }
 
 /** Workflow and dependency lists expose a place's id, name and recent turns.
@@ -31,6 +33,7 @@ export async function linkedGroupVisible(env: Env, scope: Scope, who: ReturnType
 export function workflowPlaceVisible(
   env: Env, scope: Scope, viewer: ViewerIdentity, who: ReturnType<typeof githubEntry>, admin: boolean,
 ): boolean | Promise<boolean> {
+  if (!viewer.entry) return false;
   if (scope.kind === "user") {
     const actual = viewer.entry;
     if (actual?.issuer === "web") return actual.realm === scope.tenant && actual.subject === scope.id;

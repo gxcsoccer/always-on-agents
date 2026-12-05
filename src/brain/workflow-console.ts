@@ -1,4 +1,4 @@
-import { linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
+import { adminAttribution, linkIsCurrent, liveViewerAdmin, type WorkflowViewer } from "../connector-viewer";
 import { actingFor, ownedBy, type ViewerAttribution } from "../person-identity";
 import { grantName, repositoryOf } from "../connectors/github-grant";
 import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem, WorkflowTrigger } from "../workflow-types";
@@ -7,7 +7,7 @@ import { digest, snapshot } from "../connectors/declarations/content";
 import { standsInChat } from "../connectors/feishu-docs";
 import { chatFactsFor } from "../connectors/feishu-api";
 import { chatIs } from "../connectors/feishu-docs";
-import { githubEntry, verifiedGithubEntry, workflowPlaceVisible } from "../connectors/github-viewer";
+import { githubEntry, workflowPlaceVisible } from "../connectors/github-viewer";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import type { BrainStore } from "./store";
@@ -36,24 +36,13 @@ function creator(s: BrainStore, id: string, def: Confirmed): Entry {
   )[0];
   return row ? JSON.parse(row.value).author : def.active.spec.setter.entry;
 }
-type ViewerAuthority = {
-  viewer: ConnectorViewer;
-  chat: Entry | null;
-  admin: boolean;
-  who: Awaited<ReturnType<typeof verifiedGithubEntry>>;
-};
-async function viewerAuthority(env: Env, viewer: ConnectorViewer): Promise<ViewerAuthority> {
-  const chat = viewerChatEntry(viewer);
-  const who = await verifiedGithubEntry(env, viewer.tenant, chat);
-  return { viewer, chat, who, admin: await liveViewerAdmin(env,viewer) };
-}
-function canControl(authority: ViewerAuthority, setter: Entry) {
+function canControl(authority: WorkflowViewer, setter: Entry) {
   return authority.admin || (!!authority.who && ownedBy(authority.viewer, setter));
 }
 async function visibleRepository(
   env: Env,
   tenant: string,
-  authority: ViewerAuthority,
+  authority: WorkflowViewer,
   name: string,
   id: string,
 ) {
@@ -75,17 +64,16 @@ async function visibleRepository(
 export async function workflowPage(
   env: Env,
   s: BrainStore,
-  viewer: ConnectorViewer,
+  authority: WorkflowViewer,
   id?: string,
   after = "",
   limit = 21,
 ) {
   const scope = s.scope();
+  const { viewer, who, admin, chat } = authority;
   if (scope.tenant !== viewer.tenant || !viewer.entry) return [];
   let rows = definitions(s, id, after);
   if (!rows.length) return [];
-  const authority = await viewerAuthority(env, viewer);
-  const { who, admin, chat } = authority;
   // The web session has no consent to open chat DMs in stage A.
   if (!await workflowPlaceVisible(env, scope, viewer, who, admin)) {
     if (!id || !admin || scope.kind !== "user") return [];
@@ -253,15 +241,15 @@ export async function stopWorkflow(
   env: Env,
   s: BrainStore,
   storage: DurableObjectStorage,
-  viewer: ConnectorViewer,
+  role: WorkflowViewer,
   input: StopInput,
   cleanup: (id: string) => void,
 ) {
   const { id, key, version: expected } = input;
+  const {viewer} = role;
   if (!viewer.entry || viewer.tenant !== s.scope().tenant || !has(s, "team_workflows"))
     return "missing";
   const db = registry(env);
-  const role = await viewerAuthority(env, viewer);
   const scope = s.scope();
   const sourceMember = await workflowPlaceVisible(env, scope, viewer, role.who, role.admin);
   if (!sourceMember && !(role.admin && scope.kind === "user")) return "missing";
@@ -279,13 +267,16 @@ export async function stopWorkflow(
   if (prior) {
     const old = JSON.parse(prior.value) as StopInput & { result: StopResult; asAdmin?: boolean; attribution?: ViewerAttribution };
     const represented = old.attribution?.on_behalf_of;
-    if (represented && (!ownedBy(viewer,represented) || !await linkIsCurrent(env,viewer))) return "missing";
-    if (old.id === id && (old.asAdmin ? role.admin : !!role.who))
-      return old.version === expected ? old.result : "conflict";
+    if (old.id === id) {
+      if (represented && !ownedBy(viewer,represented)) return "missing";
+      const admitted = old.asAdmin ? await liveViewerAdmin(env,viewer) :
+        !!role.who && (!represented || await linkIsCurrent(env,viewer));
+      if (admitted) return old.version === expected ? old.result : "conflict";
+    }
   }
   if (!def) return "missing";
   if (!canControl(role, def.active.spec.setter.entry))
-    return (await workflowPage(env, s, viewer, id)).length ? "forbidden" : "missing";
+    return (await workflowPage(env, s, role, id)).length ? "forbidden" : "missing";
   const target = JSON.stringify([s.scopeName(), id, expected]);
   const existing = await db.workflowStopKey(viewer.tenant, actor, key);
   if (existing && existing !== target) return "conflict";
@@ -294,7 +285,7 @@ export async function stopWorkflow(
   if ((await db.workflowStopKey(viewer.tenant, actor, key, target)) !== target) return "conflict";
   const setter = def.active.spec.setter.entry;
   const asOwner = sourceMember && !!role.who && ownedBy(viewer,setter);
-  const attribution = asOwner ? actingFor(viewer,setter) : {actor:viewer.entry};
+  const attribution = asOwner ? actingFor(viewer,setter) : adminAttribution(viewer,viewer.entry);
   const authorized = asOwner ? (!attribution.on_behalf_of || await linkIsCurrent(env,viewer)) : await liveViewerAdmin(env,viewer);
   if (!authorized) {
     await db.releaseWorkflowStopKey(viewer.tenant, actor, key, target);

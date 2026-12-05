@@ -1,3 +1,4 @@
+import { LinkLookupUnavailable } from "../src/person-links/lookup";
 import type { OperationRequest } from "../src/connectors/github-operation";
 import type { OperationalWorkflowDetail, WorkflowDetail, WorkflowItem } from "../src/workflow-types";
 import { env, exports } from "cloudflare:workers";
@@ -218,7 +219,9 @@ async function authorizeMember() {
     version: expect.any(String),
   });
   expect(row.authorization).not.toHaveProperty("member");
-  expect(await authRows(key, adminMember, "agentAdmin")).toContainEqual({
+  const adminDetail = await consoleRequest(key, adminMember, "authorizations/" + row.id, "agentAdmin");
+  expect(adminDetail.status).toBe(200);
+  expect(await adminDetail.json()).toMatchObject({
     id: row.id,
     authorization: expect.objectContaining({ member: entry(member), providerLogin: loginOf(member.account) }),
   });
@@ -1226,7 +1229,12 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     ).toBe(404);
     unlink();
     expect((await remove()).status).toBe(404);
-    connect();
+    const current = connect();
+    lookup
+      .mockResolvedValueOnce(current)
+      .mockRejectedValueOnce(new LinkLookupUnavailable("permission"));
+    expect((await remove()).status).toBe(503);
+    expect(await authRows(key, member)).toHaveLength(1);
     lookup.mockResolvedValueOnce({ entry: entry(member), generation: 1 }); // stale action snapshot
     expect((await remove()).status).toBe(404);
     expect((await remove()).status).toBe(200);
@@ -1249,13 +1257,31 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect(
       (await chatPreview.json<{ affects: { workflows: unknown[] } }>()).affects.workflows,
     ).toHaveLength(2);
-    const { browser, connect } = await linkedBrowser(member);
+    const { browser, connect, lookup } = await linkedBrowser(member);
     connect();
+    lookup.mockClear();
+    expect((await browser("workflows")).status).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    lookup.mockRejectedValueOnce(new LinkLookupUnavailable("permission"));
+    expect((await browser(path)).status).toBe(503);
+    world.membersDown = true;
+    expect((await browser(path)).status).toBe(503);
+    world.membersDown = false;
+    const operator = await exports.default.fetch(
+      new Request("https://console.test/v1/agents/" + TENANT + "/" + path, {
+        headers: { authorization: "Bearer test-admin" },
+      }),
+    );
+    expect(await operator.json()).toMatchObject({
+      affects: { timers: [], workflows: [], hasHiddenDependents: true },
+    });
     const affected = async (response: Response) => {
       expect(response.status).toBe(200);
-      return (
-        await response.json<{ affects: { workflows: { id: string }[] } }>()
-      ).affects.workflows.map((w) => w.id);
+      const { affects } = await response.json<{
+        affects: { workflows: { id: string }[]; hasHiddenDependents?: true };
+      }>();
+      expect(affects.hasHiddenDependents).toBe(true);
+      return affects.workflows.map((w) => w.id);
     };
     expect(await affected(await browser(path))).toEqual([groupFlow.id]);
     world.gone.add(group + ":" + member.openId);
@@ -1312,6 +1338,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       expect(preview.status).toBe(200);
       const { affects } = await preview.json<{ affects: { workflows: { id: string }[] } }>();
       expect(affects.workflows.some((flow) => flow.id === dm.id)).toBe(false);
+      expect(affects).toEqual({ workflows: [], timers: [], hasHiddenDependents: true });
       expect((await browser("places")).status).toBe(404);
       expect(
         (
@@ -1330,6 +1357,14 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await stop()).status).toBe(404);
     connect();
     expect((await stop()).status).toBe(200);
+    const [receipt] = await rowsOf(
+      env.BRAIN.getByName(TENANT + ":user:" + fixture.member.openId),
+      "SELECT value FROM team_workflows WHERE kind='console-stop'",
+    );
+    expect(JSON.parse(receipt.value)).toMatchObject({
+      asAdmin: true,
+      attribution: { actor: web, on_behalf_of: entry(fixture.other) },
+    });
     expect(await (await browser(resource)).json()).toMatchObject({
       view: "operational",
       status: "stopped",
@@ -1380,6 +1415,11 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await browser(path)).status).toBe(404);
     expect((await stop()).status).toBe(404);
     world.gone.delete(fixture.group + ":" + fixture.member.openId);
+    lookup
+      .mockResolvedValueOnce({ entry: entry(fixture.member), generation: 7 })
+      .mockRejectedValueOnce(new LinkLookupUnavailable("temporary"));
+    expect((await stop()).status).toBe(503);
+    expect(await state(chat)).toMatchObject([{ state: "active" }]);
     lookup.mockResolvedValueOnce({ entry: entry(fixture.member), generation: 6 });
     expect((await stop()).status).toBe(404);
     expect((await stop()).status).toBe(200);
@@ -1421,8 +1461,22 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
         "runs/" + id + (stop ? "/stop" : "") + "?" + new URLSearchParams({ scope: target });
       const stop = (id: string) =>
         browser(uri(id, scope, true), "POST", {}, { expected_revision: 1 });
+      const nativePlace = TENANT + ":user:" + web.subject;
+      const nativeTurn = await runInDurableObject(env.BRAIN.getByName(nativePlace), (_, state) =>
+        new TurnRuns(state.storage.sql).admit(
+          "fixture",
+          crypto.randomUUID(),
+          { kind: "chat", entry: web },
+          Date.now(),
+          "deciding",
+        ),
+      );
+      const nativeURL = uri(nativeTurn, nativePlace);
+      const ownView = await (await browser(nativeURL)).json<RunPanel>();
+      expect(ownView).toMatchObject({ requested_by: { ref: "self" }, can: { stop: true } });
       expect((await browser(uri(own))).status).toBe(404);
       connect();
+      expect(await (await browser(nativeURL)).json()).toEqual(ownView);
       expect((await browser(uri(own, "other-tenant:chat:" + group))).status).toBe(404);
       const firstPage = await browser(uri(own));
       expect(await firstPage.json()).toMatchObject({
@@ -1449,8 +1503,8 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       expect((await stop(own)).status).toBe(404);
       lookup
         .mockResolvedValueOnce(admitted)
-        .mockRejectedValueOnce(new Error("fixture registry unavailable"));
-      expect((await stop(own)).status).toBe(500);
+        .mockRejectedValueOnce(new LinkLookupUnavailable("temporary"));
+      expect((await stop(own)).status).toBe(503);
       expect((await (await browser(uri(own))).json<RunPanel>()).revision).toBe(1);
       expect(
         await rowsOf(
@@ -1502,6 +1556,14 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
       expect(await (await browser(uri(another))).json()).toMatchObject({ can: { stop: false } });
       await db.setConnectorAdmins(TENANT, [entry(member)]);
       expect((await dmStop(privateOther, otherDM)).status).toBe(200);
+      const [adminStop] = await rowsOf(
+        env.BRAIN.getByName(otherDM),
+        "SELECT detail FROM audit WHERE action='turn.stopped'",
+      );
+      expect(JSON.parse(adminStop.detail)).toMatchObject({
+        actor: web,
+        on_behalf_of: entry(member),
+      });
     },
     15_000,
   );

@@ -1,5 +1,5 @@
-import { apiError, apiJson, invisible, linkIsCurrent, type ConnectorViewer } from "./connector-viewer";
-import type { Affects, GrantImpact } from "./workflow-types";
+import { apiError, apiJson, invisible, workflowViewer, type ConnectorViewer } from "./connector-viewer";
+import { appendImpact, type Affects, type GrantImpact } from "./workflow-types";
 import type { Env } from "./env";
 import { workflowPlaces } from "./workflow-index";
 
@@ -13,10 +13,8 @@ export async function authorizationImpact(
   const affects: Affects = { timers: [], workflows: [] };
   if (grant)
     for await (const scope of workflowPlaces(env, tenant, { grant: grant.name })) {
-      if (visible && !await visible(scope)) continue;
-      const found = await env.BRAIN.getByName(scope).authorizationImpact(tenant, grant);
-      affects.timers.push(...found.timers);
-      affects.workflows.push(...found.workflows);
+      const found = await env.BRAIN.getByName(scope).authorizationImpact(tenant, grant, !visible || await visible(scope));
+      appendImpact(affects, found, true);
     }
   return affects;
 }
@@ -64,11 +62,7 @@ export async function workflowsApi(
     (cursors.length && (id || !pos))
   )
     return apiError(400, "invalid_query", "Supply a valid list cursor.");
-  // Recheck once before handing a page (or its cursor) to a linked browser.
-  const visiblePage = async (body: unknown) => {
-    if (viewer.linked && !await linkIsCurrent(env, viewer)) return invisible();
-    return apiJson(body);
-  };
+  const authority = await workflowViewer(env, viewer);
   const items = [];
   let last: Position | undefined;
   for await (const scope of workflowPlaces(env, viewer.tenant, {
@@ -88,7 +82,7 @@ export async function workflowsApi(
           "invalid_precondition",
           "Supply one quoted version and a valid idempotency key.",
         );
-      const outcome = await brain.consoleStop(viewer, { id, version, key });
+      const outcome = await brain.consoleStop(authority, { id, version, key });
       if (outcome === "missing") return invisible();
       if (outcome === "forbidden")
         return apiError(
@@ -103,23 +97,22 @@ export async function workflowsApi(
       return apiJson(outcome);
     }
     const rows = await brain.consoleWorkflows(
-      viewer,
+      authority,
       id,
       pos && pos.scope === scope ? pos.id : "",
       21 - items.length,
     );
     if (id) {
       if (!rows[0]) return invisible();
-      const response = await visiblePage(rows[0]);
-      if (!response.ok) return response;
+      const response = apiJson(rows[0]);
       response.headers.set("ETag", '"' + rows[0].etag + '"');
       return response;
     }
     for (const row of rows) {
-      if (items.length === 20) return visiblePage({ items, nextCursor: encodeCursor(last!) });
+      if (items.length === 20) return apiJson({ items, nextCursor: encodeCursor(last!) });
       items.push(row);
       last = { scope, id: row.id };
     }
   }
-  return id ? invisible() : visiblePage({ items });
+  return id ? invisible() : apiJson({ items });
 }

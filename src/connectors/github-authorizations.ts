@@ -1,6 +1,6 @@
 import { parseScope } from "../events";
 import { authorizationImpact } from "../workflow-api";
-import { apiError, apiJson, invisible, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
+import { apiError, apiJson, invisible, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
 import { teamWorkflowsEnabled, type Env } from "../env";
 import { registry } from "../registry";
 import { actingFor } from "../person-identity";
@@ -32,9 +32,9 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
     const owner = env.GITHUB_GRANTS.getByName(ownName);
     const attribution = actingFor(viewer,chat);
     const outcome = await owner.revokeAuthorization({
-      id, version, key, who, link, attribution, linkGeneration:viewer.linked?.generation,
+      id, version, key, who, link, attribution, linkGeneration:viewer.linked?.generation, admin: viewer.role === "agentAdmin",
     });
-    if (outcome === "missing" || (viewer.linked && !await linkIsCurrent(env,viewer))) return invisible();
+    if (outcome === "missing") return invisible();
     if (outcome === "changed") return apiError(412, "version_mismatch", "The authorization changed. Read it again.");
     if (outcome === "key_conflict") return apiError(409, "idempotency_conflict", "This key was used for another revocation.");
     return apiJson({ id, state: "revoked", ...outcome });
@@ -50,13 +50,10 @@ export async function githubAuthorizations(request: Request, url: URL, viewer: C
       viewer.tenant, link.id, link, ownName === link.name ? who : undefined, viewMembers);
     if (!authorization) return null;
     if (id === undefined) return {id:link.id,authorization};
-    const basis = !teamWorkflowsEnabled(env) || viewer.role === "operator" ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
+    const basis = !teamWorkflowsEnabled(env) ? undefined : await env.GITHUB_GRANTS.getByName(link.name).consoleImpactBasis(viewer.tenant,link);
     const visible = (scope: string) => workflowPlaceVisible(env, parseScope(scope), viewer, who, viewMembers);
     return {id:link.id,authorization,affects:await authorizationImpact(env,viewer.tenant,basis,visible)};
   }));
-  if (viewer.linked && !await linkIsCurrent(env,viewer)) return invisible();
-  if (viewMembers && !await liveViewerAdmin(env,viewer))
-    return apiError(403, "forbidden", "This entry cannot use the agent admin view.");
   if (id !== undefined) return projected[0] ? apiJson(projected[0]) : invisible();
   return apiJson({ agent: viewer.tenant, connector: "github", can:{viewMembers}, authorizations: projected.filter(row => row !== null),
     nextPage: bindings.length > pageSize ? page + 1 : null });

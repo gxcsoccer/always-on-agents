@@ -1,8 +1,9 @@
-import { linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer } from "../connector-viewer";
+import { appendImpact, type Affects } from "../workflow-types";
+import { adminAttribution, linkIsCurrent, liveViewerAdmin, viewerChatEntry, type ConnectorViewer, type WorkflowViewer } from "../connector-viewer";
 import { canonicalTurnIdSql } from "./turn-runs";
 import { mayStopTurn } from "./turn-stops";
 import { actingFor, ownedBy } from "../person-identity";
-import { verifiedGithubEntry } from "../connectors/github-viewer";
+import { linkedGroupVisible, verifiedGithubEntry } from "../connectors/github-viewer";
 import { lowReply, lowHolds } from "./github-low-approvals";
 import { githubWriteMode } from "../connectors/github-dispatch";
 import { shadow } from "../connector-shadow";
@@ -926,9 +927,10 @@ export class BrainAgent extends DurableObject<Env> {
     if (chat && authority.entry?.issuer === "feishu" && authority.entry.realm === chat.realm) {
       const who = await verifiedGithubEntry(this.env,scope.tenant,chat);
       if (who) member = scope.kind === "user" ? owner && scope.id === who.open_id :
-        scope.kind === "chat" && await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes";
+        scope.kind === "chat" && (groupLink ? await linkedGroupVisible(this.env, scope, who) :
+          await standsInChat(this.env,who.chat_app_id,scope.id,who.open_id,who.tenant_key) === "yes");
     }
-    const admin = await liveViewerAdmin(this.env,viewer);
+    const admin = viewer.role === "agentAdmin";
     if (!member && !admin) return null;
     const inputs = this.#store.stops.inputs(id);
     const batch = authority.kind === "workflow" && this.#store.rows<{source:string}>("SELECT source FROM turn_origins WHERE kind='workflow' AND turn=?",id)[0]?.source;
@@ -936,7 +938,12 @@ export class BrainAgent extends DurableObject<Env> {
     const controller = !!batch && member && (!groupLink || owner) &&
       await this.#workflows.mayStopBatch(batch,controllerEntry);
     const ownStop = mayStopTurn(audience,inputs,member,false,controller);
-    const attribution = ownStop && owner && authority.entry ? actingFor(audience,authority.entry) : {actor:viewer.entry};
+    // A coalesced turn can have a different canonical input. Attribute the stop to
+    // the owner matched by the admitted inputs, preferring the represented owner.
+    const represented = audience.linked?.entry;
+    const linkedInput = ownStop && represented && inputs.some(input => ownedBy({entry:represented},input.entry));
+    const attribution = linkedInput ? actingFor(audience,represented) :
+      ownStop ? {actor:viewer.entry} : adminAttribution(viewer,viewer.entry);
     return { detailed:member && owner, canControl:ownStop || (admin && inputs.length>0), ownStop, attribution, inputs };
   }
 
@@ -951,7 +958,7 @@ export class BrainAgent extends DurableObject<Env> {
   async stopTurn(id: string, viewer: ConnectorViewer, revision: number) {
     const access = await this.#turnAccess(id,viewer);
     if (!access?.canControl || !viewer.entry || !this.#store.turns?.get(id)) return null;
-    if (access.attribution.on_behalf_of && !await linkIsCurrent(this.env,viewer)) return null;
+    if (access.ownStop && access.attribution.on_behalf_of && !await linkIsCurrent(this.env,viewer)) return null;
     if (!access.ownStop && !await liveViewerAdmin(this.env,viewer)) return null;
     // New members of a coalesced batch need their own authorization.
     if (JSON.stringify(access.inputs) !== JSON.stringify(this.#store.stops.inputs(id))) return null;
@@ -964,10 +971,10 @@ export class BrainAgent extends DurableObject<Env> {
   async legacyWorkflowIndex() {
     return legacyWorkflowIndex(this.#store);
   }
-  async consoleWorkflows(viewer: ConnectorViewer, id?: string, after?: string, limit?: number) {
+  async consoleWorkflows(viewer: WorkflowViewer, id?: string, after?: string, limit?: number) {
     return workflowPage(this.env,this.#store,viewer,id,after,limit);
   }
-  async consoleStop(viewer: ConnectorViewer, input: StopInput) {
+  async consoleStop(viewer: WorkflowViewer, input: StopInput) {
     return stopWorkflow(this.env,this.#store,this.ctx.storage,viewer,input,id => this.#workflows.runtime.remove(id));
   }
   async resumeAuthorizationTimers(tenant:string, owner:string, account:string, generation:number) {
@@ -990,8 +997,12 @@ export class BrainAgent extends DurableObject<Env> {
     if (affected.workflows.length) await this.#wakeBy(Date.now());
     return affected;
   }
-  async authorizationImpact(tenant: string, grant: GrantImpact) {
-    return grantImpact(this.#store,tenant,grant);
+  async authorizationImpact(tenant: string, grant: GrantImpact, visible = true) {
+    const found = grantImpact(this.#store,tenant,grant);
+    if (visible) return found;
+    const result: Affects = {timers:[], workflows:[]};
+    appendImpact(result,found,false);
+    return result;
   }
   workflowCommentPosted(call: string, owner: string, repositoryId: number, commentId: number) {
     return this.#workflows.runtime.effects.postedComment(call,owner,repositoryId,commentId);
