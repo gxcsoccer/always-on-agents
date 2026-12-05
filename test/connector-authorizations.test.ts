@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Env } from "../src/env";
 import type { Entry } from "../src/connectors/declarations";
 import { grantName } from "../src/connectors/github-grant";
-import { registry } from "../src/registry";
+import { Registry, registry } from "../src/registry";
 import { authorised, someone, setupGithubWorld, TENANT, APP } from "./github-world";
 
 const deployment = env as unknown as Env;
@@ -131,6 +131,28 @@ describe("workbench personal authorizations", () => {
     expect(current.authorization.version).not.toBe(previous.authorization.version);
     expect((await revoke(member, current.id, previous.authorization.version!)).status).toBe(412);
     expect((await list(member)).authorizations).toEqual([current]);
+  });
+
+  it("backfills an old binding with a stable random reference and leaves unavailable historical times null", async () => {
+    const first = newPerson();
+    const stub = await seed(first);
+    await runInDurableObject(stub, async (_grant, state) => {
+      const held = (await state.storage.get<any>("grant"))!;
+      delete held.grant;
+      await state.storage.put("grant", held);
+    });
+    await runInDurableObject(db(), async (_registry, state) => {
+      state.storage.sql.exec("UPDATE github_people SET console_ref=NULL WHERE tenant=?", tenant);
+      // Boot the production migration twice over the legacy rows.
+      new Registry(state, deployment);
+      const once = state.storage.sql.exec("SELECT console_ref FROM github_people WHERE tenant=?", tenant).one().console_ref;
+      new Registry(state, deployment);
+      expect(state.storage.sql.exec("SELECT console_ref FROM github_people WHERE tenant=?", tenant).one().console_ref).toBe(once);
+    });
+    const [row] = (await list(backend(entry(first)))).authorizations;
+    expect(row.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(row.authorization).toMatchObject({ state: "reauthorization_required", linkedAt: null, lastUsedAt: null, providerLogin: null });
+    expect((await revoke(backend(entry(first)), row.id, row.authorization.version!)).status).toBe(200);
   });
 
   it("records successful credential handoff, while reading the projection and checking standing preserve the timestamp", async () => {

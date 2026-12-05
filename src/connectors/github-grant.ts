@@ -470,13 +470,13 @@ interface Stored {
   /** The GitHub account that is this person's in the tenant, by number: from when they first authorised as it until they give it up, whatever becomes of the tokens meanwhile. */
   bound?: number;
   linkedAt?: number;
-  lastUsedAt?: number;
   /** Which binding of that account to this person it is, as the registry's note of it says (see Registry.claimGithubPerson). */
   binding?: string;
   /** Word owed of a change, to each conversation that waits on this person's authorisation, until each has heard. */
   owed?: { event: string; attempts: number; to: string[] };
 }
 
+type ConsoleUse = { generation: number; stamp: string | number; at: number };
 type ConsoleBinding = { account: string; binding: string };
 type RevokeRequest = { id: string; key: string; version: string; who: Who; link?: ConsoleBinding };
 type FormerGrant = Pick<Stored, "who" | "bound" | "binding" | "generation">;
@@ -617,7 +617,7 @@ export class GithubGrant extends DurableObject<Env> {
       stored.grant = { ...grant, since: now, mark: random(16) };
       stored.bound = grant.account;
       stored.linkedAt = now;
-      delete stored.lastUsedAt;
+      void this.ctx.storage.delete("console-use");
       stored.binding = claimed.binding;
       stored.owed = this.#owed(stored, grant.version);
       void this.ctx.storage.put("grant", stored);
@@ -672,11 +672,12 @@ export class GithubGrant extends DurableObject<Env> {
   /** A tenant admin sees only the summary. An exact verified owner may see their login
    * and the version for a conditional revoke. This never unseals or refreshes tokens. */
   async authorizationView(tenant: string, id: string, link: ConsoleBinding, viewer?: Who) {
-    const stored = await this.#load();
+    const [stored, use] = await Promise.all([this.#load(), this.ctx.storage.get<ConsoleUse>("console-use")]);
     if (!matchesBinding(stored, link) || stored.who.tenant !== tenant || (viewer && !same(stored.who, viewer))) return null;
     const grant = stored.grant;
+    const lastUsedAt = use && use.generation === stored.generation && (!grant || use.stamp === (grant.mark ?? grant.since)) ? use.at : null;
     const summary = { kind: "personalOAuth" as const, state: grant && this.#usable(grant) ? "active" as const : "reauthorization_required" as const,
-      entryType: "feishu" as const, linkedAt: stored.linkedAt ?? grant?.since ?? null, lastUsedAt: stored.lastUsedAt ?? null };
+      entryType: "feishu" as const, linkedAt: stored.linkedAt ?? grant?.since ?? null, lastUsedAt };
     if (!viewer) return summary;
     return { ...summary, providerLogin: grant?.login ?? null, version: await consoleVersion(id, stored) };
   }
@@ -704,7 +705,8 @@ export class GithubGrant extends DurableObject<Env> {
       }
       const former: FormerGrant = { who: stored.who, bound: stored.bound, binding: stored.binding, generation: stored.generation };
       const owed = this.#owed(stored, `dropped:${stored.generation + 1}`);
-      await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, lastUsedAt: undefined, owed });
+      await tx.put("grant", { ...stored, generation: stored.generation + 1, pending: [], grant: undefined, bound: undefined, binding: undefined, linkedAt: undefined, owed });
+      await tx.delete("console-use");
       this.#queueStops(tx, await tx.list<number>({ prefix: "lent:" }));
       if (request && key) await tx.put(key, { id: request.id, version: request.version, former } satisfies RevokeReceipt);
       await tx.setAlarm(Date.now());
@@ -2883,8 +2885,8 @@ export class GithubGrant extends DurableObject<Env> {
     const current = await this.ctx.storage.transaction(async tx => {
       const stored = await tx.get<Stored>("grant");
       if (stored?.grant?.version !== held.version) return false;
-      stored.lastUsedAt = Date.now();
-      await tx.put("grant", stored);
+      // A read of a repository updates a small timestamp, never rewrites the sealed OAuth record.
+      await tx.put("console-use", { generation: stored.generation, stamp: stored.grant.mark ?? stored.grant.since, at: Date.now() } satisfies ConsoleUse);
       return true;
     });
     return current ? held : undefined;
