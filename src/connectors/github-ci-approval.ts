@@ -221,11 +221,11 @@ export async function ciDecision(env: Env, question: string, prior: string[], re
   return interpretReply(env, question, prior, reply, "ci");
 }
 
-export async function interpretReply(env: Env, question: string, prior: string[], reply: string, kind: "ci" | "operation" | "workflow" | "worker") {
+export async function interpretReply(env: Env, question: string, prior: string[], reply: string, kind: "ci" | "operation" | "workflow" | "worker", send = structured) {
   if (reply.length > 4000 || question.length > 40000 || prior.join("").length > 22000) return "unreadable" as const;
   const parts = segments(reply);
   if (kind === "worker" && !parts.some(part => part.kind === "author" && part.line.trim())) return "uncertain" as const;
-  const result = await structured({
+  const result = await send({
     baseUrl: env.OPENAI_BASE_URL,
     apiKey: env.OPENAI_API_KEY,
     model: env.INTENT_MODEL || env.BRAIN_MODEL,
