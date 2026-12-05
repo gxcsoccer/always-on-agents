@@ -2,7 +2,9 @@ import type { Env } from "./env";
 import { isViewerEntry } from "./connector-viewer";
 import type { Entry } from "./connectors/declarations";
 
-export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[] };
+export type DirectoryPilot = { mode: "shadow" | "read"; viewers: Entry[]; callsPerMinute?:number; callsPerSecond?:number };
+
+const within = (n:number|undefined, max:number) => n === undefined || Number.isInteger(n) && n>=1 && n<=max;
 
 /** Explicit seats keep a third viewer from consuming shared provider quota. Invalid config stays off. */
 export function directoryPilots(
@@ -22,7 +24,7 @@ export function directoryPilots(
         (pilot.mode === "shadow" || pilot.mode === "read") &&
         Array.isArray(pilot.viewers) &&
         pilot.viewers.length <= 2 &&
-        pilot.viewers.every(isViewerEntry)
+        pilot.viewers.every(isViewerEntry) && within(pilot.callsPerMinute,100) && within(pilot.callsPerSecond,5)
       )
         pilots.set(tenant, pilot);
     }

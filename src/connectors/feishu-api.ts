@@ -23,11 +23,20 @@ export async function forgetTenantAccessToken(env: Env, appId: string, token: st
   await registry(env).forgetFeishuToken(appId, token);
 }
 
+/** Shared by all membership calls in one pilot read, including token refresh. */
+export interface MembershipBudget {
+  reserve(): Promise<void>;
+  throttled(): void;
+  largeGroup(): void;
+  botAbsent(): void;
+}
+
 /** The app's tenant_access_token, cached in the registry until shortly before it expires. `signal` stops a request for a new one. */
-export async function tenantAccessToken(env: Env, appId: string, signal?: AbortSignal): Promise<string> {
+export async function tenantAccessToken(env: Env, appId: string, signal?: AbortSignal, budget?: MembershipBudget): Promise<string> {
   const app = await registry(env).feishuApp(appId);
   if (!app) throw new Error("unknown Feishu app");
   if (app.token && app.token_expires_at && app.token_expires_at - Date.now() > 5 * 60_000) return app.token;
+  if (budget) await budget.reserve();
   const response = await fetch(`${API}/auth/v3/tenant_access_token/internal`, {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
@@ -35,6 +44,7 @@ export async function tenantAccessToken(env: Env, appId: string, signal?: AbortS
     // Given up when whoever asked no longer waits for it.
     ...(signal ? { signal } : {}),
   });
+  if (response.status === 429) budget?.throttled();
   const result = (await response.json().catch(() => ({}))) as { code?: number; msg?: string; tenant_access_token?: string; expire?: number };
   if (!response.ok || result.code !== 0 || !result.tenant_access_token) throw new Error(`Feishu token request failed: ${response.status} code ${result.code} ${String(result.msg).slice(0, 200)}`);
   await registry(env).saveFeishuToken(appId, result.tenant_access_token, Date.now() + (result.expire ?? 0) * 1_000);
@@ -105,10 +115,12 @@ export interface ChatFacts {
  * these fields are taken from the answers, each only if it is of the kind Feishu documents; the
  * chat's name, owner and everything else are left behind. A call that could not be made is status 0.
  */
-export async function chatFacts(bearer: string, chatId: string, signal?: AbortSignal, named?: { name?: string }): Promise<ChatFacts> {
+export async function chatFacts(bearer: string, chatId: string, signal?: AbortSignal, named?: { name?: string }, budget?: MembershipBudget): Promise<ChatFacts> {
   const ask = async (path: string): Promise<{ status: number; code?: number; data: Record<string, unknown> }> => {
     try {
+      if (budget) await budget.reserve();
       const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}${path}`, { headers: { authorization: `Bearer ${bearer}` }, ...(signal ? { signal } : {}) });
+      if (response.status === 429) budget?.throttled();
       const body = ((await response.json().catch(() => null)) ?? {}) as { code?: unknown; data?: unknown };
       const data = body.data && typeof body.data === "object" ? (body.data as Record<string, unknown>) : {};
       return { status: response.status, ...(typeof body.code === "number" && Number.isInteger(body.code) ? { code: body.code } : {}), data };
@@ -131,13 +143,13 @@ export async function chatFacts(bearer: string, chatId: string, signal?: AbortSi
  * The same, with the app's own token. One Feishu says has lapsed before its time is forgotten
  * and a fresh one asked with, once: a stale token is not taken for an answer about the chat.
  */
-export async function chatFactsFor(env: Env, appId: string, chatId: string, named?: { name?: string }): Promise<ChatFacts> {
+export async function chatFactsFor(env: Env, appId: string, chatId: string, named?: { name?: string }, budget?: MembershipBudget): Promise<ChatFacts> {
   const LAPSED = 99991663;
-  const token = await tenantAccessToken(env, appId);
-  const first = await chatFacts(token, chatId, undefined, named);
+  const token = await tenantAccessToken(env, appId, undefined, budget);
+  const first = await chatFacts(token, chatId, undefined, named, budget);
   if (first.info.code !== LAPSED && first.member.code !== LAPSED) return first;
   await forgetTenantAccessToken(env, appId, token);
-  return chatFacts(await tenantAccessToken(env, appId), chatId, undefined, named);
+  return chatFacts(await tenantAccessToken(env, appId, undefined, budget), chatId, undefined, named, budget);
 }
 
 /**
@@ -145,17 +157,24 @@ export async function chatFactsFor(env: Env, appId: string, chatId: string, name
  * "unknown" where that could not be found out (Feishu did not answer whole, or the list is longer
  * than is looked through): never taken for either answer.
  */
-export async function personInChat(env: Env, appId: string, chatId: string, openId: string, again = true): Promise<boolean | "unknown"> {
+export async function personInChat(env: Env, appId: string, chatId: string, openId: string, again = true, budget?: MembershipBudget): Promise<boolean | "unknown"> {
   const LAPSED = 99991663;
   try {
-    const token = await tenantAccessToken(env, appId);
+    const token = await tenantAccessToken(env, appId, undefined, budget);
     let page = "";
-    for (let pages = 0; pages < 50; pages++) {
+    for (let pages = 0; pages < (budget ? 1 : 50); pages++) {
+      if (budget) await budget.reserve();
       const response = await fetch(`${API}/im/v1/chats/${encodeURIComponent(chatId)}/members?${new URLSearchParams({ member_id_type: "open_id", page_size: "100", ...(page ? { page_token: page } : {}) })}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
       const body = (await response.json().catch(() => null)) as { code?: unknown; data?: { items?: { member_id?: unknown }[]; has_more?: unknown; page_token?: unknown } } | null;
+      if (response.status === 429) budget?.throttled();
       // A token Feishu says has lapsed before its time: forgotten, and asked once more with a fresh one.
-      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), personInChat(env, appId, chatId, openId, false));
+      if (body?.code === LAPSED && again) return (await forgetTenantAccessToken(env, appId, token), personInChat(env, appId, chatId, openId, false, budget));
       if (!response.ok || body?.code !== 0 || !Array.isArray(body.data?.items)) return "unknown";
+      if (budget && (body.data.has_more === true || body.data.items.length > 100)) {
+        budget.largeGroup();
+        return "unknown";
+      }
+      if (budget && body.data.has_more !== false) return "unknown";
       if (body.data.items.some((each) => each.member_id === openId)) return true;
       // (Only a list said to be whole is whole: one that does not say is not known.)
       if (body.data.has_more === false) return false;

@@ -1,3 +1,6 @@
+import { DirectoryReads } from "./channel-directory-read";
+import type { DirectoryQuery } from "./channel-directory-pages";
+import type { ConnectorViewer } from "./connector-viewer";
 import { directoryPilot, directoryPilots } from "./channel-directory-config";
 import { ChannelDirectoryIndex, type DirectoryChange } from "./channel-directory-index";
 import { WorkflowEvents, type WorkflowEffect, type WorkflowFact } from "./workflow-events";
@@ -171,6 +174,7 @@ const SLOT_TTL_MS = 3 * 60 * 60 * 1_000;
 
 export class Registry extends DurableObject<Env> {
   #directory?: ChannelDirectoryIndex;
+  #directoryReads?: DirectoryReads;
   #guidance?: GithubGuidance;
   get #setup() { return this.#guidance ??= new GithubGuidance(this.env, this.ctx.storage); }
 
@@ -521,6 +525,13 @@ export class Registry extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO scopes (name, tenant, kind, first_at, noted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET noted_at = excluded.noted_at", name, tenant, kind, now, now);
     if (this.#directory && directoryPilot(this.env,tenant) && this.#directory.pending(tenant,1).length)
       await this.#seeTo(now + 1_000);
+  }
+
+  async readDirectory(viewer:ConnectorViewer, web:boolean, query:DirectoryQuery) {
+    const pilot=directoryPilot(this.env,viewer.tenant);
+    if (!pilot || pilot.mode!=="read" || !this.#directory) return {status:404 as const,body:{error:"unavailable"}};
+    this.#directoryReads ??= new DirectoryReads(this.env,this.#directory);
+    return this.#directoryReads.read(viewer,web,query,pilot);
   }
 
   async publishDirectory(owner: string, changes: DirectoryChange[], lag: number) {

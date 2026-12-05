@@ -129,16 +129,18 @@ function ledBackTo(context: ToolContext): (DocumentRef & { link?: string; messag
  * Whether a person still stands in a chat, as the chat service says now: the chat the organisation's own (of the one they
  * were verified in), and they still in it. "unknown" where either cannot be found out just now.
  */
-export async function standsInChat(env: Env, appId: string, chatId: string, openId: string, tenantKey: string, named?: { name?: string }): Promise<"yes" | "gone" | "outside" | "unknown"> {
+export async function standsInChat(env: Env, appId: string, chatId: string, openId: string, tenantKey: string, named?: { name?: string }, budget?: import("./feishu-api").MembershipBudget): Promise<"yes" | "gone" | "outside" | "unknown"> {
   let is: ReturnType<typeof chatIs> = "unknown";
   try {
-    is = chatIs(await chatFactsFor(env, appId, chatId, named), tenantKey);
+    const facts = await chatFactsFor(env, appId, chatId, named, budget);
+    if (facts.member.status === 200 && facts.member.code === 0 && facts.member.is_in_chat === false) budget?.botAbsent();
+    is = chatIs(facts, tenantKey);
   } catch {
     return "unknown";
   }
   if (is === "external") return "outside";
   if (is !== "internal") return "unknown";
-  const there = await personInChat(env, appId, chatId, openId).catch(() => "unknown" as const);
+  const there = await personInChat(env, appId, chatId, openId, true, budget).catch(() => "unknown" as const);
   return there === true ? "yes" : there === false ? "gone" : "unknown";
 }
 

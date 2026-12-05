@@ -1,0 +1,576 @@
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { privateSessionKey } from "../src/events";
+import { PersonLinks } from "../src/person-links/store";
+import { BrainStore } from "../src/brain/store";
+import { projectBindings } from "../src/brain/directory-bindings";
+import { entryKey, originKey, type DirectoryOrigin } from "../src/channel-directory-index";
+import { DirectoryQuota, PageCallBudget } from "../src/channel-directory-budget";
+import { personInChat, chatFactsFor } from "../src/connectors/feishu-api";
+import { directoryFixtures } from "./fixtures/channel-directory";
+import { digest } from "../src/web/accounts";
+
+const tenant = "directory-read",
+  app = "cli_directory",
+  org = "org",
+  realm = JSON.stringify([app, org]);
+const member = { issuer: "feishu", realm, subject: "ou_one" },
+  web = { issuer: "web", realm: tenant, subject: "web/one" };
+const reg = env.REGISTRY.getByName("global");
+let bearer: string;
+const token = "a".repeat(64);
+function backend(entry = member, viewerRole = "member") {
+  return { Authorization: "Bearer " + bearer, "X-Aoa-Viewer": JSON.stringify({ entry, viewerRole }) };
+}
+function get(route: string, headers: HeadersInit = backend(), webPath = false) {
+  return exports.default.fetch(
+    new Request("https://agent.test/v1/" + (webPath ? "web/" : "") + "agents/" + tenant + "/" + route, {
+      headers,
+    }),
+  );
+}
+const group = (id: string) => tenant + ":chat:" + id;
+async function seen(id: string, person = member) {
+  await reg.publishDirectory(
+    group(id),
+    [
+      {
+        kind: "presence",
+        id: entryKey(person),
+        rev: 1,
+        origin: { channel: "feishu_group", realm },
+        person,
+        at: 10,
+      },
+    ],
+    0,
+  );
+}
+async function dm(person = member) {
+  const origin: DirectoryOrigin =
+    person.issuer === "web" ? { channel: "web", entry: person } : { channel: "feishu_dm", entry: person };
+  await reg.publishDirectory(
+    tenant + ":user:" + person.subject,
+    [{ kind: "presence", id: entryKey(person), rev: 1, origin, person, at: 10 }],
+    0,
+  );
+}
+type Reply = (url: URL) => Response | Promise<Response>;
+const yes = (data: object) => Response.json({ code: 0, data });
+function provider(memberList: Reply, log: string[] = [], other?: Reply) {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.origin !== "https://open.feishu.cn") throw Error("Unexpected fixture host");
+    log.push(url.pathname);
+    if (url.pathname.endsWith("/members")) return memberList(url);
+    if (url.pathname.includes("/contact/"))
+      return yes({
+        user: { open_id: member.subject, name: "测试成员", status: { is_activated: true }, tenant_key: org },
+      });
+    if (other) return other(url);
+    if (url.pathname.includes("tenant_access_token"))
+      return Response.json({ code: 0, tenant_access_token: "fresh", expire: 3600 });
+    return url.pathname.endsWith("/is_in_chat")
+      ? yes({ is_in_chat: true })
+      : yes({ external: false, tenant_key: org, name: "试点群" });
+  });
+}
+const members = (size: number) =>
+  yes({
+    items: Array.from({ length: Math.min(100, size) }, (_, i) => ({
+      member_id: i === 0 ? member.subject : "ou_" + i,
+    })),
+    has_more: size > 100,
+    page_token: size > 100 ? "next" : "",
+  });
+beforeEach(async () => {
+  await runInDurableObject(reg, (_i, s) => {
+    // Workers in this test file share one registry. Clear just this pilot's previous fixtures.
+    const db = s.storage.sql;
+    for (const table of [
+      "directory_people",
+      "directory_handles",
+      "directory_cursors",
+      "directory_quota",
+      "directory_places",
+      "chat_repo_links",
+      "github_installations",
+      "person_links",
+      "web_members",
+    ]) {
+      if (db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).toArray().length)
+        db.exec("DELETE FROM " + table + " WHERE tenant=?", tenant);
+    }
+    db.exec("DELETE FROM directory_bindings WHERE owner LIKE ?", tenant + ":%");
+  });
+  bearer = (await reg.createTenant(tenant, "Directory")).api_key;
+  await reg.setFeishuApp(tenant, { app_id: app, app_secret: "fixture", transport: "long_connection" });
+  await reg.saveFeishuToken(app, "token", Date.now() + 3_600_000);
+});
+afterEach(() => vi.unstubAllGlobals());
+
+it("issues scoped opaque handles, admits 100 and silently omits a group of 101 and its source", async () => {
+  const calls: string[] = [];
+  await seen("oc_small");
+  await seen("oc_large");
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec("INSERT INTO github_installations VALUES('9',?)", tenant);
+    for (const id of ["oc_small", "oc_large"])
+      s.storage.sql.exec(
+        `INSERT INTO chat_repo_links(tenant,chat,repo,version,linked_at,repo_id,installation,app_id,tenant_key,repo_id_source)
+      VALUES(?,?,?, ?,0,1,'9',?,?,'verified')`,
+        tenant,
+        id,
+        id + "/fixture",
+        "version-" + id,
+        app,
+        org,
+      );
+  });
+  provider((url) => members(url.pathname.includes("oc_large") ? 101 : 100), calls);
+  const res = await get("places");
+  expect(res.status).toBe(200);
+  const page = await res.json<any>();
+  expect(page.items.map((p: any) => p.channel).sort()).toEqual(["feishu_group", "github"]);
+  expect(page.items.every((p: any) => /^[0-9a-f-]{36}$/.test(p.id))).toBe(true);
+  expect(page).not.toHaveProperty("incomplete");
+  expect(JSON.stringify(page)).not.toContain("oc_large");
+  expect(calls).toHaveLength(6);
+  expect(calls.filter((x) => x.endsWith("/members"))).toHaveLength(2);
+  const github = page.items.find((p: any) => p.channel === "github");
+  expect(await (await get("bindings?place=" + github.id)).json()).toEqual({ items: [] });
+  expect(
+    Object.values(directoryFixtures).every(
+      (f) => JSON.stringify(f.places.notices) === JSON.stringify(["large_groups_omitted"]),
+    ),
+  ).toBe(true);
+}, 10000);
+
+it("signals transient uncertainty only on an unfiltered list and treats filtered misses uniformly", async () => {
+  await seen("oc_unknown");
+  const calls: string[] = [];
+  provider(() => Response.json({ code: 123 }, { status: 503 }), calls);
+  expect(await (await get("places")).json()).toEqual({
+    items: [],
+    notices: ["large_groups_omitted"],
+    incomplete: true,
+  });
+  expect(await (await get("bindings?kind=timer")).json()).toEqual({ items: [] });
+  const sample = async (id: string) => {
+    const start = calls.length;
+    const r = await get("bindings?place=" + id);
+    return { status: r.status, body: await r.text(), headers: [...r.headers], calls: calls.slice(start) };
+  };
+  expect(await sample("oc_unknown")).toEqual(await sample(crypto.randomUUID()));
+});
+
+it("uses an opaque server cursor, hides counterpart-private IDs and invalidates cursor and handle after unlink", async () => {
+  await dm(web);
+  await dm();
+  await seen("oc_linked");
+  const hash = await digest(token);
+  await runInDurableObject(reg, (_i, s) => {
+    s.storage.sql.exec("INSERT INTO web_accounts VALUES('sub',?,'pilot@example.test')", web.subject);
+    s.storage.sql.exec("INSERT INTO web_members(tenant,sub,role) VALUES(?,'sub','member')", tenant);
+    s.storage.sql.exec("INSERT INTO web_sessions VALUES(?,'sub',?)", hash, Date.now() + 60_000);
+    new PersonLinks(s.storage);
+    s.storage.sql.exec(
+      "INSERT INTO person_links(tenant,web,chat,generation,person_key,created) VALUES(?,?,?,1,'fixture-person',0)",
+      tenant,
+      web.subject,
+      JSON.stringify([app, org, member.subject]),
+    );
+  });
+  provider(() => members(100));
+  const cookie = { Cookie: "__Host-aoa-session=" + token };
+  const first = await (await get("places?limit=1", cookie, true)).json<any>();
+  expect(first.items).toHaveLength(1);
+  expect(first.nextCursor).toMatch(/^[0-9a-f-]{36}$/);
+  const second = await (await get("places?limit=1&cursor=" + first.nextCursor, cookie, true)).json<any>();
+  expect([...first.items, ...second.items].map((p) => p.channel).sort()).toEqual(["feishu_group", "web"]);
+  expect([...first.items, ...second.items].map((p) => p.id)).not.toContain(member.subject);
+  // The Bearer entry uses its native single-entry admission even when the same web person has a link.
+  const direct = await (await get("places", backend(web))).json<any>();
+  expect(direct.items.map((p: any) => p.channel)).toEqual(["web"]);
+  await runInDurableObject(
+    reg,
+    (_i, s) => void s.storage.sql.exec("DELETE FROM person_links WHERE tenant=?", tenant),
+  );
+  const stale = await get("places?limit=1&cursor=" + first.nextCursor, cookie, true);
+  expect([stale.status, await stale.text()]).toEqual([404, '{"error":"unavailable"}']);
+  const old = await get("bindings?place=" + first.items[0].id, cookie, true);
+  expect([old.status, await old.text()]).toEqual([404, '{"error":"unavailable"}']);
+}, 15000);
+
+it("drops the group if its signed leave arrives during the final live check; the next request spends no provider calls", async () => {
+  await seen("oc_race");
+  const log: string[] = [];
+  provider(async () => {
+    await env.REGISTRY.getByName("global").directoryMembership(
+      group("oc_race"),
+      realm,
+      "left",
+      [member.subject],
+      20,
+    );
+    return members(10);
+  }, log);
+  expect(await (await get("places")).json()).toEqual({ items: [], notices: ["large_groups_omitted"] });
+  const n = log.length;
+  expect(await (await get("places")).json()).toEqual({ items: [], notices: ["large_groups_omitted"] });
+  expect(log.length).toBe(n);
+});
+
+it("rejects a third viewer before quota and spends at most six calls on a page of 200 eligible groups", async () => {
+  const outsider = { ...member, subject: "third" };
+  await runInDurableObject(reg, (instance) => {
+    // One batch of trusted observations per owner.
+    return Promise.all(
+      Array.from({ length: 200 }, (_, i) =>
+        instance.publishDirectory(
+          group("oc_" + i),
+          [
+            {
+              kind: "presence",
+              id: "e",
+              rev: 1,
+              origin: { channel: "feishu_group", realm },
+              person: member,
+              at: 1,
+            },
+          ],
+          0,
+        ),
+      ),
+    ).then(() => undefined);
+  });
+  const log: string[] = [];
+  provider(() => members(10), log);
+  expect((await get("places", backend(outsider))).status).toBe(404);
+  const first = await (await get("places")).json<any>();
+  expect(first.items).toHaveLength(2);
+  expect(first.nextCursor).toBeTruthy();
+  expect(log).toHaveLength(6);
+  const outsiderCalls = await runInDurableObject(
+    reg,
+    (_i, s) =>
+      s.storage.sql.exec("SELECT count(*) AS n FROM directory_quota WHERE seat=?", entryKey(outsider)).one()
+        .n,
+  );
+  expect(outsiderCalls).toBe(0);
+}, 10000);
+
+it("counts physical token refresh on the last permitted call and keeps the old multi-page behavior outside the pilot", async () => {
+  const log: string[] = [];
+  provider(
+    (url) =>
+      url.searchParams.has("page_token")
+        ? members(2)
+        : yes({ items: [], has_more: true, page_token: "second" }),
+    log,
+  );
+  expect(await personInChat(env, app, "oc_page", member.subject)).toBe(true);
+  await runInDurableObject(reg, async (_i, s) => {
+    const budget = new PageCallBudget(new DirectoryQuota(s.storage.sql), tenant, "seat");
+    const proof = budget.group();
+    expect(await personInChat(env, app, "oc_page", member.subject, true, proof)).toBe("unknown");
+    expect(proof.cutoff).toBe(true);
+    budget.used = 4;
+    const n = log.length;
+    provider(
+      () => members(2),
+      log,
+      (url) =>
+        url.pathname.endsWith("/is_in_chat") ? yes({ is_in_chat: true }) : Response.json({ code: 99991663 }),
+    );
+    await expect(chatFactsFor(env, app, "oc_page", undefined, budget.group())).rejects.toThrow();
+    expect(budget.exhausted).toBe(true);
+    expect(log.length - n).toBe(2);
+  });
+});
+
+it("paces a shared rolling second, limits six route starts per seat and reports Retry-After on provider throttling", async () => {
+  await runInDurableObject(reg, (_i, s) => {
+    const q = new DirectoryQuota(s.storage.sql);
+    for (let i = 0; i < 4; i++) expect(q.start("other", "a", 0)).toBe(true);
+    expect(q.start("other", "a", 0)).toBe(false);
+    expect(q.start("other", "a", 1000)).toBe(true);
+    expect(q.start("other", "a", 1000)).toBe(true);
+    expect(q.start("other", "a", 5000)).toBe(false);
+    for (let i = 0; i < 5; i++) expect(q.physical("other", i % 2 ? "a" : "b", 1000)).toBe(0);
+    expect(q.physical("other", "b", 1000)).toBe(1000);
+    for (let i = 0; i < 48; i++) expect(q.physical("minute", "a", Math.floor(i / 5) * 1000)).toBe(0);
+    expect(q.physical("minute", "a", 10000)).toBe("deny");
+  });
+  await seen("oc_limited");
+  provider(() => Response.json({ code: 999 }, { status: 429 }));
+  const r = await get("places");
+  expect(r.status).toBe(429);
+  expect(r.headers.get("Retry-After")).toBe("10");
+  expect(await r.json()).not.toHaveProperty("items");
+});
+it("reveals no continuation for two oversized groups and finds the small group on refresh", async () => {
+  const none = await (await get("places")).text();
+  for (const id of ["oc_a", "oc_b", "oc_c"]) await seen(id);
+  const owners = await runInDurableObject(reg, (_i, s) =>
+    s.storage.sql
+      .exec<{ owner: string }>("SELECT owner FROM directory_places WHERE tenant=? ORDER BY place", tenant)
+      .toArray()
+      .map((r) => r.owner.split(":")[2]),
+  );
+  const requests: string[] = [];
+  provider((url) => members(url.pathname.includes(owners[2]) ? 99 : 101), requests);
+  expect(await (await get("places")).text()).toBe(none);
+  expect(requests).toHaveLength(6);
+  const second = await (await get("places")).json<any>();
+  expect(second.items.map((item: any) => item.name)).toEqual(["试点群"]);
+  expect(requests.slice(6)).toHaveLength(3);
+  expect(requests.slice(6).every((path) => path.includes(owners[2]))).toBe(true);
+  // A verified event may clear a group-wide exclusion. No membership proof is cached.
+  await reg.directoryMembership(group(owners[0]), realm, "joined", ["ou_new"], Date.now());
+  const exclusions = await runInDurableObject(
+    reg,
+    (_i, s) =>
+      s.storage.sql
+        .exec(
+          "SELECT count(*) AS n FROM directory_excluded x JOIN directory_places p ON p.place=x.place WHERE p.tenant=?",
+          tenant,
+        )
+        .one().n,
+  );
+  expect(exclusions).toBe(1);
+}, 10000);
+
+it("coalesces simultaneous tab loads only while they are in flight, without retaining the membership verdict", async () => {
+  await seen("oc_tabs");
+  const log: string[] = [];
+  provider(async () => {
+    await new Promise((r) => setTimeout(r, 60));
+    return members(4);
+  }, log);
+  const [first, second] = await Promise.all([get("places"), get("places")]);
+  expect(await first.text()).toBe(await second.text());
+  expect(log).toHaveLength(3);
+  expect((await get("places")).status).toBe(200);
+  expect(log).toHaveLength(6);
+}, 10000);
+
+it("keeps two concurrent pilot seats separate on initial load and refresh", async () => {
+  await dm();
+  await dm(web);
+  await seen("oc_shared");
+  await reg.setConnectorAdmins(tenant, [web]);
+  const calls: string[] = [];
+  provider(() => members(3), calls);
+  const readers = [backend(member), backend(web, "agentAdmin")];
+  const open = () => Promise.all(readers.map(async (headers) => {
+    const response = await get("places", headers);
+    expect(response.status).toBe(200);
+    return (await response.json<{items: {id: string; channel: string}[]}>()).items;
+  }));
+  const first = await open();
+  expect(first[0].map(p => p.channel).sort()).toEqual(["feishu_dm", "feishu_group"]);
+  expect(first[1].map(p => p.channel).sort()).toEqual(["feishu_group", "web"]);
+  expect(calls).toHaveLength(5);
+  const second = await open();
+  expect(second).toEqual(first);
+  expect(calls).toHaveLength(10);
+  const misses = await Promise.all(readers.map(async (headers, i) => {
+    const foreign = first[1-i].find(place => place.channel !== "feishu_group")!.id;
+    return Promise.all([foreign, crypto.randomUUID()].map(async (id) => {
+      const r = await get("bindings?place=" + id, headers);
+      return [r.status, await r.text(), [...r.headers]];
+    }));
+  }));
+  for (const [foreign, invented] of misses) {
+    expect(foreign).toEqual(invented);
+    expect(foreign[0]).toBe(404);
+  }
+  expect(calls).toHaveLength(10);
+}, 10000);
+
+it("pages native bindings, keeps group notes private, and drops unknown, foreign and expired handles", async () => {
+  const chat = "oc_timers",
+    owner = group(chat),
+    brain = env.BRAIN.getByName(owner);
+  const target = { connector: "feishu", address: { app_id: app, chat_id: chat } };
+  await runInDurableObject(brain, (_i, state) => {
+    const s = new BrainStore(state);
+    s.insertEvent({
+      source: "feishu",
+      source_id: "verified",
+      kind: "message",
+      session_key: "chat",
+      principal: { kind: "human", id: member.subject, explicit: true },
+      data: { origin: { app_id: app, tenant_key: org }, group: true, written_at: 1000 },
+      reply_to: target,
+    });
+    for (const [id, status] of [
+      ["a", "active"],
+      ["b", "paused"],
+      ["c", "cancelled"],
+    ]) {
+      s.sql.exec(
+        "INSERT INTO timers(id,due_at,note,created_at,status,session_key) VALUES(?,123,'Private note',1,?,'chat')",
+        id,
+        status,
+      );
+      s.sql.exec("INSERT INTO timer_where(timer_id,target) VALUES(?,?)", id, JSON.stringify(target));
+    }
+  });
+  const snapshot = await brain.directoryPrepare();
+  await reg.publishDirectory(owner, snapshot!.changes, snapshot!.lag);
+  await brain.directoryAck(snapshot!.changes);
+  provider(() => members(3));
+  const first = await (await get("bindings?kind=timer&limit=2")).json<any>();
+  expect(first.items.map((b: any) => [b.id, b.standing, b.name, b.setter])).toEqual([
+    ["a", "active", "定时任务", null],
+    ["b", "paused", "定时任务", null],
+  ]);
+  expect(JSON.stringify(first)).not.toContain("Private note");
+  const second = await (await get("bindings?kind=timer&limit=2&cursor=" + first.nextCursor)).json<any>();
+  expect(second.items.map((b: any) => b.id)).toEqual(["c"]);
+  expect(second).not.toHaveProperty("nextCursor");
+  const place = first.items[0].place.id;
+  expect((await get("bindings?place=" + place, backend(web))).status).toBe(404);
+  await runInDurableObject(
+    reg,
+    (_i, s) =>
+      void s.storage.sql.exec("UPDATE directory_cursors SET expires=0 WHERE handle=?", first.nextCursor),
+  );
+  expect((await get("bindings?kind=timer&limit=2&cursor=" + first.nextCursor)).status).toBe(404);
+}, 10000);
+
+it("a verified admin discovers group-owned sources but cannot discover another person's private conversation or use their handle", async () => {
+  await dm(web);
+  await dm();
+  await seen("oc_admin", { ...member, subject: "different" });
+  provider(() => members(100));
+  const previous = await (await get("places", backend(web))).json<any>();
+  await reg.setConnectorAdmins(tenant, [member]);
+  const admin = await (await get("places", backend(member, "agentAdmin"))).json<any>();
+  expect(admin.items.map((p: any) => p.channel).sort()).toEqual(["feishu_dm", "feishu_group"]);
+  expect((await get("bindings?place=" + previous.items[0].id, backend(member, "agentAdmin"))).status).toBe(
+    404,
+  );
+});
+
+it("keeps an unrelated private audience outside the page order, cursor window and Feishu call budget", async () => {
+  await dm();
+  await seen("oc_visible");
+  provider(() => members(2));
+  const first = await (await get("places?limit=1")).json<any>();
+  const cursor = first.nextCursor;
+  for (let i = 0; i < 25; i++) await dm({ ...member, subject: "unrelated-" + i });
+  const second = await (await get("places?limit=1&cursor=" + cursor)).json<any>();
+  expect(first.items).toHaveLength(1);
+  expect(second.items).toHaveLength(1);
+  expect([...first.items, ...second.items].map((x) => x.channel).sort()).toEqual([
+    "feishu_dm",
+    "feishu_group",
+  ]);
+  expect(second).not.toHaveProperty("nextCursor");
+});
+it("projects the native pause reason through the grant owner's policy and includes only an admitted last run", async () => {
+  const chat = "oc_workflow",
+    owner = group(chat);
+  await seen(chat);
+  await reg.setConnectorAdmins(tenant, [member]);
+  const setter = { ...member, subject: "ou_setter" },
+    id = "workflow-grant";
+  const brain = env.BRAIN.getByName(owner);
+  await runInDurableObject(brain, (_i, state) => {
+    const s = new BrainStore(state, "record"),
+      def = {
+        active: {
+          state: "paused",
+          generation: 2,
+          spec: {
+            setter: { tenant, entry: setter, place: JSON.stringify([owner, "chat"]) },
+            revision: { limits: { dailyTokens: 500 } },
+          },
+        },
+        pauseReason: "grant_revoked",
+        pauseAuthorization: { id: "grant-private", entry: setter },
+      };
+    s.sql.exec("INSERT INTO team_workflows VALUES(?,'definition',?,?)", tenant, id, JSON.stringify(def));
+    s.setMeta("workflow-missing-notice:" + id, "2");
+    const turn = s.turns!.admit(
+      "workflow_lifecycle",
+      JSON.stringify([id, "notice"]),
+      { kind: "workflow", entry: setter },
+      100,
+      "deciding",
+    );
+    const view = { tenant, entry: member, role: "member" } as const;
+    const binding = projectBindings(
+      s,
+      { ...env, TEAM_WORKFLOWS: "dispatch" },
+      view,
+      originKey({ channel: "feishu_group", realm }),
+      [{ kind: "workflow", id }],
+    )[0];
+    expect(binding.pauseReason).toEqual({ code: "grant_revoked" });
+    expect(binding.lastRun).toEqual({ at: 100, outcome: "deciding", run: { scope: owner, turn_id: turn } });
+    s.sql.exec(
+      "UPDATE turn_runs SET authority=? WHERE id=?",
+      JSON.stringify({ kind: "workflow", entry: { ...setter, realm: "another" } }),
+      turn,
+    );
+    expect(
+      projectBindings(
+        s,
+        { ...env, TEAM_WORKFLOWS: "dispatch" },
+        view,
+        originKey({ channel: "feishu_group", realm }),
+        [{ kind: "workflow", id }],
+      )[0].lastRun,
+    ).toBeNull();
+  });
+  const snap = await brain.directoryPrepare();
+  await reg.publishDirectory(owner, snap!.changes, 0);
+  provider(() => members(2));
+  const ordinary = await (await get("bindings?kind=workflow")).json<any>();
+  expect(ordinary.items[0]).toMatchObject({
+    standing: "paused",
+    pauseReason: { code: "grant_revoked" },
+    budget: { dailyTokens: 500, usedToday: 0 },
+  });
+  expect(JSON.stringify(ordinary)).not.toContain("grant-private");
+  const admin = await (await get("bindings?kind=workflow", backend(member, "agentAdmin"))).json<any>();
+  expect(admin.items[0].pauseReason).toEqual({
+    code: "grant_revoked",
+    notice: "original_place_unavailable",
+    authorization: { id: "grant-private", member: setter.subject },
+  });
+});
+
+it("keeps an ordinary private timer's verified firing outcome when it has no native panel link", async () => {
+  const who = { ...web, subject: "web/timer-outcome" },
+    owner = tenant + ":user:" + who.subject;
+  await runInDurableObject(env.BRAIN.getByName(owner), (_i, state) => {
+    const s = new BrainStore(state, "record"),
+      session = privateSessionKey("web", {});
+    s.sql.exec(
+      "INSERT INTO timers(id,due_at,note,created_at,status,session_key) VALUES('once',0,'提醒',1,'done',?)",
+      session,
+    );
+    s.sql.exec(
+      "INSERT INTO timer_where(timer_id,target) VALUES('once',?)",
+      JSON.stringify({ connector: "web", address: { session } }),
+    );
+    s.insertEvent({
+      source: "timer",
+      source_id: "once:1",
+      kind: "timer",
+      session_key: session,
+      principal: { kind: "timer", id: "once", explicit: false },
+    });
+    const view = { tenant, entry: who, role: "member" } as const;
+    const item = projectBindings(s, env, view, originKey({ channel: "web", entry: who }), [
+      { kind: "timer", id: "once" },
+    ])[0];
+    expect(item.lastRun).toEqual({ at: expect.any(Number), outcome: "queued", run: null });
+  });
+});

@@ -60,6 +60,21 @@ async function visibleRepository(
   return current === tenant ? { fullName: repo.name } : undefined;
 }
 
+/** Native pause details have the same audience on both list surfaces. */
+export function workflowStanding(s: BrainStore, id: string, def: Confirmed, parked: {at:number|null}|undefined, viewer: WorkflowViewer["viewer"], admin: boolean) {
+  const status = def.active.state === "active" && parked ? "paused" : def.active.state;
+  const reason = def.active.state === "paused" ? (def.pauseReason ?? "manual") : parked && status === "paused" ? "budget" : undefined;
+  if (!reason) return {status};
+  const code = reason === "manual" || reason === "grant_revoked" || reason === "hop_limit" || reason === "budget" ? reason : "unknown";
+  const record = def.pauseAuthorization;
+  const authorization = reason === "grant_revoked" && record?.id && (admin || ownedBy(viewer,record.entry))
+    ? {id:record.id,member:record.entry.subject} : undefined;
+  const notice = reason === "grant_revoked" && (admin || ownedBy({entry:viewer.entry},def.active.spec.setter.entry)) &&
+    s.meta("workflow-missing-notice:"+id) === String(def.active.generation);
+  const pauseReason: WorkflowItem["pauseReason"] = {code,...(authorization && {authorization}),...(notice && {notice:"original_place_unavailable"})};
+  return {status,pauseReason,pausedAt:def.active.state==="paused" ? def.pausedAt ?? null : parked?.at ?? null};
+}
+
 // Filter in the Brain before returning names, history or the position of a visible row.
 export async function workflowPage(
   env: Env,
@@ -127,25 +142,7 @@ export async function workflowPage(
       }
       const { usageToday, recentTurns, parked } = activity(s, row.id, generation, id ? 20 : 1, teamWorkflowsEnabled(env));
       const limits = spec.revision.limits;
-      const status = def.active.state === "active" && parked ? "paused" : def.active.state;
-      const reason =
-        def.active.state === "paused"
-          ? (def.pauseReason ?? "manual")
-          : parked && status === "paused"
-            ? "budget"
-            : undefined;
-      const pauseCode =
-        reason === "manual" ||
-        reason === "grant_revoked" ||
-        reason === "hop_limit" ||
-        reason === "budget"
-          ? reason
-          : "unknown";
-      const record = def.pauseAuthorization;
-      const authorization =
-        reason === "grant_revoked" && record?.id && (admin || ownedBy(viewer, record.entry))
-          ? { id: record.id, member: record.entry.subject }
-          : undefined;
+      const {status,pauseReason,pausedAt} = workflowStanding(s,row.id,def,parked,viewer,admin);
       const bindings = spec.bindings ?? [];
       const events = [
         ...new Set(bindings.flatMap((t) => (t.source === "event" ? [t.definition.key] : []))),
@@ -191,16 +188,7 @@ export async function workflowPage(
         trigger,
         runsAs,
         can: { stop: def.active.state !== "stopped" && canControl(authority, spec.setter.entry) },
-        ...(reason
-          ? {
-              pauseReason: { code: pauseCode, ...(authorization ? { authorization } : {}),
-                ...(reason === "grant_revoked" && (admin || sameValue(spec.setter.entry, viewer.entry)) &&
-                  s.meta("workflow-missing-notice:" + row.id) === String(generation) &&
-                  { notice: "original_place_unavailable" as const }) },
-              pausedAt:
-                def.active.state === "paused" ? (def.pausedAt ?? null) : (parked?.at ?? null),
-            }
-          : {}),
+        ...(pauseReason ? {pauseReason,pausedAt} : {}),
         scope: {
           kind: scope.kind,
           id: scope.id,

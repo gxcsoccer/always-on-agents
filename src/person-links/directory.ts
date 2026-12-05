@@ -1,5 +1,5 @@
 import type { Env } from "../env";
-import { API, tenantAccessToken } from "../connectors/feishu-api";
+import { API, tenantAccessToken, type MembershipBudget } from "../connectors/feishu-api";
 import { isOn } from "../connectors/off";
 import type { ChatPerson } from "./types";
 
@@ -31,13 +31,15 @@ type DirectoryUser = {
 };
 
 /** A definitive non-member and an unavailable source have different effects on a reader. */
-export async function liveChatName(env: Env, who: ChatPerson): Promise<string | null> {
+export async function liveChatName(env: Env, who: ChatPerson, budget?: MembershipBudget): Promise<string | null> {
   if (!isOn(env, "feishu")) return null;
   try {
     const signal = AbortSignal.timeout(5000),
-      token = await tenantAccessToken(env, who.app, signal);
+      token = await tenantAccessToken(env, who.app, signal, budget);
     const url = API + "/contact/v3/users/" + encodeURIComponent(who.subject) + "?user_id_type=open_id";
+    if (budget) await budget.reserve();
     const response = await fetch(url, { headers: { authorization: "Bearer " + token }, signal });
+    if (response.status === 429) budget?.throttled();
     if (response.status === 403) throw new LinkLookupUnavailable("permission");
     if (response.status === 404) return null;
     if (!response.ok) throw new LinkLookupUnavailable("temporary");
