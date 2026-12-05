@@ -5,6 +5,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { chatWebhookRequest } from "./chat-webhook-request";
 import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers";
 
 beforeEach(() => installFakeModel());
@@ -338,18 +339,8 @@ describe("the GitHub webhook endpoint", () => {
 
 describe("the Feishu webhook endpoint", () => {
   const ENCRYPT_KEY = "test-encrypt-key";
-  async function encrypt(plain: string) {
-    const key = await crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ENCRYPT_KEY)), { name: "AES-CBC" }, false, ["encrypt"]);
-    const iv = crypto.getRandomValues(new Uint8Array(16));
-    const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv }, key, new TextEncoder().encode(plain)));
-    return btoa(String.fromCharCode(...iv, ...data));
-  }
   async function deliver(appId: string, payload: unknown, options: { sign?: boolean; age?: number } = {}) {
-    const body = JSON.stringify({ encrypt: await encrypt(JSON.stringify(payload)) });
-    const timestamp = String(Math.floor(Date.now() / 1_000) - (options.age ?? 0));
-    const signature = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${timestamp}nonce${ENCRYPT_KEY}${body}`)));
-    const headers: Record<string, string> = options.sign === false ? {} : { "x-lark-request-timestamp": timestamp, "x-lark-request-nonce": "nonce", "x-lark-signature": signature };
-    return post(`/v1/feishu/events/${appId}`, body, headers);
+    return exports.default.fetch(await chatWebhookRequest(appId, ENCRYPT_KEY, payload, options));
   }
   const message = (appId: string, id: string, text: string, chat: "p2p" | "group" = "p2p", mentions: unknown[] = []) => ({
     schema: "2.0",
@@ -373,12 +364,7 @@ describe("the Feishu webhook endpoint", () => {
       header: { event_id: `press-${decision}`, event_type: "card.action.trigger", app_id: appId, tenant_key: "org" },
       event: { operator: { open_id: "ou_frank", tenant_key: "org" }, action: { value: { aoa: "answer", decision, code: "K7PW", q: "ask:11111111-2222-3333-4444-555555555555:1", to: "chat" } }, context: { open_chat_id: "oc_group" } },
     });
-    const request = async (payload: unknown) => {
-      const body = JSON.stringify({ encrypt: await encrypt(JSON.stringify(payload)) });
-      const timestamp = String(Math.floor(Date.now() / 1_000));
-      const signature = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${timestamp}nonce${ENCRYPT_KEY}${body}`)));
-      return new Request(`https://agent.test/v1/feishu/events/${appId}`, { method: "POST", body, headers: { "x-lark-request-timestamp": timestamp, "x-lark-request-nonce": "nonce", "x-lark-signature": signature } });
-    };
+    const request = (payload: unknown) => chatWebhookRequest(appId, ENCRYPT_KEY, payload);
     // Filed: the person is told so.
     const filed = await handleFeishuWebhook(await request(press("deny")), env as any, appId);
     expect(((await filed.json()) as any).toast).toMatchObject({ type: "info" });

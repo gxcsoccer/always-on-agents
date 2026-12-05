@@ -1,0 +1,346 @@
+import { env, exports } from "cloudflare:workers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  APP,
+  TENANT,
+  PRIVATE,
+  PUBLIC,
+  admin,
+  consent,
+  done,
+  linkOn,
+  loginOf,
+  opens,
+  rest,
+  rowsOf,
+  setupGithubWorld,
+  sentMessageId,
+  signed,
+  someone,
+  useGithubInstallation,
+  world,
+} from "./github-world";
+import { call, model, modelCalls, say, wake } from "./helpers";
+
+const flags = new Set(env.CONNECTOR_DECLARATIONS?.split(","));
+const enabled =
+  env.TEAM_WORKFLOWS === "dispatch" &&
+  ["github-read", "github-write", "github-triggers"].every((flag) => flags.has(flag));
+const name = "变更评审";
+const installation = "77";
+const webhookApp = { ...APP, transport: "webhook" as const, encrypt_key: "synthetic-chat-test-key" };
+const person = () => someone(TENANT, webhookApp);
+const summary = "评审摘要：当前提交有两条评审意见待处理。";
+type Member = ReturnType<typeof someone>;
+type Chat = ReturnType<Member["at"]>;
+type Row = { id: string; authorization: { state: string; version?: string; providerLogin?: string; member?: unknown } };
+
+function entry(person: Member) {
+  return {
+    issuer: "feishu",
+    realm: JSON.stringify([person.who.chat_app_id, person.who.tenant_key]),
+    subject: person.openId,
+  };
+}
+function consoleRequest(key: string, person: Member, path: string, role = "member", init: RequestInit = {}) {
+  return exports.default.fetch(
+    new Request("https://console.test/v1/agents/" + TENANT + "/connectors/github/" + path, {
+      ...init,
+      headers: {
+        authorization: "Bearer " + key,
+        "X-Aoa-Viewer": JSON.stringify({ entry: entry(person), viewerRole: role }),
+        ...init.headers,
+      },
+    }),
+  );
+}
+async function authRows(key: string, who: Member, role = "member") {
+  const response = await consoleRequest(key, who, "authorizations", role);
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { authorizations: Row[] }).authorizations;
+}
+function revoke(key: string, person: Member, id: string, version: string, idem: string) {
+  return consoleRequest(key, person, "authorizations/" + id, "member", {
+    method: "DELETE",
+    headers: { "If-Match": '"' + version + '"', "Idempotency-Key": idem },
+  });
+}
+
+// Temporary read-only probes until workflow list/detail and turn history are exposed.
+function state(chat: Chat) {
+  return rowsOf(
+    chat.stub,
+    "SELECT json_extract(value,'$.active.state') AS state, json_extract(value,'$.pauseReason') AS reason, json_extract(value,'$.active.generation') AS generation FROM team_workflows WHERE tenant=? AND kind='definition'",
+    TENANT,
+  );
+}
+function recordedTurns(chat: Chat) {
+  return rowsOf(chat.stub, "SELECT state,steps FROM workflow_batches WHERE tenant=? ORDER BY rowid", TENANT);
+}
+function createPreview(repository: string, tools: string[]) {
+  model.replies(
+    [
+      call("team_workflow", {
+        operation: "create",
+        workflowName: name,
+        playbook: "prReview",
+        repository,
+        events: ["watch.pr.review"],
+        tools,
+        language: "zh-CN",
+        stopWhen: "设置人停止时",
+      }),
+    ],
+    [say("")],
+  );
+}
+async function agree(chat: Chat, parent: string) {
+  model.replies([call("team_workflow", { operation: "answer" })], [say("")]);
+  await chat.saysViaFeishu("同意", parent);
+}
+async function review(id: number, repository = PRIVATE, number = 7) {
+  const response = await signed("pull_request_review", {
+    action: "submitted",
+    installation: { id: Number(installation) },
+    repository: { id: world.repos.get(repository)!.id, full_name: repository },
+    pull_request: { id: number, number },
+    sender: { id: 19, type: "User", login: loginOf(19) },
+    review: { id, state: "changes_requested", body: "请补充测试。", submitted_at: new Date().toISOString() },
+  });
+  expect(response.ok).toBe(true);
+}
+
+async function authorizeMember() {
+  const member = person();
+  const adminMember = person();
+  const other = person();
+  const group = "oc_workflow_" + member.account;
+  const repo = world.repos.get(PRIVATE)!;
+  repo.members.push(member.account);
+  world.readHook = (path) => {
+    if (path === "/app/installations/" + installation)
+      return Response.json({
+        events: ["pull_request_review"],
+        permissions: { pull_requests: "write", contents: "read" },
+      });
+    if (path === "/repos/" + PUBLIC)
+      return Response.json({
+        id: world.repos.get(PUBLIC)!.id,
+        full_name: PUBLIC,
+        private: false,
+        visibility: "public",
+      });
+  };
+  const tenant = await admin("POST", "tenants", { id: TENANT, name: "Test" });
+  expect(tenant.status).toBe(201);
+  const key = ((await tenant.json()) as { api_key: string }).api_key;
+  const channel = await admin("POST", "tenants/" + TENANT + "/feishu-apps", {
+    app_id: webhookApp.app_id,
+    app_secret: webhookApp.app_secret,
+    bot_open_id: webhookApp.bot_open_id,
+    encrypt_key: webhookApp.encrypt_key,
+    transport: webhookApp.transport,
+  });
+  expect(channel.status).toBe(200);
+  expect(
+    (await admin("PUT", "tenants/" + TENANT + "/connector-admins", { entries: [entry(adminMember)] })).status,
+  ).toBe(200);
+  const link = await admin("POST", "tenants/" + TENANT + "/chat-repos", { chat: group, repo: PRIVATE });
+  expect(link.status).toBe(200);
+  expect(await authRows(key, member)).toEqual([]);
+  const direct = member.at();
+  model.replies([opens(PRIVATE, "授权验证", "测试事项")], [say("")]);
+  await direct.saysViaFeishu("请在 " + PRIVATE + " 创建测试事项并引导我授权。");
+  expect(direct.cards()).toHaveLength(1);
+  model.replies(...done("已创建测试事项。"));
+  expect((await consent(linkOn(direct.cards()[0]), member.account)).status).toBe(200);
+  await direct.settle();
+  const mine = await authRows(key, member);
+  expect(mine).toHaveLength(1);
+  const [row] = mine;
+  expect(row.authorization).toMatchObject({
+    state: "active",
+    providerLogin: loginOf(member.account),
+    version: expect.any(String),
+  });
+  expect(row.authorization).not.toHaveProperty("member");
+  expect(await authRows(key, adminMember, "agentAdmin")).toContainEqual({
+    id: row.id,
+    authorization: expect.objectContaining({ member: entry(member), providerLogin: loginOf(member.account) }),
+  });
+  expect(await authRows(key, other)).toEqual([]);
+  expect((await consoleRequest(key, other, "authorizations/" + row.id)).status).toBe(404);
+  const detail = await consoleRequest(key, member, "authorizations/" + row.id);
+  expect(detail.status).toBe(200);
+  expect(await detail.json()).toEqual(row);
+  const readiness = await consoleRequest(key, member, "readiness?repository=" + encodeURIComponent(PRIVATE));
+  expect(readiness.status).toBe(200);
+  expect(await readiness.json()).toMatchObject({
+    resource: { id: repo.id },
+    actions: expect.arrayContaining([
+      expect.objectContaining({ action: "watch.pr.review", state: "unknown", reason: "capability_guidance_disabled" }),
+    ]),
+  });
+
+  return { key, member, other, row, group };
+}
+
+async function activate(
+  fixture: Awaited<ReturnType<typeof authorizeMember>>,
+  repository: string,
+  checkRefusals = false,
+) {
+  const { member, other, group } = fixture;
+  const personal = repository === PRIVATE;
+  const tools = personal ? ["github_read", "review.approve"] : ["github_read"];
+  const chat = member.at(group);
+  if (checkRefusals) {
+    const outsider = person();
+    world.gone.add(group + ":" + outsider.openId);
+    createPreview(repository, tools);
+    await outsider.at(group).saysViaFeishu("请创建" + name + "工作流。");
+    expect(chat.heard().some((t) => t.includes("工作流预览"))).toBe(false);
+  }
+  createPreview(repository, tools);
+  await chat.saysViaFeishu(
+    "关注 " +
+      repository +
+      " 的 PR 评审，汇总到本群。" +
+      (personal ? "需要投票时先提议。" : "只读。") +
+      "创建" +
+      name +
+      "工作流。",
+  );
+  const previews = chat.heard().filter((t) => t.includes("工作流预览"));
+  expect(previews, JSON.stringify(chat.heard())).toHaveLength(1);
+  expect(previews[0]).toContain(name);
+  expect(previews[0]).toContain("预计每日轮数：未知 · 事件历史不足");
+  expect(previews[0]).toMatch(/UTC 每日 token 上限：[1-9]\d*/);
+  expect(previews[0]).toContain(personal ? "设置人个人授权，账号 " + member.account : "公开读取");
+  if (personal) expect(previews[0]).toContain("review.approve");
+  const index = world.sent.findIndex((m) => m.content.text === previews[0]);
+  expect(index).toBeGreaterThanOrEqual(0);
+  const parent = sentMessageId(index);
+  if (checkRefusals) {
+    await agree(other.at(group), parent);
+    expect(await state(chat)).toMatchObject([{ state: null }]);
+  }
+  await agree(chat, parent);
+  expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
+  if (checkRefusals) {
+    await agree(other.at(group), parent);
+    expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
+  }
+  return chat;
+}
+
+describe.runIf(enabled)("group review workflow through chat, signed events and the workbench", () => {
+  beforeEach(setupGithubWorld);
+  useGithubInstallation(installation);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("authorizes, confirms, summarizes two reviews once, revokes and stops", async () => {
+    const fixture = await authorizeMember();
+    const { member, key, row } = fixture;
+    const chat = await activate(fixture, PRIVATE, true);
+    const version = row.authorization.version!;
+    expect((await revoke(key, member, row.id, "0".repeat(64), "stale")).status).toBe(412);
+    expect((await authRows(key, member))[0].authorization.version).toBe(version);
+    const before = modelCalls.length;
+    model.replies([say(summary)]);
+    await review(101);
+    await review(102, PRIVATE, 8);
+    await vi.waitFor(
+      async () => {
+        await wake(chat.stub);
+        expect(chat.heard().filter((t) => t === summary)).toHaveLength(1);
+      },
+      { interval: 200, timeout: 19_000 },
+    );
+    const turns = modelCalls.slice(before);
+    expect(turns).toHaveLength(1);
+    const request = JSON.parse(turns[0].input.find((item: { role?: string }) => item.role === "user").content);
+    expect(request.envelopes.map((text: string) => JSON.parse(text))).toMatchObject([
+      { repository: PRIVATE, number: 7, event: "pull_request_review" },
+      { repository: PRIVATE, number: 8, event: "pull_request_review" },
+    ]);
+    expect(await recordedTurns(chat)).toMatchObject([{ steps: 1 }]);
+
+    const result = await revoke(key, member, row.id, version, "remove");
+    expect(result.status).toBe(200);
+    const receipt = await result.json();
+    expect(receipt).toMatchObject({ id: row.id, state: "revoked" });
+    const replay = await revoke(key, member, row.id, version, "remove");
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(receipt);
+    expect(await authRows(key, member)).toEqual([]);
+    const delivered = modelCalls.length;
+    await review(103);
+    await vi.waitFor(
+      async () => {
+        await wake(chat.stub);
+        expect(await state(chat)).toMatchObject([{ state: "paused", reason: "grant_revoked" }]);
+      },
+      { timeout: 5000 },
+    );
+    expect(await recordedTurns(chat)).toHaveLength(1);
+    expect(modelCalls).toHaveLength(delivered);
+    model.replies([call("team_workflow", { operation: "stop", workflowName: name })], [say("")]);
+    await chat.saysViaFeishu("停止工作流：" + name);
+    expect(await state(chat)).toMatchObject([{ state: "stopped" }]);
+    // The scheduler has no pending poll or drain that could create a turn after this check.
+    expect(await rowsOf(chat.stub, "SELECT id FROM workflow_jobs")).toEqual([]);
+    const stopped = modelCalls.length;
+    await review(104);
+    await rest(chat.stub);
+    expect(await recordedTurns(chat)).toHaveLength(1);
+    expect(modelCalls).toHaveLength(stopped);
+    expect(chat.heard().filter((t) => t === summary)).toHaveLength(1);
+  }, 40_000);
+
+  it("keeps the reviewed public-read workflow active when an unrelated personal grant is revoked", async () => {
+    const fixture = await authorizeMember();
+    const chat = await activate(fixture, PUBLIC);
+    const { key, member, row } = fixture;
+    expect((await revoke(key, member, row.id, row.authorization.version!, "remove-unrelated")).status).toBe(200);
+    expect(await authRows(key, member)).toEqual([]);
+    expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
+    const before = modelCalls.length;
+    const text = "公开评审摘要：请补充测试。";
+    model.replies([say(text)]);
+    await review(105, PUBLIC);
+    await vi.waitFor(
+      async () => {
+        await wake(chat.stub);
+        expect(chat.heard().filter((message) => message === text)).toHaveLength(1);
+      },
+      { timeout: 19_000, interval: 200 },
+    );
+    expect(modelCalls.slice(before)).toHaveLength(1);
+    expect(await state(chat)).toMatchObject([{ state: "active", generation: 1 }]);
+    expect(await recordedTurns(chat)).toMatchObject([{ steps: 1 }]);
+  }, 35_000);
+
+  describe("after DELETE succeeds and before another event", () => {
+    let observed: Awaited<ReturnType<typeof state>>;
+    beforeEach(async () => {
+      const fixture = await authorizeMember();
+      const chat = await activate(fixture, PRIVATE);
+      const { key, member, row } = fixture;
+      const result = await revoke(key, member, row.id, row.authorization.version!, "remove-before-next-event");
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ id: row.id, state: "revoked" });
+      observed = await state(chat);
+      expect(observed).toMatchObject([{ generation: 1 }]);
+    });
+    // Pending on the integration base: the next event pauses it, but DELETE itself does not.
+    // Once revoke updates its dependents synchronously, convert this to a regular test.
+    it.fails("shows the dependent workflow as paused immediately", async () => {
+      expect(observed).toMatchObject([{ state: "paused", reason: "grant_revoked" }]);
+    });
+  });
+
+  it.todo("console workflows list/detail/stop through the public workflow API");
+  it.todo("authorization detail and DELETE return affected workflows in affects");
+  it.todo("workbench web-session credentials on readiness, authorizations and workflows");
+});
