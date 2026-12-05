@@ -39,7 +39,7 @@ describe("whose message decides an approval question", () => {
     });
 
     it("needs a message that says so", () => {
-      expect(() => decidingReply("deny", ASKED, facts([said("I am not sure"), said("approve ABCD")]))).toThrow('no reply so far refuses this. Ask the requester to reply directly to the approval question if they want to refuse.');
+      expect(() => decidingReply("deny", ASKED, facts([said("I am not sure"), said("approve ABCD")]))).toThrow('no reply so far refuses this. A member who wants to refuse can reply directly to the approval question.');
     });
 
     it("takes a plain no that is tied to the question, and not one tied to another", () => {

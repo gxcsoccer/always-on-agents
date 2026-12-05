@@ -3011,7 +3011,7 @@ describe("tasks, by themselves", () => {
       });
     });
 
-    it("requires an eligible reply and holds a bound plain answer when its model reader is unavailable", async () => {
+    it("requires an eligible reply and uses clear direct words when its model reader is unavailable", async () => {
       await within(async ({ task, asks, reply, answer, worker }) => {
         task("t1");
         const open = await asks("t1", 1);
@@ -3022,8 +3022,8 @@ describe("tasks, by themselves", () => {
         reply("可以", { question: "ask:other:1" });
         await expect(answer("t1", "allow")).rejects.toThrow("no reply so far is an approval");
         reply("可以", { question: open.ask });
-        await expect(answer("t1", "allow")).rejects.toThrow("clarify");
-        expect(worker.answered).toHaveLength(0);
+        expect(await answer("t1", "allow")).toMatchObject({ decision: "allow", decided_by: "alice" });
+        expect(worker.answered).toEqual([["allow", "because", open.id, false]]);
       });
     });
 
@@ -3032,7 +3032,7 @@ describe("tasks, by themselves", () => {
         task("t1");
         const open = await asks("t1", 1);
         reply("hmm", { person: "bob" });
-        await expect(answer("t1", "deny")).rejects.toThrow(`no reply so far refuses this. Ask the requester to reply directly`);
+        await expect(answer("t1", "deny")).rejects.toThrow(`no reply so far refuses this. A member who wants to refuse`);
         const said = reply(`deny ${open.code}`, { person: "bob" });
         expect(await answer("t1", "deny")).toEqual({ ok: true, task_id: "t1", decision: "deny", decided_by: "bob" });
         expect(worker.answered).toEqual([["deny", "because", open.id, false]]);
