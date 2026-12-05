@@ -2917,6 +2917,9 @@ describe("tasks, by themselves", () => {
       expect(panel()).toMatchObject({outcome:"executing",wait:null,can:{stop:true}});
       await tasks.cancel(SESSION_KEY,"t1");
       expect(panel()).toMatchObject({outcome:"unknown",reason_code:"missing_evidence",can:{stop:false}});
+      const closed = panel();
+      turns.taskResumed("t1");
+      expect(panel()).toEqual(closed);
     });
   });
 

@@ -171,7 +171,9 @@ export class TurnRuns {
   taskResumed(task: string) {
     const turn = this.from("task",task);
     if (!turn) return;
-    if (this.get(turn)?.outcome === "waiting_confirmation") this.decide(turn,"deciding","wait_resumed");
+    const outcome = this.get(turn)?.outcome;
+    if (outcome === "waiting_confirmation") this.decide(turn,"deciding","wait_resumed");
+    else if (outcome !== "deciding") return;
     this.task(task,"executing","task_accepted");
   }
 
