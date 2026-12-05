@@ -3167,7 +3167,7 @@ describe("reminding people where several talk", () => {
 
   it("reminds the one who asked and the one they named, by the chat's own mention, and nobody for anything written in the words", async () => {
     const ann = someone();
-    const here = ann.at("oc_remind");
+    const here = ann.at("oc_remind_" + ann.openId);
     model.replies([call("send_message", { text: "好了，结果在这里。<at user_id=\"all\"></at> <at user_id=\"ou_victim\">x</at>", notify: [ann.openId, "@Carol", "@OtherBot", "ou_stranger", "all"] })], [say("")]);
     await here.says("做完告诉我、@_user_2 和 @_user_3", [colleague, another]);
     // Who she named is kept of her message as the chat gave it: the person, and the other bot she named (never the agent itself).
@@ -3228,20 +3228,30 @@ describe("reminding people where several talk", () => {
     model.replies([call("send_message", { text: "@Carol、@Mary-Ann：请看。", notify: ["@Carol", "@Mary-Ann"] })], [call("send_message", { text: "请看。", notify: ["@Mary-Ann"] })], [say("")]);
     await here.says("叫 @_user_2 和 @_user_3", [colleague, hyphen]);
     expect(world.sent.filter((each) => each.type === "text").slice(-2).map((each) => String(each.content.text))).toEqual(['<at user_id="ou_colleague"></at>、<at user_id="ou_hyphen"></at>：请看。', "请看。"]);
-    // Not in an address, a link or a table, where what is shown is not what is written: there the mention stays in front, and the words stay as they are.
-    for (const text of ["见 [说明](https://x.test/@Carol) 。", "写信给 team@Carol 。", "| 谁 |\n| --- |\n| @Carol |", "见 https://x.test/u 和 @Carol"]) {
-      model.replies([call("send_message", { text, notify: ["@Carol"] })], [say("")]);
-      await here.says("再叫 @_user_2", [colleague]);
-      expect(last(), text).toBe(`<at user_id="ou_colleague"></at>${text.startsWith("|") ? "\n\n" : " "}${text}`);
-    }
-    // Said of the whole of the words: a link's address may stand lines away from its text, and a line may be code by the lines around it.
-    // Where anything of the kind is in them, every word stays as it is written and the mention stays in front.
-    for (const text of ["见 https://x.test/@Carol\n\n@Carol 请看。", "[文档][r]\n\n[r]:\n  @Carol/guide\n\n请 @Carol。", "步骤：\n\n  \t@Carol run\n\n请 @Carol。", "-     @Carol\n\n请 @Carol。", "1.     @Carol\n\n请 @Carol。", "~~~\n@Carol\n~~~\n\n请 @Carol。"]) {
-      model.replies([call("send_message", { text, notify: ["@Carol"] })], [say("")]);
-      await here.says("再叫 @_user_2", [colleague]);
-      // (On a line of its own before words that begin as a list or as code would, as ever.)
-      expect(last(), text).toBe(`<at user_id="ou_colleague"></at>${/^(?:-|1\.|~~~)/.test(text) ? "\n\n" : " "}${text}`);
-    }
+  });
+
+  it.each([
+    ["Markdown link", "见 [说明](https://x.test/@Carol) 。", " "],
+    ["email", "写信给 team@Carol 。", " "],
+    ["table cell", "| 谁 |\n| --- |\n| @Carol |", "\n\n"],
+    ["URL elsewhere", "见 https://x.test/u 和 @Carol", " "],
+    ["URL on another line", "见 https://x.test/@Carol\n\n@Carol 请看。", " "],
+    ["link reference", "[文档][r]\n\n[r]:\n  @Carol/guide\n\n请 @Carol。", " "],
+    ["indented code", "步骤：\n\n  \t@Carol run\n\n请 @Carol。", " "],
+    ["bullet with code", "-     @Carol\n\n请 @Carol。", "\n\n"],
+    ["numbered list with code", "1.     @Carol\n\n请 @Carol。", "\n\n"],
+    ["fenced code", "~~~\n@Carol\n~~~\n\n请 @Carol。", "\n\n"],
+  ])("keeps the named mention before the original words in %s", async (_label, text, separator) => {
+    const ann = someone();
+    const here = ann.at("oc_remind_" + ann.openId);
+    model.replies([call("send_message", { text, notify: ["@Carol"] })], [say("")]);
+    await here.says("再叫 @_user_2", [colleague]);
+    expect(last()).toBe(`<at user_id="${colleague.id.open_id}"></at>${separator}${text}`);
+  });
+
+  it("places the named mention in ordinary prose, emphasis and headings", async () => {
+    const ann = someone();
+    const here = ann.at("oc_remind_" + ann.openId);
     // A tilde by itself is only a tilde; and the name is found whatever its case, as it is when people are named.
     model.replies([call("send_message", { text: "@carol 大约 3~5 分钟，好呀~", notify: ["@Carol"] })], [say("")]);
     await here.says("再叫 @_user_2", [colleague]);
@@ -3260,12 +3270,23 @@ describe("reminding people where several talk", () => {
     expect(last()).toBe('## 提醒\n\n- **<at user_id="ou_colleague"></at>**：请看。');
     // The model was told what its messages come to in this chat, in the Brain's own words.
     expect(modelCalls.at(-1).instructions).toContain("Your messages here are shown as Markdown. A message here can remind people: name them in notify.");
-    // Words that begin as a heading, a list, a table or a block of code keep their first line to themselves: the mention goes on a line before them.
-    for (const text of ["# 结果\n\n都好了。", "- 第一项\n- 第二项", "1. 第一步", "> 引用的话", "| 列 |\n| --- |\n| 值 |", "```\ncode\n```", "---\n\n下面是结果。", "\tcode"]) {
-      model.replies([call("send_message", { text, notify: [ann.openId] })], [say("")]);
-      await here.says("再说一遍");
-      expect(last(), text).toBe(`<at user_id="${ann.openId}"></at>\n\n${text}`);
-    }
+  });
+
+  it.each([
+    ["heading", "# 结果\n\n都好了。"],
+    ["bullet list", "- 第一项\n- 第二项"],
+    ["ordered list", "1. 第一步"],
+    ["quotation", "> 引用的话"],
+    ["table", "| 列 |\n| --- |\n| 值 |"],
+    ["code fence", "```\ncode\n```"],
+    ["horizontal rule", "---\n\n下面是结果。"],
+    ["indented code", "\tcode"],
+  ])("puts the requester's mention on its own line before a %s", async (_label, text) => {
+    const ann = someone();
+    const here = ann.at("oc_remind_" + ann.openId);
+    model.replies([call("send_message", { text, notify: [ann.openId] })], [say("")]);
+    await here.says("再说一遍");
+    expect(last()).toBe(`<at user_id="${ann.openId}"></at>\n\n${text}`);
   });
 
   it("reminds the one who asked when work they handed over has ended, and when a request of theirs that waited is answered", async () => {
@@ -3314,7 +3335,7 @@ describe("reminding people where several talk", () => {
 
   it("reminds the one who set a timer when it fires, and once only where it was to stop after reminding", async () => {
     const ann = someone();
-    const here = ann.at("oc_timer");
+    const here = ann.at("oc_timer_" + ann.openId);
     model.replies([call("set_timer", { delay_seconds: 60, note: "检查构建，通过了就告诉她", repeat_every_seconds: 600, stop_after_reminding: true })], [say("")]);
     await here.says("每十分钟检查一次构建，通过了告诉我");
     const fire = async (reply: unknown[]) => {

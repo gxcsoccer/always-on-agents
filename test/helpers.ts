@@ -106,15 +106,23 @@ export const wake = (stub: any) => runDurableObjectAlarm(stub);
 
 export const task = (id: string) => (env as any).TASKS.getByName(id) as any;
 
-/**
- * Git asked as a stranger answers that every repository is one anyone may read: for tests that start sandbox work and
- * stand in for nothing else of GitHub (work read as anyone is started only where anyone can read it, see the worker).
- */
+/** Anonymous GitHub reads used by sandbox startup: discovery and the repository's stable public identity. */
 export function openGit() {
-  const real = globalThis.fetch;
-  return vi.spyOn(globalThis, "fetch").mockImplementation(((input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (/^https:\/\/github\.com\/[^/]+\/[^/]+\.git\/info\/refs/.test(url)) return Promise.resolve(new Response("", { status: 200 }));
-    return real(input as RequestInfo, init);
-  }) as typeof fetch);
+  const fallback = globalThis.fetch;
+  const ids = new Map<string, number>();
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    if (method === "GET") {
+      if (url.origin === "https://github.com" && /^\/[^/]+\/[^/]+\.git\/info\/refs$/.test(url.pathname) && url.searchParams.get("service") === "git-upload-pack") {
+        return new Response(null, { status: 200 });
+      }
+      const repo = url.origin === "https://api.github.com" && /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname)?.[1]?.toLowerCase();
+      if (repo) {
+        if (!ids.has(repo)) ids.set(repo, ids.size + 1);
+        return Response.json({ id: ids.get(repo), full_name: repo, private: false });
+      }
+    }
+    return fallback(input, init);
+  });
 }

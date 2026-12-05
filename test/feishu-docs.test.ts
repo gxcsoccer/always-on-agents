@@ -2612,11 +2612,11 @@ describe("a request that waits and is carried on", () => {
     await gil.says("算了", undefined, `om_${gil.openId}_1`);
     expect(toolOutputs()[0].error).toMatch(/no request that this could be about/);
     expect(await gil.requests()).toMatchObject([{ id, status: "waiting" }]);
+  });
 
-    // Something else, then a link, then "总结", each in its own turn. The request rests on the
-    // link and on the message that asked: a reply to either can call it off, a reply to the
-    // earlier message cannot.
-    for (const [repliesTo, cancels] of [[1, false], [2, true], [3, true]] as const) {
+  it.each([[1, false], [2, true], [3, true]] as const)(
+    "ties a request split across turns to its source messages: reply to message %i",
+    async (repliesTo, cancels) => {
       const hui = owner("DocHui000000000000001");
       model.replies([call("send_message", { text: "晴" })], [say("")]);
       await hui.says("今天天气怎么样");
@@ -2632,8 +2632,8 @@ describe("a request that waits and is carried on", () => {
       if (cancels) expect(toolOutputs()[0], `a reply to message ${repliesTo}`).toMatchObject({ ok: true, cancelled: kept });
       else expect(toolOutputs()[0].error, `a reply to message ${repliesTo}`).toMatch(/no request that this could be about/);
       expect(await hui.requests(), `a reply to message ${repliesTo}`).toMatchObject([{ id: kept, status: cancels ? "cancelled" : "waiting" }]);
-    }
-  });
+    },
+  );
 
   it("takes only a single message, written after the system's own question, as the answer to it", async () => {
     const ian = owner("DocIanA00000000000001", "DocIanB00000000000001");
