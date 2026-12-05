@@ -22,6 +22,7 @@ import {
   rowsOf,
   setupGithubWorld,
   sentMessageId,
+  reported,
   signed,
   toolOutputs,
   someone,
@@ -336,7 +337,7 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     15_000,
   );
 
-  it("suppresses the App's own issue comment and accepts an ordinary comment through the same webhook", async () => {
+  it("accepts an ordinary comment and suppresses App comments and a native personal comment echo", async () => {
     const fixture = await authorizeMember();
     const { member, group } = fixture;
     const read = world.readHook;
@@ -347,26 +348,36 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
             permissions: { issues: "write", pull_requests: "write", contents: "read" },
           })
         : read?.(path);
-    const chat = member.at(group);
-    createPreview(PRIVATE, ["github_read", "github_comment"], ["watch.issue.comment"]);
-    await chat.saysViaFeishu(
-      "关注 " + PRIVATE + " 的议题评论，汇总到本群。创建" + name + "工作流。",
-    );
-    const p = world.sent.findLastIndex((m) => m.content.text?.includes("工作流预览"));
-    expect(p, JSON.stringify(chat.heard())).toBeGreaterThanOrEqual(0);
-    await replyToPreview(chat, sentMessageId(p), "启用。", "approve");
-    expect(await state(chat)).toMatchObject([{ state: "active" }]);
-    const send = (id: number, ours: boolean) =>
+    const activateComments = async (destination: string) => {
+      const chat = member.at(destination);
+      createPreview(PRIVATE, ["github_read", "github_comment"], ["watch.issue.comment"]);
+      await chat.saysViaFeishu(
+        "关注 " + PRIVATE + " 的议题评论，汇总到本群。创建" + name + "工作流。",
+      );
+      const p = world.sent.findLastIndex((m) => m.content.text?.includes("工作流预览"));
+      expect(p, JSON.stringify(chat.heard())).toBeGreaterThanOrEqual(0);
+      await replyToPreview(chat, sentMessageId(p), "启用。", "approve");
+      expect(await state(chat)).toMatchObject([{ state: "active" }]);
+      return chat;
+    };
+    const chat = await activateComments(group);
+    const elsewhere = group + "_comment_chain";
+    expect(
+      (await admin("POST", "tenants/" + TENANT + "/chat-repos", { chat: elsewhere, repo: PRIVATE }))
+        .status,
+    ).toBe(200);
+    const second = await activateComments(elsewhere);
+    const send = (id: number, ours: boolean, account = 19, body = "日常进展") =>
       signed("issue_comment", {
         action: "created",
         installation: { id: Number(installation) },
         repository: { id: world.repos.get(PRIVATE)!.id, full_name: PRIVATE },
         issue: { id: 7, number: 7 },
-        sender: { id: 19, type: "User", login: loginOf(19) },
+        sender: { id: account, type: "User", login: loginOf(account) },
         comment: {
           id,
-          user: { id: 19, type: "User" },
-          body: "日常进展",
+          user: { id: account, type: "User" },
+          body,
           created_at: new Date().toISOString(),
           ...(ours && { performed_via_github_app: { id: 4242 } }),
         },
@@ -381,7 +392,128 @@ describe.runIf(enabled)("group review workflow through chat, signed events and t
     expect((await send(7001, true)).ok).toBe(true);
     await rest(chat.stub);
     expect(await envelopes()).toEqual(ordinary);
-  }, 15_000);
+
+    await rest(second.stub);
+    const quiet = () => say(JSON.stringify({ decision: "nothing_to_report" }));
+    const advance = async (place: Chat) => {
+      const batch = (await recordedTurns(place)).at(-1)!;
+      expect(batch.state).toBe("open");
+      vi.setSystemTime(Math.max(Date.now(), batch.due));
+    };
+    await advance(second);
+    model.replies([quiet()]);
+    await rest(second.stub);
+    reported(PRIVATE, 7, "议题");
+    const owner = await member.grant();
+    const reg = registry(env as unknown as Env);
+    const refs: string[] = [];
+    onTestFinished(async () => {
+      for (const ref of refs) {
+        await rowsOf(
+          reg,
+          "DELETE FROM workflow_events WHERE tenant=? AND json_extract(fact,'$.providerRef')=?",
+          TENANT,
+          ref,
+        );
+        await rowsOf(
+          reg,
+          "DELETE FROM workflow_provider_effects WHERE tenant=? AND provider_ref=?",
+          TENANT,
+          ref,
+        );
+      }
+    });
+    for (const [depth, place, receiver] of [
+      [0, chat, second],
+      [1, second, chat],
+      [2, chat, second],
+      [3, second, chat],
+    ] as const) {
+      await advance(place);
+      const before = await rowsOf(
+        place.stub,
+        "SELECT source_key FROM workflow_envelopes ORDER BY seq",
+      );
+      model.replies(
+        [
+          call("tool_1", {
+            repo: PRIVATE,
+            number: 7,
+            body: "已核对议题，第" + (depth + 1) + "轮。",
+          }),
+        ],
+        [quiet()],
+      );
+      await rest(place.stub);
+      const [attempt] = await rowsOf(
+        place.stub,
+        "SELECT call,hops FROM workflow_effect_calls WHERE tool='github_comment' ORDER BY rowid DESC LIMIT 1",
+      );
+      expect(attempt.hops).toBe(depth);
+      const result = await owner.op(attempt.call);
+      const posted = world.comments.at(-1)!;
+      expect(result).toMatchObject({
+        stage: "posted",
+        account: member.account,
+        comment: { id: posted.id },
+      });
+      expect(world.commentWrites).toHaveLength(depth + 1);
+      refs.push("comment:" + posted.id);
+      expect((await send(posted.id, false, member.account, posted.body)).ok).toBe(true);
+      await rest(place.stub);
+      await rest(receiver.stub);
+      expect(
+        await rowsOf(place.stub, "SELECT source_key FROM workflow_envelopes ORDER BY seq"),
+      ).toEqual(before);
+      expect(
+        await rowsOf(
+          reg,
+          `SELECT e.logical FROM workflow_events e JOIN workflow_provider_effects w
+        ON w.provider_ref=json_extract(e.fact,'$.providerRef') AND w.tenant=e.tenant AND w.resource=e.resource AND w.installation=e.installation
+        WHERE e.tenant=? AND w.provider_ref=?`,
+          TENANT,
+          refs.at(-1),
+        ),
+      ).toHaveLength(1);
+    }
+    expect(await state(chat)).toMatchObject([{ state: "paused", reason: "hop_limit" }]);
+    const last = world.comments.at(-1)!;
+    await send(last.id, false, member.account, last.body);
+    await rest(chat.stub);
+    expect(chat.heard().filter((s) => s.includes("连续触发次数"))).toHaveLength(1);
+    expect(second.heard().some((s) => s.includes("连续触发次数"))).toBe(false);
+
+    // A lost lineage write cannot turn a successful GitHub POST into a retry.
+    await send(7003, false);
+    refs.push("comment:7003");
+    await rest(second.stub);
+    await advance(second);
+    await rowsOf(
+      reg,
+      `CREATE TRIGGER fixture_index_unavailable BEFORE INSERT ON workflow_provider_effects
+      BEGIN SELECT RAISE(ABORT,'receipt index unavailable'); END`,
+    );
+    try {
+      model.replies(
+        [call("tool_1", { repo: PRIVATE, number: 7, body: "已核对后续议题。" })],
+        [quiet()],
+      );
+      await rest(second.stub);
+      const [attempt] = await rowsOf(
+        second.stub,
+        "SELECT call FROM workflow_effect_calls ORDER BY rowid DESC LIMIT 1",
+      );
+      const receipt = await owner.op(attempt.call);
+      expect(receipt).toMatchObject({
+        stage: "posted",
+        comment: { id: world.comments.at(-1)!.id },
+      });
+      expect(await owner.post(attempt.call, async () => "yes")).toEqual(receipt);
+      expect(world.commentWrites).toHaveLength(5);
+    } finally {
+      await rowsOf(reg, "DROP TRIGGER fixture_index_unavailable");
+    }
+  }, 30_000);
 
   it("joins provider review receipts to signed events, suppresses a self echo and pauses a fourth downstream hop", async () => {
     const fixture = await authorizeMember();

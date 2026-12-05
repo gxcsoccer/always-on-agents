@@ -131,13 +131,17 @@ export class WorkflowEffectReceipts {
       receipt,
       JSON.stringify({ hops: source.hops }),
     );
-    await registry(this.env).recordWorkflowEffect(
-      tenant,
-      source.resource,
-      source.installation,
-      ref,
-      { origin: source.binding, receipt, hops: source.hops },
-    );
+    try {
+      await registry(this.env).recordWorkflowEffect(
+        tenant,
+        source.resource,
+        source.installation,
+        ref,
+        { origin: source.binding, receipt, hops: source.hops },
+      );
+    } catch {
+      this.store.log("workflow_effect_index_unavailable", {});
+    }
     return receipt;
   }
 }
