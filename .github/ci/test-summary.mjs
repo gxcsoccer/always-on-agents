@@ -6,7 +6,7 @@ const firstLine = (value) => String(value ?? "").split(/\r?\n/, 1)[0].slice(0, 4
 
 const mode = process.env.CONNECTOR_DECLARATIONS;
 const declarations = mode ? "CONNECTOR_DECLARATIONS=" + quote(mode) + " " : "";
-const prefix = declarations + (process.env.TEAM_WORKFLOWS === "shadow" ? "TEAM_WORKFLOWS=shadow " : "");
+const prefix = declarations + (process.env.TEAM_WORKFLOWS ? "TEAM_WORKFLOWS=" + quote(process.env.TEAM_WORKFLOWS) + " " : "");
 const reproduceFile = file => prefix + "pnpm exec vitest run " + quote(file.relativeModuleId);
 
 export default class TestSummary {

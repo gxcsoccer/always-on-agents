@@ -21,7 +21,7 @@ export interface Env {
   /** Where model calls go. The Brain calls it directly; the sandbox proxy adds the key for this host. */
   OPENAI_BASE_URL: string;
   OPENAI_API_KEY: string;
-  /** "shadow" enables the scope owner for passive workflow definitions. */
+  /** "shadow" owns passive definitions; "dispatch" also admits verified events and ticks. */
   TEAM_WORKFLOWS?: string;
   BRAIN_MODEL: string;
   /** Optional: a cheap model that first filters updates of watched repositories before they are judged (RFC #231); unset, none is filtered first. */

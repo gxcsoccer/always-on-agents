@@ -1,4 +1,5 @@
 import { githubChangeProbe, prepareGithubTriggers, skipGithubProbe, triggerMode } from "../connectors/github-trigger-dispatch";
+import { driveBrainRun, danglingCalls } from "./run-loop";
 import { compareTrigger, probeTurn, turnBudget } from "../connector-triggers";
 import { registeredProbe } from "../registered-triggers";
 /**
@@ -654,24 +655,21 @@ export class Runner {
     // are retired: nothing more of it is done, not even a call it left behind.
     if (this.#b.requests.guards(runId).some((each) => each.retired)) return this.#retire(runId);
 
-    for (;;) {
+    const completed = await driveBrainRun(async () => {
       // The pictures this run is shown, fetched once for the run and held only while it lasts.
       const pictures = await this.#picturesShown(runId);
       const run = this.#stillActive(runId);
       if (!run) return;
       const items = this.#transcript(run.session_id, runId);
-
-      // Tool calls without a recorded output: either the model just asked for them, or an earlier
-      // attempt died mid-call. Either way, execute and record. Tools are idempotent per call id.
-      const open = danglingCalls(items);
-      // A tool ended the matter itself: nothing more is done in this run, also when it is entered
-      // again after an interruption. Calls left open are closed unrun and the model is not asked.
       if (run.closed === "settled") {
         this.#s.transaction(() => {
-          for (const call of open) this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output: JSON.stringify({ error: "not carried out" }) });
+          for (const call of danglingCalls(items)) this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output: JSON.stringify({ error: "not carried out" }) });
         });
-        break;
+        return "done";
       }
+      return { run, items, pictures };
+    }, async ({ run }, open) => {
+
       // Calls that act for the person go first, whatever order the model gave them in: what they
       // lead to (the run has read, has to wait, is settled) then decides about the others.
       const acting = open.length > 1 ? this.actingFor(runId) : undefined;
@@ -690,7 +688,7 @@ export class Runner {
       // of it is done, nobody is asked anything, and nothing more is said.
       if (making && making.status !== "resuming") {
         leave();
-        break;
+        return "done";
       }
       if (making?.status === "resuming") {
         let why: string | undefined;
@@ -708,28 +706,22 @@ export class Runner {
             this.#b.requests.endRequest(making.id, "void", why!);
             this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
           }
-          break;
+          return "done";
         }
       }
-      if (dangling.length > 0) {
-        for (const call of dangling) {
-          if (this.#stillActive(runId)?.closed === "settled") {
-            this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output: JSON.stringify({ error: "not carried out" }) });
-            continue;
-          }
-          // Decided at the moment of use, a repeat after an interruption included.
-          const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
-          const outside = this.#b.outside.delete(call.call_id);
-          if (!this.#stillActive(runId)) return;
-          this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);
+      for (const call of dangling) {
+        if (this.#stillActive(runId)?.closed === "settled") {
+          this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output: JSON.stringify({ error: "not carried out" }) });
+          continue;
         }
-        continue;
+        // Decided at the moment of use, a repeat after an interruption included.
+        const output = this.mayUse(runId, call.name) ? await executeTool(this.#b.tools.for(run), call) : JSON.stringify({ error: READ_OUTSIDE });
+        const outside = this.#b.outside.delete(call.call_id);
+        if (!this.#stillActive(runId)) return;
+        this.append(run.session_id, runId, { type: "function_call_output", call_id: call.call_id, output }, outside);
       }
-
-      const last = items.at(-1);
-      const awaitingModel = last && (last.role === "user" || last.type === "function_call_output");
-      if (!awaitingModel) break;
-
+      return "next";
+    }, async ({ run, items, pictures }) => {
       // Two limits: this scope's own, and the tenant's across all of its scopes and workers.
       // The tenant's share is reserved before the call and trued up after it, so several scopes
       // admitted at the same moment cannot all slip under the limit together.
@@ -747,7 +739,7 @@ export class Runner {
       // How many times a run may ask the model, by the figure just had: one lowered or raised meanwhile holds from this very step.
       if (run.steps >= limits.run_steps) {
         await release();
-        break;
+        return "done";
       }
       const scopeSpent = tenant.allowed ? this.tokensToday() : 0;
       const exhausted = !tenant.allowed || scopeSpent >= limits.scope_daily_tokens;
@@ -763,7 +755,7 @@ export class Runner {
         if (carrying) {
           if (carrying.status === "resuming") this.#b.requests.draft(carrying, run, this.#b.outbox.notice("limit", run.session_id));
           this.#s.log("budget_exhausted", { run: runId, tokens_today: this.tokensToday() });
-          break;
+          return "done";
         }
         const basis = this.#b.requests.basis(runId);
         if (run.steps === 0 && basis.length === 1 && await this.#controlMessage(basis[0], run, limits.scope_control_daily_tokens, false))
@@ -824,7 +816,7 @@ export class Runner {
           this.#b.requests.endRequest(carried.id, "void", why ?? "it is no longer the person's to ask here");
           // They were waiting for this: told, in fixed words, that it stopped.
           this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
-          break;
+          return "done";
         }
       }
 
@@ -847,7 +839,7 @@ export class Runner {
           this.#s.sql.exec("UPDATE outbox SET status = 'void', text = '', review = NULL WHERE run_id = ? AND status = 'pending' AND started = 0", runId);
           if (carried) this.#b.requests.endRequest(carried.id, "void", over);
           this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("withheld", run.session_id), undefined, { run: runId });
-          break;
+          return "done";
         }
       }
 
@@ -862,7 +854,7 @@ export class Runner {
             this.#b.requests.endRequest(still.id, "void", "it was not finished in time");
             this.#b.outbox.notify(`withheld:${runId}`, run.session_id, null, this.#b.outbox.notice("notSent", run.session_id), undefined, { run: runId });
           }
-          break;
+          return "done";
         }
       }
 
@@ -905,7 +897,9 @@ export class Runner {
       });
       // After the commit: if this is lost the tenant is under-counted by one call, never blocked.
       await trueUp();
-    }
+      return "next";
+    });
+    if (completed !== "done") return;
     this.#finish(runId, "done");
   }
 
@@ -2279,7 +2273,6 @@ function linksOf(read: { args: string }[]): string[] {
   ];
 }
 
-/** Function calls in the transcript that have no output yet. */
 /**
  * What a connector verified about where an event came from, with its keys in order. Undefined
  * unless it is a set of named, non-empty strings: an origin with a gap in it identifies nothing.
@@ -2332,10 +2325,7 @@ function withRefs(content: string, events: InboxRow[], may: (id: number) => bool
   return at === content.length ? out.join("") : content;
 }
 
-function danglingCalls(items: Item[]): ToolCall[] {
-  const answered = new Set(items.filter((i) => i.type === "function_call_output").map((i) => i.call_id));
-  return items.filter((i) => i.type === "function_call" && !answered.has(i.call_id)).map((i) => ({ call_id: i.call_id, name: i.name, arguments: i.arguments ?? "{}" }));
-}
+
 
 /** One line per event, saying when it happened and who caused it, so the model can tell people from machines. */
 /** The shape of what the model was shown at one step of a run: see Runner.shapeOf. */
