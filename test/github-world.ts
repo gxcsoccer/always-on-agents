@@ -3,6 +3,7 @@ import { alarmRPC, storageRPC } from "./do-timing";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { challengeOf } from "../src/connectors/feishu-grant";
+import { chatWebhookRequest } from "./chat-webhook-request";
 import { normalize, receiveFeishu } from "../src/connectors/feishu";
 import { grantName } from "../src/connectors/github-grant";
 import { scopeName } from "../src/events";
@@ -11,6 +12,8 @@ import { call, installFakeModel, model, modelCalls, say, wake } from "./helpers"
 
 export const TENANT = "gh";
 export const CHAT_APP = "cli_gh";
+/** The receipt the simulated channel returns for an outgoing message. */
+export const sentMessageId = (index: number) => `om_sent_${index + 1}`;
 export const ORG = "org_gh";
 export const APP: FeishuApp = { app_id: CHAT_APP, tenant: TENANT, app_secret: "chat-secret", encrypt_key: null, verification_token: null, bot_open_id: "ou_bot", token: null, token_expires_at: null, transport: "long_connection", oauth_v2: 0, oauth_offline: 0 };
 export const PUBLIC = "acme/site";
@@ -322,12 +325,12 @@ export function installWorld() {
         const content = JSON.parse(body.content);
         const words = body.msg_type === "text" || body.msg_type === "post";
         world.sent.push({ to: body.receive_id ?? `reply:${/\/messages\/([^/]+)\/reply$/.exec(url.pathname)?.[1] ?? ""}`, type: words ? "text" : body.msg_type, content: body.msg_type === "post" ? { text: content.zh_cn.content.flat().map((each: any) => each.text).join("") } : content });
-        return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
+        return Response.json({ code: 0, data: { message_id: sentMessageId(world.sent.length - 1) } });
       }
       // A card shown to one member of a chat, there; and a card taken away or written over once it is over.
       if (url.pathname.endsWith("/ephemeral/v1/send")) {
         world.sent.push({ to: `only:${body.chat_id}:${body.open_id}`, type: body.msg_type, content: body.card });
-        return Response.json({ code: 0, data: { message_id: `om_sent_${world.sent.length}` } });
+        return Response.json({ code: 0, data: { message_id: sentMessageId(world.sent.length - 1) } });
       }
       if (url.pathname.endsWith("/ephemeral/v1/delete")) world.closed.push({ id: body.message_id });
       const patched = init?.method === "PATCH" ? /\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname) : null;
@@ -692,7 +695,13 @@ export function someone(tenant = TENANT, app = APP, org = ORG) {
         create_time: m.create_time, update_time: String(Number(m.create_time) + 4000), updated: true,
         mentions: (m.mentions ?? []).map((entry: any) => ({ key: entry.key, id: app.app_id, id_type: "app_id", name: entry.name })),
       });
-      await receiveFeishu(env as any, app, body);
+      if (app.transport === "webhook") {
+        if (!app.encrypt_key) throw new Error("The test webhook needs a signing key");
+        const response = await exports.default.fetch(await chatWebhookRequest(app.app_id, app.encrypt_key, body));
+        expect(response.status).toBe(200);
+      } else {
+        await receiveFeishu(env as any, app, body);
+      }
       await rest(stub);
       return m.message_id;
     };
