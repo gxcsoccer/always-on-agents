@@ -229,6 +229,7 @@ describe("opt-in workflow dispatch", () => {
         const req = f.requests.at(-1)!;
         expect(req.instructions).toContain((await f.owner.read(f.actor, pin))!.revision.markdown);
         expect(req.tools.map((t) => t.name)).toEqual(["tool_0"]);
+        expect(req).toHaveProperty("max_output_tokens", 4096);
         expect(f.queue(pin.id).mark("usage", new Date().toISOString().slice(0, 10))).toBe(13);
       }
       expect(f.requests).toHaveLength(4);
