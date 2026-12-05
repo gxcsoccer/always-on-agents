@@ -120,14 +120,16 @@ export function WorkspaceSidebar({
         {picker}
         {agent && (
           <>
-            {!compact && <p className="settings-group-label">渠道</p>}
-            <SidebarRow
-              label="GitHub"
-              icon={IconBrandGithub}
-              compact={compact}
-              current={path === base + "/settings/github"}
-              onClick={() => navigate(base + "/settings/github")}
-            />
+            <div className="settings-channels">
+              {!compact && <p className="settings-group-label">渠道</p>}
+              <SidebarRow
+                label="GitHub"
+                icon={IconBrandGithub}
+                compact={compact}
+                current={path === base + "/settings/github"}
+                onClick={() => navigate(base + "/settings/github")}
+              />
+            </div>
             {canManageAgent(agent) && (
               <SidebarRow
                 label="成员"

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "radix-ui";
 import { api, ApiError } from "./api";
 import { useWorkFeed } from "./WorkFeed";
-import { Button, PageHeader, Panel, PanelRow, PanelValue, Tabs } from "./ui";
+import { Button, PageHeader, Panel, PanelRow, Tabs } from "./ui";
 import { OverlaySurface } from "./ui/Surface";
 import { dateTime } from "./run-status";
 import {
@@ -19,10 +19,15 @@ import {
   type RepositoryReadiness,
 } from "./github-access";
 
-type Props = { agent: string; onExpired: () => void; navigate: (path: string) => void };
+type Props = {
+  name: string;
+  agent: string;
+  onExpired: () => void;
+  navigate: (path: string) => void;
+};
 const root = (agent: string) => "agents/" + encodeURIComponent(agent);
 const grants = (agent: string) => root(agent) + "/connectors/github/authorizations";
-const grantState = (state: string) => (state === "active" ? "有效（按本地记录）" : "需要重新授权");
+const grantState = (state: string) => (state === "active" ? "有效" : "需要重新授权");
 const showDate = (at: number | null) => (at === null ? "暂无记录" : dateTime(at));
 
 function ReadProblem({
@@ -47,12 +52,19 @@ function ReadProblem({
     </div>
   );
 }
-export function MyAuthorizations({ agent, onExpired, navigate, id }: { id?: string } & Props) {
+export function MyAuthorizations({
+  name,
+  agent,
+  onExpired,
+  navigate,
+  id,
+}: { id?: string } & Props) {
   const list = useWorkFeed(id ? null : grants(agent), onExpired, myAuthorizations);
   const identity = useWorkFeed<IdentityStatus>(id ? null : root(agent) + "/identity", onExpired);
   if (id)
     return (
       <AuthorizationDetail
+        name={name}
         key={id}
         agent={agent}
         id={id}
@@ -62,7 +74,10 @@ export function MyAuthorizations({ agent, onExpired, navigate, id }: { id?: stri
     );
   return (
     <section className="aoa access-page">
-      <PageHeader title="我的授权" description="助手以你的名义使用 GitHub 时，会用到这里的授权。" />
+      <PageHeader
+        title="我的授权"
+        description={name + "以你的名义使用 GitHub 时，会用到这里的授权。"}
+      />
       {list.error ? (
         <ReadProblem status={list.status} retry={list.refresh} />
       ) : !list.data ? (
@@ -91,7 +106,7 @@ export function MyAuthorizations({ agent, onExpired, navigate, id }: { id?: stri
           ) : identity.data?.chat_identity_linked === true ? (
             <PanelRow
               title="你现在没有 GitHub 授权"
-              description="需要时，助手会在飞书里给你一张授权卡片。"
+              description={"需要时，" + name + "会在飞书里给你一张授权卡片。"}
             />
           ) : identity.data?.chat_identity_linked === false ? (
             <PanelRow
@@ -110,7 +125,7 @@ export function MyAuthorizations({ agent, onExpired, navigate, id }: { id?: stri
     </section>
   );
 }
-function AuthorizationDetail({ agent, id, onExpired, navigate }: Props & { id: string }) {
+function AuthorizationDetail({ name, agent, id, onExpired, navigate }: Props & { id: string }) {
   const path = grants(agent) + "/" + id;
   const detail = useWorkFeed<GrantDetail>(path, onExpired);
   const [attempt, setAttempt] = useState<{ record: GrantDetail; key: string }>();
@@ -181,19 +196,29 @@ function AuthorizationDetail({ agent, id, onExpired, navigate }: Props & { id: s
         <Panel title="已撤销本地授权">
           <PanelRow
             title={receipt.pending ? "正在通知受影响的工作" : "撤销已完成"}
-            description={receipt.pending ? "部分工作尚未确认暂停。" : "助手已停止使用这项授权。"}
+            description={receipt.pending ? "部分工作尚未确认暂停。" : name + "已停止使用这项授权。"}
           />
         </Panel>
       ) : detail.error || (detail.data && !mine) ? (
         <ReadProblem status={detail.status ?? 404} retry={detail.refresh} />
       ) : mine ? (
         <>
-          <Panel title="授权记录">
-            <PanelValue label="状态" value={grantState(mine.authorization.state)} />
-            <PanelValue label="授权入口" value="飞书" />
-            <PanelValue label="授权时间" value={showDate(mine.authorization.linkedAt)} />
-            <PanelValue label="上次使用" value={showDate(mine.authorization.lastUsedAt)} />
-          </Panel>
+          <section className="access-facts">
+            <h2>授权记录</h2>
+            <dl className="run-facts">
+              {Object.entries({
+                状态: grantState(mine.authorization.state),
+                授权入口: "飞书",
+                授权时间: showDate(mine.authorization.linkedAt),
+                上次使用: showDate(mine.authorization.lastUsedAt),
+              }).map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
           <Panel title="撤销授权">
             <PanelRow
               title="停止用你的 GitHub 账号做事"
@@ -231,7 +256,7 @@ function AuthorizationDetail({ agent, id, onExpired, navigate }: Props & { id: s
             <AlertDialog.Content className="aoa-dialog access-confirm">
               <AlertDialog.Title>撤销这项 GitHub 授权？</AlertDialog.Title>
               <AlertDialog.Description>
-                助手将停止使用
+                {name}将停止使用
                 {attempt?.record.authorization.providerLogin
                   ? " " + attempt.record.authorization.providerLogin + " "
                   : "你的 GitHub 账号"}
@@ -246,10 +271,16 @@ function AuthorizationDetail({ agent, id, onExpired, navigate }: Props & { id: s
                       <b>这些工作会暂停</b>
                       <ul>
                         {impact.timers.map((t) => (
-                          <li key={"t" + t.id}>定时任务 · {t.name}</li>
+                          <li key={"t" + t.id}>
+                            <span>定时任务 · </span>
+                            {t.name}
+                          </li>
                         ))}
                         {impact.workflows.map((w) => (
-                          <li key={"w" + w.id}>工作流 · {w.name}</li>
+                          <li key={"w" + w.id}>
+                            <span>工作流 · </span>
+                            {w.name}
+                          </li>
                         ))}
                       </ul>
                     </>
@@ -274,6 +305,7 @@ function AuthorizationDetail({ agent, id, onExpired, navigate }: Props & { id: s
 }
 
 export function GitHubSettings({
+  name,
   agent,
   onExpired,
   navigate,
@@ -287,7 +319,13 @@ export function GitHubSettings({
   );
   const members = page === 1 ? first : rest;
   const ready = (
-    <Readiness agent={agent} onExpired={onExpired} params={params} navigate={navigate} />
+    <Readiness
+      name={name}
+      agent={agent}
+      onExpired={onExpired}
+      params={params}
+      navigate={navigate}
+    />
   );
   const canView = first.data?.can?.viewMembers === true;
   return (
@@ -307,7 +345,7 @@ export function GitHubSettings({
           ← 回到刚才那一轮
         </button>
       )}
-      <PageHeader title="GitHub" description="查看助手在仓库里可以做哪些事。" />
+      <PageHeader title="GitHub" description={"查看" + name + "在仓库里可以做哪些事。"} />
       {canView ? (
         <Tabs
           label="GitHub 设置"

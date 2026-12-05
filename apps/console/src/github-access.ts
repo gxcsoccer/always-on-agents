@@ -83,13 +83,40 @@ export function safeFixLink(link: string | null) {
   }
 }
 
+const permissions: Record<string, string> = {
+  contents: "仓库内容",
+  metadata: "仓库元数据",
+  pull_requests: "拉取请求",
+  issues: "议题",
+  checks: "检查结果",
+  actions: "工作流运行",
+  statuses: "提交状态",
+  members: "组织成员",
+  administration: "仓库管理",
+  deployments: "部署",
+};
+const eventNames: Record<string, string> = {
+  issues: "议题变更",
+  issue_comment: "议题评论",
+  pull_request: "拉取请求更新",
+  pull_request_review: "代码评审",
+  pull_request_review_comment: "评审评论",
+  push: "代码推送",
+  check_run: "检查运行",
+  check_suite: "检查套件",
+  workflow_run: "工作流运行",
+};
 export function missingRequirements(row: ReadinessRow) {
   if (!row.granted) return [];
-  const missing = row.required.events.filter((event) => !row.granted!.events.includes(event));
+  const missing = row.required.events
+    .filter((event) => !row.granted!.events.includes(event))
+    .map((event) => eventNames[event] ?? "事件订阅");
   for (const [permission, level] of Object.entries(row.required.permissions)) {
     const granted = row.granted.permissions[permission];
     if (granted !== "write" && granted !== level)
-      missing.push(permission + "（" + (level === "write" ? "写入" : "读取") + "）");
+      missing.push(
+        (permissions[permission] ?? "仓库权限") + " · " + (level === "write" ? "读写" : "只读"),
+      );
   }
   return missing;
 }

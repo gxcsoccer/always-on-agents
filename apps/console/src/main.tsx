@@ -540,6 +540,7 @@ function App() {
           )}
           {agent && githubSettings ? (
             <GitHubSettings
+              name={agent.name}
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
               onExpired={refreshIdentity}
@@ -548,6 +549,7 @@ function App() {
             />
           ) : agent && authorizations ? (
             <MyAuthorizations
+              name={agent.name}
               key={viewer.email + "/" + agent.id}
               agent={agent.id}
               onExpired={refreshIdentity}
